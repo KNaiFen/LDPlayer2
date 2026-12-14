@@ -1,0 +1,33 @@
+{
+  "name": "ldplayer2-console",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "^20.19.0 || >=22.12.0"
+  },
+  "scripts": {
+    "dev": "vite --config vite.config.ts --host 127.0.0.1 --port 5173",
+    "check:a11y": "node scripts/check-icon-buttons.cjs",
+    "check:no-native-confirm": "node scripts/check-no-native-confirm.cjs",
+    "test": "node --test tests/all.cjs",
+    "build": "tsc -p tsconfig.json && tsc -p tsconfig.node.json && vite build --config vite.config.ts",
+    "preview": "vite preview --config vite.config.ts --host 127.0.0.1 --port 4173"
+  },
+  "overrides": {
+    "postcss": "8.5.23"
+  },
+  "dependencies": {
+    "@vitejs/plugin-react": "^5.0.0",
+    "lucide-react": "^0.511.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "typescript": "^5.8.0",
+    "vite": "^7.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^25.9.1",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0"
+  }
+}

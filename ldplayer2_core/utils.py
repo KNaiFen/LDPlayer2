@@ -1,0 +1,324 @@
+from __future__ import annotations
+
+import asyncio
+import math
+import os
+import random
+import signal
+import shutil
+import subprocess
+from datetime import datetime
+from os import PathLike
+from typing import Any, Awaitable, Callable, Sequence
+
+from .logger import log
+
+
+class CommandExecutionError(RuntimeError):
+    pass
+
+
+class CommandTimeoutError(CommandExecutionError):
+    pass
+
+
+class _WindowsJob:
+    def __init__(self, kernel32: Any, handle: Any) -> None:
+        self._kernel32 = kernel32
+        self._handle = handle
+
+    @classmethod
+    def attach(cls, proc: asyncio.subprocess.Process) -> _WindowsJob:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel32.TerminateJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        job_handle = kernel32.CreateJobObjectW(None, None)
+        if not job_handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            transport = getattr(proc, "_transport", None)
+            popen = transport.get_extra_info("subprocess") if transport is not None else None
+            process_handle = getattr(popen, "_handle", None)
+            if process_handle is None:
+                raise RuntimeError("asyncio subprocess handle is unavailable")
+            if not kernel32.AssignProcessToJobObject(job_handle, wintypes.HANDLE(int(process_handle))):
+                raise ctypes.WinError(ctypes.get_last_error())
+        except BaseException:
+            kernel32.CloseHandle(job_handle)
+            raise
+        return cls(kernel32, job_handle)
+
+    def terminate(self) -> None:
+        import ctypes
+
+        handle = self._handle
+        if handle is None:
+            return
+        try:
+            if not self._kernel32.TerminateJobObject(handle, 1):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        handle = self._handle
+        if handle is None:
+            return
+        self._handle = None
+        self._kernel32.CloseHandle(handle)
+
+
+def _decode_command_output(output: bytes, encoding: str) -> str:
+    try:
+        return output.decode(encoding, errors="replace")
+    except LookupError:
+        return output.decode("utf-8", errors="replace")
+
+
+def _short_command_output(output: bytes, encoding: str, limit: int = 500) -> str:
+    text = _decode_command_output(output, encoding).strip()
+    if not text:
+        return "<empty>"
+    normalized = text.replace("\r", "\\r").replace("\n", "\\n")
+    return normalized if len(normalized) <= limit else f"{normalized[:limit]}..."
+
+
+def _signed_return_code(return_code: int) -> int:
+    return return_code - 2**32 if return_code >= 2**31 else return_code
+
+
+def _command_failure_message(command: str, return_code: int, stdout: bytes, stderr: bytes, encoding: str, timeout: float) -> str:
+    signed_code = _signed_return_code(return_code)
+    signed_part = f" signed_return_code={signed_code}" if signed_code != return_code else ""
+    return (
+        "Async_Run_Cmd failed "
+        f"return_code={return_code}{signed_part} "
+        f"hex_return_code={hex(return_code & 0xFFFFFFFF)} "
+        f"timeout={timeout}s "
+        f"command={command!r} "
+        f"stdout={_short_command_output(stdout, encoding)!r} "
+        f"stderr={_short_command_output(stderr, encoding)!r}"
+    )
+
+
+def _attach_windows_job(proc: asyncio.subprocess.Process) -> _WindowsJob | None:
+    if os.name != "nt":
+        return None
+    try:
+        return _WindowsJob.attach(proc)
+    except Exception as error:
+        log.warning(f"Async_Run_Cmd Windows Job Object unavailable error={error!r} pid={proc.pid}")
+        return None
+
+
+def _taskkill_process_tree(pid: int) -> int:
+    result = subprocess.run(
+        ["taskkill", "/PID", str(pid), "/T", "/F"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    return result.returncode
+
+
+async def _terminate_process_tree(proc: asyncio.subprocess.Process, windows_job: _WindowsJob | None) -> None:
+    if os.name == "nt":
+        if windows_job is not None:
+            try:
+                windows_job.terminate()
+            except Exception as error:
+                log.error(f"Async_Run_Cmd Job Object termination failed error={error!r} pid={proc.pid}")
+                windows_job = None
+        if windows_job is None:
+            try:
+                return_code = await asyncio.to_thread(_taskkill_process_tree, proc.pid)
+                if return_code != 0 and proc.returncode is None:
+                    log.error(f"Async_Run_Cmd taskkill returned code={return_code} pid={proc.pid}")
+            except Exception as error:
+                log.error(f"Async_Run_Cmd taskkill failed error={error!r} pid={proc.pid}")
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        return
+
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except OSError as error:
+        log.error(f"Async_Run_Cmd process-group kill failed error={error!r} pid={proc.pid}")
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+
+
+async def _reap_process(
+    proc: asyncio.subprocess.Process,
+    communicate_task: asyncio.Task[tuple[bytes, bytes]],
+) -> tuple[bytes, bytes]:
+    try:
+        return await asyncio.wait_for(asyncio.shield(communicate_task), 10)
+    except asyncio.TimeoutError:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        communicate_task.cancel()
+        await asyncio.gather(communicate_task, return_exceptions=True)
+        log.error(f"Async_Run_Cmd process reap timed out pid={proc.pid}")
+        return b"", b""
+
+
+async def _async_run_process(
+    spawn: Callable[[], Awaitable[asyncio.subprocess.Process]],
+    command_label: str,
+    timeout: float,
+    encoding: str,
+) -> str:
+    if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not math.isfinite(timeout):
+        raise ValueError("command timeout must be a finite number")
+    if timeout <= 0:
+        raise ValueError("command timeout must be positive")
+
+    try:
+        proc = await spawn()
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        log.error(f"Async_Run_Cmd exception error={error!r} timeout={timeout}s command={command_label!r}")
+        raise CommandExecutionError(f"command failed to start: {type(error).__name__}") from error
+
+    windows_job = _attach_windows_job(proc)
+    communicate_task = asyncio.create_task(proc.communicate())
+    try:
+        stdout, stderr = await asyncio.wait_for(asyncio.shield(communicate_task), timeout)
+    except asyncio.TimeoutError as error:
+        await _terminate_process_tree(proc, windows_job)
+        stdout, stderr = await _reap_process(proc, communicate_task)
+        log.error(
+            f"Async_Run_Cmd timeout timeout={timeout}s command={command_label!r} "
+            f"stdout={_short_command_output(stdout, encoding)!r} "
+            f"stderr={_short_command_output(stderr, encoding)!r}"
+        )
+        raise CommandTimeoutError(f"command timed out after {timeout}s") from error
+    except asyncio.CancelledError:
+        await _terminate_process_tree(proc, windows_job)
+        await _reap_process(proc, communicate_task)
+        log.warning(f"Async_Run_Cmd cancelled timeout={timeout}s command={command_label!r}")
+        raise
+    except Exception as error:
+        await _terminate_process_tree(proc, windows_job)
+        await _reap_process(proc, communicate_task)
+        log.error(f"Async_Run_Cmd exception error={error!r} timeout={timeout}s command={command_label!r}")
+        raise CommandExecutionError(f"command execution failed: {type(error).__name__}") from error
+
+    if proc.returncode != 0:
+        await _terminate_process_tree(proc, windows_job)
+        log.error(_command_failure_message(command_label, proc.returncode, stdout, stderr, encoding, timeout))
+        raise CommandExecutionError(f"command exited with exit code {_signed_return_code(proc.returncode)}")
+
+    if windows_job is not None:
+        windows_job.close()
+    return _decode_command_output(stdout, encoding)
+
+
+def _subprocess_kwargs() -> dict[str, Any]:
+    process_kwargs: dict[str, Any] = {
+        "stdout": asyncio.subprocess.PIPE,
+        "stderr": asyncio.subprocess.PIPE,
+    }
+    if os.name == "nt":
+        process_kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+    else:
+        process_kwargs["start_new_session"] = True
+    return process_kwargs
+
+
+async def async_run_cmd(command: str, timeout: float = 10, encoding: str = "utf-8") -> str:
+    return await _async_run_process(
+        lambda: asyncio.create_subprocess_shell(command, **_subprocess_kwargs()),
+        command,
+        timeout,
+        encoding,
+    )
+
+
+async def async_run_exec(
+    argv: Sequence[str | PathLike[str]],
+    timeout: float = 10,
+    encoding: str = "utf-8",
+) -> str:
+    if isinstance(argv, (str, bytes)) or not argv:
+        raise ValueError("command argv must be a non-empty sequence")
+    normalized: list[str] = []
+    for index, value in enumerate(argv):
+        item = os.fspath(value)
+        if not isinstance(item, str) or (index == 0 and not item.strip()):
+            raise ValueError("command argv must contain text values and a non-empty executable")
+        normalized.append(item)
+    command_label = repr(tuple(normalized))
+    return await _async_run_process(
+        lambda: asyncio.create_subprocess_exec(*normalized, **_subprocess_kwargs()),
+        command_label,
+        timeout,
+        encoding,
+    )
+
+
+async def async_path_exists(path: str) -> bool:
+    return await asyncio.to_thread(os.path.exists, path)
+
+
+async def async_remove_file(filepath: str) -> None:
+    await asyncio.to_thread(os.remove, filepath)
+
+
+async def async_move(src: str, dst: str) -> None:
+    await asyncio.to_thread(shutil.move, src, dst)
+
+
+async def async_copy(filepath: str, output: str) -> None:
+    await asyncio.to_thread(shutil.copy, filepath, output)
+
+
+async def async_getsize(path: str) -> int:
+    return await asyncio.to_thread(os.path.getsize, path)
+
+
+async def async_listdir(path: str) -> list[str]:
+    return await asyncio.to_thread(os.listdir, path)
+
+
+async def random_time(i: int = 3, extra: int = 3) -> float:
+    return i + random.random() * extra
+
+
+def get_time_interval(start_time: float | None) -> str:
+    try:
+        if start_time is None:
+            return "0  Min"
+        time_array = datetime.fromtimestamp(start_time)
+        interval = datetime.now() - time_array
+        minutes = max(0, int(interval.total_seconds())) // 60
+        return f"{minutes:<3d}Min"
+    except Exception:
+        return "0  Min"

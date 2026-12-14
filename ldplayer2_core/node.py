@@ -1,0 +1,296 @@
+from __future__ import annotations
+
+import asyncio
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta
+from typing import Any, Callable
+
+from .command_base import EmulatorCommandAPI
+from .config import Mode, RuntimeSettings, RuntimeWindow
+from .identity import node_key
+from .logger import log
+from .remote_commands import RemoteCoreError
+from .temp_cleanup import UnsafeTempCleanupError
+from .utils import async_copy, get_time_interval
+
+
+_node_sleep = asyncio.sleep
+
+
+@dataclass
+class EmulatorNode:
+    core_id: str
+    index: int
+    status: bool = False
+    need_reboot: bool = False
+    need_quit: bool = False
+    need_click: list[int] | None = None
+    death_time: datetime | None = None
+    start_times: float | None = None
+    last_screen_time: datetime | None = None
+    screenshot_before: str | None = None
+    screenshot_now: str | None = None
+    screenshot_warn: int | None = None
+    times: int = 0
+    last_end_time: datetime = datetime(1970, 1, 1)
+    runtime_windows: list[RuntimeWindow] | None = None
+    current_reboot_count: int = 0
+    last_reboot_time: datetime | None = None
+    health_status: str = "idle"
+    run_mode_id: str | None = None
+    run_plan_id: str | None = None
+    run_plan_name: str | None = None
+    run_cycle: int | None = None
+    run_priority: str | None = None
+    run_require_success: bool = True
+    run_death_minutes: int | None = None
+    run_completed: bool = False
+    run_source: str | None = None
+    run_active_tasks: list[dict[str, Any]] = field(default_factory=list)
+    run_action_epoch_started_at: datetime | None = None
+    run_active_task_results: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    @property
+    def node_id(self) -> int:
+        return self.index
+
+    @property
+    def key(self) -> str:
+        return node_key(self.core_id, self.index)
+
+    def label(self) -> str:
+        return f"{self.core_id}:{self.index}"
+
+    async def run(
+        self,
+        commands: EmulatorCommandAPI,
+        death_time: datetime,
+        mode: Mode = Mode.Run,
+        *,
+        priority: str = "normal",
+        require_success: bool = True,
+        cycle: int | None = None,
+        mode_id: str | None = None,
+        plan_id: str | None = None,
+        plan_name: str | None = None,
+        death_minutes: int | None = None,
+        run_source: str | None = None,
+        active_tasks: list[dict[str, Any]] | None = None,
+        before_launch: Callable[[], bool] | None = None,
+    ) -> bool:
+        if mode == Mode.Run:
+            if priority == "quick":
+                log.info(f"client {self.label()}: quick launch")
+            else:
+                log.info(f"client {self.label()}: launch")
+        elif mode == Mode.Run_Chicken:
+            log.info(f"client {self.label()}: launch chicken task")
+        elif mode == Mode.Run_PIG:
+            log.info(f"client {self.label()}: launch pig task")
+        elif mode == Mode.Run_Patch:
+            log.info(f"client {self.label()}: patch launch")
+
+        if mode != Mode.Run or priority == "quick":
+            await commands.quit(self.index, core_id=self.core_id)
+            await _node_sleep(2)
+        if before_launch is not None and not before_launch():
+            return False
+        await commands.launch(self.index, core_id=self.core_id)
+        self.status = True
+        self.death_time = death_time
+        self.last_screen_time = datetime.now()
+        now = datetime.now()
+        self.start_times = now.timestamp()
+        self.current_reboot_count = 0
+        self.health_status = "healthy"
+        self.run_mode_id = mode_id
+        self.run_plan_id = plan_id
+        self.run_plan_name = plan_name
+        self.run_cycle = cycle
+        self.run_priority = priority
+        self.run_require_success = require_success
+        self.run_death_minutes = death_minutes
+        self.run_completed = False
+        self.run_source = run_source
+        self.run_active_tasks = list(active_tasks or [])
+        self.run_action_epoch_started_at = now
+        self.run_active_task_results = {}
+        return True
+
+    async def quit(self, commands: EmulatorCommandAPI, mode: Mode = Mode.Quit_Good, reason: str | None = None) -> None:
+        if mode == Mode.Quit_Good:
+            log.success(f"client {self.label()}[{get_time_interval(self.start_times)}]: done, quit")
+        elif mode == Mode.Quit:
+            label = {"policy_stop": "policy stop", "timeout": "timeout"}.get(reason, "manual stop")
+            log.info(f"client {self.label()}[{get_time_interval(self.start_times)}]: {label}, quit")
+        elif mode == Mode.Quit_Patch:
+            log.warning(f"client {self.label()}[{get_time_interval(self.start_times)}]: unexpected running, quit")
+
+        await commands.quit(self.index, core_id=self.core_id)
+        try:
+            await commands.delete_number_temp_files(f"{self.index}", core_id=self.core_id)
+        except Exception as error:
+            log.warning(f"client {self.label()}: temp cleanup after quit failed: {error}")
+        self.init_screen()
+        self.start_times = None
+        self.death_time = None
+        self.status = False
+        self.need_quit = False
+        self.health_status = "idle"
+        self._clear_run_context()
+        if mode == Mode.Quit_Good:
+            self.last_end_time = datetime.now()
+            self.times += 1
+            self.run_completed = True
+        await _node_sleep(2)
+
+    async def reboot(
+        self,
+        commands: EmulatorCommandAPI,
+        mode: Mode = Mode.ReBoot,
+        runtime: RuntimeSettings | None = None,
+    ) -> None:
+        if mode == Mode.ReBoot:
+            log.warning(f"client {self.label()}[{get_time_interval(self.start_times)}]: suspected stuck, reboot")
+
+        await commands.reboot(self.index, core_id=self.core_id)
+        screenshot_before, screenshot_now = self.screenshot_before, self.screenshot_now
+        now = datetime.now()
+        self.current_reboot_count += 1
+        self.last_reboot_time = now
+        self.health_status = "warning"
+        self.init_screen()
+        self.last_screen_time = now
+        self.run_action_epoch_started_at = now
+        self.run_active_task_results = {}
+        if self.death_time is not None:
+            minutes = runtime.patch_death_extra_minutes if runtime else 10
+            self.death_time += timedelta(minutes=minutes)
+        self.need_reboot = False
+        if screenshot_before and screenshot_now:
+            try:
+                await async_copy(
+                    f"{commands.paths.temp_folder}/{screenshot_before}.png",
+                    f"{commands.paths.output_folder}/{screenshot_now}_A.png",
+                )
+                await async_copy(
+                    f"{commands.paths.temp_folder}/{screenshot_now}.png",
+                    f"{commands.paths.output_folder}/{screenshot_now}_B.png",
+                )
+            except OSError as error:
+                log.warning(f"client {self.label()}: screenshot archive after reboot failed: {error}")
+        try:
+            await commands.delete_number_temp_files(f"{self.index}", core_id=self.core_id)
+        except (OSError, UnsafeTempCleanupError, RemoteCoreError) as error:
+            log.warning(f"client {self.label()}: temp cleanup after reboot failed: {error}")
+
+    async def click(self, commands: EmulatorCommandAPI, mode: Mode = Mode.Click) -> None:
+        if self.need_click is not None:
+            log.info(
+                f"client {self.label()}[{get_time_interval(self.start_times)}]: "
+                f"tap: {self.need_click[0]}, {self.need_click[1]}"
+            )
+            await commands.tap(self.index, self.need_click[0], self.need_click[1], core_id=self.core_id)
+            self.need_click = None
+
+    def quitall(self) -> None:
+        self.init_screen()
+        self.status = False
+        self.need_reboot = False
+        self.need_quit = False
+        self.start_times = None
+        self.death_time = None
+        self.current_reboot_count = 0
+        self.health_status = "idle"
+        self._clear_run_context()
+
+    def _clear_run_context(self) -> None:
+        self.run_mode_id = None
+        self.run_plan_id = None
+        self.run_plan_name = None
+        self.run_cycle = None
+        self.run_priority = None
+        self.run_require_success = True
+        self.run_death_minutes = None
+        self.run_completed = False
+        self.run_source = None
+        self.run_active_tasks = []
+        self.run_action_epoch_started_at = None
+        self.run_active_task_results = {}
+
+    def init_screen(self) -> None:
+        self.last_screen_time = None
+        self.screenshot_before = None
+        self.screenshot_now = None
+        self.screenshot_warn = None
+        self.need_click = None
+
+    def init_all(self) -> None:
+        self.quitall()
+        self.times = 0
+        self.last_end_time = datetime(1970, 1, 1)
+        self.last_reboot_time = None
+
+    def update_state(self, **state: Any) -> None:
+        editable = {
+            "status",
+            "need_reboot",
+            "need_quit",
+            "need_click",
+            "death_time",
+            "start_times",
+            "last_screen_time",
+            "screenshot_before",
+            "screenshot_now",
+            "screenshot_warn",
+            "times",
+            "last_end_time",
+            "runtime_windows",
+            "current_reboot_count",
+            "last_reboot_time",
+            "health_status",
+            "run_mode_id",
+            "run_plan_id",
+            "run_plan_name",
+            "run_cycle",
+            "run_priority",
+            "run_require_success",
+            "run_death_minutes",
+            "run_completed",
+            "run_source",
+            "run_active_tasks",
+            "run_action_epoch_started_at",
+            "run_active_task_results",
+        }
+        for key, value in state.items():
+            if key in editable:
+                setattr(self, key, value)
+
+    def runtime_metric_context(self) -> dict[str, Any] | None:
+        if not self.run_plan_id or not self.run_mode_id or self.run_cycle is None:
+            return None
+        return {
+            "node_key": self.key,
+            "plan_id": self.run_plan_id,
+            "plan_name": self.run_plan_name or self.run_plan_id,
+            "mode_id": self.run_mode_id,
+            "cycle": self.run_cycle,
+            "priority": self.run_priority,
+            "require_success": self.run_require_success,
+            "death_minutes": self.run_death_minutes,
+        }
+
+    def can_run_now(self, now: datetime | None = None) -> bool:
+        if not self.runtime_windows:
+            return True
+        return any(window.contains(now) for window in self.runtime_windows)
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["node_id"] = self.index
+        data["node_key"] = self.key
+        for key in ("death_time", "last_screen_time", "last_end_time", "last_reboot_time", "run_action_epoch_started_at"):
+            value = data[key]
+            if isinstance(value, datetime):
+                data[key] = value.isoformat()
+        return data

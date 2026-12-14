@@ -1,0 +1,383 @@
+import React, { Suspense, lazy, useMemo, useRef, useState } from "react";
+import { Eye, EyeOff, LogOut, MoonStar, RefreshCw, Sun } from "lucide-react";
+import { pauseTaskCenter, resumeTaskCenter, startTaskCenter, stopTaskCenter } from "../api";
+import { DashboardPage } from "../features/dashboard/DashboardPage";
+import { nodeIdentity } from "../features/nodes/utils";
+import { ConfirmModal, ModalShell } from "../features/shared/ui";
+import { TASK_CENTER_CONFIRMATION, UNSAVED_SETTINGS_CONFIRMATION, STALE_SYNC_MS } from "./constants";
+import { Sidebar } from "./Sidebar";
+import { useConsoleData } from "./useConsoleData";
+import type { Page, SettingsDiscardAction, TaskCenterLifecycleAction, Theme } from "./types";
+import type { NodeSortMode } from "../features/nodes/NodesPage";
+import type { NodeInfo } from "../types";
+
+const LazyNodesPage = lazy(async () => ({ default: (await import("../features/nodes/NodesPage")).NodesPage }));
+const LazySettingsPage = lazy(async () => ({ default: (await import("../features/settings/SettingsPage")).SettingsPage }));
+const LazyNodeModal = lazy(async () => ({ default: (await import("../features/nodes/NodeModal")).NodeModal }));
+const LazyBatchModal = lazy(async () => ({ default: (await import("../features/nodes/BatchModal")).BatchModal }));
+
+export function ConsoleApp({
+  theme,
+  onToggleTheme,
+  onLogout,
+}: {
+  theme: Theme;
+  onToggleTheme: () => void;
+  onLogout: () => void;
+}) {
+  const [page, setPage] = useState<Page>("dashboard");
+  const [selectedNodeKey, setSelectedNodeKey] = useState<string | null>(null);
+  const [selectedNodeSnapshot, setSelectedNodeSnapshot] = useState<NodeInfo | null>(null);
+  const [batchOpen, setBatchOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const [nodeSortMode, setNodeSortMode] = useState<NodeSortMode>("attention");
+  const [privacyMode, setPrivacyMode] = useState(false);
+  const [settingsDirty, setSettingsDirty] = useState(false);
+  const [pendingLifecycleAction, setPendingLifecycleAction] = useState<TaskCenterLifecycleAction | null>(null);
+  const [pendingSettingsDiscard, setPendingSettingsDiscard] = useState<SettingsDiscardAction | null>(null);
+  const [lifecycleBusy, setLifecycleBusy] = useState(false);
+  const [livePreviewActive, setLivePreviewActive] = useState(false);
+  const lifecycleRequestInFlightRef = useRef(false);
+
+  const autoRefreshPaused = selectedNodeKey !== null;
+  const {
+    dashboard,
+    nodes,
+    schedulerPreview,
+    previewHealth,
+    stuckPreviews,
+    stuckPreviewsLoading,
+    stuckPreviewsError,
+    runtimeMetrics,
+    runtimeMetricsRange,
+    operationalEvents,
+    loading,
+    error,
+    operationsError,
+    refreshing,
+    lastSyncedAt,
+    consecutiveFailures,
+    setError,
+    refresh,
+    changeRuntimeMetricsRange,
+  } = useConsoleData(page, { autoRefreshPaused, viewerPingPaused: livePreviewActive });
+
+  function applyPageChange(nextPage: Page) {
+    if (page === "settings") setSettingsDirty(false);
+    setPage(nextPage);
+    window.scrollTo({ top: 0, left: 0 });
+    void refresh({ force: true }, nextPage);
+  }
+
+  function changePage(nextPage: Page) {
+    if (nextPage === page) return;
+    if (page === "settings" && settingsDirty) {
+      setPendingSettingsDiscard({ type: "page", page: nextPage });
+      return;
+    }
+    applyPageChange(nextPage);
+  }
+
+  function handleLogout() {
+    if (page === "settings" && settingsDirty) {
+      setPendingSettingsDiscard({ type: "logout" });
+      return;
+    }
+    onLogout();
+  }
+
+  function confirmSettingsDiscard() {
+    if (!pendingSettingsDiscard) return;
+    const action = pendingSettingsDiscard;
+    setPendingSettingsDiscard(null);
+    setSettingsDirty(false);
+    if (action.type === "page") {
+      applyPageChange(action.page);
+    } else {
+      onLogout();
+    }
+  }
+
+  async function runLifecycleRequest(action: TaskCenterLifecycleAction | "pause" | "resume") {
+    if (lifecycleRequestInFlightRef.current) return false;
+    lifecycleRequestInFlightRef.current = true;
+    try {
+      setLifecycleBusy(true);
+      setError("");
+      if (action === "start") {
+        await startTaskCenter();
+      } else if (action === "stop") {
+        await stopTaskCenter();
+      } else if (action === "pause") {
+        await pauseTaskCenter();
+      } else {
+        await resumeTaskCenter();
+      }
+      await refresh({ force: true });
+      return true;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "任务中心状态切换失败");
+      return false;
+    } finally {
+      lifecycleRequestInFlightRef.current = false;
+      setLifecycleBusy(false);
+    }
+  }
+
+  async function runTaskCenterLifecycleAction(action: TaskCenterLifecycleAction) {
+    if (await runLifecycleRequest(action)) setPendingLifecycleAction(null);
+  }
+
+  async function runImmediateTaskCenterLifecycleAction(action: "pause" | "resume") {
+    await runLifecycleRequest(action);
+  }
+
+  const filteredNodes = useMemo(() => {
+    const text = query.trim();
+    if (!text) return nodes;
+    const normalizedText = text.toLowerCase();
+    const identityQuery = normalizedText.includes(":");
+    return nodes.filter((node) => {
+      const identity = nodeIdentity(node).toLowerCase();
+      if (identityQuery) return identity === normalizedText;
+      return node.index.toString().includes(normalizedText)
+        || identity.includes(normalizedText)
+        || node.name.toLowerCase().includes(normalizedText)
+        || (node.plan_name ?? node.group_name ?? "").toLowerCase().includes(normalizedText)
+        || (node.plan_id ?? node.group_id ?? "").toLowerCase().includes(normalizedText);
+    });
+  }, [nodes, query]);
+
+  const selectedNode = useMemo(
+    () => selectedNodeSnapshot && selectedNodeKey ? selectedNodeSnapshot : null,
+    [selectedNodeKey, selectedNodeSnapshot],
+  );
+
+  function openNodeModal(node: NodeInfo) {
+    setSelectedNodeKey(nodeIdentity(node));
+    setSelectedNodeSnapshot(node);
+  }
+
+  function closeNodeModal() {
+    setSelectedNodeKey(null);
+    setSelectedNodeSnapshot(null);
+  }
+
+  const syncStale = consecutiveFailures > 0 || (lastSyncedAt ? Date.now() - lastSyncedAt.getTime() > STALE_SYNC_MS : false);
+  const formattedSyncTime = lastSyncedAt ? formatSyncTime(lastSyncedAt) : "";
+  const syncStatusClass = refreshing ? "syncing" : syncStale ? "stale" : "fresh";
+  const syncSquareTone = refreshing ? "orange" : syncStale ? "red" : "green";
+  const syncStatusText = refreshing
+    ? "正在同步"
+    : lastSyncedAt
+      ? syncStale
+        ? `过期 ${formattedSyncTime}`
+        : `已同步 ${formattedSyncTime}`
+      : "等待同步";
+  const syncCompactText = refreshing
+    ? "同步中"
+    : lastSyncedAt
+      ? formattedSyncTime
+      : "等待";
+  const cardPreviewPaused = livePreviewActive || Boolean(previewHealth?.worker.paused);
+  const cardPreviewIntervalSeconds = previewHealth?.worker.active_interval_seconds ?? 30;
+
+  return (
+    <div className={`app-shell ${privacyMode ? "privacy-mode" : ""}`.trim()}>
+      <section className="main-panel">
+        <header className="topbar">
+          <div className="topbar-inner">
+            <div className="topbar-leading">
+              <span className="brand-wordmark mono">
+                <span className="sq orange" aria-hidden="true" />
+                <span>LDPLAYER2 // SYS</span>
+              </span>
+              <Sidebar
+                page={page}
+                onPageChange={changePage}
+                onLogout={handleLogout}
+              />
+            </div>
+            <div className="topbar-actions">
+              <span className={`sync-status mono ${syncStatusClass}`} title={syncStatusText}>
+                <span className={`sq ${syncSquareTone}`} aria-hidden="true" />
+                <span className="sync-status-full">{syncStatusText}</span>
+                <span className="sync-status-compact">{syncCompactText}</span>
+              </span>
+              <button
+                className={`icon-button ${refreshing ? "is-refreshing" : ""}`.trim()}
+                type="button"
+                title="刷新"
+                aria-label="刷新"
+                onClick={() => void refresh({ force: true })}
+              >
+                <RefreshCw size={16} aria-hidden="true" />
+              </button>
+              <button
+                className={`icon-button ${privacyMode ? "active" : ""}`.trim()}
+                type="button"
+                title={privacyMode ? "关闭隐私模式" : "开启隐私模式"}
+                aria-label={privacyMode ? "关闭隐私模式" : "开启隐私模式"}
+                aria-pressed={privacyMode}
+                onClick={() => setPrivacyMode((current) => !current)}
+              >
+                {privacyMode ? <EyeOff size={16} aria-hidden="true" /> : <Eye size={16} aria-hidden="true" />}
+              </button>
+              <button
+                className="icon-button"
+                type="button"
+                title={theme === "dark" ? "切换浅色模式" : "切换深色模式"}
+                aria-label={theme === "dark" ? "切换浅色模式" : "切换深色模式"}
+                onClick={onToggleTheme}
+              >
+                {theme === "dark" ? <Sun size={16} aria-hidden="true" /> : <MoonStar size={16} aria-hidden="true" />}
+              </button>
+              <button
+                className="icon-button topbar-logout"
+                type="button"
+                title="退出登录"
+                aria-label="退出登录"
+                onClick={handleLogout}
+              >
+                <LogOut size={16} aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        </header>
+        <div className="main-container">
+          {error && <div className="banner-error">{error}</div>}
+          {loading ? (
+            <div className="loading-state">加载控制台数据...</div>
+          ) : page === "dashboard" ? (
+            <DashboardPage
+              dashboard={dashboard}
+              nodes={nodes}
+              schedulerPreview={schedulerPreview}
+              previewHealth={previewHealth}
+              stuckPreviews={stuckPreviews}
+              stuckPreviewsLoading={stuckPreviewsLoading}
+              stuckPreviewsError={stuckPreviewsError}
+              runtimeMetrics={runtimeMetrics}
+              runtimeMetricsRange={runtimeMetricsRange}
+              operationalEvents={operationalEvents}
+              operationsError={operationsError}
+              onRuntimeMetricsRangeChange={changeRuntimeMetricsRange}
+              onStart={() => setPendingLifecycleAction("start")}
+              onStop={() => setPendingLifecycleAction("stop")}
+              onPause={() => void runImmediateTaskCenterLifecycleAction("pause")}
+              onResume={() => void runImmediateTaskCenterLifecycleAction("resume")}
+              lifecycleBusy={lifecycleBusy}
+              privacyMode={privacyMode}
+              onOpenNode={openNodeModal}
+            />
+          ) : page === "nodes" ? (
+            <Suspense fallback={<div className="loading-state">加载节点...</div>}>
+              <LazyNodesPage
+                nodes={filteredNodes}
+                previewHealth={previewHealth}
+                query={query}
+                sortMode={nodeSortMode}
+                privacyMode={privacyMode}
+                cardPreviewPaused={cardPreviewPaused}
+                cardPreviewIntervalSeconds={cardPreviewIntervalSeconds}
+                onQuery={setQuery}
+                onSortModeChange={setNodeSortMode}
+                onOpenNode={openNodeModal}
+                onBatch={() => setBatchOpen(true)}
+              />
+            </Suspense>
+          ) : (
+            <Suspense fallback={<div className="loading-state">加载设置...</div>}>
+              <LazySettingsPage onChanged={() => void refresh({ force: true })} onDirtyChange={setSettingsDirty} />
+            </Suspense>
+          )}
+        </div>
+      </section>
+      {pendingLifecycleAction && (
+        <TaskCenterConfirmModal
+          action={pendingLifecycleAction}
+          busy={lifecycleBusy}
+          onCancel={() => {
+            if (!lifecycleBusy) setPendingLifecycleAction(null);
+          }}
+          onConfirm={() => void runTaskCenterLifecycleAction(pendingLifecycleAction)}
+        />
+      )}
+      {pendingSettingsDiscard && (
+        <ConfirmModal
+          title={UNSAVED_SETTINGS_CONFIRMATION.title}
+          body={UNSAVED_SETTINGS_CONFIRMATION.body}
+          confirmText={UNSAVED_SETTINGS_CONFIRMATION.confirmText}
+          onCancel={() => setPendingSettingsDiscard(null)}
+          onConfirm={confirmSettingsDiscard}
+        />
+      )}
+      {selectedNode && (
+        <Suspense fallback={<LoadingModal title="加载节点详情..." />}>
+          <LazyNodeModal
+            key={nodeIdentity(selectedNode)}
+            node={selectedNode}
+            previewHealth={previewHealth?.nodes.find((item) => item.node_key === selectedNodeKey) ?? null}
+            runtimeMetrics={runtimeMetrics}
+            runtimeMetricsRange={runtimeMetricsRange}
+            privacyMode={privacyMode}
+            onLivePreviewActiveChange={setLivePreviewActive}
+            onClose={closeNodeModal}
+            onChanged={() => void refresh({ force: true })}
+          />
+        </Suspense>
+      )}
+      {batchOpen && (
+        <Suspense fallback={<LoadingModal title="加载批量设置..." />}>
+          <LazyBatchModal nodes={nodes} onClose={() => setBatchOpen(false)} onChanged={() => void refresh({ force: true })} />
+        </Suspense>
+      )}
+    </div>
+  );
+}
+
+function LoadingModal({ title }: { title: string }) {
+  return (
+    <ModalShell className="small" onClose={() => undefined}>
+      <div className="modal-header">
+        <div>
+          <h2>{title}</h2>
+        </div>
+      </div>
+      <div className="loading-state">请稍候...</div>
+    </ModalShell>
+  );
+}
+
+function TaskCenterConfirmModal({
+  action,
+  busy,
+  onCancel,
+  onConfirm,
+}: {
+  action: TaskCenterLifecycleAction;
+  busy: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const copy = TASK_CENTER_CONFIRMATION[action];
+  return (
+    <ConfirmModal
+      title={copy.title}
+      body={copy.body}
+      confirmText={copy.confirmText}
+      busy={busy}
+      onCancel={onCancel}
+      onConfirm={onConfirm}
+    />
+  );
+}
+
+function formatSyncTime(value: Date): string {
+  return value.toLocaleTimeString("zh-CN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+}

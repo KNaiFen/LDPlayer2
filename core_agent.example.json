@@ -1,0 +1,27 @@
+{
+  "core_id": "Core_1",
+  "backend_ws_url": "wss://127.0.0.1:8000/core/ws",
+  "backend_http_url": "https://127.0.0.1:8000",
+  "token": "",
+  "ca_cert": "certs/backend-ca.pem",
+  "paths": {
+    "dnconsole": "D:/Game/LEIDIAN/LDPlayer4/dnconsole.exe",
+    "ldconsole": "D:/Game/LEIDIAN/LDPlayer4/ldconsole.exe",
+    "ldexe": "D:/Game/LEIDIAN/LDPlayer4/ld.exe",
+    "adb": "D:/Game/LEIDIAN/LDPlayer4/adb.exe",
+    "temp_folder": "D:/Game/LEIDIAN/Temp",
+    "output_folder": "D:/Game/LEIDIAN/TB",
+    "temp_screenshots": "C:/Users/USERNAME/Documents/leidian/Pictures/Temp_Screenshots"
+  },
+  "global_settings": {
+    "fps": 25,
+    "audio": 1,
+    "fastplay": 1,
+    "cleanmode": 1
+  },
+  "cpu_affinity_enabled": false,
+  "auto_restart": {
+    "enabled": false,
+    "debounce_seconds": 5
+  }
+}

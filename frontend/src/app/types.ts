@@ -1,0 +1,9 @@
+export type Theme = "light" | "dark";
+export type Page = "dashboard" | "nodes" | "settings";
+export type TaskCenterLifecycleAction = "start" | "stop";
+export type SettingsDiscardAction = { type: "page"; page: Page } | { type: "logout" };
+export type RefreshOptions = { force?: boolean };
+export type UseConsoleDataOptions = {
+  autoRefreshPaused?: boolean;
+  viewerPingPaused?: boolean;
+};

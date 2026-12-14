@@ -1,0 +1,16 @@
+{
+  "name": "ldplayer2",
+  "version": "1.0.0",
+  "description": "LDPlayer2 control console workspace",
+  "private": true,
+  "type": "commonjs",
+  "scripts": {
+    "frontend:dev": "npm --prefix frontend run dev",
+    "frontend:build": "npm --prefix frontend run build",
+    "frontend:preview": "npm --prefix frontend run preview",
+    "benchmark:timeline": "node scripts/benchmark_timeline.mjs"
+  },
+  "devDependencies": {
+    "playwright": "^1.60.0"
+  }
+}

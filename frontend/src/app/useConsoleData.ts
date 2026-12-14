@@ -1,0 +1,314 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  fetchDashboard,
+  fetchDashboardEvents,
+  fetchNodes,
+  fetchPreviewHealth,
+  fetchRuntimeMetrics,
+  fetchSchedulerPreview,
+  fetchStuckPreviews,
+  pingViewer,
+} from "../api";
+import type {
+  DashboardStatus,
+  NodeInfo,
+  OperationalEvent,
+  PreviewHealthResponse,
+  RuntimeMetricsRange,
+  RuntimeMetricsResponse,
+  SchedulerPreview,
+  StuckPreviewResponse,
+} from "../types";
+import type { Page, RefreshOptions, UseConsoleDataOptions } from "./types";
+import { runtimeMetricsRequestParams } from "../runtimeMetrics";
+import {
+  consoleRefreshDelayMs,
+  DEFAULT_CONSOLE_POLL_INTERVAL_SECONDS,
+  normalizeConsolePollIntervalSeconds,
+} from "./refreshTiming";
+
+const VIEWER_PING_MS = 10000;
+
+export function useConsoleData(page: Page, options: UseConsoleDataOptions = {}) {
+  const { autoRefreshPaused = false, viewerPingPaused = false } = options;
+  const [dashboard, setDashboard] = useState<DashboardStatus | null>(null);
+  const [nodes, setNodes] = useState<NodeInfo[]>([]);
+  const [schedulerPreview, setSchedulerPreview] = useState<SchedulerPreview | null>(null);
+  const [previewHealth, setPreviewHealth] = useState<PreviewHealthResponse | null>(null);
+  const [stuckPreviews, setStuckPreviews] = useState<StuckPreviewResponse | null>(null);
+  const [stuckPreviewsLoading, setStuckPreviewsLoading] = useState(false);
+  const [stuckPreviewsError, setStuckPreviewsError] = useState("");
+  const [runtimeMetrics, setRuntimeMetrics] = useState<RuntimeMetricsResponse | null>(null);
+  const [runtimeMetricsRange, setRuntimeMetricsRange] = useState<RuntimeMetricsRange>("day");
+  const [operationalEvents, setOperationalEvents] = useState<OperationalEvent[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [operationsError, setOperationsError] = useState("");
+  const [refreshing, setRefreshing] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(null);
+  const [consecutiveFailures, setConsecutiveFailures] = useState(0);
+  const [pollIntervalSeconds, setPollIntervalSeconds] = useState(DEFAULT_CONSOLE_POLL_INTERVAL_SECONDS);
+
+  const refreshInFlightRef = useRef(false);
+  const refreshQueuedRef = useRef(false);
+  const stuckPreviewSummaryInFlightRef = useRef(false);
+  const pageRef = useRef<Page>(page);
+  const runtimeMetricsRangeRef = useRef<RuntimeMetricsRange>(runtimeMetricsRange);
+  const runtimeMetricsRequestIdRef = useRef(0);
+  const viewerPingInFlightRef = useRef(false);
+  const pollingControllerRef = useRef<AbortController | null>(null);
+  const viewerControllerRef = useRef<AbortController | null>(null);
+  const lastAutoRefreshAtRef = useRef(0);
+
+  useEffect(() => {
+    pageRef.current = page;
+  }, [page]);
+
+  useEffect(() => {
+    runtimeMetricsRangeRef.current = runtimeMetricsRange;
+  }, [runtimeMetricsRange]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    pollingControllerRef.current = controller;
+    return () => {
+      pollingControllerRef.current = null;
+      controller.abort();
+      refreshInFlightRef.current = false;
+      refreshQueuedRef.current = false;
+      stuckPreviewSummaryInFlightRef.current = false;
+    };
+  }, []);
+
+  const refreshDashboardAuxiliary = useCallback(async (signal: AbortSignal) => {
+    const range = runtimeMetricsRangeRef.current;
+    const requestId = ++runtimeMetricsRequestIdRef.current;
+    const results = await Promise.allSettled([
+      fetchSchedulerPreview(signal),
+      fetchPreviewHealth(signal),
+      fetchDashboardEvents({ limit: 20 }, signal),
+      fetchRuntimeMetrics(runtimeMetricsRequestParams(range), signal),
+    ]);
+    if (signal.aborted) return;
+    const [schedulerPreviewResult, previewHealthResult, eventsResult, runtimeMetricsResult] = results;
+    const auxiliaryErrors: string[] = [];
+    if (schedulerPreviewResult.status === "fulfilled") {
+      setSchedulerPreview(schedulerPreviewResult.value);
+    } else {
+      auxiliaryErrors.push("调度预演加载失败");
+    }
+    if (previewHealthResult.status === "fulfilled") {
+      setPreviewHealth(previewHealthResult.value);
+    } else {
+      auxiliaryErrors.push("预览健康加载失败");
+    }
+    if (eventsResult.status === "fulfilled") {
+      setOperationalEvents(eventsResult.value.events);
+    } else {
+      auxiliaryErrors.push("最近事件加载失败");
+    }
+    if (requestId === runtimeMetricsRequestIdRef.current) {
+      if (runtimeMetricsResult.status === "fulfilled") {
+        setRuntimeMetrics(runtimeMetricsResult.value);
+      } else {
+        auxiliaryErrors.push("平均运行时长加载失败");
+      }
+    }
+    if (requestId === runtimeMetricsRequestIdRef.current) {
+      setOperationsError(auxiliaryErrors.join("；"));
+    }
+  }, []);
+
+  const refreshStuckPreviewSummary = useCallback(async (signal: AbortSignal) => {
+    if (stuckPreviewSummaryInFlightRef.current) return;
+    stuckPreviewSummaryInFlightRef.current = true;
+    setStuckPreviewsLoading(true);
+    try {
+      const response = await fetchStuckPreviews({ summary: true }, signal);
+      if (signal.aborted) return;
+      setStuckPreviews(response);
+      setStuckPreviewsError("");
+    } catch (err) {
+      if (!signal.aborted) setStuckPreviewsError(err instanceof Error ? err.message : "卡死截图预览加载失败");
+    } finally {
+      if (!signal.aborted) {
+        stuckPreviewSummaryInFlightRef.current = false;
+        setStuckPreviewsLoading(false);
+      }
+    }
+  }, []);
+
+  const refreshAuxiliaryForPage = useCallback(async (currentPage: Page, signal: AbortSignal) => {
+    if (currentPage === "dashboard") {
+      void refreshStuckPreviewSummary(signal);
+      await refreshDashboardAuxiliary(signal);
+      return;
+    }
+    if (currentPage === "nodes") {
+      try {
+        const health = await fetchPreviewHealth(signal);
+        if (signal.aborted) return;
+        setPreviewHealth(health);
+        setOperationsError("");
+      } catch {
+        if (!signal.aborted) setOperationsError("预览健康加载失败");
+      }
+      return;
+    }
+    setOperationsError("");
+  }, [refreshDashboardAuxiliary, refreshStuckPreviewSummary]);
+
+  const refresh = useCallback(async (options: RefreshOptions = {}, currentPage: Page = pageRef.current) => {
+    const signal = pollingControllerRef.current?.signal;
+    if (!signal) return;
+    if (refreshInFlightRef.current) {
+      if (options.force) {
+        refreshQueuedRef.current = true;
+      }
+      return;
+    }
+    refreshInFlightRef.current = true;
+    lastAutoRefreshAtRef.current = Date.now();
+    setRefreshing(true);
+    try {
+      const [dashboardResult, nodesResult] = await Promise.allSettled([
+        fetchDashboard(signal),
+        fetchNodes(signal),
+      ]);
+      if (signal.aborted) return;
+      if (dashboardResult.status === "rejected") throw dashboardResult.reason;
+      if (nodesResult.status === "rejected") throw nodesResult.reason;
+      const dashboardData = dashboardResult.value;
+      setDashboard(dashboardData);
+      setPollIntervalSeconds(normalizeConsolePollIntervalSeconds(dashboardData.poll_interval_seconds));
+      setNodes(nodesResult.value.nodes);
+      setError("");
+      setLastSyncedAt(new Date());
+      setConsecutiveFailures(0);
+      await refreshAuxiliaryForPage(currentPage, signal);
+    } catch (err) {
+      if (!signal.aborted) {
+        setConsecutiveFailures((count) => count + 1);
+        setError(err instanceof Error ? err.message : "接口请求失败");
+      }
+    } finally {
+      if (!signal.aborted) {
+        refreshInFlightRef.current = false;
+        setRefreshing(false);
+        setLoading(false);
+        if (refreshQueuedRef.current) {
+          refreshQueuedRef.current = false;
+          void refresh({ force: true });
+        }
+      }
+    }
+  }, [refreshAuxiliaryForPage]);
+
+  const changeRuntimeMetricsRange = useCallback((range: RuntimeMetricsRange) => {
+    const signal = pollingControllerRef.current?.signal;
+    runtimeMetricsRangeRef.current = range;
+    const requestId = ++runtimeMetricsRequestIdRef.current;
+    setRuntimeMetricsRange(range);
+    if (!signal || pageRef.current !== "dashboard") return;
+    void fetchRuntimeMetrics(runtimeMetricsRequestParams(range), signal)
+      .then((metrics) => {
+        if (!signal.aborted && requestId === runtimeMetricsRequestIdRef.current) setRuntimeMetrics(metrics);
+      })
+      .catch(() => {
+        if (!signal.aborted && requestId === runtimeMetricsRequestIdRef.current) setOperationsError("平均运行时长加载失败");
+      });
+  }, []);
+
+  const pingViewerIfVisible = useCallback(async () => {
+    const signal = viewerControllerRef.current?.signal;
+    if (!signal || document.visibilityState !== "visible" || viewerPingInFlightRef.current) return;
+    viewerPingInFlightRef.current = true;
+    try {
+      await pingViewer(signal);
+    } catch {
+      // Viewer heartbeats are best effort and should not surface as console errors.
+    } finally {
+      if (!signal.aborted) viewerPingInFlightRef.current = false;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (autoRefreshPaused) return;
+    lastAutoRefreshAtRef.current = Date.now();
+    void refresh({ force: true });
+  }, [autoRefreshPaused, refresh]);
+
+  useEffect(() => {
+    if (autoRefreshPaused) return undefined;
+    let timer: number | null = null;
+
+    const scheduleNextRefresh = () => {
+      const interval = consoleRefreshDelayMs(pollIntervalSeconds, document.visibilityState);
+      const elapsed = Math.max(0, Date.now() - lastAutoRefreshAtRef.current);
+      timer = window.setTimeout(() => {
+        const now = Date.now();
+        const currentInterval = consoleRefreshDelayMs(pollIntervalSeconds, document.visibilityState);
+        if (now - lastAutoRefreshAtRef.current >= currentInterval) {
+          lastAutoRefreshAtRef.current = now;
+          void refresh();
+        }
+        scheduleNextRefresh();
+      }, Math.max(1, interval - elapsed));
+    };
+
+    scheduleNextRefresh();
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== "visible") return;
+      if (timer !== null) window.clearTimeout(timer);
+      lastAutoRefreshAtRef.current = Date.now();
+      void refresh({ force: true });
+      scheduleNextRefresh();
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      if (timer !== null) window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [autoRefreshPaused, pollIntervalSeconds, refresh]);
+
+  useEffect(() => {
+    if (viewerPingPaused) return undefined;
+    const controller = new AbortController();
+    viewerControllerRef.current = controller;
+    void pingViewerIfVisible();
+    const viewerTimer = window.setInterval(() => void pingViewerIfVisible(), VIEWER_PING_MS);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") void pingViewerIfVisible();
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      viewerControllerRef.current = null;
+      controller.abort();
+      viewerPingInFlightRef.current = false;
+      window.clearInterval(viewerTimer);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [pingViewerIfVisible, viewerPingPaused]);
+
+  return {
+    dashboard,
+    nodes,
+    schedulerPreview,
+    previewHealth,
+    stuckPreviews,
+    stuckPreviewsLoading,
+    stuckPreviewsError,
+    runtimeMetrics,
+    runtimeMetricsRange,
+    operationalEvents,
+    loading,
+    error,
+    operationsError,
+    refreshing,
+    lastSyncedAt,
+    consecutiveFailures,
+    setError,
+    refresh,
+    changeRuntimeMetricsRange,
+  };
+}

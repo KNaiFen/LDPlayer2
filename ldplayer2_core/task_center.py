@@ -1,0 +1,3892 @@
+from __future__ import annotations
+
+import asyncio
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
+from datetime import date, datetime, timedelta
+import hashlib
+import json
+import math
+from typing import Any, Callable, Iterable
+
+from .actor import NodeActor
+from .command_base import EmulatorCommandAPI
+from .config import (
+    ActiveTask,
+    AppConfig,
+    Mode,
+    ModeSequenceStep,
+    NodeConfig,
+    RuntimeWindow,
+    ScheduleWindow,
+    SchedulePlan,
+    SchedulerConfig,
+    SchedulerMode,
+    load_config,
+    screenshot_detection_to_raw,
+)
+from .events import NodeActionResult, NodeEventType
+from .identity import NodeKey
+from .logger import log
+from .metrics import DailyMetricsStore, NodeDailyMetrics
+from .node import EmulatorNode
+from .runtime_state import RuntimeWindowOccurrence, TaskCenterRuntimeSnapshot, TaskCenterRuntimeStore
+from .safe_command_api import LDPlayerCommandAPI
+from .utils import random_time
+
+
+@dataclass(frozen=True)
+class ActiveWindow:
+    plan_config: SchedulePlan
+    window: ScheduleWindow
+    mode: SchedulerMode
+    occurrence_date: date
+
+    @property
+    def key(self) -> str:
+        return self.window.key(self.plan_config.id)
+
+
+@dataclass(frozen=True)
+class RunPlan:
+    plan_id: str
+    plan_name: str
+    mode_id: str
+    cycle: int
+    priority: str
+    require_success: bool
+    death_minutes: int
+    attempt_cycle: int | None = None
+    active_tasks: tuple[dict[str, Any], ...] = ()
+
+
+@dataclass(frozen=True)
+class LaunchCandidate:
+    node: EmulatorNode
+    active_window: ActiveWindow
+    plan: RunPlan
+
+
+@dataclass
+class NodeTombstone:
+    key: str
+    requires_quit: bool
+    removed_at: datetime = field(default_factory=datetime.now)
+    attempts: int = 0
+    last_error: str | None = None
+    last_attempt_at: datetime | None = None
+
+
+@dataclass
+class PreparedTaskCenterConfigUpdate:
+    owner_id: int
+    base_generation: int
+    next_config: AppConfig
+    removed_keys: tuple[str, ...]
+    reset_window_keys: frozenset[str]
+    reset_plan_ids: frozenset[str]
+    reset_mode_ids: frozenset[str]
+    previous_state: dict[str, Any]
+    commit_started: bool = False
+    committed: bool = False
+    aborted: bool = False
+    finalized: bool = False
+
+
+TaskCenterEventRecorder = Callable[..., None]
+RUNNING_LIST_SYNC_GRACE_SECONDS = 120
+TASK_CENTER_LIFECYCLE_TRANSITIONS: dict[str, frozenset[str]] = {
+    "stopped": frozenset({"starting", "running", "paused"}),
+    "starting": frozenset({"running", "paused", "stopped"}),
+    "running": frozenset({"starting", "paused", "stopped"}),
+    "paused": frozenset({"starting", "running", "stopped"}),
+}
+
+
+class TaskCenterStoppingError(RuntimeError):
+    """Node commands are unavailable during a hard stop."""
+
+
+class TaskCenter:
+    """Dynamic emulator task center with an API-friendly surface."""
+
+    def __init__(
+        self,
+        commands: EmulatorCommandAPI | None = None,
+        indexes: Iterable[str] | None = None,
+        config: AppConfig | None = None,
+    ) -> None:
+        self.config = config or (commands.config if commands else load_config())
+        self.commands = commands or LDPlayerCommandAPI(config=self.config)
+        self.runtime = self.config.runtime
+        self.metrics = DailyMetricsStore(
+            self.config.console.metrics_db,
+            timeline_event_retention_days=self.config.console.timeline_event_retention_days,
+        )
+        self.runtime_store = TaskCenterRuntimeStore(self.config.console.metrics_db)
+        self.hash_list = self.config.hash_list
+        self.click_targets = self.config.click_targets
+        self.screenshot_detection = self.config.screenshot_detection
+        self.node_configs: dict[str, NodeConfig] = {node.key: node for node in self.config.nodes}
+        self.indexes = tuple(indexes or self.config.node_keys)
+        self.scheduler = self.config.scheduler
+        self.plans = {plan.id: plan for plan in self.scheduler.plans}
+        self.node_plan_by_index = self._build_node_plan_map()
+        self.nodes = {
+            key: EmulatorNode(
+                core_id=self.node_configs[key].core_id,
+                index=self.node_configs[key].node_id,
+                runtime_windows=list(self.node_configs[key].runtime_windows) if self.node_configs.get(key) and self.node_configs[key].runtime_windows else None,
+            )
+            for key in self.indexes
+        }
+        self.actors = {key: self._create_actor(node) for key, node in self.nodes.items()}
+        self._backend_startup_automation_consumed = False
+        self.stop_requested = False
+        self.worker_task: asyncio.Task | None = None
+        self.reconciler_task: asyncio.Task | None = None
+        self.current_window: ActiveWindow | None = None
+        self.current_windows: tuple[ActiveWindow, ...] = ()
+        self.current_window_keys: tuple[str, ...] = ()
+        self.group_current_times: dict[str, int] = {plan.id: 0 for plan in self.scheduler.plans}
+        self.window_node_attempts: dict[str, dict[str, int]] = {}
+        self.window_node_next_cycles: dict[str, dict[str, int]] = {}
+        self.window_node_retry_positions: dict[str, dict[str, int]] = {}
+        self.window_node_success_cycles: dict[str, dict[str, set[int]]] = {}
+        self.window_node_completed: dict[str, set[str]] = {}
+        self.retry_sequence = 0
+        self.current_times = 0
+        self.launch_queue: list[str] = []
+        self.last_replan_reason: str | None = None
+        self.last_replan_time: datetime | None = None
+        self.replan_event = asyncio.Event()
+        self.lifecycle_state = "stopped"
+        self.resume_available = False
+        self.resume_loaded_at: datetime | None = None
+        self._resume_saved_at: datetime | None = None
+        self.restored_snapshot_status: str | None = None
+        self._lifecycle_lock = asyncio.Lock()
+        self._lifecycle_generation = 0
+        self._lifecycle_operation: str | None = None
+        self.operational_event_recorder: TaskCenterEventRecorder | None = None
+        self._node_decision_locks: dict[str, asyncio.Lock] = {}
+        self._running_list_stop_grace_until: dict[str, datetime] = {}
+        self.node_tombstones: dict[str, NodeTombstone] = {}
+        self._node_tombstone_lock = asyncio.Lock()
+        self._config_generation = 0
+        self._runtime_fingerprint_cache: tuple[AppConfig, int, str] | None = None
+        self._last_runtime_snapshot_save_error_at: datetime | None = None
+        self._runtime_snapshot_save_error_count = 0
+        self._restore_runtime_snapshot()
+
+    def set_operational_event_recorder(self, recorder: TaskCenterEventRecorder | None) -> None:
+        self.operational_event_recorder = recorder
+
+    def list_nodes(self, daily: dict[str, NodeDailyMetrics] | None = None) -> list[dict[str, Any]]:
+        if daily is None:
+            daily = self.metrics.get_daily()
+        day = datetime.now().date().isoformat()
+        return [
+            self._node_to_dict(node, daily.get(node.key) or NodeDailyMetrics(day=day, index=node.key))
+            for key in self.indexes
+            if (node := self.nodes.get(key)) is not None
+        ]
+
+    def has_node(self, index: int, core_id: str = "default") -> bool:
+        key = self._node_key(core_id, index)
+        return key in self.nodes and key not in self.node_tombstones
+
+    def get_node(self, index: int, core_id: str = "default") -> dict[str, Any] | None:
+        key = self._node_key(core_id, index)
+        if key in self.node_tombstones:
+            return None
+        node = self.nodes.get(key)
+        return self._node_to_dict(node) if node else None
+
+    async def set_node_state(self, index: int, core_id: str = "default", **state: Any) -> dict[str, Any]:
+        self._require_node_actions_allowed()
+        node = self._require_node(index, core_id)
+        node.update_state(**state)
+        await self._actor_for(node.key).ask(NodeEventType.CONFIG_CHANGED)
+        await self.reconcile_now(f"node {node.key} state changed")
+        return self._node_to_dict(node)
+
+    async def add_node(
+        self,
+        index: int,
+        core_id: str = "default",
+        runtime_windows: list[RuntimeWindow] | None = None,
+    ) -> dict[str, Any]:
+        self._require_node_actions_allowed()
+        key = self._node_key(core_id, index)
+        if key in self.nodes:
+            raise ValueError(f"node already exists: {key}")
+        node = EmulatorNode(core_id=core_id, index=index, runtime_windows=runtime_windows)
+        self.nodes[key] = node
+        self.node_configs[key] = NodeConfig(
+            core_id=core_id,
+            node_id=index,
+            id=index,
+            name=str(index),
+            plan_id=None,
+            automation_enabled=False,
+            runtime_windows=tuple(runtime_windows) if runtime_windows is not None else None,
+        )
+        self.actors[key] = self._create_actor(node)
+        self.indexes = tuple([*self.indexes, key])
+        self.node_plan_by_index = self._build_node_plan_map()
+        self._config_generation += 1
+        await self.reconcile_now(f"node {key} added")
+        return self._node_to_dict(node)
+
+    async def remove_node(self, index: int, core_id: str = "default", quit_running: bool = True) -> dict[str, Any]:
+        self._require_node_actions_allowed()
+        node = self._require_node(index, core_id)
+        if quit_running:
+            await self._quit_node(node, Mode.Quit_Patch)
+        data = self._node_to_dict(node)
+        actor = self.actors.pop(node.key, None)
+        if actor:
+            await actor.stop()
+        del self.nodes[node.key]
+        self.node_configs.pop(node.key, None)
+        self._node_decision_locks.pop(node.key, None)
+        self._running_list_stop_grace_until.pop(node.key, None)
+        self.indexes = tuple(item for item in self.indexes if item != node.key)
+        self.node_plan_by_index = self._build_node_plan_map()
+        self._config_generation += 1
+        await self.reconcile_now(f"node {node.key} removed")
+        return data
+
+    async def set_nodes_state(self, indexes: Iterable[int], core_id: str = "default", **state: Any) -> list[dict[str, Any]]:
+        changed_nodes = []
+        for index in indexes:
+            self._require_node_actions_allowed()
+            node = self._require_node(index, core_id)
+            node.update_state(**state)
+            await self._actor_for(node.key).ask(NodeEventType.CONFIG_CHANGED)
+            changed_nodes.append(self._node_to_dict(node))
+        await self.reconcile_now("batch node state changed")
+        return changed_nodes
+
+    async def set_node_runtime_windows(
+        self,
+        index: int,
+        windows: list[RuntimeWindow] | None,
+        core_id: str = "default",
+        *,
+        wait_for_config: bool = True,
+        reconcile: bool = True,
+    ) -> dict[str, Any]:
+        self._require_node_actions_allowed()
+        node = self._require_node(index, core_id)
+        node.runtime_windows = windows
+        config = self.node_configs.get(node.key)
+        if config is not None:
+            self.node_configs[node.key] = NodeConfig(
+                core_id=config.core_id,
+                node_id=config.node_id,
+                id=config.id,
+                name=config.name,
+                plan_id=config.plan_id,
+                automation_enabled=config.automation_enabled,
+                runtime_windows=tuple(windows) if windows is not None else None,
+            )
+        self._config_generation += 1
+        await self._actor_for(node.key).ask(NodeEventType.CONFIG_CHANGED, wait=wait_for_config)
+        if reconcile:
+            await self.reconcile_now(f"node {node.key} runtime windows changed")
+        return self._node_to_dict(node)
+
+    async def set_nodes_runtime_windows(
+        self,
+        updates: Iterable[tuple[str, int, list[RuntimeWindow] | None]],
+        *,
+        wait_for_config: bool = True,
+        reconcile: bool = True,
+    ) -> list[dict[str, Any]]:
+        changed_nodes: list[EmulatorNode] = []
+        for core_id, index, windows in updates:
+            self._require_node_actions_allowed()
+            node = self._require_node(index, core_id)
+            node.runtime_windows = windows
+            config = self.node_configs.get(node.key)
+            if config is not None:
+                self.node_configs[node.key] = NodeConfig(
+                    core_id=config.core_id,
+                    node_id=config.node_id,
+                    id=config.id,
+                    name=config.name,
+                    plan_id=config.plan_id,
+                    automation_enabled=config.automation_enabled,
+                    runtime_windows=tuple(windows) if windows is not None else None,
+                )
+            self._config_generation += 1
+            await self._actor_for(node.key).ask(NodeEventType.CONFIG_CHANGED, wait=wait_for_config)
+            changed_nodes.append(node)
+        if reconcile:
+            await self.reconcile_now("batch node runtime windows changed")
+        else:
+            self.request_replan("batch node runtime windows changed")
+        return [self._node_to_dict(node) for node in changed_nodes]
+
+    async def launch_node(self, index: int, mode: Mode = Mode.Run, core_id: str = "default") -> dict[str, Any]:
+        self._require_node_actions_allowed()
+        node = self._require_node(index, core_id)
+        if not await self._run_node(node, self.get_death_time(node, mode), mode=mode):
+            raise TaskCenterStoppingError("task center is stopping")
+        self.request_replan(f"node {node.key} manually launched")
+        return self._node_to_dict(node)
+
+    async def quit_node(self, index: int, mode: Mode = Mode.Quit_Good, core_id: str = "default") -> dict[str, Any]:
+        self._require_node_actions_allowed()
+        node = self._require_node(index, core_id)
+        if not await self._quit_node(node, mode=mode):
+            raise TaskCenterStoppingError("task center is stopping")
+        self.request_replan(f"node {node.key} manually quit")
+        return self._node_to_dict(node)
+
+    async def reboot_node(self, index: int, mode: Mode = Mode.ReBoot, core_id: str = "default") -> dict[str, Any]:
+        self._require_node_actions_allowed()
+        node = self._require_node(index, core_id)
+        if not await self._reboot_node(node, mode=mode):
+            raise TaskCenterStoppingError("task center is stopping")
+        self.request_replan(f"node {node.key} manually rebooted")
+        return self._node_to_dict(node)
+
+    async def click_node(self, index: int, x: int, y: int, core_id: str = "default") -> dict[str, Any]:
+        self._require_node_actions_allowed()
+        node = self._require_node(index, core_id)
+        result = await self._actor_for(node.key).ask(NodeEventType.TAP_REQUESTED, point=[x, y])
+        if not result.accepted:
+            raise TaskCenterStoppingError("task center is stopping")
+        self.request_replan(f"node {node.key} manually clicked")
+        return self._node_to_dict(node)
+
+    async def screenshot_node(self, index: int, screenshot_name: str | None = None, core_id: str = "default") -> dict[str, Any]:
+        self._require_node_actions_allowed()
+        node = self._require_node(index, core_id)
+        result = await self._actor_for(node.key).ask(
+            NodeEventType.SCREENSHOT_REQUESTED,
+            screenshot_name=screenshot_name,
+            inspect=False,
+        )
+        if not result.accepted:
+            raise TaskCenterStoppingError("task center is stopping")
+        return result.payload
+
+    def _hard_stop_in_progress(self) -> bool:
+        return self._lifecycle_operation == "stop"
+
+    def _require_node_actions_allowed(self) -> None:
+        if self._hard_stop_in_progress():
+            raise TaskCenterStoppingError("task center is stopping")
+
+    async def _screenshot_for_actor(self, node: EmulatorNode, payload: dict[str, Any]) -> dict[str, Any]:
+        screenshot_name = payload.get("screenshot_name")
+        if screenshot_name is None:
+            if node.start_times is not None:
+                running_duration = int(datetime.now().timestamp() - node.start_times)
+            else:
+                running_duration = 0
+            screenshot_name = f"{node.node_id}_{running_duration}"
+        inspect = payload.get("inspect", False)
+        moved = await self._capture_and_inspect_screen(node, screenshot_name) if inspect else await self._capture_screen_only(node, screenshot_name)
+        return {
+            "index": node.index,
+            "core_id": node.core_id,
+            "node_id": node.node_id,
+            "node_key": node.key,
+            "screenshot_name": screenshot_name,
+            "moved_to_host": moved,
+            "path": f"{self.commands.paths.temp_folder}/{screenshot_name}.png",
+        }
+
+    def _transition_lifecycle_state(self, next_state: str, *, generation: int | None = None) -> bool:
+        if generation is not None and generation != self._lifecycle_generation:
+            return False
+        current_state = self.lifecycle_state
+        if current_state == next_state:
+            return True
+        allowed_states = TASK_CENTER_LIFECYCLE_TRANSITIONS.get(current_state, frozenset())
+        if next_state not in allowed_states:
+            raise RuntimeError(f"illegal task center lifecycle transition: {current_state} -> {next_state}")
+        self.lifecycle_state = next_state
+        return True
+
+    def _next_lifecycle_generation(self) -> int:
+        self._lifecycle_generation += 1
+        return self._lifecycle_generation
+
+    def _lifecycle_generation_is_active(self, generation: int) -> bool:
+        return generation == self._lifecycle_generation and not self.stop_requested
+
+    @staticmethod
+    def _task_is_running(task: asyncio.Task | None) -> bool:
+        return task is not None and not task.done()
+
+    async def _settle_owned_task(self, attribute: str) -> None:
+        task = getattr(self, attribute)
+        if task is None:
+            return
+        if task is asyncio.current_task():
+            setattr(self, attribute, None)
+            return
+        if not task.done():
+            task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception as error:
+            log.warning(f"task center {attribute} exited with error during lifecycle transition: {error}")
+        finally:
+            if getattr(self, attribute) is task:
+                setattr(self, attribute, None)
+
+    async def _settle_runtime_workers(self) -> None:
+        # The worker owns reconciler creation, so settle it first to close that race.
+        await self._settle_owned_task("worker_task")
+        await self._settle_owned_task("reconciler_task")
+        for actor in list(self.actors.values()):
+            await actor.stop()
+
+    async def start(self) -> bool:
+        requested_during_operation = self._lifecycle_operation
+        async with self._lifecycle_lock:
+            if requested_during_operation is not None:
+                return False
+            if self._task_is_running(self.worker_task):
+                return False
+            self._lifecycle_operation = "start"
+            try:
+                self.runtime_store.clear()
+                self._reset_runtime_tracking()
+                generation = self._next_lifecycle_generation()
+                self._transition_lifecycle_state("starting", generation=generation)
+                if self.node_tombstones:
+                    self._save_runtime_snapshot("starting")
+                self.stop_requested = True
+                await self._settle_owned_task("worker_task")
+                await self._settle_owned_task("reconciler_task")
+                self.stop_requested = False
+                self.worker_task = asyncio.create_task(self.run_forever(generation=generation))
+            finally:
+                self._lifecycle_operation = None
+            return True
+
+    async def stop(self) -> bool:
+        async with self._lifecycle_lock:
+            if (
+                self.lifecycle_state == "stopped"
+                and not self._task_is_running(self.worker_task)
+                and not self._task_is_running(self.reconciler_task)
+                and not any(node.status for node in self.nodes.values())
+                and not any(self._task_is_running(actor.worker_task) for actor in self.actors.values())
+            ):
+                return False
+            self._lifecycle_operation = "stop"
+            generation = self._next_lifecycle_generation()
+            self.stop_requested = True
+            try:
+                await self._settle_runtime_workers()
+                if self._any_core_available():
+                    await self._run_hard_stop_command("quitall", self.commands.quitall)
+                    await self._run_hard_stop_command("adb_restart", self.commands.adb_restart)
+            finally:
+                try:
+                    for node in list(self.nodes.values()):
+                        self._actor_for(node.key).reset_after_quitall()
+                    self._reset_runtime_tracking()
+                    try:
+                        self.runtime_store.clear()
+                    finally:
+                        self._transition_lifecycle_state("stopped", generation=generation)
+                    if self.node_tombstones:
+                        self._save_runtime_snapshot("stopped")
+                finally:
+                    self._lifecycle_operation = None
+            return True
+
+    async def pause(self) -> bool:
+        async with self._lifecycle_lock:
+            if self.lifecycle_state not in {"starting", "running"}:
+                return False
+            self._lifecycle_operation = "pause"
+            generation = self._next_lifecycle_generation()
+            self.stop_requested = True
+            try:
+                await self._settle_runtime_workers()
+                self._transition_lifecycle_state("paused", generation=generation)
+                self.resume_available = False
+                self._save_runtime_snapshot("paused", required=True)
+                self.resume_available = True
+            finally:
+                self._lifecycle_operation = None
+            return True
+
+    async def prepare_for_backend_restart(self) -> None:
+        async with self._lifecycle_lock:
+            preserve_running = self.lifecycle_state in {"starting", "running"} or self._task_is_running(
+                self.worker_task
+            )
+            if not preserve_running:
+                if self.lifecycle_state == "paused" and self.resume_available:
+                    try:
+                        self._save_runtime_snapshot("paused", required=True)
+                    except Exception:
+                        self.resume_available = False
+                        raise
+                return
+            self._lifecycle_operation = "prepare_for_backend_restart"
+            generation = self._next_lifecycle_generation()
+            self.stop_requested = True
+            try:
+                await self._settle_runtime_workers()
+                self._transition_lifecycle_state("paused", generation=generation)
+                self.resume_available = False
+                self.restored_snapshot_status = None
+                self._save_runtime_snapshot("running", required=True)
+                self.resume_available = True
+                self.restored_snapshot_status = "running"
+            finally:
+                self._lifecycle_operation = None
+
+    async def resume(self) -> bool:
+        requested_during_operation = self._lifecycle_operation
+        async with self._lifecycle_lock:
+            if requested_during_operation is not None:
+                return False
+            if self._task_is_running(self.worker_task):
+                return False
+            if not self.resume_available:
+                self._restore_runtime_snapshot()
+            if not self.resume_available or self.lifecycle_state != "paused":
+                return False
+            self._lifecycle_operation = "resume"
+            try:
+                if self._resume_saved_at is not None or self.current_windows or self.current_window_keys:
+                    snapshot = self.build_runtime_snapshot(self.restored_snapshot_status or self.lifecycle_state)
+                    if self._resume_saved_at is not None:
+                        snapshot = replace(snapshot, saved_at=self._resume_saved_at)
+                    if not self._snapshot_occurrences_match(snapshot, self.get_active_windows()):
+                        for key, actor in self.actors.items():
+                            if key not in self.node_tombstones:
+                                actor.reset_all()
+                        self._running_list_stop_grace_until.clear()
+                        self._discard_stale_window_state(snapshot)
+                generation = self._next_lifecycle_generation()
+                await self._settle_owned_task("worker_task")
+                await self._settle_owned_task("reconciler_task")
+                self.stop_requested = False
+                self._transition_lifecycle_state("running", generation=generation)
+                self.worker_task = asyncio.create_task(
+                    self.run_forever(reset_on_window_entry=False, generation=generation)
+                )
+            finally:
+                self._lifecycle_operation = None
+            return True
+
+    async def run_forever(
+        self,
+        *,
+        reset_on_window_entry: bool = True,
+        generation: int | None = None,
+    ) -> None:
+        generation = self._lifecycle_generation if generation is None else generation
+        if not self._lifecycle_generation_is_active(generation):
+            return
+        try:
+            await self.commands.globalsetting()
+        except Exception as error:
+            log.warning(f"task center globalsetting failed: {error}")
+        if not self._lifecycle_generation_is_active(generation):
+            return
+        if reset_on_window_entry:
+            try:
+                await self.commands.delete_all_temp_files()
+            except Exception as error:
+                log.warning(f"task center delete temp files on start failed: {error}")
+        for actor in list(self.actors.values()):
+            if not self._lifecycle_generation_is_active(generation):
+                return
+            await actor.start()
+        if not self._lifecycle_generation_is_active(generation):
+            return
+        if self.reconciler_task is None or self.reconciler_task.done():
+            self.reconciler_task = asyncio.create_task(
+                self.reconcile_emulator_status_forever(generation=generation)
+            )
+
+        log.info("task center running...")
+        log.info("initializing emulator nodes...")
+        if not self._transition_lifecycle_state("running", generation=generation):
+            return
+
+        try:
+            while self._lifecycle_generation_is_active(generation):
+                try:
+                    active_windows = self.get_active_windows()
+                    if active_windows:
+                        await self.running(active_windows, reset_on_entry=reset_on_window_entry)
+                        reset_on_window_entry = True
+                    else:
+                        log.info("outside schedule, reset node parameters")
+                        await self.reconcile_node_tombstones()
+                        self.current_window = None
+                        self.current_windows = ()
+                        self.current_window_keys = ()
+                        for node in list(self.nodes.values()):
+                            if node.key in self.node_tombstones:
+                                continue
+                            self._actor_for(node.key).reset_all()
+                        self.rebuild_launch_queue(None)
+                        self._save_runtime_snapshot()
+                        await self._sleep(self.runtime.idle_reset_sleep_seconds)
+                except KeyboardInterrupt:
+                    self.stop_requested = True
+                    break
+                except Exception as error:
+                    log.warning(f"task center main loop failed: {error}")
+                    self._save_runtime_snapshot()
+                    await self._sleep(self.runtime.loop_interval_seconds)
+        except asyncio.CancelledError:
+            if generation == self._lifecycle_generation:
+                self.stop_requested = True
+            raise
+
+    def get_active_window(self, now: datetime | None = None) -> ActiveWindow | None:
+        windows = self.get_active_windows(now)
+        return windows[0] if windows else None
+
+    def get_active_windows(self, now: datetime | None = None) -> tuple[ActiveWindow, ...]:
+        now = now or datetime.now()
+        active: list[ActiveWindow] = []
+        for plan_config in self.scheduler.plans:
+            for window in plan_config.schedule:
+                if window.contains(now):
+                    mode = self.scheduler.modes[window.mode_id]
+                    active.append(
+                        ActiveWindow(
+                            plan_config=plan_config,
+                            window=window,
+                            mode=mode,
+                            occurrence_date=now.date(),
+                        )
+                    )
+                    break
+        return tuple(active)
+
+    async def running(self, active_windows: tuple[ActiveWindow, ...], *, reset_on_entry: bool = True) -> None:
+        active_keys = tuple(window.key for window in active_windows)
+        occurrences = self._window_occurrences(active_windows)
+        await self.reconcile_node_tombstones()
+        if active_windows != self.get_active_windows():
+            return
+        if active_keys != self.current_window_keys or occurrences != self._window_occurrences(self.current_windows):
+            self.current_window_keys = active_keys
+            self.group_current_times = {window.plan_config.id: 0 for window in active_windows}
+            self.window_node_attempts = {window.key: {} for window in active_windows}
+            self.window_node_next_cycles = {window.key: {} for window in active_windows}
+            self.window_node_retry_positions = {window.key: {} for window in active_windows}
+            self.window_node_success_cycles = {window.key: {} for window in active_windows}
+            self.window_node_completed = {window.key: set() for window in active_windows}
+            self.retry_sequence = 0
+            self.current_times = 0
+            self.launch_queue = []
+        else:
+            for window in active_windows:
+                self.group_current_times.setdefault(window.plan_config.id, 0)
+                self.window_node_attempts.setdefault(window.key, {})
+                self.window_node_next_cycles.setdefault(window.key, {})
+                self.window_node_retry_positions.setdefault(window.key, {})
+                self.window_node_success_cycles.setdefault(window.key, {})
+                self.window_node_completed.setdefault(window.key, set())
+        self.current_windows = active_windows
+        self.current_window = active_windows[0]
+        if reset_on_entry:
+            if self._any_core_available():
+                try:
+                    await self.commands.quitall()
+                except Exception as error:
+                    log.warning(f"task center quitall before window entry failed: {error}")
+            for node in list(self.nodes.values()):
+                if node.key in self.node_tombstones:
+                    continue
+                self._actor_for(node.key).reset_after_quitall()
+            if self._any_core_available():
+                try:
+                    await self.commands.adb_restart()
+                except Exception as error:
+                    log.warning(f"task center adb restart before window entry failed: {error}")
+            await self._sleep(self.runtime.adb_restart_sleep_seconds)
+        else:
+            await self.reconcile_emulator_status_once(refresh_windows=True)
+            self.rebuild_launch_queue(active_windows)
+
+        while not self.stop_requested:
+            try:
+                active_windows = self.get_active_windows()
+                if self._window_occurrences(active_windows) != occurrences:
+                    break
+                for node in list(self.nodes.values()):
+                    if node.key in self.node_tombstones:
+                        continue
+                    if self._should_request_status_screenshot(node):
+                        try:
+                            await self._actor_for(node.key).ask(NodeEventType.SCREENSHOT_REQUESTED, inspect=True)
+                        except Exception:
+                            continue
+                active_windows = self.get_active_windows()
+                if self._window_occurrences(active_windows) != occurrences:
+                    break
+                self.current_windows = active_windows
+                self.current_window = active_windows[0]
+                await self.status_check(active_windows)
+                await self._run_due_active_tasks()
+                woke_for_replan = await self.launch(active_windows)
+                self._save_runtime_snapshot()
+                if woke_for_replan:
+                    continue
+                woke_for_replan = await self._sleep(self.runtime.loop_interval_seconds)
+                if woke_for_replan:
+                    continue
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                log.warning(f"task center running loop failed: {error}")
+                self._save_runtime_snapshot()
+                await self._sleep(self.runtime.loop_interval_seconds)
+        if not self.stop_requested:
+            await self.reconcile_emulator_status_once(refresh_windows=True, policy_only=True)
+        if self._any_core_available():
+            try:
+                await self.commands.delete_all_temp_files()
+            except Exception as error:
+                log.warning(f"task center cleanup temp files failed: {error}")
+        self._save_runtime_snapshot()
+
+    async def _running_indexes_by_core(self) -> tuple[dict[str, set[int]], set[str]]:
+        running_by_core: dict[str, set[int]] = {}
+        unavailable_cores: set[str] = set()
+        for core_id in sorted({node.core_id for node in self.nodes.values()}):
+            if not self._core_available(core_id):
+                continue
+            try:
+                running_list = await self.commands.get_running_list(core_id=core_id)
+            except Exception as error:
+                log.warning(f"failed to query running list for core {core_id}: {error}")
+                unavailable_cores.add(core_id)
+                continue
+            if not isinstance(running_list, list):
+                unavailable_cores.add(core_id)
+                continue
+            try:
+                running_by_core[core_id] = {int(index) for index in running_list}
+            except (TypeError, ValueError):
+                unavailable_cores.add(core_id)
+        return running_by_core, unavailable_cores
+
+    async def status_check(self, active_windows: tuple[ActiveWindow, ...]) -> None:
+        await self.reconcile_node_tombstones()
+        decision_versions = {
+            key: actor.state_version
+            for key, actor in self.actors.items()
+        }
+        running_by_core, unavailable_cores = await self._running_indexes_by_core()
+        now = datetime.now()
+
+        for node in list(self.nodes.values()):
+            if node.key in self.node_tombstones:
+                continue
+            try:
+                if not self._core_available(node.core_id):
+                    continue
+                expected_state_version = decision_versions.get(node.key)
+                if expected_state_version is None:
+                    continue
+                active_window = self._active_window_for_node(node.key, active_windows)
+                scheduler_mode = active_window.mode if active_window else self.scheduler.modes.get("Run")
+                if node.status and self._should_stop_for_policy(node, active_window):
+                    cycle = node.run_cycle
+                    accepted = await self._quit_node(
+                        node,
+                        Mode.Quit,
+                        event_source="scheduler",
+                        reason="policy_stop",
+                        expected_state_version=expected_state_version,
+                    )
+                    if accepted:
+                        node.need_quit = False
+                        node.need_reboot = False
+                        node.need_click = None
+                        self._record_node_retry(node.key, active_window, cycle)
+                elif node.status and node.death_time and now > node.death_time:
+                    cycle = node.run_cycle
+                    accepted = await self._quit_node(
+                        node,
+                        Mode.Quit,
+                        event_source="scheduler",
+                        reason="timeout",
+                        expected_state_version=expected_state_version,
+                    )
+                    if accepted:
+                        node.need_quit = False
+                        node.need_reboot = False
+                        node.need_click = None
+                        self._record_node_timeout(node.key, active_window, cycle)
+                elif node.need_quit:
+                    if node.run_require_success:
+                        cycle = node.run_cycle
+                        accepted = await self._quit_node(
+                            node,
+                            Mode.Quit_Good,
+                            event_source="scheduler",
+                            reason="detection_quit_success",
+                            expected_state_version=expected_state_version,
+                        )
+                        if accepted:
+                            self._record_node_success(node.key, active_window, cycle)
+                    else:
+                        node.need_quit = False
+                        node.health_status = "healthy" if node.status else "idle"
+                elif node.need_reboot:
+                    if node.run_require_success:
+                        await self._reboot_node(
+                            node,
+                            Mode.ReBoot,
+                            event_source="scheduler",
+                            reason="detection_reboot",
+                            expected_state_version=expected_state_version,
+                        )
+                    else:
+                        node.need_reboot = False
+                        node.health_status = "healthy" if node.status else "idle"
+                elif node.need_click is not None:
+                    point = list(node.need_click)
+                    event_payload = self._node_event_payload(node, source="scheduler", reason="detection_click", extra={"point": point})
+                    self._emit_node_operational_event(
+                        node,
+                        action="scheduler_click",
+                        message=f"node {node.key} scheduled click requested",
+                        payload=event_payload,
+                    )
+                    try:
+                        await self._actor_for(node.key).ask(NodeEventType.TAP_REQUESTED)
+                    except Exception as error:
+                        self._emit_node_operational_event(
+                            node,
+                            action="scheduler_click_failed",
+                            message=f"node {node.key} scheduled click failed: {error}",
+                            severity="warning",
+                            payload={**event_payload, "error": str(error)},
+                        )
+                        continue
+                elif node.core_id in unavailable_cores:
+                    continue
+                else:
+                    running_list = running_by_core.get(node.core_id, set())
+                    if node.node_id not in running_list:
+                        self._running_list_stop_grace_until.pop(node.key, None)
+                    if node.status and node.node_id not in running_list:
+                        if self._within_running_list_sync_grace(node, now):
+                            continue
+                        await self._relaunch_unexpected_stopped_node(
+                            node,
+                            active_window,
+                            scheduler_mode,
+                            expected_state_version=expected_state_version,
+                        )
+                    elif node.node_id in running_list and not node.status:
+                        if self._within_running_list_stop_grace(node, now):
+                            continue
+                        await self._quit_unexpected_running_node(
+                            node,
+                            expected_state_version=expected_state_version,
+                        )
+            except Exception:
+                continue
+
+    async def _run_due_active_tasks(self) -> None:
+        now = datetime.now()
+        for node in list(self.nodes.values()):
+            if node.key in self.node_tombstones:
+                continue
+            if not node.status or not node.run_action_epoch_started_at or not node.run_active_tasks:
+                continue
+            if node.need_quit or node.need_reboot:
+                continue
+            elapsed_seconds = int((now - node.run_action_epoch_started_at).total_seconds())
+            for due_action in self._due_active_task_actions(node, elapsed_seconds):
+                await self._execute_active_task_action(node, due_action, elapsed_seconds)
+
+    def _due_active_task_actions(self, node: EmulatorNode, elapsed_seconds: int) -> list[dict[str, Any]]:
+        due: list[dict[str, Any]] = []
+        for task in node.run_active_tasks:
+            if not isinstance(task, dict) or not task.get("enabled", True):
+                continue
+            task_id = str(task.get("id") or "")
+            task_name = str(task.get("name") or task_id)
+            cursor = int(task.get("start_after_seconds") or 0)
+            steps = task.get("steps") if isinstance(task.get("steps"), list) else []
+            for step_index, step in enumerate(steps):
+                if not isinstance(step, dict):
+                    continue
+                step_type = str(step.get("type") or "")
+                if step_type == "wait":
+                    cursor += int(step.get("seconds") or 0)
+                    continue
+                action_key = f"{task_id}:{step_index}"
+                if action_key in node.run_active_task_results or cursor > elapsed_seconds:
+                    continue
+                action = self._resolve_active_task_action(step)
+                due.append({
+                    "action_key": action_key,
+                    "task_id": task_id,
+                    "task_name": task_name,
+                    "step_index": step_index,
+                    "due_seconds": cursor,
+                    "action": action,
+                })
+        return due
+
+    def _resolve_active_task_action(self, step: dict[str, Any]) -> dict[str, Any]:
+        step_type = str(step.get("type") or "")
+        if step_type == "tap" and step.get("target"):
+            target = str(step.get("target"))
+            point = self.click_targets.get(target)
+            if point is None:
+                return {"type": "invalid", "error": f"unknown click target: {target}", "target": target}
+            return {"type": "tap", "x": int(point[0]), "y": int(point[1]), "target": target}
+        return dict(step)
+
+    async def _execute_active_task_action(
+        self,
+        node: EmulatorNode,
+        due_action: dict[str, Any],
+        elapsed_seconds: int,
+    ) -> None:
+        action = due_action["action"]
+        action_key = str(due_action["action_key"])
+        payload = self._node_event_payload(
+            node,
+            source="scheduler",
+            reason="active_task",
+            extra={
+                "active_task_id": due_action["task_id"],
+                "active_task_name": due_action["task_name"],
+                "active_task_step_index": due_action["step_index"],
+                "active_task_action_type": action.get("type"),
+                "due_seconds": due_action["due_seconds"],
+                "elapsed_seconds": elapsed_seconds,
+                "late_by_seconds": max(0, elapsed_seconds - int(due_action["due_seconds"])),
+            },
+        )
+        self._emit_node_operational_event(
+            node,
+            action="scheduler_active_task",
+            message=f"node {node.key} active task action requested",
+            payload=payload,
+        )
+        try:
+            if action.get("type") == "invalid":
+                raise ValueError(str(action.get("error") or "invalid active task action"))
+            await self._actor_for(node.key).ask(NodeEventType.ACTIVE_TASK_ACTION_REQUESTED, action=action)
+        except Exception as error:
+            node.run_active_task_results[action_key] = {
+                "status": "failed",
+                "error": str(error),
+                "finished_at": datetime.now().isoformat(),
+            }
+            self._emit_node_operational_event(
+                node,
+                action="scheduler_active_task_failed",
+                message=f"node {node.key} active task action failed: {error}",
+                severity="warning",
+                payload={**payload, "error": str(error)},
+            )
+            self._save_runtime_snapshot()
+            return
+        node.run_active_task_results[action_key] = {
+            "status": "success",
+            "finished_at": datetime.now().isoformat(),
+        }
+        self._emit_node_operational_event(
+            node,
+            action="scheduler_active_task_succeeded",
+            message=f"node {node.key} active task action succeeded",
+            payload=payload,
+        )
+        self._save_runtime_snapshot()
+
+    async def launch(self, active_windows: tuple[ActiveWindow, ...]) -> bool:
+        occurrences = self._window_occurrences(active_windows)
+        config_generation = self._config_generation
+
+        def can_dispatch() -> bool:
+            return (
+                not self._hard_stop_in_progress()
+                and config_generation == self._config_generation
+                and occurrences == self._window_occurrences(self.get_active_windows())
+            )
+
+        if self._hard_stop_in_progress() or active_windows != self.get_active_windows():
+            return True
+        if not self.indexes:
+            self.rebuild_launch_queue(active_windows)
+            return False
+        n = 0
+        while sum(node.status for node in self.nodes.values()) < self.runtime.max_running_nodes and n < len(self.nodes) + 1:
+            n += 1
+            candidate = self._select_next_launch_candidate(active_windows)
+            if candidate is None:
+                break
+            try:
+                accepted = await self._run_node(
+                    candidate.node,
+                    self.get_death_time(candidate.node, candidate.plan),
+                    plan=candidate.plan,
+                    can_dispatch=can_dispatch,
+                    active_window=candidate.active_window,
+                )
+            except Exception:
+                if not can_dispatch():
+                    return True
+                retry_cycle = candidate.plan.attempt_cycle or candidate.plan.cycle
+                self._mark_node_retry(candidate.node.key, candidate.active_window, retry_cycle)
+                self._save_runtime_snapshot()
+                continue
+            dispatch_current = can_dispatch()
+            if not accepted or not dispatch_current:
+                return True
+            delay = await random_time(self.runtime.random_sleep_base_seconds, self.runtime.random_sleep_extra_seconds)
+            if not can_dispatch():
+                return True
+            woke_for_replan = await self._sleep(delay)
+            if not can_dispatch() or woke_for_replan:
+                return True
+        self.rebuild_launch_queue(active_windows)
+        try:
+            await self.commands.sort_window()
+        except Exception as error:
+            log.warning(f"task center sort window failed: {error}")
+        return not can_dispatch()
+
+    def get_death_time(
+        self,
+        node: EmulatorNode,
+        mode: Mode | SchedulerMode | RunPlan,
+        ordinal: int | None = None,
+        plan_config: SchedulePlan | None = None,
+    ) -> datetime:
+        if isinstance(mode, RunPlan):
+            return datetime.now() + timedelta(minutes=mode.death_minutes)
+        launch_ordinal = self.current_times if ordinal is None else ordinal
+        if isinstance(mode, SchedulerMode):
+            plan_size = len(self._node_keys_for_plan(plan_config.id)) if plan_config else len(self.indexes)
+            step = self._sequence_step_for_ordinal(mode, launch_ordinal, plan_size)
+            minutes = step.death_minutes if step else self._fallback_death_minutes()
+            return datetime.now() + timedelta(minutes=minutes)
+        scheduler_mode = self._manual_scheduler_mode(mode)
+        if scheduler_mode is not None:
+            cycle = node.times + 1
+            step = self._sequence_step_for_cycle(scheduler_mode, cycle) or self._last_sequence_step(scheduler_mode)
+            if step is not None:
+                return datetime.now() + timedelta(minutes=step.death_minutes)
+        return datetime.now() + timedelta(minutes=self._fallback_death_minutes())
+
+    def _should_request_status_screenshot(self, node: EmulatorNode) -> bool:
+        if not node.status or not node.last_screen_time:
+            return False
+        if node.run_require_success is False:
+            return False
+        return datetime.now() - node.last_screen_time >= timedelta(seconds=self.runtime.screenshot_interval_seconds)
+
+    async def _capture_screen_only(self, node: EmulatorNode, screenshot_name: str) -> bool:
+        await self.commands.screencap_to_shared_pictures(node.index, screenshot_name, core_id=node.core_id)
+        moved = await self.commands.move_shared_screenshot_to_temp(screenshot_name, core_id=node.core_id)
+        if moved:
+            node.screenshot_now = screenshot_name
+            node.last_screen_time = datetime.now()
+            self.metrics.record_screenshot(node.key, screenshot_name)
+            self._save_runtime_snapshot()
+        return moved
+
+    async def _capture_and_inspect_screen(self, node: EmulatorNode, screenshot_name: str) -> bool:
+        previous_screenshot_name = node.screenshot_before
+        node.screenshot_now = screenshot_name
+        warning_before = node.screenshot_warn
+        result = await self.commands.screenshot_inspect(
+            node.index,
+            node.screenshot_now,
+            previous_screenshot_name=previous_screenshot_name,
+            detection=screenshot_detection_to_raw(self.screenshot_detection),
+            hash_list=self.hash_list,
+            click_targets={key: list(value) for key, value in self.click_targets.items()},
+            min_screenshot_bytes=self.runtime.min_screenshot_bytes,
+            core_id=node.core_id,
+        )
+        moved = bool(result.get("moved_to_host") or result.get("moved"))
+        if moved:
+            self.metrics.record_screenshot(node.key, node.screenshot_now)
+
+        inspection = self._normalize_inspection_result(result, moved, previous_screenshot_name)
+        actions = [action for action in result.get("actions", []) if isinstance(action, dict)]
+        warning_action_seen = False
+        executable_action_seen = False
+        if previous_screenshot_name is not None and node.screenshot_now is not None:
+            if node.screenshot_warn is None:
+                node.screenshot_warn = 0
+            if moved:
+                for action in actions:
+                    if action.get("type") == "warn":
+                        warning_action_seen = True
+                    else:
+                        executable_action_seen = True
+                    self._apply_detection_result(node, action)
+            if node.screenshot_warn >= 1:
+                node.screenshot_warn -= 1
+
+        detection_result = self._classify_detection_event(
+            inspection=inspection,
+            actions=actions,
+            warning_action_seen=warning_action_seen,
+            executable_action_seen=executable_action_seen,
+        )
+        if node.screenshot_warn is not None and node.screenshot_warn >= 2:
+            node.screenshot_warn = 0
+            node.need_reboot = True
+            detection_result = "threshold_reboot"
+        if moved and detection_result in {"quit_success", "reboot", "threshold_reboot"}:
+            await self._publish_detection_preview(
+                node,
+                screenshot_name,
+                captured_at=result.get("captured_at") if isinstance(result.get("captured_at"), str) else None,
+                inspection=inspection,
+            )
+        if node.need_reboot is not True:
+            node.screenshot_before = node.screenshot_now
+        node.last_screen_time = datetime.now()
+        self._record_detection_event(
+            node=node,
+            screenshot_name=screenshot_name,
+            previous_screenshot_name=previous_screenshot_name,
+            result=detection_result,
+            inspection=inspection,
+            warning_before=warning_before,
+        )
+        self._save_runtime_snapshot()
+        return moved
+
+    def _apply_detection_result(self, node: EmulatorNode, action: dict[str, Any]) -> None:
+        action_type = action.get("type")
+        if action_type == "quit_success":
+            node.need_quit = True
+            node.health_status = "critical"
+        elif action_type == "reboot":
+            node.need_reboot = True
+            node.health_status = "critical"
+        elif action_type == "click":
+            point = action.get("point")
+            if isinstance(point, list) and len(point) == 2:
+                node.need_click = [int(point[0]), int(point[1])]
+        elif action_type == "warn":
+            node.screenshot_warn = (node.screenshot_warn or 0) + int(action.get("amount") or 1)
+
+    def _normalize_inspection_result(
+        self,
+        command_result: dict[str, Any],
+        moved: bool,
+        previous_screenshot_name: str | None,
+    ) -> dict[str, Any]:
+        raw = command_result.get("inspection")
+        if isinstance(raw, dict):
+            inspection = dict(raw)
+        else:
+            inspection = {}
+        actions = [action for action in command_result.get("actions", []) if isinstance(action, dict)]
+        if not inspection:
+            first_action = actions[0] if actions else {}
+            if not moved or previous_screenshot_name is None:
+                status = "skipped"
+                skipped_reason = "not_moved" if not moved else "missing_previous_screenshot"
+            else:
+                status = "matched" if actions else "no_match"
+                skipped_reason = None
+            inspection = {
+                "status": status,
+                "actions": actions,
+                "matches": [],
+                "matched_rule_id": first_action.get("rule_id"),
+                "matched_action": first_action.get("type"),
+                "skipped_reason": skipped_reason,
+                "details": {},
+            }
+        inspection.setdefault("actions", actions)
+        inspection.setdefault("matches", [])
+        inspection.setdefault("matched_rule_id", None)
+        inspection.setdefault("matched_action", None)
+        inspection.setdefault("skipped_reason", None)
+        inspection.setdefault("details", {})
+        if inspection.get("status") is None:
+            inspection["status"] = "matched" if inspection.get("matched_rule_id") else "no_match"
+        if inspection["status"] == "skipped" and not inspection.get("skipped_reason"):
+            inspection["skipped_reason"] = "not_moved" if not moved else "missing_previous_screenshot"
+        details = inspection.get("details")
+        if not isinstance(details, dict):
+            details = {"raw_details": details}
+        details.update(
+            {
+                "moved_to_host": moved,
+                "previous_screenshot_name": previous_screenshot_name,
+                "captured_at": command_result.get("captured_at"),
+                "actions_count": len(actions),
+            }
+        )
+        inspection["details"] = details
+        return inspection
+
+    def _classify_detection_event(
+        self,
+        *,
+        inspection: dict[str, Any],
+        actions: list[dict[str, Any]],
+        warning_action_seen: bool,
+        executable_action_seen: bool,
+    ) -> str:
+        if inspection.get("status") == "skipped":
+            return "skipped"
+        action_types = {str(action.get("type")) for action in actions}
+        if "reboot" in action_types:
+            return "reboot"
+        if "quit_success" in action_types:
+            return "quit_success"
+        if "click" in action_types:
+            return "click"
+        if warning_action_seen:
+            return "warned"
+        matched_action = inspection.get("matched_action")
+        if matched_action == "ignore":
+            return "ignored"
+        if matched_action == "warn":
+            return "warned"
+        if executable_action_seen:
+            return "matched"
+        if inspection.get("status") == "matched":
+            return "ignored" if matched_action == "ignore" else "no_match"
+        return "no_match"
+
+    def _record_detection_event(
+        self,
+        *,
+        node: EmulatorNode,
+        screenshot_name: str,
+        previous_screenshot_name: str | None,
+        result: str,
+        inspection: dict[str, Any],
+        warning_before: int | None,
+    ) -> None:
+        details = dict(inspection.get("details") if isinstance(inspection.get("details"), dict) else {})
+        details["matches"] = inspection.get("matches") if isinstance(inspection.get("matches"), list) else []
+        details["inspection_status"] = inspection.get("status")
+        actor_state = self._actor_for(node.key).snapshot()
+        details["run_context"] = {
+            **self._node_event_payload(node, source="detection", reason="screenshot_inspect"),
+            "state": actor_state.get("state"),
+            "current_action": actor_state.get("current_action"),
+        }
+        self.metrics.record_detection_event(
+            core_id=node.core_id,
+            node_id=node.node_id,
+            node_key=node.key,
+            screenshot_name=screenshot_name,
+            previous_screenshot_name=previous_screenshot_name,
+            result=result,
+            matched_rule_id=inspection.get("matched_rule_id"),
+            matched_action=inspection.get("matched_action"),
+            warning_before=int(warning_before or 0),
+            warning_after=int(node.screenshot_warn or 0),
+            need_quit=bool(node.need_quit),
+            need_reboot=bool(node.need_reboot),
+            need_click=list(node.need_click) if node.need_click is not None else None,
+            skipped_reason=inspection.get("skipped_reason"),
+            details=details,
+        )
+
+    async def _publish_detection_preview(
+        self,
+        node: EmulatorNode,
+        screenshot_name: str,
+        *,
+        captured_at: str | None,
+        inspection: dict[str, Any],
+    ) -> None:
+        details = inspection.get("details")
+        if not isinstance(details, dict):
+            details = {}
+            inspection["details"] = details
+        publish = getattr(self.commands, "publish_screenshot_preview", None)
+        if publish is None:
+            details["preview_publish"] = {"uploaded": False, "skipped": "unsupported_command_api"}
+            return
+        try:
+            result = await publish(
+                node.index,
+                screenshot_name,
+                quality=int(getattr(self.config.console, "preview_jpeg_quality", 80)),
+                captured_at=captured_at,
+                core_id=node.core_id,
+                compression_mode=str(getattr(self.config.console, "preview_compression_mode", "core")),
+                event_preview=True,
+            )
+        except Exception as error:
+            details["preview_publish"] = {"uploaded": False, "error": str(error)}
+            return
+        if isinstance(result, dict):
+            details["preview_publish"] = {
+                "uploaded": bool(result.get("uploaded")),
+                "screenshot_name": result.get("screenshot_name"),
+                "captured_at": result.get("captured_at") or captured_at,
+                "compression_mode": result.get("compression_mode"),
+                "event_preview": bool(result.get("event_preview", True)),
+                "error": result.get("error"),
+            }
+        else:
+            details["preview_publish"] = {"uploaded": False, "error": "invalid publish result"}
+
+    def _create_actor(self, node: EmulatorNode) -> NodeActor:
+        return NodeActor(
+            node=node,
+            commands=self.commands,
+            metrics=self.metrics,
+            runtime=self.runtime,
+            screenshot_handler=self._screenshot_for_actor,
+            hard_stop_in_progress=self._hard_stop_in_progress,
+            config_generation=lambda: self._config_generation,
+        )
+
+    def _actor_for(self, index: str) -> NodeActor:
+        try:
+            return self.actors[index]
+        except KeyError as exc:
+            raise KeyError(f"unknown emulator index: {index}") from exc
+
+    async def _ask_actor_if_current(
+        self,
+        node: EmulatorNode,
+        event_type: NodeEventType,
+        *,
+        expected_state_version: int | None,
+        before_ask: Callable[[], None] | None = None,
+        **payload: Any,
+    ) -> NodeActionResult | None:
+        actor = self._actor_for(node.key)
+        if expected_state_version is None:
+            if before_ask is not None:
+                before_ask()
+            return await actor.ask(event_type, **payload)
+
+        decision_lock = self._node_decision_locks.setdefault(node.key, asyncio.Lock())
+        async with decision_lock:
+            if actor.state_version != expected_state_version:
+                return None
+            if before_ask is not None:
+                before_ask()
+            return await actor.ask(
+                event_type,
+                expected_state_version=expected_state_version,
+                **payload,
+            )
+
+    def runtime_fingerprint(self) -> str:
+        cached = self._runtime_fingerprint_cache
+        if cached is not None and cached[0] is self.config and cached[1] == self._config_generation:
+            return cached[2]
+        payload = {
+            "nodes": [
+                {
+                    "key": key,
+                    "plan_id": config.plan_id,
+                    "automation_enabled": config.automation_enabled,
+                    "runtime_windows": [
+                        {
+                            "start_hour": window.start_hour,
+                            "start_minute": window.start_minute,
+                            "end_hour": window.end_hour,
+                            "end_minute": window.end_minute,
+                            "date": window.date,
+                        }
+                        for window in (config.runtime_windows or ())
+                    ],
+                }
+                for key in self.config.node_keys
+                if (config := self.node_configs.get(key)) is not None
+            ],
+            "scheduler": {
+                "modes": {
+                    mode_id: {
+                        "repeat_last_cycle": mode.repeat_last_cycle,
+                        "sequence": [
+                            {
+                                "cycle": step.cycle,
+                                "priority": step.priority,
+                                "require_success": step.require_success,
+                                "death_minutes": step.death_minutes,
+                                "active_tasks": self._active_tasks_payload(step.active_tasks),
+                            }
+                            for step in mode.sequence
+                        ],
+                    }
+                    for mode_id, mode in sorted(self.scheduler.modes.items())
+                },
+                "plans": [
+                    {
+                        "id": plan.id,
+                        "schedule": [
+                            {"start": window.start, "end": window.end, "mode_id": window.mode_id}
+                            for window in plan.schedule
+                        ],
+                    }
+                    for plan in self.scheduler.plans
+                ],
+            },
+            "runtime": {
+                "max_running_nodes": self.runtime.max_running_nodes,
+                "cooldown_minutes": self.runtime.cooldown_minutes,
+            },
+        }
+        encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        fingerprint = hashlib.sha256(encoded).hexdigest()
+        self._runtime_fingerprint_cache = (self.config, self._config_generation, fingerprint)
+        return fingerprint
+
+    def build_runtime_snapshot(self, status: str | None = None) -> TaskCenterRuntimeSnapshot:
+        return TaskCenterRuntimeSnapshot(
+            fingerprint=self.runtime_fingerprint(),
+            status=status or self.lifecycle_state,
+            current_window_keys=self.current_window_keys,
+            window_occurrences=self._window_occurrences(self.current_windows),
+            group_current_times=dict(self.group_current_times),
+            window_node_attempts={
+                window_key: dict(attempts)
+                for window_key, attempts in self.window_node_attempts.items()
+            },
+            window_node_next_cycles={
+                window_key: dict(cycles)
+                for window_key, cycles in self.window_node_next_cycles.items()
+            },
+            window_node_retry_positions={
+                window_key: dict(positions)
+                for window_key, positions in self.window_node_retry_positions.items()
+            },
+            window_node_success_cycles={
+                window_key: {node_key: set(cycles) for node_key, cycles in nodes.items()}
+                for window_key, nodes in self.window_node_success_cycles.items()
+            },
+            window_node_completed={
+                window_key: set(node_keys)
+                for window_key, node_keys in self.window_node_completed.items()
+            },
+            retry_sequence=self.retry_sequence,
+            current_times=self.current_times,
+            launch_queue=list(self.launch_queue),
+            nodes={key: self._serializable_node_state(node) for key, node in self.nodes.items()},
+            saved_at=datetime.now(),
+        )
+
+    def _save_runtime_snapshot(self, status: str | None = None, *, required: bool = False) -> bool:
+        try:
+            snapshot = self.build_runtime_snapshot(status or self.lifecycle_state)
+            self.runtime_store.save(snapshot)
+        except Exception as error:
+            self._runtime_snapshot_save_error_count += 1
+            now = datetime.now()
+            if (
+                self._last_runtime_snapshot_save_error_at is None
+                or now - self._last_runtime_snapshot_save_error_at >= timedelta(minutes=1)
+            ):
+                self._last_runtime_snapshot_save_error_at = now
+                log.warning(
+                    "task center runtime snapshot save failed "
+                    f"count={self._runtime_snapshot_save_error_count} "
+                    f"status={status or self.lifecycle_state} error={error}"
+                )
+            if required:
+                raise
+            return False
+        if required:
+            self._resume_saved_at = snapshot.saved_at
+        return True
+
+    def _restore_runtime_snapshot(self) -> None:
+        try:
+            snapshot = self.runtime_store.load(self.runtime_fingerprint())
+        except Exception as error:
+            log.warning(f"task center runtime snapshot load failed: {error}")
+            snapshot = None
+        if snapshot is None:
+            self.resume_available = False
+            self.restored_snapshot_status = None
+            return
+        restored_tombstones = self._restore_snapshot_tombstones(snapshot)
+        if snapshot.status not in {"paused", "running"}:
+            if restored_tombstones:
+                self.lifecycle_state = "stopped"
+                self.resume_available = False
+                self.restored_snapshot_status = None
+                return
+            self._clear_stale_runtime_snapshot(f"status {snapshot.status}")
+            self.resume_available = False
+            self.restored_snapshot_status = None
+            return
+        active_windows = self.get_active_windows()
+        if not self._snapshot_occurrences_match(snapshot, active_windows):
+            self._discard_stale_window_state(snapshot)
+            return
+        self.restored_snapshot_status = snapshot.status
+        self.current_window_keys = snapshot.current_window_keys
+        self.group_current_times = dict(snapshot.group_current_times)
+        self.window_node_attempts = {
+            window_key: dict(attempts)
+            for window_key, attempts in snapshot.window_node_attempts.items()
+        }
+        self.window_node_next_cycles = {
+            window_key: dict(cycles)
+            for window_key, cycles in snapshot.window_node_next_cycles.items()
+        }
+        self.window_node_retry_positions = {
+            window_key: dict(positions)
+            for window_key, positions in snapshot.window_node_retry_positions.items()
+        }
+        self.window_node_success_cycles = {
+            window_key: {node_key: set(cycles) for node_key, cycles in nodes.items()}
+            for window_key, nodes in snapshot.window_node_success_cycles.items()
+        }
+        self.window_node_completed = {
+            window_key: set(node_keys)
+            for window_key, node_keys in snapshot.window_node_completed.items()
+        }
+        self.retry_sequence = snapshot.retry_sequence
+        self.current_times = snapshot.current_times
+        self.launch_queue = [
+            key
+            for key in snapshot.launch_queue
+            if key in self.nodes and key not in self.node_tombstones
+        ]
+        for key, state in snapshot.nodes.items():
+            node = self.nodes.get(key)
+            if node is not None:
+                node.update_state(**self._parse_node_state(state))
+        self.current_windows = active_windows
+        self.current_window = self.current_windows[0] if self.current_windows else None
+        self._repair_dangling_window_attempts(snapshot.saved_at.date())
+        self._repair_missing_running_plan_contexts()
+        self.lifecycle_state = "paused" if snapshot.status in {"paused", "running"} else snapshot.status
+        self.resume_available = snapshot.status in {"paused", "running"}
+        self.resume_loaded_at = snapshot.saved_at
+        self._resume_saved_at = snapshot.saved_at
+
+    def _discard_stale_window_state(self, snapshot: TaskCenterRuntimeSnapshot) -> None:
+        self._reset_runtime_tracking()
+        self.restored_snapshot_status = snapshot.status
+        self.lifecycle_state = "paused"
+        self.resume_available = True
+        self.resume_loaded_at = snapshot.saved_at
+        self._clear_stale_runtime_snapshot("window occurrence changed")
+        if self.node_tombstones:
+            self._save_runtime_snapshot("paused")
+
+    @staticmethod
+    def _window_occurrences(active_windows: tuple[ActiveWindow, ...]) -> tuple[RuntimeWindowOccurrence, ...]:
+        return tuple(
+            RuntimeWindowOccurrence(
+                occurrence_date=window.occurrence_date,
+                plan_id=window.plan_config.id,
+                mode_id=window.mode.id,
+                window_key=window.key,
+                window_start=window.window.start,
+                window_end=window.window.end,
+            )
+            for window in active_windows
+        )
+
+    def _snapshot_occurrences_match(
+        self,
+        snapshot: TaskCenterRuntimeSnapshot,
+        active_windows: tuple[ActiveWindow, ...],
+    ) -> bool:
+        occurrences = snapshot.window_occurrences
+        if tuple(item.window_key for item in occurrences) != snapshot.current_window_keys:
+            return False
+        if occurrences != self._window_occurrences(active_windows):
+            return False
+        if not occurrences and snapshot.saved_at.date() != datetime.now().date():
+            return False
+        occurrence_modes = {(item.plan_id, item.mode_id) for item in occurrences}
+        for state in snapshot.nodes.values():
+            if not state.get("status") or state.get("run_source") == "manual":
+                continue
+            plan_id = state.get("run_plan_id")
+            mode_id = state.get("run_mode_id")
+            if plan_id is not None and mode_id is not None and (str(plan_id), str(mode_id)) not in occurrence_modes:
+                return False
+        return True
+
+    def _clear_stale_runtime_snapshot(self, reason: str) -> None:
+        try:
+            self.runtime_store.clear()
+        except Exception as error:
+            log.warning(f"stale task center runtime snapshot clear failed: {reason}; error={error}")
+            return
+        log.warning(f"stale task center runtime snapshot cleared: {reason}")
+
+    def _restore_snapshot_tombstones(self, snapshot: TaskCenterRuntimeSnapshot) -> bool:
+        restored = False
+        for key, state in snapshot.nodes.items():
+            if not state.get("config_tombstone"):
+                continue
+            try:
+                identity = NodeKey.parse(key)
+            except (TypeError, ValueError) as error:
+                log.warning(f"invalid node tombstone ignored during restore: {key} {error}")
+                continue
+            node = self.nodes.get(key)
+            if node is None:
+                node = EmulatorNode(core_id=identity.core_id, index=identity.node_id)
+                self.nodes[key] = node
+                self.actors[key] = self._create_actor(node)
+            node.update_state(**self._parse_node_state(state))
+            self.node_tombstones[key] = NodeTombstone(
+                key=key,
+                requires_quit=bool(state.get("config_tombstone_requires_quit", node.status)),
+            )
+            restored = True
+        if restored:
+            self.indexes = tuple(key for key in self.indexes if key not in self.node_tombstones)
+        return restored
+
+    def _reset_runtime_tracking(self) -> None:
+        self.current_window = None
+        self.current_windows = ()
+        self.current_window_keys = ()
+        self.group_current_times = {plan.id: 0 for plan in self.scheduler.plans}
+        self.window_node_attempts = {}
+        self.window_node_next_cycles = {}
+        self.window_node_retry_positions = {}
+        self.window_node_success_cycles = {}
+        self.window_node_completed = {}
+        self.retry_sequence = 0
+        self.current_times = 0
+        self.launch_queue = []
+        self.resume_available = False
+        self.resume_loaded_at = None
+        self._resume_saved_at = None
+
+    def _serializable_node_state(self, node: EmulatorNode) -> dict[str, Any]:
+        data = node.to_dict()
+        data.pop("runtime_windows", None)
+        tombstone = self.node_tombstones.get(node.key)
+        data["config_tombstone"] = tombstone is not None
+        if tombstone is not None:
+            data["config_tombstone_requires_quit"] = tombstone.requires_quit
+        return data
+
+    def _parse_node_state(self, state: dict[str, Any]) -> dict[str, Any]:
+        parsed = dict(state)
+        parsed.pop("config_tombstone", None)
+        parsed.pop("config_tombstone_requires_quit", None)
+        for key in ("death_time", "last_screen_time", "last_end_time", "last_reboot_time", "run_action_epoch_started_at"):
+            value = parsed.get(key)
+            if isinstance(value, str) and value:
+                parsed[key] = datetime.fromisoformat(value)
+            elif value in ("", None):
+                parsed[key] = None if key != "last_end_time" else datetime(1970, 1, 1)
+        return parsed
+
+    def request_replan(self, reason: str) -> None:
+        self.last_replan_reason = reason
+        self.last_replan_time = datetime.now()
+        self.replan_event.set()
+        self.rebuild_launch_queue(self.current_windows)
+
+    async def reconcile_now(self, reason: str) -> None:
+        self.request_replan(reason)
+        await self.reconcile_emulator_status_once(refresh_windows=True)
+        self.rebuild_launch_queue(self.current_windows)
+        self._save_runtime_snapshot()
+        if (
+            self._task_is_running(self.worker_task)
+            and self.launch_queue
+            and sum(node.status for node in self.nodes.values()) < self.runtime.max_running_nodes
+        ):
+            self.replan_event.set()
+
+    async def reconcile_emulator_status_forever(self, *, generation: int | None = None) -> None:
+        generation = self._lifecycle_generation if generation is None else generation
+        interval = max(self.runtime.loop_interval_seconds, self.runtime.screenshot_interval_seconds)
+        while self._lifecycle_generation_is_active(generation):
+            try:
+                await self.reconcile_emulator_status_once(refresh_windows=True)
+                self._save_runtime_snapshot()
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                log.warning(f"reconcile emulator status loop failed: {error}")
+            await asyncio.sleep(interval)
+
+    async def reconcile_emulator_status_once(
+        self, *, refresh_windows: bool = False, policy_only: bool = False
+    ) -> None:
+        if self._hard_stop_in_progress():
+            return
+        lifecycle_generation = self._lifecycle_generation
+        await self.reconcile_node_tombstones()
+        decision_versions = {
+            key: actor.state_version
+            for key, actor in self.actors.items()
+        }
+        if not policy_only:
+            running_by_core, unavailable_cores = await self._running_indexes_by_core()
+        now = datetime.now()
+        active_windows = self.get_active_windows(now) if refresh_windows else self.current_windows
+        tracked_windows = {(window.key, window.occurrence_date) for window in self.current_windows}
+        for node in list(self.nodes.values()):
+            if self._hard_stop_in_progress() or lifecycle_generation != self._lifecycle_generation:
+                return
+            if node.key in self.node_tombstones:
+                continue
+            try:
+                if not self._core_available(node.core_id):
+                    continue
+                expected_state_version = decision_versions.get(node.key)
+                if expected_state_version is None:
+                    continue
+                active_window = self._active_window_for_node(node.key, active_windows)
+                progress_window = (
+                    active_window
+                    if active_window is not None and (active_window.key, active_window.occurrence_date) in tracked_windows
+                    else None
+                )
+                scheduler_mode = active_window.mode if active_window else self.scheduler.modes.get("Run")
+                if node.status and self._should_stop_for_policy(node, active_window):
+                    cycle = node.run_cycle
+                    accepted = await self._quit_node(
+                        node,
+                        Mode.Quit,
+                        event_source="scheduler",
+                        reason="policy_stop",
+                        expected_state_version=expected_state_version,
+                    )
+                    if accepted:
+                        node.need_quit = False
+                        node.need_reboot = False
+                        node.need_click = None
+                        self._record_node_retry(node.key, progress_window, cycle)
+                elif policy_only:
+                    continue
+                elif node.status and node.death_time and now > node.death_time:
+                    cycle = node.run_cycle
+                    accepted = await self._quit_node(
+                        node,
+                        Mode.Quit,
+                        event_source="scheduler",
+                        reason="timeout",
+                        expected_state_version=expected_state_version,
+                    )
+                    if accepted:
+                        node.need_quit = False
+                        node.need_reboot = False
+                        node.need_click = None
+                        self._record_node_timeout(node.key, progress_window, cycle)
+                elif node.core_id in unavailable_cores:
+                    continue
+                else:
+                    running_indexes = running_by_core.get(node.core_id, set())
+                    if node.node_id not in running_indexes:
+                        self._running_list_stop_grace_until.pop(node.key, None)
+                    if node.status and node.node_id not in running_indexes:
+                        if self._within_running_list_sync_grace(node, now):
+                            continue
+                        await self._relaunch_unexpected_stopped_node(
+                            node,
+                            active_window,
+                            scheduler_mode,
+                            expected_state_version=expected_state_version,
+                        )
+                    elif node.node_id in running_indexes and not node.status:
+                        if self._within_running_list_stop_grace(node, now):
+                            continue
+                        await self._quit_unexpected_running_node(
+                            node,
+                            expected_state_version=expected_state_version,
+                        )
+            except Exception:
+                continue
+
+    def rebuild_launch_queue(self, active_windows: tuple[ActiveWindow, ...] | None) -> list[str]:
+        if not active_windows:
+            self.launch_queue = []
+            return self.launch_queue
+        self._repair_dangling_window_attempts(date.today(), live=True)
+        candidates: list[LaunchCandidate] = []
+        now = datetime.now()
+        for active_window in active_windows:
+            for key in self._node_keys_for_plan(active_window.plan_config.id):
+                node = self.nodes.get(key)
+                if node is None or node.status or not self._core_available(node.core_id):
+                    continue
+                plan = self._resolve_run_plan(node, active_window.mode, active_window, now)
+                if plan is None:
+                    continue
+                candidates.append(LaunchCandidate(node=node, active_window=active_window, plan=plan))
+        index_order = {index: position for position, index in enumerate(self.indexes)}
+        candidates.sort(key=lambda item: self._candidate_sort_key(item, index_order))
+        self.launch_queue = [item.node.key for item in candidates]
+        return self.launch_queue
+
+    def get_scheduler_state(self) -> dict[str, Any]:
+        visible_nodes = [
+            self.nodes[key]
+            for key in self.indexes
+            if key in self.nodes and key not in self.node_tombstones
+        ]
+        return {
+            "lifecycle_state": self.lifecycle_state,
+            "resume_available": self.resume_available,
+            "resume_loaded_at": self.resume_loaded_at.isoformat() if self.resume_loaded_at else None,
+            "current_times": self.current_times,
+            "current_times_by_group": dict(self.group_current_times),
+            "current_times_by_plan": dict(self.group_current_times),
+            "current_window": self.current_window.window.mode_id if self.current_window else None,
+            "current_windows": [
+                {
+                    "group_id": window.plan_config.id,
+                    "group_name": window.plan_config.name,
+                    "plan_id": window.plan_config.id,
+                    "plan_name": window.plan_config.name,
+                    "start": window.window.start,
+                    "end": window.window.end,
+                    "mode": window.window.mode_id,
+                    "mode_id": window.window.mode_id,
+                    "mode_name": window.mode.name or window.mode.id,
+                }
+                for window in self.current_windows
+            ],
+            "launch_queue": list(self.launch_queue),
+            "launch_queue_indexes": [self.nodes[key].index for key in self.launch_queue if key in self.nodes],
+            "running_indexes": [node.index for node in visible_nodes if node.status],
+            "running_node_keys": [node.key for node in visible_nodes if node.status],
+            "window_completed_indexes": {
+                key: sorted(self.nodes[node_key].index for node_key in indexes if node_key in self.nodes)
+                for key, indexes in self.window_node_completed.items()
+            },
+            "window_completed_node_keys": {
+                key: sorted(indexes)
+                for key, indexes in self.window_node_completed.items()
+            },
+            "actor_states": {
+                key: self.actors[key].snapshot()["state"]
+                for key in self.indexes
+                if key in self.actors and key not in self.node_tombstones
+            },
+            "last_replan_reason": self.last_replan_reason,
+            "last_replan_time": self.last_replan_time.isoformat() if self.last_replan_time else None,
+        }
+
+    def describe_node_action_impact(self, index: int, action: str, core_id: str = "default") -> dict[str, Any]:
+        if action not in {"launch", "quit", "reboot"}:
+            raise ValueError(f"unsupported node action: {action}")
+        node = self._require_node(index, core_id)
+        scheduler_running = self.lifecycle_state == "running" or (
+            self.worker_task is not None and not self.worker_task.done()
+        )
+        active_windows = self.current_windows if scheduler_running else self.get_active_windows()
+        active_window = self._active_window_for_node(node.key, active_windows)
+        plan = self._resolve_run_plan(node, active_window.mode, active_window) if active_window else None
+        warnings: list[dict[str, str]] = []
+        reasons: list[str] = []
+        likely_after_action = "manual_only"
+
+        if not self._core_available(node.core_id):
+            warnings.append({"level": "critical", "message": "核心离线，手动命令可能无法送达。"})
+            reasons.append("核心离线")
+
+        if not scheduler_running:
+            reasons.append("任务中心未运行，不会自动反向处理这次手动动作。")
+            likely_after_action = "manual_only"
+        elif action == "quit":
+            if plan is not None:
+                likely_after_action = "may_be_relaunched"
+                warnings.append({"level": "warning", "message": "节点仍符合当前调度计划，退出后可能被任务中心重新启动。"})
+                reasons.append("节点在当前窗口内仍可运行")
+            else:
+                likely_after_action = "kept_stopped"
+                reasons.append(self._node_block_reason(node, active_window))
+        else:
+            if active_window is None or not node.can_run_now():
+                likely_after_action = "may_be_stopped"
+                warnings.append({"level": "warning", "message": "节点不符合当前调度窗口或额外时间限制，启动后可能被任务中心退出。"})
+                reasons.append(self._node_block_reason(node, active_window))
+            else:
+                likely_after_action = "kept_running"
+                reasons.append("节点符合当前调度窗口，任务中心通常会保留运行状态。")
+
+        config = self.node_configs.get(node.key)
+        return {
+            "action": action,
+            "core_id": node.core_id,
+            "node_id": node.node_id,
+            "node_key": node.key,
+            "task_center": {
+                "running": scheduler_running,
+                "state": self.lifecycle_state,
+            },
+            "node": {
+                "running": bool(node.status),
+                "automation_enabled": bool(config.automation_enabled) if config else False,
+                "plan_id": config.plan_id if config else None,
+                "core_online": self._core_available(node.core_id),
+            },
+            "active_windows": [self._active_window_to_dict(window) for window in active_windows],
+            "active_window": self._active_window_to_dict(active_window) if active_window else None,
+            "current_plan": self._current_plan_for_node(node),
+            "candidate_plan": self._run_plan_to_dict(plan) if plan else None,
+            "will_scheduler_reconsider": scheduler_running,
+            "likely_after_action": likely_after_action,
+            "warnings": warnings,
+            "reasons": list(dict.fromkeys(reasons)),
+        }
+
+    def preview_scheduler(self, now: datetime | None = None) -> dict[str, Any]:
+        now = now or datetime.now()
+        scheduler_running = self.lifecycle_state == "running" or (
+            self.worker_task is not None and not self.worker_task.done()
+        )
+        active_windows = self.current_windows if scheduler_running else self.get_active_windows(now)
+        scenario = "current" if scheduler_running else "start_now"
+        capacity_running_nodes = [node for node in self.nodes.values() if node.status]
+        running_nodes = [
+            self.nodes[key]
+            for key in self.indexes
+            if key in self.nodes
+            and key not in self.node_tombstones
+            and self.nodes[key].status
+        ]
+        candidates: list[LaunchCandidate] = []
+        eligible_nodes: list[dict[str, Any]] = []
+        blocked_nodes: list[dict[str, Any]] = []
+
+        for active_window in active_windows:
+            for key in self._node_keys_for_plan(active_window.plan_config.id):
+                node = self.nodes.get(key)
+                if node is None:
+                    continue
+                if node.status:
+                    blocked_nodes.append(self._preview_blocked_node(node, active_window, "already_running", "节点已经在运行"))
+                    continue
+                if not self._core_available(node.core_id):
+                    blocked_nodes.append(self._preview_blocked_node(node, active_window, "core_offline", "核心离线"))
+                    continue
+                plan = self._resolve_run_plan(node, active_window.mode, active_window, now)
+                if plan is None:
+                    blocked_nodes.append(self._preview_blocked_node(node, active_window, "not_eligible", self._node_block_reason(node, active_window)))
+                    continue
+                candidates.append(LaunchCandidate(node=node, active_window=active_window, plan=plan))
+        index_order = {index: position for position, index in enumerate(self.indexes)}
+        candidates.sort(key=lambda item: self._candidate_sort_key(item, index_order))
+        for candidate in candidates:
+            eligible_nodes.append(
+                {
+                    "core_id": candidate.node.core_id,
+                    "node_id": candidate.node.node_id,
+                    "node_key": candidate.node.key,
+                    "name": self.node_configs.get(candidate.node.key).name if self.node_configs.get(candidate.node.key) else str(candidate.node.index),
+                    "plan_id": candidate.active_window.plan_config.id,
+                    "plan_name": candidate.active_window.plan_config.name,
+                    "run_plan": self._run_plan_to_dict(candidate.plan),
+                    "reason": "符合当前窗口和运行条件",
+                }
+            )
+        capacity = {
+            "max_running_nodes": self.runtime.max_running_nodes,
+            "running_nodes": len(capacity_running_nodes),
+            "available_slots": max(0, self.runtime.max_running_nodes - len(capacity_running_nodes)),
+        }
+        return {
+            "ok": True,
+            "generated_at": now.isoformat(),
+            "scenario": scenario,
+            "active_windows": [self._active_window_to_dict(window) for window in active_windows],
+            "capacity": capacity,
+            "running_nodes": [
+                {
+                    "core_id": node.core_id,
+                    "node_id": node.node_id,
+                    "node_key": node.key,
+                    "name": self.node_configs.get(node.key).name if self.node_configs.get(node.key) else str(node.index),
+                }
+                for node in running_nodes
+            ],
+            "launch_queue": [item["node_key"] for item in eligible_nodes],
+            "eligible_nodes": eligible_nodes,
+            "blocked_nodes": blocked_nodes,
+            "notes": ["任务中心未运行时按现在启动的首轮状态预演。"] if not scheduler_running else [],
+        }
+
+    def get_daily_metrics(self, day: str | None = None) -> dict[str, Any]:
+        day_text = day or datetime.now().date().isoformat()
+        metrics = self.metrics.get_daily(day_text)
+        nodes = [
+            metrics.get(index, NodeDailyMetrics(day=day_text, index=index)).to_dict()
+            for index in self.indexes
+        ]
+        return {
+            "day": day_text,
+            "nodes": nodes,
+            "summary": self._summarize_metrics(metrics),
+        }
+
+    def get_runtime_metrics(
+        self,
+        *,
+        range_name: str = "day",
+        day: str | None = None,
+        month: str | None = None,
+    ) -> dict[str, Any]:
+        return self.metrics.get_runtime_metrics(range_name=range_name, day=day, month=month)
+
+    def get_dashboard_status(self, daily: dict[str, NodeDailyMetrics] | None = None) -> dict[str, Any]:
+        if daily is None:
+            daily = self.metrics.get_daily()
+        day = datetime.now().date().isoformat()
+        node_cards = [
+            self._node_to_dict(self.nodes[key], daily.get(key) or NodeDailyMetrics(day=day, index=key))
+            for key in self.indexes
+            if key in self.nodes and key not in self.node_tombstones
+        ]
+        summary = self._summarize_metrics(daily)
+        worker_running = self.worker_task is not None and not self.worker_task.done()
+        health_counts: dict[str, int] = {"healthy": 0, "warning": 0, "critical": 0, "idle": 0}
+        for node in node_cards:
+            health = node["health"]
+            health_counts[health] = health_counts.get(health, 0) + 1
+        return {
+            "task_center": {
+                "running": worker_running,
+                "state": self.lifecycle_state,
+                "resume_available": self.resume_available,
+                "stop_requested": self.stop_requested,
+                "scheduler": self.get_scheduler_state(),
+            },
+            "summary": {
+                **summary,
+                "total_nodes": len(self.node_configs),
+                "running_nodes": sum(node.status for node in self.nodes.values()),
+                "launch_queue_size": len(self.launch_queue),
+            },
+            "health_counts": health_counts,
+            "metrics_store": self.metrics.health_snapshot(),
+            "attention_summary": self._summarize_attention(node_cards),
+            "window_progress": self._build_window_progress(),
+            "anomaly_ranking": self._build_anomaly_ranking(node_cards),
+            "reboot_ranking": self._build_reboot_ranking(daily),
+            "nodes": node_cards,
+        }
+
+    def _select_next_launch_candidate(
+        self,
+        active_windows: tuple[ActiveWindow, ...],
+    ) -> LaunchCandidate | None:
+        if not self.indexes:
+            self.launch_queue = []
+            return None
+        self.rebuild_launch_queue(active_windows)
+        active_by_plan = {window.plan_config.id: window for window in active_windows}
+        for key in list(self.launch_queue):
+            node = self.nodes.get(key)
+            active_window = active_by_plan.get(self.node_plan_by_index.get(key, ""))
+            if node is None or node.status or active_window is None:
+                continue
+            plan = self._resolve_run_plan(node, active_window.mode, active_window)
+            if plan is None:
+                continue
+            return LaunchCandidate(node=node, active_window=active_window, plan=plan)
+        return None
+
+    def _resolve_run_plan(
+        self,
+        node: EmulatorNode,
+        mode: SchedulerMode,
+        active_window: ActiveWindow,
+        now: datetime | None = None,
+    ) -> RunPlan | None:
+        now = now or datetime.now()
+        if not node.can_run_now(now):
+            return None
+        if node.key in self.window_node_completed.get(active_window.key, ()):
+            return None
+        next_cycle = self._peek_next_node_cycle(active_window, node.key)
+        step = self._sequence_step_for_cycle(mode, next_cycle)
+        if step is None:
+            return None
+        if step.priority == "normal" and step.require_success and now - node.last_end_time < timedelta(minutes=self.runtime.cooldown_minutes):
+            return None
+        cycle = self._metric_cycle_for_step(next_cycle, step)
+        return RunPlan(
+            plan_id=active_window.plan_config.id,
+            plan_name=active_window.plan_config.name,
+            mode_id=mode.id,
+            cycle=cycle,
+            priority=step.priority,
+            require_success=step.require_success,
+            death_minutes=step.death_minutes,
+            attempt_cycle=cycle,
+            active_tasks=tuple(self._active_tasks_payload(step.active_tasks)),
+        )
+
+    def _should_stop_for_policy(self, node: EmulatorNode, active_window: ActiveWindow | None = None) -> bool:
+        return (
+            active_window is None
+            or not node.can_run_now()
+            or (node.run_mode_id is not None and node.run_mode_id != active_window.mode.id)
+        )
+
+    def _within_running_list_sync_grace(self, node: EmulatorNode, now: datetime | None = None) -> bool:
+        now = now or datetime.now()
+        grace = timedelta(seconds=RUNNING_LIST_SYNC_GRACE_SECONDS)
+        if node.start_times is not None:
+            started_at = datetime.fromtimestamp(node.start_times)
+            if now - started_at < grace:
+                return True
+        if node.last_reboot_time is not None and now - node.last_reboot_time < grace:
+            return True
+        return False
+
+    def _mark_running_list_stop_grace(self, node: EmulatorNode) -> None:
+        self._running_list_stop_grace_until[node.key] = datetime.now() + timedelta(
+            seconds=RUNNING_LIST_SYNC_GRACE_SECONDS
+        )
+
+    def _within_running_list_stop_grace(self, node: EmulatorNode, now: datetime | None = None) -> bool:
+        now = now or datetime.now()
+        grace_until = self._running_list_stop_grace_until.get(node.key)
+        if grace_until is None:
+            return False
+        if now < grace_until:
+            return True
+        self._running_list_stop_grace_until.pop(node.key, None)
+        return False
+
+    def _node_block_reason(self, node: EmulatorNode, active_window: ActiveWindow | None) -> str:
+        config = self.node_configs.get(node.key)
+        if config is None:
+            return "节点配置不存在"
+        if not config.automation_enabled:
+            return "节点自动化已停用"
+        if not config.plan_id:
+            return "节点未分配运行计划"
+        if active_window is None:
+            return "当前没有命中该节点的运行窗口"
+        if not node.can_run_now():
+            return "节点不在额外运行时间段限制内"
+        if node.key in self.window_node_completed.get(active_window.key, set()):
+            return "节点已完成当前窗口"
+        plan = self._resolve_run_plan(node, active_window.mode, active_window)
+        if plan is None:
+            return "当前 cycle、冷却或模式配置不允许启动"
+        return "节点当前可运行"
+
+    def _preview_blocked_node(self, node: EmulatorNode, active_window: ActiveWindow, reason: str, detail: str) -> dict[str, Any]:
+        return {
+            "core_id": node.core_id,
+            "node_id": node.node_id,
+            "node_key": node.key,
+            "name": self.node_configs.get(node.key).name if self.node_configs.get(node.key) else str(node.index),
+            "plan_id": active_window.plan_config.id,
+            "plan_name": active_window.plan_config.name,
+            "reason": reason,
+            "detail": detail,
+        }
+
+    @staticmethod
+    def _active_window_to_dict(window: ActiveWindow) -> dict[str, Any]:
+        return {
+            "key": window.key,
+            "group_id": window.plan_config.id,
+            "group_name": window.plan_config.name,
+            "plan_id": window.plan_config.id,
+            "plan_name": window.plan_config.name,
+            "start": window.window.start,
+            "end": window.window.end,
+            "mode": window.window.mode_id,
+            "mode_id": window.window.mode_id,
+            "mode_name": window.mode.name or window.mode.id,
+        }
+
+    @staticmethod
+    def _run_plan_to_dict(plan: RunPlan) -> dict[str, Any]:
+        return {
+            "plan_id": plan.plan_id,
+            "plan_name": plan.plan_name,
+            "mode_id": plan.mode_id,
+            "cycle": plan.cycle,
+            "priority": plan.priority,
+            "require_success": plan.require_success,
+            "death_minutes": plan.death_minutes,
+            "active_tasks": [dict(task) for task in plan.active_tasks],
+        }
+
+    @staticmethod
+    def _active_tasks_payload(tasks: Iterable[ActiveTask]) -> list[dict[str, Any]]:
+        payload: list[dict[str, Any]] = []
+        for task in tasks:
+            payload.append({
+                "id": task.id,
+                "name": task.name,
+                "enabled": task.enabled,
+                "start_after_seconds": task.start_after_seconds,
+                "steps": [
+                    {
+                        key: value
+                        for key, value in {
+                            "type": step.type,
+                            "package_name": step.package_name,
+                            "activity": step.activity,
+                            "x": step.x,
+                            "y": step.y,
+                            "seconds": step.seconds,
+                            "target": step.target,
+                        }.items()
+                        if value is not None
+                    }
+                    for step in task.steps
+                ],
+            })
+        return payload
+
+    def _core_available(self, core_id: str) -> bool:
+        registry = getattr(self.commands, "registry", None)
+        if registry is None:
+            return True
+        if hasattr(registry, "is_production_core"):
+            return bool(registry.is_production_core(core_id))
+        connections = getattr(registry, "connections", {})
+        connection = connections.get(core_id)
+        return bool(connection and not getattr(connection, "capabilities", {}).get("test_mode"))
+
+    def _any_core_available(self) -> bool:
+        registry = getattr(self.commands, "registry", None)
+        if registry is None:
+            return True
+        if hasattr(registry, "production_connected_cores"):
+            return bool(registry.production_connected_cores())
+        connections = getattr(registry, "connections", {})
+        return any(not getattr(connection, "capabilities", {}).get("test_mode") for connection in connections.values())
+
+    def _node_key(self, core_id: str, index: int) -> str:
+        from .identity import node_key
+
+        return node_key(core_id, index)
+
+    def _require_node(self, index: int, core_id: str = "default") -> EmulatorNode:
+        key = self._node_key(core_id, index)
+        if key in self.node_tombstones:
+            raise KeyError(f"unknown emulator node: {key}")
+        try:
+            return self.nodes[key]
+        except KeyError as exc:
+            raise KeyError(f"unknown emulator node: {key}") from exc
+
+    async def _sleep(self, seconds: float) -> bool:
+        if self.replan_event.is_set():
+            self.replan_event.clear()
+            return True
+        sleep_task = asyncio.create_task(asyncio.sleep(seconds))
+        replan_task = asyncio.create_task(self.replan_event.wait())
+        try:
+            done, pending = await asyncio.wait(
+                {sleep_task, replan_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            woke_for_replan = replan_task in done and self.replan_event.is_set()
+            if woke_for_replan:
+                self.replan_event.clear()
+            return woke_for_replan
+        except asyncio.CancelledError:
+            self.stop_requested = True
+            sleep_task.cancel()
+            replan_task.cancel()
+            raise
+
+    async def _run_node(
+        self,
+        node: EmulatorNode,
+        death_time: datetime,
+        mode: Mode = Mode.Run,
+        plan: RunPlan | None = None,
+        *,
+        can_dispatch: Callable[[], bool] | None = None,
+        active_window: ActiveWindow | None = None,
+    ) -> bool:
+        payload: dict[str, Any] = {
+            "death_time": death_time,
+            "mode": mode,
+            "run_source": "manual",
+        }
+        if plan is not None:
+            event_payload = self._node_event_payload(node, plan=plan, source="scheduler", reason="scheduler_launch", mode=Mode.Run)
+
+            def can_launch() -> bool:
+                return can_dispatch() and not node.status and node.can_run_now(datetime.now())
+
+            def before_launch() -> None:
+                # Book the attempt only after the Actor admits the event. A queued event
+                # can be rejected without touching either generation's progress.
+                if active_window is not None:
+                    self._record_node_attempt(node, active_window, plan)
+                self._emit_node_operational_event(node, action="scheduler_launch", message=f"node {node.key} scheduled launch requested", payload=event_payload)
+
+            payload.update(
+                mode=Mode.Run,
+                run_source="scheduler",
+                config_generation=self._config_generation,
+                can_dispatch=can_launch if can_dispatch is not None else None,
+                before_launch=before_launch,
+                **self._run_plan_to_dict(plan),
+            )
+        try:
+            result = await self._actor_for(node.key).ask(
+                NodeEventType.LAUNCH_REQUESTED,
+                **payload,
+            )
+        except Exception as error:
+            if plan is not None and (can_dispatch is None or can_dispatch()):
+                self._emit_node_operational_event(
+                    node,
+                    action="scheduler_launch_failed",
+                    message=f"node {node.key} scheduled launch failed: {error}",
+                    severity="warning",
+                    payload={**event_payload, "error": str(error)},
+                )
+            raise
+        if not result.accepted:
+            if plan is not None and not self._hard_stop_in_progress():
+                self.request_replan("scheduled launch superseded")
+            return False
+        self._save_runtime_snapshot()
+        return True
+
+    async def _relaunch_unexpected_stopped_node(
+        self,
+        node: EmulatorNode,
+        active_window: ActiveWindow | None,
+        scheduler_mode: SchedulerMode | None,
+        *,
+        expected_state_version: int | None = None,
+    ) -> bool:
+        plan = self._running_run_plan_for_node(node)
+        if plan is not None:
+            payload: dict[str, Any] = {
+                "death_time": self.get_death_time(node, plan),
+                "mode": Mode.Run_Patch,
+                "run_source": "scheduler",
+                **self._run_plan_to_dict(plan),
+            }
+        else:
+            payload = {
+                "death_time": self.get_death_time(
+                    node,
+                    scheduler_mode or Mode.Run,
+                    plan_config=active_window.plan_config if active_window else None,
+                ),
+                "mode": Mode.Run_Patch,
+                "run_source": node.run_source or "manual",
+            }
+        event_payload = self._node_event_payload(node, source="scheduler", reason="unexpected_stopped", mode=Mode.Run_Patch)
+        try:
+            result = await self._ask_actor_if_current(
+                node,
+                NodeEventType.UNEXPECTED_STOPPED,
+                expected_state_version=expected_state_version,
+                before_ask=lambda: self._emit_node_operational_event(
+                    node,
+                    action="scheduler_relaunch",
+                    message=f"node {node.key} unexpected stopped, relaunch requested",
+                    severity="warning",
+                    payload=event_payload,
+                ),
+                **payload,
+            )
+        except Exception as error:
+            self._emit_node_operational_event(
+                node,
+                action="scheduler_relaunch_failed",
+                message=f"node {node.key} unexpected stopped relaunch failed: {error}",
+                severity="warning",
+                payload={**event_payload, "error": str(error)},
+            )
+            raise
+        return result is not None and result.accepted
+
+    async def _quit_unexpected_running_node(
+        self,
+        node: EmulatorNode,
+        *,
+        expected_state_version: int | None = None,
+    ) -> bool:
+        event_payload = self._node_event_payload(
+            node,
+            source="scheduler",
+            reason="unexpected_running",
+            mode=Mode.Quit_Patch,
+        )
+        try:
+            result = await self._ask_actor_if_current(
+                node,
+                NodeEventType.UNEXPECTED_RUNNING,
+                expected_state_version=expected_state_version,
+                before_ask=lambda: self._emit_node_operational_event(
+                    node,
+                    action="scheduler_unexpected_running_quit",
+                    message=f"node {node.key} unexpected running, quit patch requested",
+                    severity="warning",
+                    payload=event_payload,
+                ),
+                mode=Mode.Quit_Patch,
+            )
+        except Exception as error:
+            self._emit_node_operational_event(
+                node,
+                action="scheduler_unexpected_running_quit_failed",
+                message=f"node {node.key} unexpected running quit patch failed: {error}",
+                severity="warning",
+                payload={**event_payload, "error": str(error)},
+            )
+            raise
+        if result is None or not result.accepted:
+            return False
+        self._mark_running_list_stop_grace(node)
+        self._save_runtime_snapshot()
+        return True
+
+    async def _quit_node(
+        self,
+        node: EmulatorNode,
+        mode: Mode = Mode.Quit_Good,
+        *,
+        event_source: str = "manual",
+        reason: str | None = None,
+        expected_state_version: int | None = None,
+    ) -> bool:
+        event_type = NodeEventType.TIMEOUT_REACHED if reason == "timeout" else NodeEventType.QUIT_REQUESTED
+        event_payload = self._node_event_payload(node, source=event_source, reason=reason, mode=mode)
+        action: str | None = None
+        before_ask: Callable[[], None] | None = None
+        if event_source == "scheduler":
+            action = "scheduler_stop_success"
+            severity = "info"
+            label = "successful stop requested"
+            if mode == Mode.Quit:
+                action = "scheduler_policy_stop" if reason == "policy_stop" else "scheduler_timeout_stop"
+                severity = "warning"
+                label = "timeout stop requested" if reason != "policy_stop" else "policy stop requested"
+                if reason != "policy_stop" and event_payload.get("require_success") is False:
+                    severity = "info"
+                    label = "expected timeout completed"
+            elif mode == Mode.Quit_Patch:
+                action = "scheduler_patch_stop"
+                severity = "warning"
+                label = "patch stop requested"
+            before_ask = lambda: self._emit_node_operational_event(
+                node,
+                action=action,
+                message=f"node {node.key} {label}",
+                severity=severity,
+                payload=event_payload,
+            )
+        try:
+            result = await self._ask_actor_if_current(
+                node,
+                event_type,
+                expected_state_version=expected_state_version,
+                before_ask=before_ask,
+                mode=mode,
+                reason=reason,
+            )
+        except Exception as error:
+            if event_source == "scheduler" and action:
+                self._emit_node_operational_event(
+                    node,
+                    action=f"{action}_failed",
+                    message=f"node {node.key} {action} failed: {error}",
+                    severity="warning",
+                    payload={**event_payload, "error": str(error)},
+                )
+            raise
+        if result is None or not result.accepted:
+            return False
+        self._mark_running_list_stop_grace(node)
+        self._save_runtime_snapshot()
+        return True
+
+    async def _reboot_node(
+        self,
+        node: EmulatorNode,
+        mode: Mode = Mode.ReBoot,
+        *,
+        event_source: str = "manual",
+        reason: str | None = None,
+        expected_state_version: int | None = None,
+    ) -> bool:
+        event_payload = self._node_event_payload(node, source=event_source, reason=reason, mode=mode)
+        before_ask = None
+        if event_source == "scheduler":
+            before_ask = lambda: self._emit_node_operational_event(
+                node,
+                action="scheduler_reboot",
+                message=f"node {node.key} scheduled reboot requested",
+                severity="warning",
+                payload=event_payload,
+            )
+        try:
+            result = await self._ask_actor_if_current(
+                node,
+                NodeEventType.REBOOT_REQUESTED,
+                expected_state_version=expected_state_version,
+                before_ask=before_ask,
+                mode=mode,
+            )
+        except Exception as error:
+            if event_source == "scheduler":
+                self._emit_node_operational_event(
+                    node,
+                    action="scheduler_reboot_failed",
+                    message=f"node {node.key} scheduled reboot failed: {error}",
+                    severity="warning",
+                    payload={**event_payload, "error": str(error)},
+                )
+            raise
+        if result is None or not result.accepted:
+            return False
+        self._save_runtime_snapshot()
+        return True
+
+    def _node_event_payload(
+        self,
+        node: EmulatorNode,
+        *,
+        source: str,
+        reason: str | None = None,
+        mode: Mode | str | None = None,
+        plan: RunPlan | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "source": source,
+            "reason": reason,
+            "mode": mode.value if isinstance(mode, Mode) else mode,
+            "plan_id": plan.plan_id if plan else node.run_plan_id,
+            "plan_name": plan.plan_name if plan else node.run_plan_name,
+            "mode_id": plan.mode_id if plan else node.run_mode_id,
+            "cycle": plan.cycle if plan else node.run_cycle,
+            "priority": plan.priority if plan else node.run_priority,
+            "require_success": plan.require_success if plan else node.run_require_success,
+            "death_minutes": plan.death_minutes if plan else node.run_death_minutes,
+            "current_reboot_count": node.current_reboot_count,
+            "screenshot_warn": node.screenshot_warn,
+        }
+        if extra:
+            payload.update(extra)
+        return payload
+
+    def _emit_node_operational_event(
+        self,
+        node: EmulatorNode,
+        *,
+        action: str,
+        message: str,
+        severity: str = "info",
+        payload: dict[str, Any] | None = None,
+    ) -> None:
+        if self.operational_event_recorder is None:
+            return
+        try:
+            self.operational_event_recorder(
+                category="node",
+                action=action,
+                message=message,
+                severity=severity,
+                core_id=node.core_id,
+                node_id=node.node_id,
+                node_key_value=node.key,
+                payload=payload or {},
+            )
+        except Exception:
+            log.warning(f"failed to record node operational event: {node.key} {action}")
+
+    async def _run_hard_stop_command(self, command_name: str, command: Callable[[], Any]) -> None:
+        try:
+            await command()
+        except Exception as error:
+            message = f"task center hard stop {command_name} failed: {error}"
+            log.warning(message)
+            self._emit_task_center_operational_event(
+                action="task_center_hard_stop_command_failed",
+                message=message,
+                severity="warning",
+                payload={"command": command_name, "error": str(error)},
+            )
+
+    def _emit_task_center_operational_event(
+        self,
+        *,
+        action: str,
+        message: str,
+        severity: str = "info",
+        payload: dict[str, Any] | None = None,
+    ) -> None:
+        if self.operational_event_recorder is None:
+            return
+        try:
+            self.operational_event_recorder(
+                category="task_center",
+                action=action,
+                message=message,
+                severity=severity,
+                payload=payload or {},
+            )
+        except Exception:
+            log.warning(f"failed to record task center operational event: {action}")
+
+    def _node_to_dict(self, node: EmulatorNode, metrics: NodeDailyMetrics | None = None) -> dict[str, Any]:
+        data = node.to_dict()
+        if node.status:
+            data["current_run_seconds"] = int(datetime.now().timestamp() - node.start_times) if node.start_times else 0
+        else:
+            data["current_run_seconds"] = 0
+        actor_state = self._actor_for(node.key).snapshot()
+        data.update(actor_state)
+        metrics_data = metrics or self.metrics.get_node_daily(node.key)
+        data["daily_metrics"] = metrics_data.to_dict()
+        config = self.node_configs.get(node.key)
+        plan_id = self.node_plan_by_index.get(node.key)
+        plan_config = self.plans.get(plan_id) if plan_id else None
+        data["name"] = config.name if config else str(node.index)
+        data["plan_id"] = plan_id
+        data["plan_name"] = plan_config.name if plan_config else None
+        data["automation_enabled"] = config.automation_enabled if config else False
+        tombstone = self.node_tombstones.get(node.key)
+        data["config_tombstone"] = tombstone is not None
+        data["config_tombstone_error"] = tombstone.last_error if tombstone else None
+        core_online = self._core_available(node.core_id)
+        data["core_online"] = core_online
+        data["group_id"] = plan_id
+        data["group_name"] = data["plan_name"]
+        data["current_plan"] = self._current_plan_for_node(node)
+        attention = self._node_attention(node, data, metrics_data)
+        data["attention_level"] = attention["level"]
+        data["attention_score"] = attention["score"]
+        data["attention_reasons"] = attention["reasons"]
+        if not core_online:
+            data["health"] = "critical"
+            data["attention_level"] = "critical"
+            data["attention_score"] = max(data["attention_score"], 95)
+            data["attention_reasons"] = list(dict.fromkeys(["核心离线", *data["attention_reasons"]]))
+        if tombstone is not None:
+            data["attention_level"] = "critical"
+            data["attention_score"] = max(data["attention_score"], 95)
+            data["attention_reasons"] = list(
+                dict.fromkeys(["配置已删除，等待受控退出", *data["attention_reasons"]])
+            )
+        data.pop("status", None)
+        data.pop("need_reboot", None)
+        data.pop("need_quit", None)
+        data.pop("need_click", None)
+        data.pop("health_status", None)
+        return data
+
+    def _summarize_metrics(self, metrics: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "day": datetime.now().date().isoformat(),
+            "total_run_seconds": sum(item.run_seconds for item in metrics.values()),
+            "total_reboots": sum(item.reboot_count for item in metrics.values()),
+            "total_launches": sum(item.launch_count for item in metrics.values()),
+            "total_quits": sum(item.quit_count for item in metrics.values()),
+            "total_screenshots": sum(item.screenshot_count for item in metrics.values()),
+            "total_successes": sum(item.success_count for item in metrics.values()),
+            "total_timeouts": sum(item.timeout_count for item in metrics.values()),
+        }
+
+    def _current_plan_for_node(self, node: EmulatorNode) -> dict[str, Any] | None:
+        context = self._running_plan_context_for_node(node)
+        if context is None:
+            return None
+        cycle = context["cycle"]
+        step: ModeSequenceStep | None = None
+        mode = self.scheduler.modes.get(str(context["mode_id"] or ""))
+        if mode is not None:
+            step = self._sequence_step_for_cycle(mode, cycle)
+        return {
+            "plan_id": context["plan_id"],
+            "plan_name": context["plan_name"],
+            "mode_id": context["mode_id"],
+            "cycle": cycle,
+            "priority": context["priority"],
+            "require_success": context["require_success"],
+            "death_minutes": (
+                context["death_minutes"]
+                if context["death_minutes"] is not None
+                else (step.death_minutes if step else None)
+            ),
+        }
+
+    def _repair_missing_running_plan_contexts(self) -> None:
+        for node in self.nodes.values():
+            if not node.status or (node.run_plan_id and node.run_mode_id and node.run_cycle is not None):
+                continue
+            context = self._running_plan_context_for_node(node)
+            if context is None:
+                continue
+            node.run_plan_id = str(context["plan_id"])
+            node.run_plan_name = str(context["plan_name"])
+            node.run_mode_id = str(context["mode_id"])
+            node.run_cycle = int(context["cycle"])
+            node.run_priority = str(context["priority"] or "normal")
+            node.run_require_success = bool(context["require_success"])
+            node.run_death_minutes = context["death_minutes"]
+
+    def _repair_dangling_window_attempts(self, snapshot_day: date, *, live: bool = False) -> None:
+        active_by_key = {window.key: window for window in self.current_windows}
+        for window_key in set(self.window_node_attempts) | set(self.window_node_next_cycles):
+            active_window = active_by_key.get(window_key)
+            if active_window is None:
+                continue
+            attempts = self.window_node_attempts.setdefault(window_key, {})
+            next_cycles = self.window_node_next_cycles.setdefault(window_key, {})
+            completed = self.window_node_completed.get(window_key, ())
+            known_retries = self.window_node_retry_positions.get(window_key, {})
+            for node_key in set(attempts) | set(next_cycles):
+                node = self.nodes.get(node_key)
+                if node is None:
+                    continue
+                if live:
+                    attempt, next_cycle = attempts.get(node_key), next_cycles.get(node_key)
+                    # A stopped in-place cycle without a retry position may have been
+                    # interrupted after the Actor wrote its outcome, before scheduler settlement.
+                    settled = attempt is not None and next_cycle is not None and (
+                        attempt < next_cycle or (attempt == next_cycle and node_key in known_retries)
+                    )
+                    if node.status or node_key in completed or settled:
+                        continue
+                cycle = attempts.get(node_key, next_cycles.get(node_key, 0))
+                if node.status:
+                    self._repair_running_node_attempt(
+                        node,
+                        active_window,
+                        int(cycle),
+                        snapshot_day,
+                    )
+                    continue
+                retry_positions = self.window_node_retry_positions.setdefault(window_key, {})
+                success_cycles = self.window_node_success_cycles.setdefault(window_key, {})
+                repaired_cycle = self._next_incomplete_cycle_for_node(node_key, active_window, snapshot_day)
+                started_cycle = int(cycle)
+                if repaired_cycle <= 1 and started_cycle <= 0:
+                    attempts.pop(node_key, None)
+                    next_cycles.pop(node_key, None)
+                    retry_positions.pop(node_key, None)
+                    success_cycles.pop(node_key, None)
+                    continue
+                if started_cycle > repaired_cycle:
+                    attempts[node_key] = repaired_cycle
+                elif started_cycle > 0:
+                    attempts[node_key] = started_cycle
+                next_cycles[node_key] = repaired_cycle
+                if node_key in success_cycles:
+                    success_cycles[node_key] = {
+                        item for item in success_cycles[node_key] if item <= repaired_cycle
+                    }
+                if attempts.get(node_key, 0) >= repaired_cycle and not self._runtime_cycle_completed(
+                    node_key,
+                    active_window,
+                    repaired_cycle,
+                    snapshot_day,
+                ):
+                    if node_key not in retry_positions:
+                        retry_positions[node_key] = self._next_retry_position()
+                else:
+                    retry_positions.pop(node_key, None)
+
+    def _repair_running_node_attempt(
+        self,
+        node: EmulatorNode,
+        active_window: ActiveWindow,
+        attempted_cycle: int,
+        snapshot_day: date,
+    ) -> None:
+        if node.run_source == "manual":
+            return
+        context_cycle = node.run_cycle if node.run_cycle is not None else attempted_cycle
+        if context_cycle <= 1:
+            return
+        previous_cycle = int(context_cycle) - 1
+        repaired_previous_cycle = previous_cycle
+        while repaired_previous_cycle > 0 and not self._runtime_cycle_completed(
+            node.key,
+            active_window,
+            repaired_previous_cycle,
+            snapshot_day,
+        ):
+            repaired_previous_cycle -= 1
+        if repaired_previous_cycle == previous_cycle:
+            return
+        repaired_cycle = repaired_previous_cycle + 1
+        attempts = self.window_node_attempts.setdefault(active_window.key, {})
+        attempts[node.key] = repaired_cycle
+        self.window_node_next_cycles.setdefault(active_window.key, {})[node.key] = repaired_cycle
+        self.window_node_retry_positions.setdefault(active_window.key, {})[node.key] = self._next_retry_position()
+        success_cycles = self.window_node_success_cycles.setdefault(active_window.key, {})
+        if node.key in success_cycles:
+            success_cycles[node.key] = {
+                item for item in success_cycles[node.key] if item < repaired_cycle
+            }
+        step = self._sequence_step_for_cycle(active_window.mode, repaired_cycle)
+        node.run_plan_id = active_window.plan_config.id
+        node.run_plan_name = active_window.plan_config.name
+        node.run_mode_id = active_window.mode.id
+        node.run_cycle = repaired_cycle
+        node.run_priority = step.priority if step is not None else (node.run_priority or "normal")
+        node.run_require_success = step.require_success if step is not None else node.run_require_success
+        if step is not None:
+            node.run_death_minutes = step.death_minutes
+            if node.start_times is not None:
+                node.death_time = datetime.fromtimestamp(node.start_times) + timedelta(minutes=step.death_minutes)
+            else:
+                node.death_time = datetime.now() + timedelta(minutes=step.death_minutes)
+        node.run_source = "scheduler"
+
+    def _next_incomplete_cycle_for_node(
+        self,
+        node_key: str,
+        active_window: ActiveWindow,
+        snapshot_day: date,
+    ) -> int:
+        cycle = 1
+        while True:
+            step = self._sequence_step_for_cycle(active_window.mode, cycle)
+            if step is None:
+                return cycle
+            if not self._runtime_cycle_completed(node_key, active_window, cycle, snapshot_day):
+                return cycle
+            next_cycle = self._cycle_after(active_window.mode, cycle)
+            if next_cycle == cycle:
+                return cycle
+            cycle = next_cycle
+
+    def _runtime_cycle_completed(
+        self,
+        node_key: str,
+        active_window: ActiveWindow,
+        cycle: int,
+        snapshot_day: date,
+    ) -> bool:
+        success_cycles = self.window_node_success_cycles.get(active_window.key, {}).get(node_key, set())
+        if int(cycle) in success_cycles:
+            return True
+        step = self._sequence_step_for_cycle(active_window.mode, cycle)
+        if step is None:
+            return False
+        return self.metrics.has_completed_runtime_cycle(
+            node_key=node_key,
+            plan_id=active_window.plan_config.id,
+            mode_id=active_window.mode.id,
+            cycle=cycle,
+            require_success=step.require_success,
+            day=snapshot_day,
+        )
+
+    def _next_retry_position(self) -> int:
+        self.retry_sequence += 1
+        return self.retry_sequence
+
+    def _running_run_plan_for_node(self, node: EmulatorNode) -> RunPlan | None:
+        context = self._running_plan_context_for_node(node)
+        if context is None:
+            return None
+        death_minutes = context["death_minutes"]
+        if death_minutes is None:
+            mode = self.scheduler.modes.get(str(context["mode_id"] or ""))
+            step = self._sequence_step_for_cycle(mode, int(context["cycle"])) if mode is not None else None
+            death_minutes = step.death_minutes if step is not None else self._fallback_death_minutes()
+        return RunPlan(
+            plan_id=str(context["plan_id"]),
+            plan_name=str(context["plan_name"]),
+            mode_id=str(context["mode_id"]),
+            cycle=int(context["cycle"]),
+            priority=str(context["priority"] or "normal"),
+            require_success=bool(context["require_success"]),
+            death_minutes=int(death_minutes),
+            active_tasks=tuple(dict(task) for task in node.run_active_tasks if isinstance(task, dict)),
+        )
+
+    def _running_plan_context_for_node(self, node: EmulatorNode) -> dict[str, Any] | None:
+        if node.run_source == "config_reset":
+            return None
+        if node.run_source == "manual" and (not node.run_plan_id or not node.run_mode_id or node.run_cycle is None):
+            return None
+        cycle = node.run_cycle
+        plan_id = node.run_plan_id
+        plan_name = node.run_plan_name
+        mode_id = node.run_mode_id
+        priority = node.run_priority
+        require_success = node.run_require_success
+        death_minutes = node.run_death_minutes
+        inferred_from_window = False
+
+        if cycle is None or not plan_id or not mode_id:
+            if not node.status:
+                return None
+            active_window = self._active_window_for_node(node.key, self.current_windows)
+            if active_window is None:
+                return None
+            attempts = self.window_node_attempts.get(active_window.key, {})
+            cycle = cycle if cycle is not None else attempts.get(node.key)
+            if cycle is None:
+                return None
+            plan_id = plan_id or active_window.plan_config.id
+            plan_name = plan_name or active_window.plan_config.name
+            mode_id = mode_id or active_window.mode.id
+            inferred_from_window = True
+
+        mode = self.scheduler.modes.get(str(mode_id or ""))
+        step = self._sequence_step_for_cycle(mode, int(cycle)) if mode is not None else None
+        if step is not None:
+            priority = priority or step.priority
+            if inferred_from_window:
+                require_success = step.require_success
+            death_minutes = death_minutes if death_minutes is not None else step.death_minutes
+
+        return {
+            "plan_id": plan_id,
+            "plan_name": plan_name or plan_id,
+            "mode_id": mode_id,
+            "cycle": int(cycle),
+            "priority": priority or "normal",
+            "require_success": True if require_success is None else require_success,
+            "death_minutes": death_minutes,
+        }
+
+    def _node_attention(self, node: EmulatorNode, data: dict[str, Any], metrics: Any) -> dict[str, Any]:
+        reasons: list[str] = []
+        score = 0
+        if data.get("core_online") is False:
+            score += 95
+            reasons.append("核心离线")
+        health = data.get("health")
+        if health == "critical":
+            score += 90
+            reasons.append("当前异常")
+        elif health == "warning":
+            score += 55
+            reasons.append("当前警告")
+        last_error = data.get("last_error")
+        if last_error:
+            if self._is_transient_connection_error_message(str(last_error)):
+                connection_error_day = str(data.get("connection_error_day") or "")
+                connection_error_count = int(data.get("connection_error_count") or 0)
+                if connection_error_day == datetime.now().date().isoformat() and connection_error_count >= 2:
+                    score += 80
+                    reasons.append(f"最近断联 {connection_error_count} 次")
+            else:
+                score += 80
+                reasons.append("最近有错误")
+        if node.need_quit:
+            score += 70
+            reasons.append("等待成功退出")
+        if node.need_reboot:
+            score += 70
+            reasons.append("等待重启")
+        if node.screenshot_warn:
+            score += min(40, node.screenshot_warn * 15)
+            reasons.append(f"卡死警告分 {node.screenshot_warn}")
+        if node.current_reboot_count > 0:
+            score += min(45, node.current_reboot_count * 15)
+            reasons.append(f"本轮重启 {node.current_reboot_count} 次")
+        if metrics.timeout_count > 0:
+            score += min(45, metrics.timeout_count * 10)
+            reasons.append(f"今日超时 {metrics.timeout_count} 次")
+        if metrics.reboot_count > 0:
+            score += min(30, metrics.reboot_count * 6)
+            reasons.append(f"今日重启 {metrics.reboot_count} 次")
+        if node.status and node.death_time:
+            now = datetime.now()
+            remaining_seconds = (node.death_time - now).total_seconds()
+            overdue_after = node.death_time + timedelta(seconds=self.runtime.loop_interval_seconds + 10)
+            if now >= overdue_after:
+                score += 75
+                reasons.append("已超过计划结束时间")
+            elif 0 < remaining_seconds <= 10 * 60:
+                score += 18
+                reasons.append("距离计划结束不足 10 分钟")
+        if data.get("pending_events", 0) > 0:
+            score += min(20, int(data["pending_events"]) * 5)
+            reasons.append(f"待处理事件 {data['pending_events']} 个")
+        if metrics.success_count == 0 and metrics.launch_count > 0 and not node.status:
+            score += 22
+            reasons.append("今日启动过但未成功")
+        unique_reasons = list(dict.fromkeys(reasons))
+        if score >= 80:
+            level = "critical"
+        elif score >= 35:
+            level = "warning"
+        elif node.status:
+            level = "active"
+        else:
+            level = "normal"
+        return {"level": level, "score": score, "reasons": unique_reasons}
+
+    @staticmethod
+    def _is_transient_connection_error_message(message: str) -> bool:
+        lowered = message.lower()
+        return (
+            "core is not connected" in lowered
+            or "core disconnected" in lowered
+            or "core reconnected" in lowered
+        )
+
+    def _summarize_attention(self, node_cards: list[dict[str, Any]]) -> dict[str, int]:
+        counts = {"critical": 0, "warning": 0, "active": 0, "normal": 0}
+        for node in node_cards:
+            level = node.get("attention_level", "normal")
+            counts[level] = counts.get(level, 0) + 1
+        return counts
+
+    def _build_anomaly_ranking(self, node_cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        ranked = [
+            {
+                "core_id": node.get("core_id"),
+                "node_id": node.get("node_id"),
+                "node_key": node.get("node_key"),
+                "index": node["index"],
+                "group_name": node.get("group_name"),
+                "health": node.get("health"),
+                "state": node.get("state"),
+                "attention_level": node.get("attention_level"),
+                "attention_score": node.get("attention_score", 0),
+                "attention_reasons": node.get("attention_reasons", []),
+                "current_action": node.get("current_action"),
+                "success_count": node.get("daily_metrics", {}).get("success_count", 0),
+                "timeout_count": node.get("daily_metrics", {}).get("timeout_count", 0),
+                "reboot_count": node.get("daily_metrics", {}).get("reboot_count", 0),
+                "last_event_time": node.get("daily_metrics", {}).get("last_event_time"),
+            }
+            for node in node_cards
+            if node.get("attention_score", 0) > 0 or node.get("health") in {"warning", "critical"}
+        ]
+        ranked.sort(key=lambda item: (item["attention_score"], item["timeout_count"], item["reboot_count"]), reverse=True)
+        return ranked[:10]
+
+    def _build_window_progress(self) -> list[dict[str, Any]]:
+        progress: list[dict[str, Any]] = []
+        queue = set(self.launch_queue)
+        running = {node.key for node in self.nodes.values() if node.status}
+        for window in self.current_windows:
+            plan_node_keys = self._node_keys_for_plan(window.plan_config.id)
+            total = len(plan_node_keys)
+            cycle_progress = self._build_window_cycle_progress(window, plan_node_keys, running, queue)
+            selected_cycle = self._window_progress_selected_cycle(cycle_progress, total)
+            completed = self._window_progress_completed_count(window, plan_node_keys)
+            running_count = len([key for key in plan_node_keys if key in running])
+            queued_count = len([key for key in plan_node_keys if key in queue])
+            attempts = self.window_node_attempts.get(window.key, {})
+            max_cycle = max(attempts.values(), default=0)
+            remaining = max(0, total - completed)
+            estimate_minutes = math.ceil(remaining / max(1, self.runtime.max_running_nodes) * self._window_plan_minutes(window))
+            progress.append(
+                {
+                    "key": window.key,
+                    "group_id": window.plan_config.id,
+                    "group_name": window.plan_config.name,
+                    "plan_id": window.plan_config.id,
+                    "plan_name": window.plan_config.name,
+                    "start": window.window.start,
+                    "end": window.window.end,
+                    "mode": window.window.mode_id,
+                    "mode_id": window.window.mode_id,
+                    "mode_name": window.mode.name or window.mode.id,
+                    "total": total,
+                    "completed": completed,
+                    "remaining": remaining,
+                    "running": running_count,
+                    "queued": queued_count,
+                    "max_cycle": max_cycle,
+                    "selected_cycle": selected_cycle,
+                    "cycle_progress": cycle_progress,
+                    "estimated_remaining_minutes": estimate_minutes,
+                }
+            )
+        return progress
+
+    def _build_window_cycle_progress(
+        self,
+        window: ActiveWindow,
+        plan_node_keys: Iterable[str],
+        running: set[str],
+        queue: set[str],
+    ) -> list[dict[str, Any]]:
+        node_keys = list(plan_node_keys)
+        if not node_keys:
+            return []
+        node_cycles = {key: self._peek_next_node_cycle(window, key) for key in node_keys}
+        last_step = self._last_sequence_step(window.mode)
+        progress: list[dict[str, Any]] = []
+        for step in sorted(window.mode.sequence, key=lambda item: item.cycle):
+            active_nodes = [key for key in node_keys if node_cycles.get(key, 1) == step.cycle]
+            completed_nodes = self._window_cycle_completed_nodes(window, node_keys, step, node_cycles, last_step)
+            pending_nodes = self._window_cycle_pending_nodes(window, node_keys, step.cycle, completed_nodes)
+            progress.append(
+                {
+                    "cycle": step.cycle,
+                    "active": len(active_nodes),
+                    "completed": len(completed_nodes),
+                    "running": len([key for key in active_nodes if key in running]),
+                    "queued": len([key for key in active_nodes if key in queue]),
+                    "pending_nodes": pending_nodes,
+                    "priority": step.priority,
+                    "require_success": step.require_success,
+                    "death_minutes": step.death_minutes,
+                }
+            )
+        return progress
+
+    @staticmethod
+    def _window_progress_selected_cycle(cycle_progress: list[dict[str, Any]], total: int) -> int:
+        if not cycle_progress:
+            return 1
+        for item in cycle_progress:
+            if int(item.get("completed", 0)) < total:
+                return int(item["cycle"])
+        return int(cycle_progress[-1]["cycle"])
+
+    def _window_cycle_completed_nodes(
+        self,
+        window: ActiveWindow,
+        node_keys: list[str],
+        step: ModeSequenceStep,
+        node_cycles: dict[str, int],
+        last_step: ModeSequenceStep | None,
+    ) -> list[str]:
+        if last_step is None:
+            return []
+        completed_nodes = self.window_node_completed.get(window.key, set())
+        if not window.mode.repeat_last_cycle or step.cycle < last_step.cycle:
+            return [key for key in node_keys if key in completed_nodes or node_cycles.get(key, 1) > step.cycle]
+        if not last_step.require_success:
+            attempts = self.window_node_attempts.get(window.key, {})
+            return [key for key in node_keys if key in completed_nodes or attempts.get(key, 0) >= last_step.cycle]
+        success_cycles = self.window_node_success_cycles.get(window.key, {})
+        return [
+            key
+            for key in node_keys
+            if key in completed_nodes or any(cycle >= last_step.cycle for cycle in success_cycles.get(key, set()))
+        ]
+
+    def _window_progress_completed_count(self, window: ActiveWindow, plan_node_keys: Iterable[str]) -> int:
+        if not window.mode.repeat_last_cycle:
+            return len(self.window_node_completed.get(window.key, set()))
+        last_step = self._last_sequence_step(window.mode)
+        if last_step is None:
+            return 0
+        if not last_step.require_success:
+            attempts = self.window_node_attempts.get(window.key, {})
+            return len([key for key in plan_node_keys if attempts.get(key, 0) >= last_step.cycle])
+        success_cycles = self.window_node_success_cycles.get(window.key, {})
+        return len(
+            [
+                key
+                for key in plan_node_keys
+                if any(cycle >= last_step.cycle for cycle in success_cycles.get(key, set()))
+            ]
+        )
+
+    def _window_cycle_pending_nodes(
+        self,
+        window: ActiveWindow,
+        node_keys: list[str],
+        cycle: int,
+        completed_nodes: Iterable[str],
+    ) -> list[dict[str, Any]]:
+        completed_set = set(completed_nodes)
+        pending: list[dict[str, Any]] = []
+        for node_key in node_keys:
+            if node_key in completed_set:
+                continue
+            if self._peek_next_node_cycle(window, node_key) > cycle:
+                continue
+            config = self.node_configs.get(node_key)
+            node = self.nodes.get(node_key)
+            pending.append(
+                {
+                    "node_key": node_key,
+                    "node_id": config.node_id if config is not None else node.index if node is not None else None,
+                    "name": config.name if config is not None else str(node.index) if node is not None else node_key,
+                }
+            )
+        return pending
+
+    def _window_plan_minutes(self, window: ActiveWindow) -> int:
+        step = self._last_sequence_step(window.mode)
+        return step.death_minutes if step else self._fallback_death_minutes()
+
+    def _build_reboot_ranking(self, daily: dict[str, Any]) -> list[dict[str, Any]]:
+        ranking = sorted(
+            (
+                {
+                    "index": metrics.index,
+                    "reboot_count": metrics.reboot_count,
+                    "run_seconds": metrics.run_seconds,
+                    "last_event_time": metrics.last_event_time,
+                }
+                for metrics in daily.values()
+            ),
+            key=lambda item: (item["reboot_count"], item["run_seconds"]),
+            reverse=True,
+        )
+        return ranking[:10]
+
+    def _build_node_plan_map(self) -> dict[str, str]:
+        return {
+            node.key: node.plan_id
+            for node in self.node_configs.values()
+            if node.automation_enabled and node.plan_id
+        }
+
+    def _node_keys_for_plan(self, plan_id: str) -> tuple[str, ...]:
+        return tuple(
+            key
+            for key in self.indexes
+            if self.node_plan_by_index.get(key) == plan_id
+        )
+
+    def _active_window_for_node(
+        self,
+        index: str,
+        active_windows: tuple[ActiveWindow, ...],
+    ) -> ActiveWindow | None:
+        plan_id = self.node_plan_by_index.get(index)
+        if plan_id is None:
+            return None
+        for active_window in active_windows:
+            if active_window.plan_config.id == plan_id:
+                return active_window
+        return None
+
+    def _sequence_step_for_ordinal(
+        self,
+        mode: SchedulerMode,
+        ordinal: int,
+        plan_size: int,
+    ) -> ModeSequenceStep | None:
+        if plan_size <= 0 or not mode.sequence:
+            return None
+        cycle = ordinal // plan_size + 1
+        sorted_steps = sorted(mode.sequence, key=lambda item: item.cycle)
+        for step in sorted_steps:
+            if step.cycle == cycle:
+                return step
+        if cycle > sorted_steps[-1].cycle:
+            return sorted_steps[-1]
+        return sorted_steps[-1]
+
+    def _manual_scheduler_mode(self, mode: Mode) -> SchedulerMode | None:
+        if mode in {Mode.Run, Mode.Run_Chicken, Mode.Run_PIG, Mode.Run_World}:
+            return self.scheduler.modes.get(mode.value)
+        return self.scheduler.modes.get("Run")
+
+    def _fallback_death_minutes(self) -> int:
+        run_mode = self.scheduler.modes.get("Run")
+        step = self._last_sequence_step(run_mode) if run_mode else None
+        return step.death_minutes if step else 1
+
+    def _sequence_step_for_cycle(self, mode: SchedulerMode, cycle: int) -> ModeSequenceStep | None:
+        if cycle <= 0 or not mode.sequence:
+            return None
+        sorted_steps = sorted(mode.sequence, key=lambda item: item.cycle)
+        for step in sorted_steps:
+            if step.cycle == cycle:
+                return step
+        if cycle > sorted_steps[-1].cycle:
+            return sorted_steps[-1]
+        return None
+
+    @staticmethod
+    def _metric_cycle_for_step(attempt_cycle: int, step: ModeSequenceStep) -> int:
+        return min(int(attempt_cycle), int(step.cycle))
+
+    def _peek_next_node_cycle(self, active_window: ActiveWindow, index: str) -> int:
+        next_cycles = self.window_node_next_cycles.get(active_window.key, {})
+        if index in next_cycles:
+            return max(1, int(next_cycles[index]))
+        attempts = self.window_node_attempts.get(active_window.key, {})
+        return max(1, int(attempts.get(index, 0)) + 1)
+
+    def _candidate_sort_key(self, candidate: LaunchCandidate, index_order: dict[str, int]) -> tuple[int, int, int, int, int]:
+        index_rank = index_order.get(candidate.node.key, len(index_order))
+        retry_position = self.window_node_retry_positions.get(candidate.active_window.key, {}).get(candidate.node.key)
+        retry_rank = 1 if retry_position is not None else 0
+        retry_order = retry_position or 0
+        if candidate.plan.priority == "quick":
+            return (0, candidate.plan.attempt_cycle or candidate.plan.cycle, retry_rank, retry_order, index_rank)
+        return (1, candidate.plan.attempt_cycle or candidate.plan.cycle, retry_rank, retry_order, index_rank)
+
+    def _record_node_attempt(self, node: EmulatorNode, active_window: ActiveWindow, plan: RunPlan) -> None:
+        cycle = plan.attempt_cycle or plan.cycle
+        plan_id = active_window.plan_config.id
+        self.current_times += 1
+        self.group_current_times[plan_id] = self.group_current_times.get(plan_id, 0) + 1
+        self.window_node_attempts.setdefault(active_window.key, {})[node.key] = cycle
+        self.window_node_next_cycles.setdefault(active_window.key, {})[node.key] = cycle
+        self._save_runtime_snapshot()
+
+    def _record_node_success(self, index: str, active_window: ActiveWindow | None, cycle: int | None) -> None:
+        if active_window is None or cycle is None:
+            return
+        success_cycles = self.window_node_success_cycles.setdefault(active_window.key, {}).setdefault(index, set())
+        success_cycles.add(cycle)
+        self._advance_node_cycle(index, active_window, cycle)
+        if self._node_has_completed_window(index, active_window):
+            self.window_node_completed.setdefault(active_window.key, set()).add(index)
+        self._save_runtime_snapshot()
+
+    def _record_node_timeout(self, index: str, active_window: ActiveWindow | None, cycle: int | None) -> None:
+        if active_window is None or cycle is None:
+            return
+        step_for_cycle = self._sequence_step_for_cycle(active_window.mode, cycle)
+        if step_for_cycle is None:
+            return
+        if step_for_cycle.require_success:
+            self._mark_node_retry(index, active_window, cycle)
+            self._save_runtime_snapshot()
+            return
+        self._advance_node_cycle(index, active_window, cycle)
+        step = self._last_sequence_step(active_window.mode)
+        if not active_window.mode.repeat_last_cycle and step and not step.require_success and cycle >= step.cycle:
+            self.window_node_completed.setdefault(active_window.key, set()).add(index)
+        self._save_runtime_snapshot()
+
+    def _record_node_retry(self, index: str, active_window: ActiveWindow | None, cycle: int | None) -> None:
+        if active_window is None or cycle is None:
+            return
+        self._mark_node_retry(index, active_window, cycle)
+        self._save_runtime_snapshot()
+
+    def _advance_node_cycle(self, index: str, active_window: ActiveWindow, cycle: int) -> None:
+        next_cycle = self._cycle_after(active_window.mode, cycle)
+        self.window_node_next_cycles.setdefault(active_window.key, {})[index] = next_cycle
+        self._clear_node_retry(index, active_window)
+
+    def _mark_node_retry(self, index: str, active_window: ActiveWindow, cycle: int) -> None:
+        self.window_node_next_cycles.setdefault(active_window.key, {})[index] = max(1, int(cycle))
+        self.window_node_retry_positions.setdefault(active_window.key, {})[index] = self._next_retry_position()
+
+    def _clear_node_retry(self, index: str, active_window: ActiveWindow) -> None:
+        retries = self.window_node_retry_positions.setdefault(active_window.key, {})
+        retries.pop(index, None)
+
+    def _cycle_after(self, mode: SchedulerMode, cycle: int) -> int:
+        last_step = self._last_sequence_step(mode)
+        if last_step is not None and mode.repeat_last_cycle and cycle >= last_step.cycle:
+            return last_step.cycle
+        return max(1, int(cycle) + 1)
+
+    def _node_has_completed_window(self, index: str, active_window: ActiveWindow) -> bool:
+        if active_window.mode.repeat_last_cycle:
+            return False
+        last_step = self._last_sequence_step(active_window.mode)
+        if last_step is None:
+            return False
+        if not last_step.require_success:
+            attempts = self.window_node_attempts.setdefault(active_window.key, {})
+            return attempts.get(index, 0) >= last_step.cycle
+        success_cycles = self.window_node_success_cycles.setdefault(active_window.key, {}).setdefault(index, set())
+        return any(cycle >= last_step.cycle for cycle in success_cycles)
+
+    def _last_sequence_step(self, mode: SchedulerMode) -> ModeSequenceStep | None:
+        if not mode.sequence:
+            return None
+        return max(mode.sequence, key=lambda item: item.cycle)
+
+    def prepare_config_update(self, next_config: AppConfig) -> PreparedTaskCenterConfigUpdate:
+        next_keys = tuple(node.key for node in next_config.nodes)
+        next_key_set = set(next_keys)
+        if len(next_key_set) != len(next_keys):
+            raise ValueError("node keys must be unique")
+        changed_mode_ids = {
+            mode_id
+            for mode_id in set(self.scheduler.modes) | set(next_config.scheduler.modes)
+            if self._mode_execution_signature(self.scheduler.modes.get(mode_id))
+            != self._mode_execution_signature(next_config.scheduler.modes.get(mode_id))
+        }
+        tracked_window_keys = set(self.current_window_keys)
+        for progress in (
+            self.window_node_attempts,
+            self.window_node_next_cycles,
+            self.window_node_retry_positions,
+            self.window_node_success_cycles,
+            self.window_node_completed,
+        ):
+            tracked_window_keys.update(progress)
+        old_window_modes: dict[str, str] = {}
+        old_window_plans: dict[str, str] = {}
+        for plan in self.scheduler.plans:
+            for window in plan.schedule:
+                key = window.key(plan.id)
+                old_window_modes[key] = window.mode_id
+                old_window_plans[key] = plan.id
+        reset_windows = frozenset(
+            key
+            for key in tracked_window_keys
+            if old_window_modes.get(key) in changed_mode_ids
+        )
+        reset_plans = frozenset(
+            old_window_plans[key] for key in reset_windows if key in old_window_plans
+        )
+        return PreparedTaskCenterConfigUpdate(
+            owner_id=id(self),
+            base_generation=self._config_generation,
+            next_config=next_config,
+            removed_keys=tuple(key for key in self.indexes if key not in next_key_set),
+            reset_window_keys=reset_windows,
+            reset_plan_ids=reset_plans,
+            reset_mode_ids=frozenset(changed_mode_ids),
+            previous_state=self._capture_config_update_state(),
+        )
+
+    def commit_config_update(self, prepared: PreparedTaskCenterConfigUpdate) -> None:
+        self._validate_prepared_config_update(prepared)
+        if prepared.aborted:
+            raise RuntimeError("config update was aborted")
+        if prepared.commit_started:
+            raise RuntimeError("config update was already committed")
+        if prepared.base_generation != self._config_generation:
+            raise RuntimeError("config update is stale")
+
+        prepared.commit_started = True
+        next_config = prepared.next_config
+        previous_node_plans = dict(self.node_plan_by_index)
+        next_node_configs = {node.key: node for node in next_config.nodes}
+        configured_indexes = tuple(node.key for node in next_config.nodes)
+        next_indexes = tuple(
+            key for key in configured_indexes if key not in self.node_tombstones
+        )
+
+        self.config = next_config
+        self.runtime = next_config.runtime
+        self.hash_list = next_config.hash_list
+        self.click_targets = next_config.click_targets
+        self.screenshot_detection = next_config.screenshot_detection
+        self.scheduler = next_config.scheduler
+        self.node_configs = next_node_configs
+        self.indexes = next_indexes
+        self.plans = {plan.id: plan for plan in self.scheduler.plans}
+        self.node_plan_by_index = self._build_node_plan_map()
+
+        for key in configured_indexes:
+            if key in self.node_tombstones:
+                continue
+            node_config = next_node_configs[key]
+            node = self.nodes.get(key)
+            if node is None:
+                node = EmulatorNode(
+                    core_id=node_config.core_id,
+                    index=node_config.node_id,
+                    runtime_windows=list(node_config.runtime_windows) if node_config.runtime_windows else None,
+                )
+                self.nodes[key] = node
+                self.actors[key] = self._create_actor(node)
+            else:
+                node.runtime_windows = list(node_config.runtime_windows) if node_config.runtime_windows else None
+
+        for key in prepared.removed_keys:
+            node = self.nodes.get(key)
+            if node is None:
+                continue
+            self.node_tombstones.setdefault(
+                key,
+                NodeTombstone(key=key, requires_quit=True),
+            )
+            self._detach_node_scheduler_context(node)
+
+        changed_plan_keys = {
+            key
+            for key in set(previous_node_plans) | set(self.node_plan_by_index)
+            if previous_node_plans.get(key) != self.node_plan_by_index.get(key)
+        }
+        for key in set(prepared.removed_keys) | changed_plan_keys:
+            self._remove_node_window_progress(key)
+            if key not in prepared.removed_keys:
+                node = self.nodes[key]
+                if node.status and node.run_source != "manual":
+                    self._detach_node_scheduler_context(node)
+
+        self.group_current_times = {
+            plan.id: 0 if plan.id in prepared.reset_plan_ids else self.group_current_times.get(plan.id, 0)
+            for plan in self.scheduler.plans
+        }
+        self.current_windows = self._remap_active_windows(self.current_windows, self.scheduler)
+        self.current_window = self.current_windows[0] if self.current_windows else None
+        self.current_window_keys = tuple(window.key for window in self.current_windows)
+        for window_key in prepared.reset_window_keys:
+            self.window_node_attempts[window_key] = {}
+            self.window_node_next_cycles[window_key] = {}
+            self.window_node_retry_positions[window_key] = {}
+            self.window_node_success_cycles[window_key] = {}
+            self.window_node_completed[window_key] = set()
+        if prepared.reset_window_keys:
+            for node in self.nodes.values():
+                if (
+                    node.status
+                    and node.run_source != "manual"
+                    and node.run_mode_id in prepared.reset_mode_ids
+                ):
+                    self._detach_node_scheduler_context(node)
+        self.current_times = sum(self.group_current_times.values())
+        self.retry_sequence = max(
+            (
+                position
+                for positions in self.window_node_retry_positions.values()
+                for position in positions.values()
+            ),
+            default=0,
+        )
+        self.launch_queue = [
+            key
+            for key in self.launch_queue
+            if key in self.node_configs and key not in self.node_tombstones
+        ]
+        for actor in self.actors.values():
+            actor.runtime = self.runtime
+
+        self._config_generation += 1
+        prepared.committed = True
+        self._save_runtime_snapshot()
+
+    async def abort_config_update(self, prepared: PreparedTaskCenterConfigUpdate) -> None:
+        self._validate_prepared_config_update(prepared, require_current=False)
+        if prepared.finalized:
+            raise RuntimeError("finalized config update cannot be aborted")
+        if prepared.aborted:
+            return
+        if prepared.commit_started:
+            await self._restore_config_update_state(prepared.previous_state)
+            self._config_generation += 1
+            self._save_runtime_snapshot()
+        prepared.aborted = True
+
+    async def finalize_config_update(
+        self,
+        prepared: PreparedTaskCenterConfigUpdate,
+        *,
+        reconcile: bool = True,
+    ) -> None:
+        self._validate_prepared_config_update(prepared, require_current=False)
+        if prepared.aborted or not prepared.committed:
+            raise RuntimeError("config update must be committed before finalize")
+        if prepared.finalized:
+            return
+        prepared.finalized = True
+
+        for key in self.indexes:
+            actor = self.actors.get(key)
+            if actor is None:
+                continue
+            try:
+                worker = actor.worker_task
+                if (
+                    worker is None
+                    or worker.done()
+                    or worker.get_loop() is not asyncio.get_running_loop()
+                ):
+                    actor.mark_config_changed()
+                else:
+                    await actor.ask(NodeEventType.CONFIG_CHANGED, wait=False)
+            except Exception as error:
+                log.warning(f"failed to notify actor after config commit: {key} {error}")
+        await self.reconcile_node_tombstones()
+        if reconcile:
+            await self.reconcile_now("scheduler config changed")
+
+    async def reconcile_node_tombstones(self) -> None:
+        if self._hard_stop_in_progress():
+            return
+        lifecycle_generation = self._lifecycle_generation
+        async with self._node_tombstone_lock:
+            changed = False
+            for key, tombstone in list(self.node_tombstones.items()):
+                if self._hard_stop_in_progress() or lifecycle_generation != self._lifecycle_generation:
+                    break
+                if self.node_tombstones.get(key) is not tombstone:
+                    continue
+                node = self.nodes.get(key)
+                actor = self.actors.get(key)
+                if node is None:
+                    if actor is not None:
+                        node = actor.node
+                    else:
+                        try:
+                            identity = NodeKey.parse(key)
+                        except (TypeError, ValueError) as error:
+                            tombstone.last_error = str(error)
+                            log.warning(f"invalid node tombstone retained during cleanup: {key} {error}")
+                            changed = True
+                            continue
+                        node = EmulatorNode(core_id=identity.core_id, index=identity.node_id)
+                    self.nodes[key] = node
+                if actor is None:
+                    actor = self._create_actor(node)
+                    self.actors[key] = actor
+                tombstone.attempts += 1
+                tombstone.last_attempt_at = datetime.now()
+                replacement: EmulatorNode | None = None
+                replacement_actor: NodeActor | None = None
+                try:
+                    if tombstone.requires_quit:
+                        accepted = await self._quit_node(
+                            node,
+                            Mode.Quit_Patch,
+                            event_source="config",
+                            reason="node_removed_from_config",
+                        )
+                        if not accepted:
+                            raise RuntimeError("node removal quit was superseded")
+                        tombstone.requires_quit = False
+                    await actor.stop()
+                    replacement_config = self.node_configs.get(key)
+                    if replacement_config is not None:
+                        replacement = EmulatorNode(
+                            core_id=replacement_config.core_id,
+                            index=replacement_config.node_id,
+                            runtime_windows=(
+                                list(replacement_config.runtime_windows)
+                                if replacement_config.runtime_windows
+                                else None
+                            ),
+                        )
+                        replacement_actor = self._create_actor(replacement)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    tombstone.last_error = str(error)
+                    log.warning(
+                        f"node tombstone cleanup failed: {key} "
+                        f"attempt={tombstone.attempts} error={error}"
+                    )
+                    changed = True
+                    continue
+                if self.node_tombstones.get(key) is not tombstone:
+                    continue
+                self.node_tombstones.pop(key, None)
+                self.actors.pop(key, None)
+                self.nodes.pop(key, None)
+                self._node_decision_locks.pop(key, None)
+                self._running_list_stop_grace_until.pop(key, None)
+                if replacement is not None and replacement_actor is not None:
+                    self.nodes[key] = replacement
+                    self.actors[key] = replacement_actor
+                self.indexes = tuple(
+                    node.key
+                    for node in self.config.nodes
+                    if node.key not in self.node_tombstones
+                )
+                changed = True
+            if changed:
+                self._save_runtime_snapshot()
+
+    async def update_scheduler_config(
+        self,
+        scheduler: SchedulerConfig,
+        nodes: tuple[NodeConfig, ...] | None = None,
+        *,
+        reconcile: bool = True,
+    ) -> None:
+        next_config = replace(
+            self.config,
+            scheduler=scheduler,
+            nodes=self.config.nodes if nodes is None else nodes,
+        )
+        prepared = self.prepare_config_update(next_config)
+        try:
+            self.commit_config_update(prepared)
+        except Exception:
+            await self.abort_config_update(prepared)
+            raise
+        await self.finalize_config_update(prepared, reconcile=reconcile)
+
+    def _capture_config_update_state(self) -> dict[str, Any]:
+        return {
+            "config": self.config,
+            "runtime": self.runtime,
+            "hash_list": self.hash_list,
+            "click_targets": self.click_targets,
+            "screenshot_detection": self.screenshot_detection,
+            "scheduler": self.scheduler,
+            "node_configs": dict(self.node_configs),
+            "indexes": tuple(self.indexes),
+            "plans": dict(self.plans),
+            "node_plan_by_index": dict(self.node_plan_by_index),
+            "nodes": dict(self.nodes),
+            "actors": dict(self.actors),
+            "node_tombstones": dict(self.node_tombstones),
+            "node_decision_locks": dict(self._node_decision_locks),
+            "running_list_stop_grace_until": dict(self._running_list_stop_grace_until),
+            "group_current_times": dict(self.group_current_times),
+            "window_node_attempts": deepcopy(self.window_node_attempts),
+            "window_node_next_cycles": deepcopy(self.window_node_next_cycles),
+            "window_node_retry_positions": deepcopy(self.window_node_retry_positions),
+            "window_node_success_cycles": deepcopy(self.window_node_success_cycles),
+            "window_node_completed": deepcopy(self.window_node_completed),
+            "retry_sequence": self.retry_sequence,
+            "current_times": self.current_times,
+            "current_window": self.current_window,
+            "current_windows": self.current_windows,
+            "current_window_keys": self.current_window_keys,
+            "launch_queue": list(self.launch_queue),
+            "last_replan_reason": self.last_replan_reason,
+            "last_replan_time": self.last_replan_time,
+            "replan_event_set": self.replan_event.is_set(),
+            "node_states": {
+                key: self._serializable_node_state(node)
+                for key, node in self.nodes.items()
+            },
+            "node_runtime_windows": {
+                key: list(node.runtime_windows) if node.runtime_windows is not None else None
+                for key, node in self.nodes.items()
+            },
+            "actor_runtimes": {key: actor.runtime for key, actor in self.actors.items()},
+        }
+
+    async def _restore_config_update_state(self, state: dict[str, Any]) -> None:
+        previous_actors = state["actors"]
+        added_actors = [
+            (key, actor)
+            for key, actor in self.actors.items()
+            if previous_actors.get(key) is not actor
+        ]
+        self.config = state["config"]
+        self.runtime = state["runtime"]
+        self.hash_list = state["hash_list"]
+        self.click_targets = state["click_targets"]
+        self.screenshot_detection = state["screenshot_detection"]
+        self.scheduler = state["scheduler"]
+        self.node_configs = dict(state["node_configs"])
+        self.indexes = tuple(state["indexes"])
+        self.plans = dict(state["plans"])
+        self.node_plan_by_index = dict(state["node_plan_by_index"])
+        self.nodes = dict(state["nodes"])
+        self.actors = dict(previous_actors)
+        self.node_tombstones = dict(state["node_tombstones"])
+        self._node_decision_locks = dict(state["node_decision_locks"])
+        self._running_list_stop_grace_until = dict(state["running_list_stop_grace_until"])
+        self.group_current_times = dict(state["group_current_times"])
+        self.window_node_attempts = deepcopy(state["window_node_attempts"])
+        self.window_node_next_cycles = deepcopy(state["window_node_next_cycles"])
+        self.window_node_retry_positions = deepcopy(state["window_node_retry_positions"])
+        self.window_node_success_cycles = deepcopy(state["window_node_success_cycles"])
+        self.window_node_completed = deepcopy(state["window_node_completed"])
+        self.retry_sequence = state["retry_sequence"]
+        self.current_times = state["current_times"]
+        self.current_window = state["current_window"]
+        self.current_windows = state["current_windows"]
+        self.current_window_keys = state["current_window_keys"]
+        self.launch_queue = list(state["launch_queue"])
+        self.last_replan_reason = state["last_replan_reason"]
+        self.last_replan_time = state["last_replan_time"]
+        if state["replan_event_set"]:
+            self.replan_event.set()
+        else:
+            self.replan_event.clear()
+        for key, node_state in state["node_states"].items():
+            node = self.nodes.get(key)
+            if node is not None:
+                node.update_state(**self._parse_node_state(node_state))
+        for key, runtime_windows in state["node_runtime_windows"].items():
+            node = self.nodes.get(key)
+            if node is not None:
+                node.runtime_windows = list(runtime_windows) if runtime_windows is not None else None
+        for key, actor in self.actors.items():
+            actor.runtime = state["actor_runtimes"].get(key, self.runtime)
+        for key, actor in added_actors:
+            try:
+                await actor.stop()
+            except Exception as error:
+                log.warning(f"failed to stop added actor during config abort: {key} {error}")
+
+    def _validate_prepared_config_update(
+        self,
+        prepared: PreparedTaskCenterConfigUpdate,
+        *,
+        require_current: bool = True,
+    ) -> None:
+        if prepared.owner_id != id(self):
+            raise RuntimeError("config update belongs to another task center")
+        if require_current and prepared.base_generation != self._config_generation:
+            raise RuntimeError("config update is stale")
+
+    @staticmethod
+    def _mode_execution_signature(mode: SchedulerMode | None) -> tuple[Any, ...] | None:
+        if mode is None:
+            return None
+        return (mode.repeat_last_cycle, mode.sequence)
+
+    @staticmethod
+    def _remap_active_windows(
+        current_windows: tuple[ActiveWindow, ...],
+        scheduler: SchedulerConfig,
+    ) -> tuple[ActiveWindow, ...]:
+        next_windows: dict[str, tuple[SchedulePlan, ScheduleWindow, SchedulerMode]] = {}
+        for plan in scheduler.plans:
+            for window in plan.schedule:
+                mode = scheduler.modes.get(window.mode_id)
+                if mode is not None:
+                    next_windows[window.key(plan.id)] = (plan, window, mode)
+        remapped: list[ActiveWindow] = []
+        for current in current_windows:
+            resolved = next_windows.get(current.key)
+            if resolved is None:
+                continue
+            plan, window, mode = resolved
+            remapped.append(
+                ActiveWindow(
+                    plan_config=plan,
+                    window=window,
+                    mode=mode,
+                    occurrence_date=current.occurrence_date,
+                )
+            )
+        return tuple(remapped)
+
+    @staticmethod
+    def _detach_node_scheduler_context(node: EmulatorNode) -> None:
+        node.run_plan_id = None
+        node.run_plan_name = None
+        node.run_mode_id = None
+        node.run_cycle = None
+        node.run_priority = None
+        node.run_death_minutes = None
+        if node.run_source != "manual":
+            node.run_source = "config_reset"
+
+    def _remove_node_window_progress(self, key: str) -> None:
+        for progress in (
+            self.window_node_attempts,
+            self.window_node_next_cycles,
+            self.window_node_retry_positions,
+        ):
+            for nodes in progress.values():
+                nodes.pop(key, None)
+        for nodes in self.window_node_success_cycles.values():
+            nodes.pop(key, None)
+        for nodes in self.window_node_completed.values():
+            nodes.discard(key)

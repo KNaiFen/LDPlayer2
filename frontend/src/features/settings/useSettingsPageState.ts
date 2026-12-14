@@ -1,0 +1,326 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  AUTH_EXPIRED_EVENT,
+  diffConfigBackup,
+  diffSettingsConfig,
+  fetchConfigBackups,
+  fetchSettingsConfig,
+  restoreConfigBackup,
+  saveSettingsConfig,
+  sendTestNotificationEmail,
+} from "../../api";
+import type {
+  AppSettingsConfig,
+  ConfigBackup,
+  ConfigDiffResponse,
+  SchedulerConfig,
+  SettingsConfigResponse,
+} from "../../types";
+import { formatDateTime } from "../../utils";
+import { clearStoredAuthTokenAndNotify } from "../shared/auth";
+import {
+  clonePlain,
+  extractErrorMessage,
+  isSettingsDraftDirty,
+  rebaseSettingsDraftAfterSave,
+  schedulerConfigFromDraft,
+  settingsDraftFromResponse,
+  stripTransientSettings,
+  validateSettingsDraft,
+} from "./logic";
+import { SETTINGS_TABS, type RecognitionSettingsTab, type SchedulerSettingsTab, type SettingsTab } from "./constants";
+
+export function useSettingsPageState({
+  onChanged,
+  onDirtyChange,
+}: {
+  onChanged: () => void;
+  onDirtyChange: (dirty: boolean) => void;
+}) {
+  const [response, setResponse] = useState<SettingsConfigResponse | null>(null);
+  const [draft, setDraft] = useState<AppSettingsConfig | null>(null);
+  const [tab, setTab] = useState<SettingsTab>("common");
+  const [schedulerTab, setSchedulerTab] = useState<SchedulerSettingsTab>("modes");
+  const [recognitionTab, setRecognitionTab] = useState<RecognitionSettingsTab>("rules");
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [restoring, setRestoring] = useState(false);
+  const restoringRef = useRef(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [pendingReloadDiscard, setPendingReloadDiscard] = useState(false);
+  const [backups, setBackups] = useState<ConfigBackup[]>([]);
+  const [backupError, setBackupError] = useState("");
+  const [diffResult, setDiffResult] = useState<ConfigDiffResponse | null>(null);
+  const [diffOpen, setDiffOpen] = useState(false);
+  const [pendingRestoreBackup, setPendingRestoreBackup] = useState<ConfigBackup | null>(null);
+  const [restoreDiff, setRestoreDiff] = useState<ConfigDiffResponse | null>(null);
+  const [testEmailBusy, setTestEmailBusy] = useState(false);
+  const [testEmailError, setTestEmailError] = useState("");
+  const [testEmailNotice, setTestEmailNotice] = useState("");
+
+  async function loadConfigBackups(): Promise<boolean> {
+    try {
+      const backupData = await fetchConfigBackups();
+      setBackups(backupData.backups);
+      setBackupError("");
+      return true;
+    } catch (err) {
+      setBackupError(`备份列表刷新失败：${err instanceof Error ? err.message : "接口请求失败"}`);
+      return false;
+    }
+  }
+
+  async function load(options: { force?: boolean } = {}) {
+    if (!options.force && isSettingsDraftDirty(draft, response)) {
+      setPendingReloadDiscard(true);
+      return;
+    }
+    try {
+      setLoading(true);
+      const next = await fetchSettingsConfig();
+      setResponse(next);
+      setDraft(settingsDraftFromResponse(next.config));
+      setError("");
+      setNotice("");
+      setTestEmailError("");
+      setTestEmailNotice("");
+      setPendingReloadDiscard(false);
+      void loadConfigBackups();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "加载设置失败");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function save() {
+    if (!draft) {
+      return;
+    }
+    const submittedDraft = clonePlain(draft);
+    const localErrors = validateSettingsDraft(draft, response?.available_priorities ?? ["quick", "normal"]);
+    if (localErrors.length > 0) {
+      setError(localErrors[0]);
+      return;
+    }
+    try {
+      setBusy(true);
+      setError("");
+      setNotice("");
+      const saved = await saveSettingsConfig(stripTransientSettings(draft));
+      setResponse(saved);
+      const savedDraft = settingsDraftFromResponse(saved.config);
+      setDraft((current) => rebaseSettingsDraftAfterSave(savedDraft, submittedDraft, current ?? submittedDraft));
+      setTestEmailError("");
+      setTestEmailNotice("");
+      if (saved.auth_session_invalidated) {
+        clearStoredAuthTokenAndNotify();
+        window.dispatchEvent(new CustomEvent(AUTH_EXPIRED_EVENT));
+        return;
+      }
+      const backupsOk = await loadConfigBackups();
+      const hints = [
+        saved.replan_required ? "调度已重新规划" : "",
+        saved.restart_required ? "部分控制台配置需要重启后完全生效" : "",
+        backupsOk ? "" : "备份列表刷新失败",
+      ].filter(Boolean);
+      setNotice(hints.length > 0 ? `保存成功，${hints.join("，")}。` : "保存成功。");
+      onChanged();
+    } catch (err) {
+      setError(extractErrorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function showCurrentDiff() {
+    if (!draft) {
+      return;
+    }
+    try {
+      setBusy(true);
+      setError("");
+      const result = await diffSettingsConfig(stripTransientSettings(draft));
+      setDiffResult(result);
+      setDiffOpen(true);
+    } catch (err) {
+      setError(extractErrorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function showBackupDiff(backup: ConfigBackup) {
+    try {
+      setBusy(true);
+      setError("");
+      const result = await diffConfigBackup(backup.id);
+      setDiffResult(result);
+      setDiffOpen(true);
+    } catch (err) {
+      setError(extractErrorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function prepareRestoreBackup(backup: ConfigBackup) {
+    try {
+      setBusy(true);
+      setError("");
+      const result = await diffConfigBackup(backup.id);
+      setRestoreDiff(result);
+      setPendingRestoreBackup(backup);
+    } catch (err) {
+      setError(extractErrorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function restoreBackup(backup: ConfigBackup): Promise<boolean> {
+    if (restoringRef.current) return false;
+    restoringRef.current = true;
+    setRestoring(true);
+    try {
+      setBusy(true);
+      setError("");
+      const saved = await restoreConfigBackup(backup.id);
+      setResponse(saved);
+      setDraft(settingsDraftFromResponse(saved.config));
+      setTestEmailError("");
+      setTestEmailNotice("");
+      if (saved.auth_session_invalidated) {
+        clearStoredAuthTokenAndNotify();
+        window.dispatchEvent(new CustomEvent(AUTH_EXPIRED_EVENT));
+        return true;
+      }
+      const backupsOk = await loadConfigBackups();
+      setNotice(`已恢复配置备份 ${formatDateTime(backup.created_at)}。${backupsOk ? "" : "备份列表刷新失败。"}`);
+      onChanged();
+      return true;
+    } catch (err) {
+      setError(extractErrorMessage(err));
+      return false;
+    } finally {
+      restoringRef.current = false;
+      setRestoring(false);
+      setBusy(false);
+    }
+  }
+
+  async function confirmRestoreBackup() {
+    if (!pendingRestoreBackup) {
+      return;
+    }
+    const restored = await restoreBackup(pendingRestoreBackup);
+    if (restored) {
+      setPendingRestoreBackup(null);
+      setRestoreDiff(null);
+    }
+  }
+
+  useEffect(() => {
+    void load({ force: true });
+  }, []);
+
+  const dirty = isSettingsDraftDirty(draft, response);
+
+  useEffect(() => {
+    onDirtyChange(dirty);
+  }, [dirty, onDirtyChange]);
+
+  const schedulerConfig = draft && response ? schedulerConfigFromDraft(draft, response) : null;
+  const localErrors = draft && response ? validateSettingsDraft(draft, response.available_priorities) : [];
+  const activeMeta = SETTINGS_TABS.find((item) => item.id === tab) ?? SETTINGS_TABS[0];
+
+  function updateDraft(patch: Partial<AppSettingsConfig>) {
+    if (restoringRef.current) return;
+    setDraft((current) => current ? { ...current, ...patch } : current);
+    setNotice("");
+    setTestEmailError("");
+    setTestEmailNotice("");
+  }
+
+  function updateScheduler(nextScheduler: Pick<SchedulerConfig, "modes" | "plans">) {
+    if (draft) updateDraft({
+      scheduler: { ...draft.scheduler, ...nextScheduler, schema_version: draft.scheduler.schema_version ?? 2 },
+    });
+  }
+
+  async function sendNotificationTestEmail() {
+    if (!draft) {
+      return;
+    }
+    try {
+      setTestEmailBusy(true);
+      setTestEmailError("");
+      setTestEmailNotice("");
+      await sendTestNotificationEmail({
+        email: draft.notifications.email,
+        recipients: draft.notifications.defaults.recipients,
+      });
+      setTestEmailNotice("测试邮件已发送。");
+    } catch (err) {
+      setTestEmailError(extractErrorMessage(err));
+    } finally {
+      setTestEmailBusy(false);
+    }
+  }
+
+  function changeTab(nextTab: SettingsTab) {
+    setTab(nextTab);
+    window.scrollTo({ top: 0, left: 0 });
+  }
+
+  function cancelRestoreBackup() {
+    if (!busy) {
+      setPendingRestoreBackup(null);
+      setRestoreDiff(null);
+    }
+  }
+
+  return {
+    response,
+    draft,
+    tab,
+    schedulerTab,
+    recognitionTab,
+    loading,
+    busy,
+    restoring,
+    error,
+    notice,
+    pendingReloadDiscard,
+    backups,
+    backupError,
+    diffResult,
+    diffOpen,
+    pendingRestoreBackup,
+    restoreDiff,
+    testEmailBusy,
+    testEmailError,
+    testEmailNotice,
+    dirty,
+    schedulerConfig,
+    localErrors,
+    activeMeta,
+    setSchedulerTab,
+    setRecognitionTab,
+    setError,
+    load,
+    save,
+    showCurrentDiff,
+    showBackupDiff,
+    prepareRestoreBackup,
+    confirmRestoreBackup,
+    sendNotificationTestEmail,
+    changeTab,
+    updateDraft,
+    updateScheduler,
+    closeDiff: () => setDiffOpen(false),
+    cancelReloadDiscard: () => setPendingReloadDiscard(false),
+    cancelRestoreBackup,
+  };
+}

@@ -1,0 +1,4 @@
+from tests.backend_isolation import activate_backend_test_isolation
+
+
+BACKEND_TEST_ISOLATION = activate_backend_test_isolation()

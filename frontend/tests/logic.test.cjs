@@ -1,0 +1,938 @@
+const assert = require("node:assert/strict");
+const { test } = require("node:test");
+
+const { loadTsModule } = require("./ts-loader.cjs");
+
+test("node config utils preserve node identity logic", () => {
+  const moduleUnderTest = loadTsModule("features/settings/nodeConfigUtils.ts");
+  const {
+    cascadeCoreIdToNodes,
+    defaultNewNodeForCore,
+    nextNodeIdForCore,
+  } = moduleUnderTest;
+
+  const nodes = [
+    { core_id: "default", node_id: 1, id: 1, name: "one", plan_id: "normal", automation_enabled: true, runtime_windows: null },
+    { core_id: "remote", node_id: 1, id: 1, name: "remote", plan_id: null, automation_enabled: false, runtime_windows: null },
+    { core_id: "default", node_id: 2, id: 2, name: "two", plan_id: null, automation_enabled: false, runtime_windows: null },
+    { core_id: "default", node_id: 4, id: 4, name: "four", plan_id: null, automation_enabled: false, runtime_windows: null },
+  ];
+
+  const cascaded = cascadeCoreIdToNodes(nodes, "default", "home_pc");
+  assert.deepStrictEqual(cascaded.map((node) => node.core_id), ["home_pc", "remote", "home_pc", "home_pc"]);
+  assert.deepStrictEqual(nodes.map((node) => node.core_id), ["default", "remote", "default", "default"]);
+  assert.strictEqual(cascaded[1], nodes[1], "unchanged nodes should keep object identity");
+  assert.notStrictEqual(cascaded[0], nodes[0], "changed nodes should be copied");
+
+  assert.strictEqual(nextNodeIdForCore(nodes, "default"), 3);
+  assert.strictEqual(nextNodeIdForCore(nodes, "remote"), 2);
+  assert.strictEqual(nextNodeIdForCore(nodes, "new_core"), 1);
+
+  assert.deepStrictEqual(defaultNewNodeForCore(nodes, "default"), {
+    core_id: "default",
+    node_id: 3,
+    id: 3,
+    name: "3",
+    plan_id: null,
+    automation_enabled: false,
+    runtime_windows: null,
+  });
+});
+
+test("shared number owns clamp number", () => {
+  const moduleUnderTest = loadTsModule("features/shared/number.ts");
+  const { clampNumber } = moduleUnderTest;
+  assert.strictEqual(clampNumber(7.9, 0), 7);
+  assert.strictEqual(clampNumber(-1, 0), 0);
+  assert.strictEqual(clampNumber(99, 0, 8), 8);
+  assert.strictEqual(clampNumber(Number.NaN, 5, 9), 5);
+});
+
+test("live preview health is not reported as an error", () => {
+  const moduleUnderTest = loadTsModule("features/shared/previewHealth.ts");
+  const { previewHealthNeedsAttention, previewHealthText, previewHealthTone } = moduleUnderTest;
+  assert.equal(previewHealthText("live"), "直播中");
+  assert.equal(previewHealthText("live_paused"), "普通预览已暂停");
+  assert.equal(previewHealthTone("live"), "healthy");
+  assert.equal(previewHealthTone("live_paused"), "idle");
+  assert.equal(previewHealthNeedsAttention("live"), false);
+  assert.equal(previewHealthNeedsAttention("live_paused"), false);
+});
+
+test("preview image tier settings and validation", () => {
+  const moduleUnderTest = loadTsModule("features/settings/logic.ts");
+  const { validatePreviewImageSettings } = moduleUnderTest;
+  const valid = {
+    preview_jpeg_quality: 80,
+    preview_large_max_edge: 0,
+    preview_thumbnail_max_edge: 142,
+    preview_thumbnail_jpeg_quality: 52,
+    preview_live_max_edge: 480,
+    preview_live_jpeg_quality: 65,
+  };
+  assert.deepStrictEqual(validatePreviewImageSettings(valid), []);
+  assert.ok(validatePreviewImageSettings({ ...valid, preview_jpeg_quality: 101 })
+    .some((item) => item.includes("大图 JPG 质量")));
+  assert.ok(validatePreviewImageSettings({ ...valid, preview_live_max_edge: 0 })
+    .some((item) => item.includes("直播图最长边必须是正整数")));
+  assert.ok(validatePreviewImageSettings({ ...valid, preview_large_max_edge: 100 })
+    .some((item) => item.includes("缩略图最长边不能大于大图")));
+  assert.deepStrictEqual(validatePreviewImageSettings({ ...valid, preview_large_max_edge: 0 }), []);
+});
+
+test("history logic exposes fixed window helpers", () => {
+  const moduleUnderTest = loadTsModule("features/nodes/logic.ts");
+  const {
+    screenshotHistoryWindow,
+    latestTimelineTime,
+    resolveTimelineWindow,
+    timelineWindowIncludingLatestEvent,
+  } = moduleUnderTest;
+
+  const items = [
+    { id: "a", captured_at: "2026-06-30T10:00:00Z", captured_at_ms: Date.parse("2026-06-30T10:00:00Z"), size: 10 },
+    { id: "b", captured_at: "2026-06-30T10:30:00Z", captured_at_ms: Date.parse("2026-06-30T10:30:00Z"), size: 10 },
+  ];
+  const events = [
+    { id: "e1", created_at: "2026-06-30T10:40:00Z", source: "scheduler", kind: "launch", severity: "info", label: "启动", message: "启动", timeline_kind: "launch", payload: {} },
+  ];
+
+  const latest = latestTimelineTime(items, events);
+  assert.strictEqual(latest, Date.parse("2026-06-30T10:40:00Z"));
+
+  const anchored = resolveTimelineWindow(items, events, 1, null, null);
+  assert.strictEqual(anchored.endMs, latest);
+  assert.strictEqual(anchored.startMs, latest - 60 * 60 * 1000);
+
+  const stable = screenshotHistoryWindow(items, 1, null, events, {
+    followLatest: false,
+    anchoredWindow: {
+      startMs: Date.parse("2026-06-30T09:00:00Z"),
+      endMs: Date.parse("2026-06-30T10:00:00Z"),
+    },
+  });
+  assert.strictEqual(stable.startMs, Date.parse("2026-06-30T09:00:00Z"));
+  assert.strictEqual(stable.endMs, Date.parse("2026-06-30T10:00:00Z"));
+  assert.deepStrictEqual(stable.visibleItems.map((item) => item.id), ["a"]);
+
+  const following = screenshotHistoryWindow(items, 1, null, events, { followLatest: true, anchoredWindow: null });
+  assert.strictEqual(following.endMs, latest);
+  assert.deepStrictEqual(following.visibleItems.map((item) => item.id), ["a", "b"]);
+});
+
+test("history logic exposes timeline filter helpers", () => {
+  const moduleUnderTest = loadTsModule("features/nodes/logic.ts");
+  const {
+    defaultTimelineFilters,
+    filterScreenshotHistoryItems,
+    filterTimelineEvents,
+    isDefaultTimelineFilters,
+    latestTimelineTime,
+    resolveTimelineWindow,
+    screenshotHistoryWindow,
+    timelineWindowIncludingLatestEvent,
+    timelineWindowIncludingLatestTimestamp,
+    timelineEventFilterGroup,
+  } = moduleUnderTest;
+
+  const defaults = defaultTimelineFilters();
+  assert.deepStrictEqual(defaults, {
+    preview: { regular: true, event: true },
+    events: {
+      launch: true,
+      stop_success: true,
+      timeout_stop: true,
+      reboot: true,
+      other: true,
+    },
+  });
+  assert.strictEqual(isDefaultTimelineFilters(defaults), true);
+  assert.strictEqual(
+    isDefaultTimelineFilters({
+      preview: { regular: true, event: false },
+      events: defaults.events,
+    }),
+    false,
+  );
+
+  const items = [
+    { id: "regular", captured_at: "2026-06-30T10:00:00Z", captured_at_ms: Date.parse("2026-06-30T10:00:00Z"), size: 10 },
+    { id: "event", captured_at: "2026-06-30T10:30:00Z", captured_at_ms: Date.parse("2026-06-30T10:30:00Z"), size: 10, event_preview: true },
+  ];
+  const events = [
+    { id: "launch", created_at: "2026-06-30T10:40:00Z", source: "scheduler", kind: "launch", severity: "info", label: "启动", message: "启动", timeline_kind: "launch", payload: {} },
+    { id: "other", created_at: "2026-06-30T10:45:00Z", source: "manual", kind: "custom", severity: "warning", label: "其它", message: "其它", timeline_kind: "unexpected_kind", payload: {} },
+    { id: "hidden", created_at: "2026-06-30T10:50:00Z", source: "scheduler", kind: "reboot", severity: "critical", label: "重启", message: "重启", timeline_kind: "reboot", payload: {} },
+    { id: "ignored", created_at: "2026-06-30T10:55:00Z", source: "scheduler", kind: "none", severity: "info", label: "忽略", message: "忽略", timeline_kind: null, payload: {} },
+  ];
+
+  assert.strictEqual(timelineEventFilterGroup(events[0]), "launch");
+  assert.strictEqual(timelineEventFilterGroup(events[1]), "other");
+  assert.strictEqual(timelineEventFilterGroup(events[2]), "reboot");
+  assert.strictEqual(timelineEventFilterGroup(events[3]), null);
+
+  const filters = {
+    preview: { regular: true, event: false },
+    events: {
+      launch: true,
+      stop_success: true,
+      timeout_stop: true,
+      reboot: false,
+      other: true,
+    },
+  };
+
+  const filteredItems = filterScreenshotHistoryItems(items, filters);
+  const filteredEvents = filterTimelineEvents(events, filters);
+  assert.deepStrictEqual(filteredItems.map((item) => item.id), ["regular"]);
+  assert.deepStrictEqual(filteredEvents.map((event) => event.id), ["launch", "other"]);
+
+  const latest = latestTimelineTime(filteredItems, filteredEvents);
+  assert.strictEqual(latest, Date.parse("2026-06-30T10:45:00Z"));
+
+  const anchored = resolveTimelineWindow(filteredItems, filteredEvents, 1, null, null);
+  assert.strictEqual(anchored.endMs, latest);
+  assert.strictEqual(anchored.startMs, latest - 60 * 60 * 1000);
+
+  const stable = screenshotHistoryWindow(filteredItems, 1, null, filteredEvents, {
+    followLatest: false,
+    anchoredWindow: {
+      startMs: Date.parse("2026-06-30T09:00:00Z"),
+      endMs: Date.parse("2026-06-30T10:00:00Z"),
+    },
+  });
+  assert.strictEqual(stable.startMs, Date.parse("2026-06-30T09:00:00Z"));
+  assert.strictEqual(stable.endMs, Date.parse("2026-06-30T10:00:00Z"));
+
+  const following = screenshotHistoryWindow(filteredItems, 1, null, filteredEvents, { followLatest: true, anchoredWindow: null });
+  assert.strictEqual(following.endMs, Date.parse("2026-06-30T10:45:00Z"));
+
+  const screenshotWindow = {
+    startMs: Date.parse("2026-06-30T09:00:00Z"),
+    endMs: Date.parse("2026-06-30T10:00:00Z"),
+  };
+  const eventExtended = timelineWindowIncludingLatestEvent(screenshotWindow, filteredEvents);
+  assert.deepStrictEqual(eventExtended, {
+    startMs: Date.parse("2026-06-30T09:45:00Z"),
+    endMs: Date.parse("2026-06-30T10:45:00Z"),
+  });
+  assert.strictEqual(eventExtended.endMs - eventExtended.startMs, 60 * 60 * 1000);
+  assert.deepStrictEqual(
+    timelineWindowIncludingLatestTimestamp(screenshotWindow, Date.parse("2026-06-30T10:45:00Z")),
+    eventExtended,
+  );
+  assert.deepStrictEqual(
+    timelineWindowIncludingLatestTimestamp(screenshotWindow, Date.parse("2026-06-30T09:30:00Z")),
+    screenshotWindow,
+  );
+});
+
+test("history logic exposes precision timeline helpers", () => {
+  const moduleUnderTest = loadTsModule("features/nodes/logic.ts");
+  const {
+    nearestTimelineSelectionTarget,
+    pointIsInsideRect,
+    precisionItemsForWindow,
+    precisionSelectionTargets,
+    precisionTimelineHalfWindowMs,
+    precisionTimelineWindow,
+    timelineRatioFromClientX,
+    timelineTimeFromClientX,
+  } = moduleUnderTest;
+
+  const centerMs = Date.parse("2026-06-30T10:00:00Z");
+  const minuteMs = 60 * 1000;
+  const hourMs = 60 * minuteMs;
+  const ranges = [
+    { hours: 7 * 24, halfMinutes: 30 },
+    { hours: 24, halfMinutes: 30 },
+    { hours: 12, halfMinutes: 30 },
+    { hours: 6, halfMinutes: 15 },
+    { hours: 1, halfMinutes: 5 },
+  ];
+  for (const range of ranges) {
+    const precisionWindow = precisionTimelineWindow(centerMs, range.hours * hourMs);
+    assert.strictEqual(precisionTimelineHalfWindowMs(range.hours * hourMs), range.halfMinutes * minuteMs);
+    assert.deepStrictEqual(precisionWindow, {
+      startMs: centerMs - range.halfMinutes * minuteMs,
+      endMs: centerMs + range.halfMinutes * minuteMs,
+    });
+  }
+
+  const window = precisionTimelineWindow(centerMs, 12 * hourMs);
+  assert.deepStrictEqual(window, {
+    startMs: Date.parse("2026-06-30T09:30:00Z"),
+    endMs: Date.parse("2026-06-30T10:30:00Z"),
+  });
+  assert.strictEqual(window.endMs - window.startMs, 60 * 60 * 1000);
+
+  const nearEpoch = precisionTimelineWindow(10 * minuteMs, hourMs);
+  assert.strictEqual(nearEpoch.startMs, 5 * minuteMs);
+  assert.strictEqual(nearEpoch.endMs, 15 * minuteMs);
+  assert.strictEqual(precisionTimelineHalfWindowMs(Number.NaN), 30 * minuteMs);
+
+  const rect = { left: 100, right: 300, top: 200, bottom: 400 };
+  assert.strictEqual(pointIsInsideRect(100, 200, rect), true);
+  assert.strictEqual(pointIsInsideRect(300, 400, rect), true);
+  assert.strictEqual(pointIsInsideRect(99, 300, rect), false);
+  assert.strictEqual(pointIsInsideRect(200, 401, rect), false);
+
+  assert.strictEqual(timelineRatioFromClientX(50, 100, 200), 0);
+  assert.strictEqual(timelineRatioFromClientX(200, 100, 200), 0.5);
+  assert.strictEqual(timelineRatioFromClientX(350, 100, 200), 1);
+  assert.strictEqual(timelineTimeFromClientX(200, 100, 200, window.startMs, window.endMs), centerMs);
+  assert.strictEqual(timelineTimeFromClientX(50, 100, 200, window.startMs, window.endMs), window.startMs);
+  assert.strictEqual(timelineTimeFromClientX(350, 100, 200, window.startMs, window.endMs), window.endMs);
+
+  const items = [
+    { id: "before", captured_at: "2026-06-30T09:20:00Z", captured_at_ms: Date.parse("2026-06-30T09:20:00Z"), size: 10 },
+    { id: "start", captured_at: "2026-06-30T09:30:00Z", captured_at_ms: Date.parse("2026-06-30T09:30:00Z"), size: 10 },
+    { id: "linked", captured_at: "2026-06-30T09:55:00Z", captured_at_ms: Date.parse("2026-06-30T09:55:00Z"), size: 10, event_preview: true },
+    { id: "nearest", captured_at: "2026-06-30T10:12:00Z", captured_at_ms: Date.parse("2026-06-30T10:12:00Z"), size: 10 },
+    { id: "end", captured_at: "2026-06-30T10:30:00Z", captured_at_ms: Date.parse("2026-06-30T10:30:00Z"), size: 10 },
+    { id: "after", captured_at: "2026-06-30T10:40:00Z", captured_at_ms: Date.parse("2026-06-30T10:40:00Z"), size: 10 },
+  ];
+
+  const filteredInput = items.filter((item) => item.id !== "nearest");
+  const precisionItems = precisionItemsForWindow(filteredInput, window.startMs, window.endMs);
+  assert.deepStrictEqual(precisionItems.map((item) => item.id), ["start", "linked", "end"]);
+
+  const events = [
+    {
+      id: "linked-event",
+      created_at: "2026-06-30T09:55:30Z",
+      source: "scheduler",
+      kind: "launch",
+      severity: "info",
+      label: "启动",
+      message: "启动",
+      timeline_kind: "launch",
+      payload: {
+        preview_uploaded: true,
+        screenshot_captured_at: "2026-06-30T09:55:00Z",
+      },
+    },
+    {
+      id: "unlinked-event",
+      created_at: "2026-06-30T10:20:00Z",
+      source: "scheduler",
+      kind: "reboot",
+      severity: "critical",
+      label: "重启",
+      message: "重启",
+      timeline_kind: "reboot",
+      payload: { preview_uploaded: false },
+    },
+  ];
+
+  const targets = precisionSelectionTargets(precisionItems, events);
+  assert.deepStrictEqual(targets.map((target) => target.key), [
+    "screenshot:start",
+    "screenshot:linked",
+    "event:linked-event",
+    "event:unlinked-event",
+    "screenshot:end",
+  ]);
+
+  const linkedTarget = targets.find((target) => target.key === "event:linked-event");
+  assert.strictEqual(linkedTarget.kind, "event");
+  assert.strictEqual(linkedTarget.previewItem.id, "linked");
+  assert.strictEqual(linkedTarget.item, null);
+
+  const unlinkedTarget = targets.find((target) => target.key === "event:unlinked-event");
+  assert.strictEqual(unlinkedTarget.kind, "event");
+  assert.strictEqual(unlinkedTarget.previewItem, null);
+
+  const hiddenPreviewTargets = precisionSelectionTargets(
+    precisionItems.filter((item) => item.id !== "linked"),
+    events,
+    precisionItems,
+  );
+  assert.deepStrictEqual(
+    hiddenPreviewTargets.filter((target) => target.kind === "screenshot").map((target) => target.key),
+    ["screenshot:start", "screenshot:end"],
+  );
+  assert.strictEqual(
+    hiddenPreviewTargets.find((target) => target.key === "event:linked-event").previewItem.id,
+    "linked",
+  );
+
+  const nearest = nearestTimelineSelectionTarget(targets, Date.parse("2026-06-30T10:29:00Z"));
+  assert.strictEqual(nearest.key, "screenshot:end");
+  assert.strictEqual(
+    nearestTimelineSelectionTarget(targets, Date.parse("2026-06-30T09:55:00Z"), "event").key,
+    "event:linked-event",
+  );
+  assert.strictEqual(
+    nearestTimelineSelectionTarget(
+      targets.filter((target) => target.kind === "screenshot"),
+      centerMs,
+      "event",
+    ).key,
+    "screenshot:linked",
+  );
+  assert.strictEqual(nearestTimelineSelectionTarget([], centerMs), null);
+});
+
+test("history logic selects dense timeline targets from pointer time", () => {
+  const moduleUnderTest = loadTsModule("features/nodes/logic.ts");
+  const {
+    nearestTimelineSelectionTarget,
+    precisionSelectionTargets,
+    timelineTimeFromClientX,
+  } = moduleUnderTest;
+
+  const startMs = Date.parse("2026-06-23T00:00:00Z");
+  const endMs = startMs + 7 * 24 * 60 * 60 * 1000;
+  const trackLeft = 120;
+  const trackWidth = 560;
+  const hourMs = 60 * 60 * 1000;
+  const clientXForHour = (hour) => trackLeft + (hour / (7 * 24)) * trackWidth;
+  const itemAtHour = (id, hour) => ({
+    id,
+    captured_at: new Date(startMs + hour * hourMs).toISOString(),
+    captured_at_ms: startMs + hour * hourMs,
+    size: 10,
+  });
+  const eventAtHour = (id, hour, payload = { preview_uploaded: false }) => ({
+    id,
+    created_at: new Date(startMs + hour * hourMs).toISOString(),
+    source: "scheduler",
+    kind: "launch",
+    severity: "info",
+    label: id,
+    message: id,
+    timeline_kind: "launch",
+    payload,
+  });
+
+  const items = [
+    itemAtHour("shot-20", 20),
+    itemAtHour("shot-23", 23),
+    itemAtHour("shot-26", 26),
+    itemAtHour("shot-29", 29),
+  ];
+  const events = [
+    eventAtHour("event-19", 19),
+    eventAtHour("event-24", 24, {
+      preview_uploaded: true,
+      screenshot_captured_at: items[1].captured_at,
+    }),
+    eventAtHour("event-29", 29),
+  ];
+  const targets = precisionSelectionTargets(items, events, items);
+
+  const screenshotSpacingPx = clientXForHour(23) - clientXForHour(20);
+  const eventSpacingPx = clientXForHour(24) - clientXForHour(19);
+  assert(screenshotSpacingPx < 18, `expected dense screenshots, got ${screenshotSpacingPx}px`);
+  assert(eventSpacingPx < 22, `expected dense events, got ${eventSpacingPx}px`);
+
+  const pointerClientX = clientXForHour(26.4);
+  const pointerTimeMs = timelineTimeFromClientX(
+    pointerClientX,
+    trackLeft,
+    trackWidth,
+    startMs,
+    endMs,
+  );
+  assert.strictEqual(
+    nearestTimelineSelectionTarget(targets, pointerTimeMs, "screenshot").key,
+    "screenshot:shot-26",
+  );
+  assert.strictEqual(
+    nearestTimelineSelectionTarget(targets, pointerTimeMs, "event").key,
+    "event:event-24",
+  );
+
+  const releaseClientX = pointerClientX + 7;
+  assert(releaseClientX - pointerClientX <= 8);
+  const releaseTimeMs = timelineTimeFromClientX(
+    releaseClientX,
+    trackLeft,
+    trackWidth,
+    startMs,
+    endMs,
+  );
+  assert.strictEqual(
+    nearestTimelineSelectionTarget(targets, releaseTimeMs, "screenshot").key,
+    "screenshot:shot-29",
+  );
+  assert.strictEqual(
+    nearestTimelineSelectionTarget(targets, releaseTimeMs, "event").key,
+    "event:event-29",
+  );
+
+  const linkedEvent = nearestTimelineSelectionTarget(targets, startMs + 24 * hourMs, "event");
+  assert.strictEqual(linkedEvent.previewItem.id, "shot-23");
+  const unlinkedEvent = nearestTimelineSelectionTarget(targets, startMs + 29 * hourMs, "event");
+  assert.strictEqual(unlinkedEvent.key, "event:event-29");
+  assert.strictEqual(unlinkedEvent.previewItem, null);
+});
+
+test("history logic aggregates timeline by pixel budget", () => {
+  const moduleUnderTest = loadTsModule("features/nodes/logic.ts");
+  const {
+    aggregateScreenshotHistoryItems,
+    aggregateTimelineEvents,
+    defaultTimelineFilters,
+    filterScreenshotHistorySummaryBuckets,
+    timelineBucketCountForWidth,
+    timelineEventSummaryCountForFilters,
+    timelineEventVisualBucketsFromSummary,
+  } = moduleUnderTest;
+
+  assert.strictEqual(timelineBucketCountForWidth(0), 64);
+  assert.strictEqual(timelineBucketCountForWidth(192), 64);
+  assert.strictEqual(timelineBucketCountForWidth(193), 65);
+  assert.strictEqual(timelineBucketCountForWidth(3072), 1024);
+  assert.strictEqual(timelineBucketCountForWidth(5000), 1024);
+  assert.strictEqual(timelineBucketCountForWidth(Number.NaN), 64);
+
+  const itemAt = (id, capturedAtMs, eventPreview = false) => ({
+    id,
+    captured_at: new Date(capturedAtMs).toISOString(),
+    captured_at_ms: capturedAtMs,
+    size: 10,
+    ...(eventPreview ? { event_preview: true } : {}),
+  });
+  const items = [
+    itemAt("outside-before", -1),
+    itemAt("start", 0),
+    itemAt("tie-earlier", 100),
+    itemAt("tie-later", 150),
+    itemAt("event-first", 249, true),
+    itemAt("second", 250),
+    itemAt("end", 1000, true),
+    itemAt("outside-after", 1001),
+  ];
+  const buckets = aggregateScreenshotHistoryItems(items, 0, 1000, 4);
+  assert.strictEqual(buckets.length, 4);
+  assert.strictEqual(
+    buckets.reduce((total, bucket) => total + bucket.regularCount + bucket.eventPreviewCount, 0),
+    6,
+  );
+  assert.deepStrictEqual(
+    buckets.map((bucket) => [bucket.regularCount, bucket.eventPreviewCount]),
+    [[3, 1], [1, 0], [0, 0], [0, 1]],
+  );
+  assert.strictEqual(buckets[0].regularItem.id, "tie-earlier", "equal distance must prefer the earlier item");
+  assert.strictEqual(buckets[3].eventItem.id, "end", "the inclusive end belongs to the final bucket");
+  assert.strictEqual(buckets[0].startMs, 0);
+  assert.strictEqual(buckets[3].endMs, 1000);
+
+  const summaryBuckets = buckets.map((bucket) => ({
+    index: bucket.index,
+    start_ms: bucket.startMs,
+    end_ms: bucket.endMs,
+    regular_count: bucket.regularCount,
+    event_preview_count: bucket.eventPreviewCount,
+    regular_item: bucket.regularItem,
+    event_item: bucket.eventItem,
+  }));
+  const filters = defaultTimelineFilters();
+  filters.preview.regular = false;
+  const filtered = filterScreenshotHistorySummaryBuckets(summaryBuckets, filters);
+  assert.strictEqual(filtered.reduce((total, bucket) => total + bucket.regular_count, 0), 0);
+  assert.strictEqual(filtered.reduce((total, bucket) => total + bucket.event_preview_count, 0), 2);
+  assert(filtered.every((bucket) => bucket.regular_item === null));
+  assert.strictEqual(summaryBuckets[0].regular_count, 3, "filtering must not mutate the summary response");
+
+  const eventAt = (id, createdAtMs, timelineKind = "launch") => ({
+    id,
+    created_at: new Date(createdAtMs).toISOString(),
+    source: "scheduler",
+    kind: "launch",
+    severity: "info",
+    label: id,
+    message: id,
+    timeline_kind: timelineKind,
+    payload: {},
+  });
+  const eventBuckets = aggregateTimelineEvents([
+    eventAt("start-event", 0),
+    eventAt("second-event", 250),
+    eventAt("end-event", 1000),
+    eventAt("hidden-event", 500, null),
+    eventAt("outside-event", 1001),
+  ], 0, 1000, 4);
+  assert.strictEqual(eventBuckets.reduce((total, bucket) => total + bucket.count, 0), 3);
+  assert.strictEqual(eventBuckets[0].event.id, "start-event");
+  assert.strictEqual(eventBuckets[3].event.id, "end-event");
+
+  const launchRepresentative = eventAt("summary-launch", 100, "launch");
+  const rebootRepresentative = eventAt("summary-reboot", 600, "reboot");
+  const summaryBucket = {
+    index: 0,
+    start_ms: 0,
+    end_ms: 1000,
+    counts: { launch: 2, stop_success: 0, timeout_stop: 0, reboot: 1, other: 0 },
+    representatives: {
+      launch: launchRepresentative,
+      stop_success: null,
+      timeout_stop: null,
+      reboot: rebootRepresentative,
+      other: null,
+    },
+  };
+  const summary = {
+    total_count: 3,
+    counts: summaryBucket.counts,
+  };
+  const visual = timelineEventVisualBucketsFromSummary([summaryBucket], defaultTimelineFilters());
+  assert.strictEqual(visual[0].count, 3);
+  assert.strictEqual(visual[0].event.id, "summary-reboot", "representative nearest the bucket midpoint wins");
+  const eventFilters = defaultTimelineFilters();
+  eventFilters.events.reboot = false;
+  const filteredVisual = timelineEventVisualBucketsFromSummary([summaryBucket], eventFilters);
+  assert.strictEqual(filteredVisual[0].count, 2);
+  assert.strictEqual(filteredVisual[0].event.id, "summary-launch");
+  assert.strictEqual(timelineEventSummaryCountForFilters(summary, eventFilters), 2);
+});
+
+test("history logic uses binary indexes page merge and bounded lru", () => {
+  const moduleUnderTest = loadTsModule("features/nodes/logic.ts");
+  const {
+    ObjectUrlLruCache,
+    createTimelineSelectionIndex,
+    mergeScreenshotHistoryPages,
+    mergeTimelineEventPages,
+    nearestTimelineSelectionTargetFromIndex,
+    precisionSelectionTargets,
+  } = moduleUnderTest;
+
+  const itemAt = (id, capturedAtMs, extra = {}) => ({
+    id,
+    captured_at: new Date(capturedAtMs).toISOString(),
+    captured_at_ms: capturedAtMs,
+    size: 10,
+    ...extra,
+  });
+  const eventAt = (id, createdAtMs, payload = {}) => ({
+    id,
+    created_at: new Date(createdAtMs).toISOString(),
+    source: "scheduler",
+    kind: "launch",
+    severity: "info",
+    label: id,
+    message: id,
+    timeline_kind: "launch",
+    payload,
+  });
+
+  const shots = [itemAt("early", 100), itemAt("late", 200), itemAt("far", 500)];
+  const events = [
+    eventAt("linked", 205, {
+      preview_uploaded: true,
+      screenshot_captured_at: new Date(200).toISOString(),
+    }),
+    eventAt("unlinked", 400, { preview_uploaded: false }),
+  ];
+  const targets = precisionSelectionTargets(shots, events, shots);
+  const index = createTimelineSelectionIndex(targets);
+  assert.strictEqual(
+    nearestTimelineSelectionTargetFromIndex(index, 150, "screenshot").key,
+    "screenshot:early",
+    "binary-search ties must prefer the earlier item",
+  );
+  assert.strictEqual(
+    nearestTimelineSelectionTargetFromIndex(index, 204, "event").key,
+    "event:linked",
+  );
+  assert.strictEqual(
+    index.events.find((target) => target.key === "event:linked").previewItem.id,
+    "late",
+  );
+  assert.strictEqual(
+    index.events.find((target) => target.key === "event:unlinked").previewItem,
+    null,
+  );
+
+  const merged = mergeScreenshotHistoryPages(
+    [itemAt("b", 200), itemAt("a", 100)],
+    [itemAt("b", 210, { size: 99 }), itemAt("c", 300)],
+  );
+  assert.deepStrictEqual(merged.map((item) => item.id), ["a", "b", "c"]);
+  assert.strictEqual(merged[1].captured_at_ms, 210);
+  assert.strictEqual(merged[1].size, 99);
+
+  const mergedEvents = mergeTimelineEventPages(
+    [eventAt("later", 300), eventAt("duplicate", 200, { old: true })],
+    [eventAt("early", 100), eventAt("duplicate", 210, { fresh: true })],
+  );
+  assert.deepStrictEqual(mergedEvents.map((event) => event.id), ["early", "duplicate", "later"]);
+  assert.strictEqual(mergedEvents[1].payload.fresh, true);
+
+  const revoked = [];
+  const lru = new ObjectUrlLruCache(2, (url) => revoked.push(url));
+  lru.set("a", "blob:a");
+  lru.set("b", "blob:b");
+  assert.strictEqual(lru.get("a"), "blob:a", "reading refreshes LRU recency");
+  lru.set("c", "blob:c");
+  assert.deepStrictEqual(revoked, ["blob:b"]);
+  assert.strictEqual(lru.has("b"), false);
+  lru.set("a", "blob:a2");
+  assert.deepStrictEqual(revoked, ["blob:b", "blob:a"]);
+  lru.set("missing", null);
+  assert.deepStrictEqual(revoked, ["blob:b", "blob:a", "blob:c"]);
+  assert.strictEqual(lru.get("missing"), null, "null results may be negatively cached");
+  assert.strictEqual(lru.delete("missing"), true);
+  lru.clear();
+  assert.deepStrictEqual(revoked, ["blob:b", "blob:a", "blob:c", "blob:a2"]);
+  assert.strictEqual(lru.size, 0);
+});
+
+test("notifications logic supports password strip and validation", () => {
+  const moduleUnderTest = loadTsModule("features/settings/logic.ts");
+  const {
+    generateCoreToken,
+    settingsDraftFromResponse,
+    stripTransientSettings,
+    validateSettingsDraft,
+  } = moduleUnderTest;
+
+  const config = {
+    paths: {
+      dnconsole: "dnconsole.exe",
+      ldconsole: "ldconsole.exe",
+      ldexe: "ld.exe",
+      adb: "adb.exe",
+      temp_folder: "temp",
+      output_folder: "output",
+      temp_screenshots: "shots",
+    },
+    console: {
+      metrics_db: "metrics.sqlite3",
+      frontend_dist: "frontend/dist",
+      poll_interval_seconds: 5,
+      screenshot_cache_seconds: 2,
+      preview_jpeg_quality: 80,
+      preview_compression_mode: "core",
+      preview_active_interval_seconds: 30,
+      preview_inactive_interval_seconds: 3600,
+      preview_request_spacing_seconds: 1,
+      preview_history_limit: 360,
+      preview_event_retention_days: 7,
+      backend_auto_restart_enabled: false,
+      core_auto_restart_enabled: false,
+      auto_restart_debounce_seconds: 5,
+      auth_username: "admin",
+      cors_origins: ["http://127.0.0.1:5173"],
+    },
+    global_settings: { fps: 60, audio: 1, fastplay: 1, cleanmode: 1 },
+    cores: [{
+      id: "default",
+      name: "Default",
+      token_configured: true,
+      token_fingerprint: "sha256:0123456789abcdef",
+      paths: {
+        dnconsole: "dnconsole.exe",
+        ldconsole: "ldconsole.exe",
+        ldexe: "ld.exe",
+        adb: "adb.exe",
+        temp_folder: "temp",
+        output_folder: "output",
+        temp_screenshots: "shots",
+      },
+      global_settings: { fps: 60, audio: 1, fastplay: 1, cleanmode: 1 },
+      cpu_affinity_enabled: false,
+    }],
+    runtime: {
+      max_running_nodes: 1,
+      screenshot_interval_seconds: 60,
+      loop_interval_seconds: 60,
+      idle_reset_sleep_seconds: 60,
+      adb_restart_sleep_seconds: 0,
+      patch_death_extra_minutes: 10,
+      cooldown_minutes: 90,
+      random_sleep_base_seconds: 0,
+      random_sleep_extra_seconds: 0,
+      min_screenshot_bytes: 0,
+    },
+    click_targets: {},
+    nodes: [
+      { core_id: "default", node_id: 1, id: 1, name: "1", plan_id: "main", automation_enabled: true, runtime_windows: null },
+    ],
+    hash_list: {},
+    screenshot_detection: { regions: {}, rules: [] },
+    scheduler: {
+      schema_version: 2,
+      modes: [{ id: "Run", name: "Run", repeat_last_cycle: false, sequence: [{ cycle: 1, priority: "normal", require_success: true, death_minutes: 30, active_tasks: [] }] }],
+      plans: [{ id: "main", name: "Main", schedule: [{ start: "00:00", end: "23:59", mode_id: "Run" }] }],
+    },
+    notifications: {
+      email: {
+        enabled: true,
+        host: "smtp.example.com",
+        port: 465,
+        username: "bot@example.com",
+        password: "smtp-secret",
+        security: "ssl",
+        from_name: "LDPlayer2",
+        from_email: "bot@example.com",
+        timeout_seconds: 10,
+      },
+      defaults: {
+        recipients: ["ops@example.com"],
+        subject_prefix: "[值班]",
+      },
+      policies: [{
+        id: "daily",
+        name: "日报",
+        enabled: true,
+        kind: "report",
+        channel: "email",
+        scope: { type: "global" },
+        recipients: null,
+        trigger: { type: "daily_report", send_time: "08:00", range: "previous_day" },
+      }],
+    },
+  };
+
+  const draft = settingsDraftFromResponse(config);
+  assert.strictEqual(draft.console.auth_password, "");
+  assert.strictEqual(draft.notifications.email.password, "");
+  assert.strictEqual(draft.console.task_center_auto_run_on_backend_startup, false);
+  assert.strictEqual(draft.cores[0].token, "");
+  assert.strictEqual(draft.cores[0].cpu_affinity_enabled, false);
+  assert.ok(!validateSettingsDraft(draft, ["quick", "normal"]).some((item) => item.includes("core default token")));
+
+  for (const [time, valid] of [["00:00", true], ["23:59", true], ["12:99", false], ["24:00", false]]) {
+    const candidate = JSON.parse(JSON.stringify(draft));
+    candidate.scheduler.plans[0].schedule[0] = { start: "00:00", end: time, mode_id: "Run" };
+    candidate.notifications.policies[0].trigger.send_time = time;
+    const errors = validateSettingsDraft(candidate, ["quick", "normal"]);
+    assert.strictEqual(errors.some((error) => error.includes("的时间必须是 HH:MM")), !valid, time);
+    assert.strictEqual(errors.some((error) => error.includes("send_time")), !valid, time);
+  }
+
+  const generatedToken = generateCoreToken();
+  assert.match(generatedToken, /^[A-Za-z0-9_-]{43}$/);
+  const newCore = {
+    ...draft.cores[0],
+    id: "remote",
+    name: "Remote",
+    token_configured: false,
+    token_fingerprint: "",
+    token: "short-token",
+  };
+  const weakTokenErrors = validateSettingsDraft({ ...draft, cores: [...draft.cores, newCore] }, ["quick", "normal"]);
+  assert.ok(weakTokenErrors.some((item) => item.includes("core remote token") && item.includes("32")));
+  const strongTokenErrors = validateSettingsDraft({
+    ...draft,
+    cores: [...draft.cores, { ...newCore, token: generatedToken }],
+  }, ["quick", "normal"]);
+  assert.ok(!strongTokenErrors.some((item) => item.includes("core remote token")));
+
+  const stripped = stripTransientSettings({
+    ...draft,
+    notifications: {
+      ...draft.notifications,
+      email: { ...draft.notifications.email, password: "" },
+    },
+  });
+  assert.ok(!("password" in stripped.notifications.email));
+
+  const invalid = {
+    ...config,
+    notifications: {
+      ...config.notifications,
+      email: {
+        ...config.notifications.email,
+        host: "",
+        from_email: "bad-email",
+      },
+      defaults: {
+        ...config.notifications.defaults,
+        recipients: ["ops@example.com", "bad-email"],
+      },
+      policies: [{
+        id: "broken",
+        name: "坏规则",
+        enabled: true,
+        kind: "alert",
+        channel: "email",
+        scope: { type: "global" },
+        recipients: null,
+        cooldown_minutes: 0,
+        trigger: { type: "rolling_node_reboots", window_minutes: 0, threshold: 0 },
+      }],
+    },
+  };
+  const errors = validateSettingsDraft(invalid, ["quick", "normal"]);
+  assert.ok(errors.some((item) => item.includes("SMTP")));
+  assert.ok(errors.some((item) => item.includes("收件人")));
+  assert.ok(errors.some((item) => item.includes("rolling_node_reboots")));
+  assert.ok(errors.some((item) => item.includes("window_minutes")));
+  assert.ok(errors.some((item) => item.includes("threshold")));
+});
+
+test("runtime metrics range mapping supports yesterday", (t) => {
+  const moduleUnderTest = loadTsModule("runtimeMetrics.ts");
+  const {
+    runtimeMetricsRequestParams,
+  } = moduleUnderTest;
+
+  const RealDate = Date;
+  const localNoon = new RealDate(2026, 5, 30, 12).valueOf();
+  class MockDate extends RealDate {
+    constructor(...args) {
+      if (args.length === 0) {
+        super(localNoon);
+        return;
+      }
+      super(...args);
+    }
+    static now() {
+      return localNoon;
+    }
+  }
+  t.after(() => { globalThis.Date = RealDate; });
+  globalThis.Date = MockDate;
+
+  assert.deepStrictEqual(runtimeMetricsRequestParams("day"), { range: "day" });
+  assert.deepStrictEqual(runtimeMetricsRequestParams("7d"), { range: "7d" });
+  assert.deepStrictEqual(runtimeMetricsRequestParams("month"), { range: "month" });
+  assert.deepStrictEqual(runtimeMetricsRequestParams("all"), { range: "all" });
+  assert.deepStrictEqual(runtimeMetricsRequestParams("yesterday"), {
+    range: "day",
+    day: "2026-06-29",
+  });
+});
+
+test("refresh timing uses the configured interval", () => {
+  const moduleUnderTest = loadTsModule("app/refreshTiming.ts");
+  const {
+    consoleRefreshDelayMs,
+    normalizeConsolePollIntervalSeconds,
+  } = moduleUnderTest;
+  assert.strictEqual(normalizeConsolePollIntervalSeconds(7), 7);
+  assert.strictEqual(normalizeConsolePollIntervalSeconds(0), 5);
+  assert.strictEqual(normalizeConsolePollIntervalSeconds(Number.NaN), 5);
+  assert.strictEqual(consoleRefreshDelayMs(7, "visible"), 7000);
+  assert.strictEqual(consoleRefreshDelayMs(7, "hidden"), 60000);
+  assert.strictEqual(consoleRefreshDelayMs(90, "hidden"), 90000);
+});
+
+test("paused state precedes a stale stop requested flag", () => {
+  const moduleUnderTest = loadTsModule("features/dashboard/logic.ts");
+  const { taskCenterDisplayStatus } = moduleUnderTest;
+  const paused = taskCenterDisplayStatus({
+    task_center: {
+      running: false,
+      state: "paused",
+      stop_requested: true,
+      scheduler: { lifecycle_state: "paused", resume_available: true },
+    },
+  });
+  assert.deepStrictEqual(paused, { label: "调度暂停", tone: "paused" });
+
+  const stopping = taskCenterDisplayStatus({
+    task_center: {
+      running: true,
+      state: "stopping",
+      stop_requested: true,
+      scheduler: { lifecycle_state: "stopping" },
+    },
+  });
+  assert.deepStrictEqual(stopping, { label: "正在停止", tone: "busy" });
+});

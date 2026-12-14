@@ -1,0 +1,130 @@
+{
+  "console": {
+    "metrics_db": "${TEST_ROOT}/data/ldplayer2_metrics.sqlite3",
+    "frontend_dist": "${TEST_ROOT}/frontend/dist",
+    "poll_interval_seconds": 5,
+    "screenshot_cache_seconds": 2,
+    "cors_origins": [
+      "http://127.0.0.1:5173",
+      "http://localhost:5173"
+    ],
+    "auth_username": "test-only-admin",
+    "auth_password": "test-only-password-not-for-production",
+    "preview_jpeg_quality": 80,
+    "preview_large_max_edge": 0,
+    "preview_thumbnail_max_edge": 142,
+    "preview_thumbnail_jpeg_quality": 52,
+    "preview_live_max_edge": 480,
+    "preview_live_jpeg_quality": 65,
+    "preview_compression_mode": "core",
+    "preview_active_interval_seconds": 30,
+    "preview_inactive_interval_seconds": 3600,
+    "preview_request_spacing_seconds": 1,
+    "preview_history_limit": 360,
+    "preview_event_retention_days": 7,
+    "timeline_event_retention_days": 7,
+    "backend_auto_restart_enabled": false,
+    "core_auto_restart_enabled": false,
+    "auto_restart_debounce_seconds": 5,
+    "task_center_auto_run_on_backend_startup": false
+  },
+  "runtime": {
+    "max_running_nodes": 1,
+    "screenshot_interval_seconds": 60,
+    "loop_interval_seconds": 60,
+    "idle_reset_sleep_seconds": 60,
+    "adb_restart_sleep_seconds": 0,
+    "patch_death_extra_minutes": 10,
+    "cooldown_minutes": 90,
+    "random_sleep_base_seconds": 0,
+    "random_sleep_extra_seconds": 0,
+    "min_screenshot_bytes": 0
+  },
+  "cores": [
+    {
+      "id": "default",
+      "name": "Isolated Test Core",
+      "token": "test_only_core_token_000000000000000000000000000000000000000000000000",
+      "paths": {
+        "dnconsole": "${TEST_ROOT}/fake-emulator/dnconsole.exe",
+        "ldconsole": "${TEST_ROOT}/fake-emulator/ldconsole.exe",
+        "ldexe": "${TEST_ROOT}/fake-emulator/ld.exe",
+        "adb": "${TEST_ROOT}/fake-emulator/adb.exe",
+        "temp_folder": "${TEST_ROOT}/temp",
+        "output_folder": "${TEST_ROOT}/output",
+        "temp_screenshots": "/sdcard/Pictures"
+      },
+      "global_settings": {
+        "fps": 60,
+        "audio": 1,
+        "fastplay": 1,
+        "cleanmode": 1
+      }
+    }
+  ],
+  "click_targets": {
+    "tili_gift": [
+      1,
+      1
+    ]
+  },
+  "nodes": [
+    {
+      "core_id": "default",
+      "node_id": 1,
+      "id": 1,
+      "name": "1",
+      "plan_id": "main",
+      "automation_enabled": false,
+      "runtime_windows": null
+    },
+    {
+      "core_id": "default",
+      "node_id": 2,
+      "id": 2,
+      "name": "2",
+      "plan_id": "main",
+      "automation_enabled": false,
+      "runtime_windows": null
+    }
+  ],
+  "scheduler": {
+    "schema_version": 2,
+    "modes": [
+      {
+        "id": "Run",
+        "name": "Run",
+        "repeat_last_cycle": false,
+        "sequence": [
+          {
+            "cycle": 1,
+            "priority": "normal",
+            "require_success": true,
+            "death_minutes": 30,
+            "active_tasks": []
+          }
+        ]
+      }
+    ],
+    "plans": [
+      {
+        "id": "main",
+        "name": "Main",
+        "schedule": [
+          {
+            "start": "00:00",
+            "end": "23:59",
+            "mode_id": "Run"
+          }
+        ]
+      }
+    ]
+  },
+  "hash_list": {
+    "TestHash": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "screenshot_detection": {
+    "regions": {},
+    "rules": []
+  }
+}

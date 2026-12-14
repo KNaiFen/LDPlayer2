@@ -384,6 +384,72 @@ class TimelineEventsApiTests(unittest.TestCase):
             & {event["message"] for event in events}
         )
 
+    def test_daily_occurrence_replays_midnight_prefix_and_dedup_on_single_item_pages(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = make_config(str(Path(temp_dir) / "metrics.sqlite3"))
+            task_center = TaskCenter(commands=FakeCommands(config), config=config)
+            store = OperationalEventStore(Path(temp_dir) / "operational.sqlite3", retention=100)
+            midnight = datetime(2026, 7, 10)
+
+            def record(action: str, seconds: int) -> str:
+                event = store.record(
+                    category="node", action=action, message=action, core_id="default", node_id=1,
+                    node_key="default:1", when=midnight + timedelta(seconds=seconds),
+                )
+                return f"operational:{event['id']}"
+
+            record("scheduler_launch", -3600)
+            record("scheduler_reboot", -1500)
+            launch = record("scheduler_launch", -900)
+            same_time_launch = record("scheduler_launch", -900)
+            reboot = record("scheduler_reboot", -30)
+            next_launch = record("scheduler_launch", 60)
+            next_reboot = record("scheduler_reboot", 210)
+            for seconds in (-210, 30, 540):
+                _record_detection(
+                    task_center.metrics, result="threshold_reboot",
+                    when=midnight + timedelta(seconds=seconds), screenshot_name=f"reboot-{seconds}",
+                )
+
+            params = {
+                "start_ms": _ms(midnight - timedelta(minutes=20)),
+                "end_ms": _ms(midnight + timedelta(minutes=10)),
+            }
+            path = "/cores/default/nodes/1/timeline/events"
+            with (
+                patch.object(api, "task_center", task_center),
+                patch.object(api, "operational_events", store),
+                TestClient(api.app, raise_server_exceptions=False) as client,
+            ):
+                headers = auth_headers(client)
+                summary_response = client.get(f"{path}/summary", params={**params, "bucket_count": 128}, headers=headers)
+                self.assertEqual(summary_response.status_code, 200, summary_response.text)
+                summary = summary_response.json()
+                first = client.get(path, params={**params, "limit": 1}, headers=headers)
+                self.assertEqual(first.status_code, 200, first.text)
+                pages = [first.json()]
+                # A backdated write belongs to the same day but is outside the cursor's snapshot.
+                record("scheduler_launch", -2700)
+                while pages[-1]["has_more"]:
+                    response = client.get(path, params={**params, "limit": 1, "cursor": pages[-1]["next_cursor"]}, headers=headers)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    pages.append(response.json())
+
+        expected = [(launch, 2), (same_time_launch, 3), (reboot, 2), (next_launch, 1), (next_reboot, 1), ("detection:3", 2)]
+        self.assertEqual(
+            [(event["id"], event["daily_occurrence_index"]) for page in pages for event in page["events"]],
+            expected,
+        )
+        self.assertEqual(summary["total_count"], len(expected))
+        self.assertEqual(summary["counts"], {"launch": 3, "stop_success": 0, "timeout_stop": 0, "reboot": 3, "other": 0})
+        self.assertTrue(all(page["total_count"] == len(expected) for page in pages))
+        self.assertTrue(all(page["revision"] == pages[0]["revision"] for page in pages))
+        representatives = {
+            event["id"]: event["daily_occurrence_index"]
+            for bucket in summary["buckets"] for event in bucket["representatives"].values() if event is not None
+        }
+        self.assertEqual(representatives, {event_id: count for event_id, count in expected if event_id != same_time_launch})
+
     def test_exact_180_second_dedup_uses_neighbors_across_window_edges(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             config = make_config(str(Path(temp_dir) / "metrics.sqlite3"))

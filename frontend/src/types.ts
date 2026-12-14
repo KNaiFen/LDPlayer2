@@ -460,6 +460,8 @@ export type ScreenshotHistoryContextResponse = {
   next: ScreenshotHistoryItem | null;
 };
 
+export type StuckPreviewEventType = "stuck" | "timeout" | "stop_success" | "policy_stop" | "other";
+
 export type StuckPreviewEvent = {
   id: string;
   created_at: string;
@@ -511,6 +513,8 @@ export type StuckPreviewResponse = {
   has_more: boolean;
   next_cursor: string | null;
   nodes: StuckPreviewNode[];
+  available_nodes?: Array<Pick<StuckPreviewNode, "node_key" | "name" | "event_count">> | null;
+  event_type_counts?: Record<StuckPreviewEventType, number>;
 };
 
 export type DashboardStatus = {
@@ -783,6 +787,7 @@ export type NodeTimelineEvent = {
   label: string;
   message: string;
   timeline_kind: NodeTimelineKind | null;
+  daily_occurrence_index?: number | null;
   payload: Record<string, unknown>;
 };
 
@@ -886,6 +891,9 @@ export type OperationalEventsResponse = {
   start_at?: string | null;
   end_at?: string | null;
   events: OperationalEvent[];
+  has_more: boolean;
+  next_cursor: string | null;
+  total_count: number;
 };
 
 export type ConfigDiffResponse = {

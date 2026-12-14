@@ -68,7 +68,7 @@
 .brand-wordmark {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   color: var(--foreground);
   font-size: 12px;
   font-weight: 700;

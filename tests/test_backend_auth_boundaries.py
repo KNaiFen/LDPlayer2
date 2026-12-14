@@ -28,6 +28,25 @@ class BackendManagementAuthBoundaryTests(unittest.TestCase):
         if hasattr(api, "login_attempts"):
             api.login_attempts.clear()
 
+    def test_brand_icons_are_served_without_management_session(self) -> None:
+        source_root = Path(__file__).resolve().parents[1]
+        application = api.create_app()
+        console = replace(api.config.console, frontend_dist="frontend/public")
+        with patch.object(api, "PROJECT_ROOT", source_root), patch.object(api, "config", replace(api.config, console=console)):
+            api._mount_frontend(application)
+            client = TestClient(application)
+            for filename, mime_types in [
+                ("favicon.svg", {"image/svg+xml"}),
+                ("favicon.ico", {"image/vnd.microsoft.icon", "image/x-icon"}),
+                ("apple-touch-icon.png", {"image/png"}),
+            ]:
+                with self.subTest(filename=filename):
+                    response = client.get(f"/{filename}")
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertIn(response.headers["content-type"], mime_types)
+                    self.assertEqual(response.content, (source_root / "frontend" / "public" / filename).read_bytes())
+            client.close()
+
     def test_console_settings_has_no_usable_default_password(self) -> None:
         self.assertEqual(ConsoleSettings().auth_password, "")
 

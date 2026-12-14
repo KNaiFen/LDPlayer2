@@ -80,6 +80,63 @@ test("preview image tier settings and validation", () => {
   assert.deepStrictEqual(validatePreviewImageSettings({ ...valid, preview_large_max_edge: 0 }), []);
 });
 
+test("timeline occurrence labels distinguish local today and ignore invalid indices", () => {
+  const { formatTimelineEventDailyOccurrence } = loadTsModule("features/nodes/logic.ts");
+  const now = new Date(2026, 6, 10, 0, 1);
+  const event = { created_at: new Date(2026, 6, 10, 0, 0).toISOString(), daily_occurrence_index: 3 };
+  assert.equal(formatTimelineEventDailyOccurrence(event, now), "今日第 3 次");
+  assert.equal(formatTimelineEventDailyOccurrence({
+    ...event, created_at: new Date(2026, 6, 9, 23, 59, 59, 999).toISOString(),
+  }, now), "当日第 3 次");
+  for (const daily_occurrence_index of [undefined, null, 0, -1, 1.5]) {
+    assert.equal(formatTimelineEventDailyOccurrence({ ...event, daily_occurrence_index }, now), "");
+  }
+});
+
+test("timeline event hit testing picks the nearest visible bucket and ignores empty track", () => {
+  const { hitTimelineEventBucket } = loadTsModule("features/nodes/logic.ts");
+  const track = { left: 100, width: 200 };
+  const first = { index: 2, event: { id: "a" }, count: 1 }; // x=150
+  const second = { index: 3, event: { id: "b" }, count: 2 }; // x=170
+  const buckets = [first, second, { index: 7, event: null, count: 0 }];
+  assert.equal(hitTimelineEventBucket(159, track, buckets, 10), first);
+  assert.equal(hitTimelineEventBucket(161, track, buckets, 10), second);
+  assert.equal(hitTimelineEventBucket(186, track, buckets, 10), second);
+  assert.equal(hitTimelineEventBucket(187, track, buckets, 10), null);
+  assert.equal(hitTimelineEventBucket(250, track, buckets, 10), null);
+  assert.equal(hitTimelineEventBucket(301, track, buckets, 10), null);
+});
+
+test("natural timeline shortcuts use local midnight and preserve the final millisecond", () => {
+  const { SCREENSHOT_HISTORY_RANGE_OPTIONS, timelineNaturalDayRange } = loadTsModule("features/nodes/logic.ts");
+  assert.deepStrictEqual(SCREENSHOT_HISTORY_RANGE_OPTIONS, [
+    { label: "1h", value: "1h" },
+    { label: "6h", value: "6h" },
+    { label: "今天", value: "today" },
+    { label: "昨天", value: "yesterday" },
+  ]);
+  const midnight = new Date(2026, 2, 9).getTime();
+  const now = new Date(2026, 2, 9, 12, 30).getTime();
+  const tomorrow = new Date(2026, 2, 10).getTime();
+  assert.deepEqual(timelineNaturalDayRange("yesterday", now), {
+    kind: "yesterday", startMs: new Date(2026, 2, 8).getTime(), endMs: midnight - 1,
+  });
+  assert.deepEqual(timelineNaturalDayRange("today", now), {
+    kind: "today", startMs: midnight, endMs: now,
+  });
+  assert.equal(timelineNaturalDayRange("today", midnight + 1).endMs, midnight + 60_000);
+  assert.equal(timelineNaturalDayRange("today", now, tomorrow + 1).endMs, tomorrow - 1);
+  assert.deepEqual(timelineNaturalDayRange("3d", now, tomorrow + 1), {
+    kind: "3d", startMs: new Date(2026, 2, 7).getTime(), endMs: tomorrow - 1,
+  });
+  assert.deepEqual(timelineNaturalDayRange("7d", now), {
+    kind: "7d", startMs: new Date(2026, 2, 3).getTime(), endMs: now,
+  });
+  assert.deepEqual(timelineNaturalDayRange("7d", now, tomorrow + 1), {
+    kind: "7d", startMs: new Date(2026, 2, 3).getTime(), endMs: tomorrow - 1,
+  });
+});
+
 test("history logic exposes fixed window helpers", () => {
   const moduleUnderTest = loadTsModule("features/nodes/logic.ts");
   const {

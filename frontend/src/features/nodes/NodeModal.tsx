@@ -527,6 +527,7 @@ export function NodeModal({
         {activeTab === "runtime" && (
           <div className="node-modal-tab-panel">
             <NodeRuntimeMetricsSection
+              key={`${nodeIdentity(node)}:${nodeRuntimeMetricsRange}`}
               groups={nodeRuntimeMetricGroups}
               range={nodeRuntimeMetricsRange}
               rangeLabel={nodeRuntimeMetricsData ? `${nodeRuntimeMetricsData.start_day ?? "开始"} / ${nodeRuntimeMetricsData.end_day ?? "当前"}` : "—"}

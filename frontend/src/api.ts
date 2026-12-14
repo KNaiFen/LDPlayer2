@@ -134,12 +134,12 @@ export function diffSettingsConfig(config: AppSettingsConfig): Promise<ConfigDif
   });
 }
 
-export function fetchConfigBackups(params: { limit?: number; cursor?: string } = {}): Promise<ConfigBackupsResponse> {
+export function fetchConfigBackups(params: { limit?: number; cursor?: string } = {}, signal?: AbortSignal): Promise<ConfigBackupsResponse> {
   const query = new URLSearchParams();
   if (params.limit !== undefined) query.set("limit", String(params.limit));
   if (params.cursor !== undefined) query.set("cursor", params.cursor);
   const encoded = query.toString();
-  return request<ConfigBackupsResponse>(`/settings/config/backups${encoded ? `?${encoded}` : ""}`);
+  return request<ConfigBackupsResponse>(`/settings/config/backups${encoded ? `?${encoded}` : ""}`, { signal });
 }
 
 export function diffConfigBackup(backupId: string): Promise<ConfigDiffResponse> {
@@ -178,6 +178,8 @@ type StuckPreviewsQuery = {
   summary?: boolean;
   limit?: number;
   cursor?: string | null;
+  eventTypes?: readonly string[];
+  nodeKey?: string;
 };
 
 export function fetchStuckPreviews(query: StuckPreviewsQuery = {}, signal?: AbortSignal): Promise<StuckPreviewResponse> {
@@ -188,6 +190,8 @@ export function fetchStuckPreviews(query: StuckPreviewsQuery = {}, signal?: Abor
   if (query.summary) params.set("summary", "true");
   if (query.limit !== undefined) params.set("limit", String(query.limit));
   if (query.cursor) params.set("cursor", query.cursor);
+  if (query.eventTypes?.length) params.set("event_types", query.eventTypes.join(","));
+  if (query.nodeKey) params.set("node_key", query.nodeKey);
   const suffix = params.toString();
   return request<StuckPreviewResponse>(`/dashboard/stuck-previews${suffix ? `?${suffix}` : ""}`, { signal });
 }
@@ -200,6 +204,7 @@ type DashboardEventsQuery = {
   severity?: string;
   coreId?: string;
   nodeId?: number;
+  cursor?: string | null;
 };
 
 export function fetchDashboardEvents(query: DashboardEventsQuery = {}, signal?: AbortSignal): Promise<OperationalEventsResponse> {
@@ -211,6 +216,7 @@ export function fetchDashboardEvents(query: DashboardEventsQuery = {}, signal?: 
   if (query.severity) params.set("severity", query.severity);
   if (query.coreId) params.set("core_id", query.coreId);
   if (query.nodeId !== undefined) params.set("node_id", String(query.nodeId));
+  if (query.cursor) params.set("cursor", query.cursor);
   return request<OperationalEventsResponse>(`/dashboard/events?${params.toString()}`, { signal });
 }
 
@@ -574,13 +580,13 @@ export async function fetchStuckPreviewImageObjectUrl(event: StuckPreviewEvent):
   return fetchScreenshotHistoryObjectUrl(coreNodePreviewHistoryPath(event.core_id, event.node_id, event.image_id));
 }
 
-export async function fetchStuckPreviewThumbnailObjectUrl(event: StuckPreviewEvent): Promise<string | null> {
+export async function fetchStuckPreviewThumbnailObjectUrl(event: StuckPreviewEvent, signal?: AbortSignal): Promise<string | null> {
   if (!event.image_id) return null;
-  return fetchScreenshotHistoryObjectUrl(coreNodePreviewHistoryPath(event.core_id, event.node_id, event.image_id, "/thumbnail"));
+  return fetchScreenshotHistoryObjectUrl(coreNodePreviewHistoryPath(event.core_id, event.node_id, event.image_id, "/thumbnail"), signal);
 }
 
-function fetchScreenshotHistoryObjectUrl(path: string): Promise<string | null> {
-  return withRequestTimeout(READ_TIMEOUT_MS, undefined, async (signal) => {
+function fetchScreenshotHistoryObjectUrl(path: string, requestSignal?: AbortSignal): Promise<string | null> {
+  return withRequestTimeout(READ_TIMEOUT_MS, requestSignal, async (signal) => {
     const response = await authedFetch(path, { headers: { Accept: "image/jpeg" }, signal });
     if (response.status === 404) return null;
     if (!response.ok) {

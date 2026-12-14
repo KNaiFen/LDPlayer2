@@ -258,6 +258,35 @@ class OperationalEventStore:
         start_at: datetime | str | None = None,
         end_at: datetime | str | None = None,
     ) -> int:
+        rows = self._count_rows(
+            category=category, severity=severity, core_id=core_id, node_id=node_id,
+            actions=actions, node_keys=node_keys, start_at=start_at, end_at=end_at,
+        )
+        return int(rows[0]["count"])
+
+    def count_by_node_and_action(
+        self, *, category: str, actions: Iterable[str], node_keys: Iterable[str], start_at: datetime, end_at: datetime,
+    ) -> list[dict[str, Any]]:
+        return [
+            dict(row) for row in self._count_rows(
+                category=category, actions=actions, node_keys=node_keys,
+                start_at=start_at, end_at=end_at, grouped=True,
+            )
+        ]
+
+    def _count_rows(
+        self,
+        *,
+        category: str | None = None,
+        severity: str | None = None,
+        core_id: str | None = None,
+        node_id: int | None = None,
+        actions: Iterable[str] | None = None,
+        node_keys: Iterable[str] | None = None,
+        start_at: datetime | str | None = None,
+        end_at: datetime | str | None = None,
+        grouped: bool = False,
+    ) -> list[sqlite3.Row]:
         clauses: list[str] = []
         params: list[Any] = []
         if category:
@@ -287,17 +316,19 @@ class OperationalEventStore:
             clauses.append("created_at <= ?")
             params.append(end_at.isoformat() if isinstance(end_at, datetime) else str(end_at))
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        def _count(conn: sqlite3.Connection) -> sqlite3.Row | None:
+        columns = "node_key, action, COUNT(*) AS count" if grouped else "COUNT(*) AS count"
+        group_by = "GROUP BY node_key, action" if grouped else ""
+        def _count(conn: sqlite3.Connection) -> list[sqlite3.Row]:
             return conn.execute(
                 f"""
-                SELECT COUNT(*) AS count
+                SELECT {columns}
                 FROM operational_events
                 {where}
+                {group_by}
                 """,
                 params,
-            ).fetchone()
-        row = self._read("count operational events", _count)
-        return int(row["count"]) if row is not None else 0
+            ).fetchall()
+        return self._read("count operational events", _count)
 
     def list_node_refs(
         self,

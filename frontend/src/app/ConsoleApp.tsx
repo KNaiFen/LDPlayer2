@@ -3,7 +3,7 @@ import { Eye, EyeOff, LogOut, MoonStar, RefreshCw, Sun } from "lucide-react";
 import { pauseTaskCenter, resumeTaskCenter, startTaskCenter, stopTaskCenter } from "../api";
 import { DashboardPage } from "../features/dashboard/DashboardPage";
 import { nodeIdentity } from "../features/nodes/utils";
-import { ConfirmModal, ModalShell } from "../features/shared/ui";
+import { BrandMark, ConfirmModal, ModalShell } from "../features/shared/ui";
 import { TASK_CENTER_CONFIRMATION, UNSAVED_SETTINGS_CONFIRMATION, STALE_SYNC_MS } from "./constants";
 import { Sidebar } from "./Sidebar";
 import { useConsoleData } from "./useConsoleData";
@@ -189,7 +189,7 @@ export function ConsoleApp({
           <div className="topbar-inner">
             <div className="topbar-leading">
               <span className="brand-wordmark mono">
-                <span className="sq orange" aria-hidden="true" />
+                <BrandMark />
                 <span>LDPLAYER2 // SYS</span>
               </span>
               <Sidebar

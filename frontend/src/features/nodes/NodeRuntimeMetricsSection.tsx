@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useState } from "react";
 import { formatDuration } from "../../utils";
 import type { RuntimeMetricsRange } from "../../types";
 import { formatMetricCount, type NodeRuntimeMetricGroup } from "./logic";
@@ -26,6 +26,7 @@ export function NodeRuntimeMetricsSection({
   error: string;
   onRangeChange: (range: RuntimeMetricsRange) => void;
 }) {
+  const [expanded, setExpanded] = useState(false);
   return (
     <section className="node-runtime-metrics">
       <div className="node-runtime-toolbar">
@@ -49,7 +50,7 @@ export function NodeRuntimeMetricsSection({
       <div className="node-runtime-list structured tabular-nums">
         {loading && groups.length === 0 && <span className="node-runtime-empty">加载平均运行时长...</span>}
         {error && !loading && <span className="node-runtime-empty error">{error}</span>}
-        {groups.slice(0, 6).map((group) => (
+        {(expanded ? groups : groups.slice(0, 6)).map((group) => (
           <article className="node-runtime-row" key={`${group.plan_id}:${group.mode_id}:${group.cycle}:${group.nodeMetric.node_key}`}>
             <div className="node-runtime-row-header">
               <div className="node-runtime-row-title">
@@ -78,6 +79,13 @@ export function NodeRuntimeMetricsSection({
         ))}
         {!loading && !error && groups.length === 0 && <span className="node-runtime-empty">暂无该节点的自动调度运行样本</span>}
       </div>
+      {groups.length > 6 && (
+        <div className="button-row">
+          <button className="secondary-button compact-button" type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+            {expanded ? "收起" : `展开全部（共 ${groups.length} 组）`}
+          </button>
+        </div>
+      )}
     </section>
   );
 }

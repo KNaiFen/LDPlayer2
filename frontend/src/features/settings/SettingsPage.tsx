@@ -154,8 +154,12 @@ export function SettingsPage({
 
           <ConfigBackupSection
             backups={state.backups}
+            totalCount={state.backupsTotalCount}
+            hasMore={state.backupsHasMore}
+            loadingMore={state.backupsLoadingMore}
             backupError={state.backupError}
             busy={state.busy}
+            onLoadMore={state.loadMoreBackups}
             onDiff={state.showBackupDiff}
             onRequestRestore={state.prepareRestoreBackup}
           />

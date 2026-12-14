@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { login } from "../api";
+import { BrandMark } from "../features/shared/ui";
 
 export function LoginPage({ onLogin }: { onLogin: (token: string) => void }) {
   const [username, setUsername] = useState("");
@@ -25,7 +26,7 @@ export function LoginPage({ onLogin }: { onLogin: (token: string) => void }) {
     <main className="login-page">
       <form className="login-card" onSubmit={submit}>
         <div className="login-brand mono">
-          <span className="sq orange" aria-hidden="true" />
+          <BrandMark size={20} />
           <span>LDPLAYER2 // SYS</span>
         </div>
         <h1>控制台登录</h1>

@@ -18,6 +18,10 @@
     animation: none !important;
   }
 
+  .history-expanded-dialog {
+    animation-name: modal-fade-in;
+  }
+
   .primary-button:not(:disabled):hover,
   .primary-button:not(:disabled):active,
   .dark-button:not(:disabled):hover,
@@ -89,12 +93,18 @@
     display: flex;
     flex-direction: row;
     overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
     scroll-snap-type: x proximity;
     gap: 20px;
     padding: 0 24px;
     border-right: 0;
-    border-bottom: 1px solid var(--line);
+    box-shadow: inset 0 -1px 0 var(--line);
     -webkit-overflow-scrolling: touch;
+  }
+
+  .settings-nav::-webkit-scrollbar {
+    display: none;
   }
 
   .settings-nav button {
@@ -103,7 +113,6 @@
     padding: 0 2px;
     border-left: 0;
     border-bottom: 2px solid transparent;
-    margin-bottom: -1px;
     scroll-snap-align: start;
     flex: 0 0 auto;
   }
@@ -215,6 +224,7 @@
   /* Bottom-Sheet presentation for all modals, drawer & lightboxes */
   .modal-backdrop,
   .modal-backdrop.node-drawer-backdrop,
+  .history-expanded-backdrop,
   .history-lightbox-backdrop {
     padding: 12px 0 0;
     display: grid;
@@ -225,6 +235,7 @@
   .modal,
   .modal.small,
   .history-lightbox,
+  .history-expanded-dialog,
   .dashboard-page .modal.runtime-metrics-modal,
   .dashboard-page .modal.preview-health-modal,
   .dashboard-page .modal.small.operations-events-modal,
@@ -385,6 +396,7 @@
 
   .history-live-controls {
     width: 100%;
+    margin-right: 0;
   }
 
   .history-live-controls .history-jump-button,
@@ -413,11 +425,35 @@
     width: 100%;
     justify-content: space-between;
     overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
   }
 
-  .history-preview-bubble {
+  .history-range-tabs::-webkit-scrollbar {
+    display: none;
+  }
+
+  .history-preview-bubble,
+  .history-expanded-dialog .history-preview-bubble {
     width: 132px;
     left: max(70px, min(var(--history-preview-left), calc(100% - 70px)));
+  }
+
+  .history-expanded-dialog .history-range-controls {
+    justify-content: flex-start;
+  }
+
+  .history-expanded-body {
+    min-height: 220px;
+  }
+
+  .history-expanded-dialog .history-timeline {
+    padding-top: 104px;
+  }
+
+  .history-expanded-dialog .history-event-bubble {
+    --history-event-bubble-half: min(130px, 50%);
+    width: min(260px, 100%);
   }
 
   /* Lightboxes mobile */

@@ -144,6 +144,7 @@ function createMockLog() {
     eventPageRequests: [],
     historyRequests: [],
     nearestRequests: [],
+    nearestGate: null,
     contextRequests: [],
     thumbnailRequests: [],
     precisionPagesStarted: 0,
@@ -520,7 +521,9 @@ function isViteDocumentOrAssetRequest(method, pathname) {
   if (method !== "GET" && method !== "HEAD") return false;
   return pathname === "/"
     || pathname === "/index.html"
+    || pathname === "/favicon.svg"
     || pathname === "/favicon.ico"
+    || pathname === "/apple-touch-icon.png"
     || pathname.startsWith("/@")
     || pathname.startsWith("/src/")
     || pathname.startsWith("/node_modules/")
@@ -725,6 +728,11 @@ async function attachApiMocks(page, log) {
       );
       const rawEventPreview = url.searchParams.get("event_preview");
       const eventPreview = ["true", "1"].includes(rawEventPreview ?? "");
+      const gate = log.nearestGate;
+      if (gate && !gate.claimed) {
+        gate.claimed = true;
+        await gate.promise;
+      }
       const item = rememberItem(log, historyItem(`nearest-${targetMs}-${eventPreview ? "e" : "r"}`, targetMs, eventPreview));
       log.nearestRequests.push({ targetMs, eventPreview: rawEventPreview === null ? null : eventPreview });
       return json({ item });
@@ -844,7 +852,7 @@ async function installPerformanceProbe(context) {
   });
 }
 
-async function openNodeDetailPanel(page, viewportWidth, log) {
+async function openNodeDetailPanel(page, log) {
   await attachApiMocks(page, log);
   const pageErrors = [];
   page.on("pageerror", (error) => pageErrors.push(String(error)));
@@ -867,9 +875,6 @@ async function openNodeDetailPanel(page, viewportWidth, log) {
   });
   await page.goto(BASE_URL, { waitUntil: "domcontentloaded" });
   await page.getByTitle("节点", { exact: true }).waitFor({ state: "attached" });
-  if (viewportWidth <= 640) {
-    await page.getByTitle("打开导航").click();
-  }
   await page.getByTitle("节点", { exact: true }).click();
   await page.getByTitle("节点详情").waitFor({ state: "visible" });
   await page.getByTitle("节点详情").click();
@@ -878,8 +883,8 @@ async function openNodeDetailPanel(page, viewportWidth, log) {
   return { panel, pageErrors };
 }
 
-async function openTimeline(page, viewportWidth, log) {
-  const { panel, pageErrors } = await openNodeDetailPanel(page, viewportWidth, log);
+async function openTimeline(page, log) {
+  const { panel, pageErrors } = await openNodeDetailPanel(page, log);
   const track = panel.locator(".history-timeline-track");
   try {
     await track.waitFor({ state: "visible", timeout: 10_000 });
@@ -893,13 +898,25 @@ async function openTimeline(page, viewportWidth, log) {
     ].join("\n"));
   }
   await track.scrollIntoViewIfNeeded();
+  const customWindowInputs = await page.evaluate(([startMs, endMs]) => {
+    const toLocal = (value) => {
+      const date = new Date(value);
+      const localDate = new Date(value - date.getTimezoneOffset() * 60_000);
+      return localDate.toISOString().slice(0, 16);
+    };
+    return [toLocal(startMs), toLocal(endMs)];
+  }, [HISTORY_START_MS, HISTORY_END_MS]);
+  await panel.getByRole("button", { name: "自定义", exact: true }).click();
+  const customInputs = panel.locator(".history-custom-popover input");
+  await customInputs.nth(0).fill(customWindowInputs[0]);
+  await customInputs.nth(1).fill(customWindowInputs[1]);
   const summaryStartedAt = await page.evaluate(() => {
     const probe = globalThis.__timelinePerf;
     if (!probe?.probeReady) return null;
     probe.reset();
     return performance.now();
   });
-  await panel.getByRole("button", { name: "七天", exact: true }).click();
+  await panel.locator(".history-custom-popover").getByRole("button", { name: "应用" }).click();
   await waitUntil(() => log.summaryRequests.some((request) => (
     request.totalCount === HISTORY_TOTAL && request.endMs - request.startMs >= 6.9 * 24 * 60 * 60 * 1000
   )), 5_000, "七天摘要请求");
@@ -1237,7 +1254,7 @@ async function runLargeDesktopScenario(browser) {
   const page = await context.newPage();
   const log = createMockLog();
   try {
-    const { track, pageErrors, summaryStartedAt } = await openTimeline(page, 1440, log);
+    const { track, pageErrors, summaryStartedAt } = await openTimeline(page, log);
     const dom = await assertMainTimelineBudget(page, track, log);
     assert.notEqual(summaryStartedAt, null, "七天摘要性能采集未启动");
     const summaryRenderMs = await page.evaluate((startedAt) => performance.now() - startedAt, summaryStartedAt);
@@ -1290,7 +1307,7 @@ async function runCompactDesktopScenario(browser) {
   const page = await context.newPage();
   const log = createMockLog();
   try {
-    const { track, pageErrors } = await openTimeline(page, 1024, log);
+    const { track, pageErrors } = await openTimeline(page, log);
     const dom = await assertMainTimelineBudget(page, track, log);
     const box = await track.boundingBox();
     assert.ok(box, "无法定位紧凑桌面时间轴");
@@ -1355,7 +1372,7 @@ async function runDelayedEventsWindowScenario(browser) {
     );
   });
   try {
-    const { panel, pageErrors } = await openNodeDetailPanel(page, 1180, log);
+    const { panel, pageErrors } = await openNodeDetailPanel(page, log);
     const track = panel.locator(".history-timeline-track");
     await track.waitFor({ state: "visible" });
     await waitUntil(() => log.summaryRequests.length > 0, 3_000, "事件摘要前的截图摘要");
@@ -1432,7 +1449,7 @@ async function runEventsRetryWindowScenario(browser) {
     );
   });
   try {
-    const { panel, pageErrors } = await openNodeDetailPanel(page, 1180, log);
+    const { panel, pageErrors } = await openNodeDetailPanel(page, log);
     const track = panel.locator(".history-timeline-track");
     await track.waitFor({ state: "visible" });
     await waitUntil(() => log.summaryRequests.length > 0, 3_000, "事件失败前的截图摘要");
@@ -1497,9 +1514,10 @@ async function runInteractionRegressionScenario(browser) {
     HISTORY_END_MS - 3 * 60 * 60 * 1000,
     "无关联截图事件",
   );
+  unassociatedEvent.daily_occurrence_index = 3;
   log.timelineEventsOverride = [unassociatedEvent];
   try {
-    const { panel, track, pageErrors } = await openTimeline(page, 1100, log);
+    const { panel, track, pageErrors } = await openTimeline(page, log);
     await assertMainTimelineBudget(page, track, log);
 
     await panel.getByRole("button", { name: "过滤", exact: true }).click();
@@ -1518,11 +1536,24 @@ async function runInteractionRegressionScenario(browser) {
     const eventMarkerBox = await eventMarker.boundingBox();
     const trackBox = await track.boundingBox();
     assert.ok(eventMarkerBox && trackBox, "无法定位无关联事件标记");
+    const eventX = eventMarkerBox.x + eventMarkerBox.width / 2;
+    const eventY = eventMarkerBox.y + eventMarkerBox.height / 2;
+    const bubble = track.locator(".history-event-bubble");
+    await page.mouse.move(eventX, eventY);
+    await bubble.getByText("当日第 3 次").waitFor({ state: "visible" });
+    assert.equal(await track.locator(".history-preview-bubble").count(), 0, "悬停事件错误吸附到截图");
+
     const nearestBeforeEvent = log.nearestRequests.length;
-    await page.mouse.click(eventMarkerBox.x + eventMarkerBox.width / 2, trackBox.y + 50);
+    await page.mouse.click(eventX, eventY);
     await page.waitForTimeout(100);
     assert.equal(log.nearestRequests.length, nearestBeforeEvent, "无关联事件不应查询或打开截图");
     assert.equal(await page.locator(".history-lightbox").count(), 0, "无关联事件错误打开了大图");
+    const emptyX = trackBox.x + 20;
+    await page.mouse.move(emptyX, eventY);
+    await bubble.waitFor({ state: "hidden" });
+    await page.mouse.click(emptyX, eventY);
+    await page.waitForTimeout(100);
+    assert.equal(log.nearestRequests.length, nearestBeforeEvent, "点击空白事件轨错误查询了截图");
 
     await track.focus();
     await track.press("Home");
@@ -1567,6 +1598,25 @@ async function runInteractionRegressionScenario(browser) {
     )), 3_000, "未来空窗口摘要");
     await panel.getByText("暂无时间线截图和节点事件", { exact: true }).waitFor();
 
+    const yesterday = await page.evaluate(() => {
+      const now = new Date();
+      const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      const start = new Date(today);
+      start.setDate(start.getDate() - 1);
+      return { startMs: start.getTime(), endMs: today.getTime() - 1 };
+    });
+    await panel.getByRole("button", { name: "昨天", exact: true }).click();
+    await waitUntil(() => log.summaryRequests.some((request) => (
+      request.startMs === yesterday.startMs && request.endMs === yesterday.endMs
+    )), 3_000, "昨天范围保留最后一毫秒");
+    assert.equal(await panel.getByRole("button", { name: "实时跟随" }).isDisabled(), true);
+    await panel.getByRole("button", { name: "回到最新" }).click();
+    assert.equal(await panel.getByRole("button", { name: "实时跟随" }).isEnabled(), true);
+
+    const rangeShortcutCheck = await verifyRangeTabsAndCustomPopover(page, panel, log);
+    const expandedCheck = await verifyExpandedTimelineWorkbench(page, panel, track, log);
+    const layoutCheck = await verifyResponsiveTimelineLayouts(page, panel);
+
     assert.deepEqual(log.dangerousRequests, [], "交互回归场景触发了危险接口");
     assert.deepEqual(log.unexpectedRequests, [], `存在未 mock 接口: ${JSON.stringify(log.unexpectedRequests)}`);
     assert.deepEqual(pageErrors, [], `页面运行异常: ${pageErrors.join("; ")}`);
@@ -1574,14 +1624,358 @@ async function runInteractionRegressionScenario(browser) {
       viewport: "1100x800",
       filterCombination: true,
       unassociatedEventStayedClosed: true,
+      eventHoverAndEmptyTrack: true,
+      yesterdayRange: true,
       keyboardNavigation: true,
       remoteContextRequests: log.contextRequests.length,
       precisionEdges: ["1/2405", "2405/2405"],
       emptyWindow: true,
+      ...rangeShortcutCheck,
+      ...expandedCheck,
+      layoutViewports: layoutCheck,
     };
   } finally {
+    log.nearestGate?.release();
+    log.nearestGate = null;
     await context.close();
   }
+}
+
+async function applyFullCustomRange(page, panel, log) {
+  const customWindowInputs = await page.evaluate(([startMs, endMs]) => {
+    const toLocal = (value) => {
+      const date = new Date(value);
+      const localDate = new Date(value - date.getTimezoneOffset() * 60_000);
+      return localDate.toISOString().slice(0, 16);
+    };
+    return [toLocal(startMs), toLocal(endMs)];
+  }, [HISTORY_START_MS, HISTORY_END_MS]);
+  const summaryBefore = log.summaryRequests.length;
+  await panel.getByRole("button", { name: "自定义", exact: true }).click();
+  const customInputs = panel.locator(".history-custom-popover input");
+  await customInputs.nth(0).fill(customWindowInputs[0]);
+  await customInputs.nth(1).fill(customWindowInputs[1]);
+  await panel.locator(".history-custom-popover").getByRole("button", { name: "应用" }).click();
+  await waitUntil(() => log.summaryRequests.slice(summaryBefore).some((request) => (
+    request.totalCount === HISTORY_TOTAL && request.endMs - request.startMs >= 6.9 * 24 * 60 * 60 * 1000
+  )), 3_000, "恢复 168h 窗口");
+  await panel.locator(".history-timeline-track").waitFor({ state: "visible" });
+}
+
+async function verifyRangeTabsAndCustomPopover(page, panel, log) {
+  const tabButtons = panel.locator(".history-range-tabs button");
+  assert.deepEqual(await tabButtons.allInnerTexts(), ["1h", "6h", "今天", "昨天"], "主栏快捷 Tab 应严格为 4 项");
+
+  const localDayBounds = await page.evaluate(() => {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = now.getMonth();
+    const d = now.getDate();
+    return {
+      todayStart: new Date(y, m, d).getTime(),
+      yesterdayStart: new Date(y, m, d - 1).getTime(),
+      yesterdayEnd: new Date(y, m, d).getTime() - 1,
+      threeDaysStart: new Date(y, m, d - 2).getTime(),
+      sevenDaysStart: new Date(y, m, d - 6).getTime(),
+    };
+  });
+
+  const customBtn = panel.getByRole("button", { name: "自定义", exact: true });
+  const followBtn = panel.getByRole("button", { name: "实时跟随", exact: true });
+
+  await panel.getByRole("button", { name: "今天", exact: true }).click();
+  await waitUntil(() => log.summaryRequests.some((r) => r.startMs === localDayBounds.todayStart), 3_000, "今天范围");
+  assert.match(await panel.getByRole("button", { name: "今天", exact: true }).getAttribute("class") ?? "", /\bactive\b/);
+  assert.doesNotMatch(await customBtn.getAttribute("class") ?? "", /\bactive\b/);
+  assert.equal(await followBtn.isDisabled(), true, "自然日今天应禁用实时跟随");
+
+  await panel.getByRole("button", { name: "昨天", exact: true }).click();
+  await waitUntil(() => log.summaryRequests.some((r) => r.startMs === localDayBounds.yesterdayStart && r.endMs === localDayBounds.yesterdayEnd), 3_000, "昨天范围");
+  assert.match(await panel.getByRole("button", { name: "昨天", exact: true }).getAttribute("class") ?? "", /\bactive\b/);
+  assert.doesNotMatch(await customBtn.getAttribute("class") ?? "", /\bactive\b/);
+  assert.equal(await followBtn.isDisabled(), true, "自然日昨天应禁用实时跟随");
+
+  await panel.getByRole("button", { name: "1h", exact: true }).click();
+  await waitUntil(() => log.summaryRequests.at(-1)?.endMs - log.summaryRequests.at(-1)?.startMs <= 3_600_000 + 1000, 3_000, "1h 范围");
+  assert.match(await panel.getByRole("button", { name: "1h", exact: true }).getAttribute("class") ?? "", /\bactive\b/);
+  assert.doesNotMatch(await customBtn.getAttribute("class") ?? "", /\bactive\b/);
+  assert.equal(await followBtn.isEnabled(), true, "1h 相对范围应允许实时跟随");
+
+  await customBtn.click();
+  const popover = panel.locator(".history-custom-popover");
+  await popover.waitFor({ state: "visible" });
+  assert.deepEqual(await popover.locator(".history-filter-chips button").allInnerTexts(), ["12h", "近三天", "近七天"], "自定义弹层快捷项应严格为 3 项");
+
+  await popover.getByRole("button", { name: "12h", exact: true }).click();
+  await popover.waitFor({ state: "hidden" });
+  assert.match(await customBtn.getAttribute("class") ?? "", /\bactive\b/, "12h 时自定义按钮应高亮");
+  for (const label of ["1h", "6h", "今天", "昨天"]) {
+    assert.doesNotMatch(await panel.getByRole("button", { name: label, exact: true }).getAttribute("class") ?? "", /\bactive\b/);
+  }
+  assert.equal(await followBtn.isEnabled(), true, "12h 相对预设应允许实时跟随");
+  await followBtn.click();
+  assert.equal(await followBtn.getAttribute("aria-pressed"), "true");
+  await followBtn.click();
+  assert.equal(await followBtn.getAttribute("aria-pressed"), "false");
+
+  await customBtn.click();
+  assert.match(await popover.getByRole("button", { name: "12h", exact: true }).getAttribute("class") ?? "", /\bactive\b/);
+  await popover.getByRole("button", { name: "近三天", exact: true }).click();
+  await popover.waitFor({ state: "hidden" });
+  await waitUntil(() => log.summaryRequests.some((r) => r.startMs === localDayBounds.threeDaysStart), 3_000, "近三天范围");
+  assert.match(await customBtn.getAttribute("class") ?? "", /\bactive\b/);
+  assert.equal(await followBtn.isDisabled(), true, "近三天应禁用实时跟随");
+
+  await customBtn.click();
+  assert.match(await popover.getByRole("button", { name: "近三天", exact: true }).getAttribute("class") ?? "", /\bactive\b/);
+  await popover.getByRole("button", { name: "近七天", exact: true }).click();
+  await popover.waitFor({ state: "hidden" });
+  await waitUntil(() => log.summaryRequests.some((r) => r.startMs === localDayBounds.sevenDaysStart), 3_000, "近七天范围");
+  assert.match(await customBtn.getAttribute("class") ?? "", /\bactive\b/);
+  assert.equal(await followBtn.isDisabled(), true, "近七天应禁用实时跟随");
+
+  await customBtn.click();
+  assert.match(await popover.getByRole("button", { name: "近七天", exact: true }).getAttribute("class") ?? "", /\bactive\b/);
+  await customBtn.click();
+  await popover.waitFor({ state: "hidden" });
+
+  await panel.getByRole("button", { name: "回到最新", exact: true }).click();
+  assert.equal(await followBtn.isEnabled(), true, "回到最新后应恢复实时跟随可用");
+  assert.match(await customBtn.getAttribute("class") ?? "", /\bactive\b/, "之前为 12h 时回到最新应保持 12h 激活");
+
+  await panel.getByRole("button", { name: "6h", exact: true }).click();
+  assert.match(await panel.getByRole("button", { name: "6h", exact: true }).getAttribute("class") ?? "", /\bactive\b/);
+  assert.doesNotMatch(await customBtn.getAttribute("class") ?? "", /\bactive\b/);
+
+  await applyFullCustomRange(page, panel, log);
+  return { rangeTabsAndCustomShortcuts: true };
+}
+
+async function verifyExpandedTimelineWorkbench(page, panel, track, log) {
+  await panel.getByRole("button", { name: "过滤", exact: true }).click();
+  await panel.locator(".history-filter-popover").getByRole("button", { name: "其它", exact: true }).click();
+  await panel.getByRole("button", { name: "过滤", exact: true }).click();
+
+  const drawerTrackBox = await track.boundingBox();
+  assert.ok(drawerTrackBox && drawerTrackBox.width > 0, "无法读取抽屉内轨道宽度");
+  const drawerBucketCount = log.summaryRequests.at(-1)?.bucketCount ?? 0;
+  const summaryCountBeforeExpand = log.summaryRequests.length;
+
+  await panel.getByTitle("放大查看时间线").click();
+  const dialog = page.locator(".history-expanded-dialog");
+  await dialog.waitFor({ state: "visible" });
+  await panel.locator(".history-expanded-placeholder").getByText("正在大窗口浏览时间线").waitFor({ state: "visible" });
+  assert.equal(await page.locator(".history-timeline-track").count(), 1, "时间线轨道应保持单实例");
+
+  const focusInsideExpanded = await page.evaluate(() => Boolean(document.activeElement?.closest(".history-expanded-dialog")));
+  assert.equal(focusInsideExpanded, true, "打开大悬浮窗后焦点应移入大窗内");
+  for (let step = 0; step < 12; step += 1) {
+    await page.keyboard.press("Tab");
+    const stillInside = await page.evaluate(() => Boolean(document.activeElement?.closest(".history-expanded-dialog")));
+    assert.equal(stillInside, true, `Tab 第 ${step + 1} 次跑出了大悬浮窗`);
+  }
+  for (let step = 0; step < 4; step += 1) {
+    await page.keyboard.press("Shift+Tab");
+    const stillInside = await page.evaluate(() => Boolean(document.activeElement?.closest(".history-expanded-dialog")));
+    assert.equal(stillInside, true, `Shift+Tab 第 ${step + 1} 次跑出了大悬浮窗`);
+  }
+
+  const expandedTrack = dialog.locator(".history-timeline-track");
+  await expandedTrack.waitFor({ state: "visible" });
+  const expandedTrackBox = await expandedTrack.boundingBox();
+  assert.ok(expandedTrackBox && expandedTrackBox.width > drawerTrackBox.width * 1.3, `大窗轨道未拉长: ${drawerTrackBox.width} -> ${expandedTrackBox?.width}`);
+  await waitUntil(() => log.summaryRequests.slice(summaryCountBeforeExpand).some((r) => r.bucketCount > drawerBucketCount), 3_000, "大窗自动增大 bucketCount");
+  const expandedBucketCount = log.summaryRequests.at(-1)?.bucketCount ?? 0;
+  assert.ok(expandedBucketCount > drawerBucketCount, `大窗桶数应大于抽屉 (${drawerBucketCount} -> ${expandedBucketCount})`);
+
+  assert.match(await dialog.getByRole("button", { name: "过滤", exact: true }).getAttribute("class") ?? "", /\bactive\b/, "大窗未保留过滤激活态");
+  await dialog.getByRole("button", { name: "过滤", exact: true }).click();
+  const otherChipClass = await dialog.locator(".history-filter-popover").getByRole("button", { name: "其它", exact: true }).getAttribute("class") ?? "";
+  assert.doesNotMatch(otherChipClass, /\bactive\b/, "大窗未保留过滤子项状态");
+  await page.keyboard.press("Escape");
+  await dialog.locator(".history-filter-popover").waitFor({ state: "hidden" });
+  assert.equal(await dialog.isVisible(), true, "Escape 应先关闭过滤弹层而非关闭大窗");
+
+  const legendTexts = await dialog.locator(".history-legend-item").allInnerTexts();
+  assert.deepEqual(legendTexts, ["普通图", "事件图", "启动", "停止", "超时", "卡死重启"]);
+
+  const eventMarker = expandedTrack.locator('[data-history-bucket-kind="event"]');
+  const eventBox = await eventMarker.boundingBox();
+  assert.ok(eventBox, "大窗内未找到事件标记");
+  await page.mouse.move(eventBox.x + eventBox.width / 2, eventBox.y + eventBox.height / 2);
+  await expandedTrack.locator(".history-event-bubble").getByText("当日第 3 次").waitFor({ state: "visible" });
+  await page.mouse.move(expandedTrackBox.x + 20, eventBox.y + eventBox.height / 2);
+  await expandedTrack.locator(".history-event-bubble").waitFor({ state: "hidden" });
+
+  // Short-viewport scroll + hover coordinate freshness
+  await page.setViewportSize({ width: 1100, height: 420 });
+  await page.waitForTimeout(80);
+  await dialog.evaluate((el) => {
+    el.scrollTop = Math.max(40, el.scrollHeight - el.clientHeight);
+  });
+  await page.waitForTimeout(40);
+  const scrolledTrackBox = await expandedTrack.boundingBox();
+  const scrolledEventBox = await eventMarker.boundingBox();
+  assert.ok(scrolledTrackBox && scrolledEventBox, "短视口滚动后无法定位大窗轨道");
+  await page.mouse.move(scrolledEventBox.x + scrolledEventBox.width / 2, scrolledEventBox.y + scrolledEventBox.height / 2);
+  await expandedTrack.locator(".history-event-bubble").waitFor({ state: "visible" });
+  await page.mouse.move(scrolledTrackBox.x + scrolledTrackBox.width * 0.25, scrolledTrackBox.y + 18);
+  await expandedTrack.locator(".history-event-bubble").waitFor({ state: "hidden" });
+  await expandedTrack.locator(".history-preview-bubble").waitFor({ state: "visible" });
+
+  await page.setViewportSize({ width: 1100, height: 800 });
+  await page.waitForTimeout(80);
+
+  // Escape stack: precision -> lightbox -> expanded (drawer stays open)
+  const refreshedBox = await expandedTrack.boundingBox();
+  assert.ok(refreshedBox, "恢复视口后无法定位大窗轨道");
+  await page.mouse.move(refreshedBox.x + refreshedBox.width * 0.5, refreshedBox.y + refreshedBox.height * 0.45);
+  await page.mouse.down({ button: "left" });
+  await page.mouse.move(refreshedBox.x + refreshedBox.width * 0.5, refreshedBox.y - 32, { steps: 3 });
+  await page.locator(".history-precision-overlay").waitFor({ state: "visible" });
+  await page.keyboard.press("Escape");
+  await page.locator(".history-precision-overlay").waitFor({ state: "hidden" });
+  await page.mouse.up({ button: "left" });
+  assert.equal(await dialog.isVisible(), true, "Escape 关闭精细拖拽后大悬浮窗应保持打开");
+
+  await page.mouse.click(refreshedBox.x + refreshedBox.width * 0.4, refreshedBox.y + 18);
+  const lightbox = page.locator(".history-lightbox");
+  await lightbox.waitFor({ state: "visible" });
+  await page.keyboard.press("Escape");
+  await lightbox.waitFor({ state: "hidden" });
+  assert.equal(await dialog.isVisible(), true, "Escape 关闭大图后大悬浮窗应保持打开");
+
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+  assert.equal(await page.locator(".node-detail-modal").isVisible(), true, "Escape 关闭大悬浮窗不应穿透关闭底层抽屉");
+  const focusRestored = await page.evaluate(() => document.activeElement?.getAttribute("title") === "放大查看时间线");
+  assert.equal(focusRestored, true, "关闭大悬浮窗后焦点应回到放大按钮");
+
+  // Late nearest lookup must not open lightbox after collapse
+  await panel.getByTitle("放大查看时间线").click();
+  await dialog.waitFor({ state: "visible" });
+  const expandedBoxForLate = await expandedTrack.boundingBox();
+  assert.ok(expandedBoxForLate, "无法定位延迟测试的大窗轨道");
+  const gate = createDeferredGate();
+  log.nearestGate = gate;
+  await page.mouse.click(expandedBoxForLate.x + expandedBoxForLate.width * 0.45, expandedBoxForLate.y + 18);
+  await waitUntil(() => gate.claimed, 2_000, "延迟 nearest 请求发出");
+  await dialog.getByTitle("关闭放大时间线").click();
+  await dialog.waitFor({ state: "hidden" });
+  gate.release();
+  log.nearestGate = null;
+  await page.waitForTimeout(150);
+  assert.equal(await page.locator(".history-lightbox").count(), 0, "收起后迟到的 nearest 响应不应误弹大图");
+
+  // Restore default filters cleanly
+  await panel.getByRole("button", { name: "过滤", exact: true }).click();
+  await panel.locator(".history-filter-popover").getByRole("button", { name: "全部显示" }).click();
+  await panel.getByRole("button", { name: "过滤", exact: true }).click();
+
+  return {
+    drawerTrackWidth: Math.round(drawerTrackBox.width),
+    expandedTrackWidth: Math.round(expandedTrackBox.width),
+    drawerBucketCount,
+    expandedBucketCount,
+    escapeStackUnwoundCleanly: true,
+    lateNearestGuarded: true,
+  };
+}
+
+async function assertContainerLayoutHealthy(page, rootSelector, viewport) {
+  const result = await page.evaluate(({ selector, vp }) => {
+    const root = document.querySelector(selector);
+    if (!root) return { ok: false, reason: `未找到容器 ${selector}` };
+    const rootRect = root.getBoundingClientRect();
+    const docOverflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+    const rootOverflow = root.scrollWidth - root.clientWidth;
+    if (docOverflow > 1) return { ok: false, reason: `页面横向溢出 ${docOverflow}px` };
+    if (rootOverflow > 1) return { ok: false, reason: `${selector} 横向溢出 ${rootOverflow}px` };
+    if (rootRect.left < -1 || rootRect.right > vp.width + 1) {
+      return { ok: false, reason: `${selector} 超出视口左右边界: [${rootRect.left}, ${rootRect.right}] vs ${vp.width}` };
+    }
+    const buttons = root.querySelectorAll(".history-range-controls button, .history-header-top button, .history-expanded-header button");
+    for (const btn of buttons) {
+      const rect = btn.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) continue;
+      if (rect.height > 44) return { ok: false, reason: `按钮过高(${rect.height}px): ${btn.textContent?.trim()}` };
+      if (btn.scrollWidth - btn.clientWidth > 2) return { ok: false, reason: `按钮横向截断: ${btn.textContent?.trim()}` };
+      const range = document.createRange();
+      range.selectNodeContents(btn);
+      const text = (btn.textContent ?? "").trim();
+      if (text.length > 0 && range.getClientRects().length > 1) {
+        // Ensure wrapped icon/text nodes do not wrap text lines inside single-line buttons
+        const textRects = [];
+        const walker = document.createTreeWalker(btn, NodeFilter.SHOW_TEXT);
+        let node;
+        while ((node = walker.nextNode())) {
+          if (!node.textContent?.trim()) continue;
+          const r = document.createRange();
+          r.selectNodeContents(node);
+          textRects.push(...r.getClientRects());
+        }
+        const tops = new Set(textRects.map((r) => Math.round(r.top)));
+        if (tops.size > 1) return { ok: false, reason: `按钮文字折行: ${text}` };
+      }
+    }
+    const legendItems = root.querySelectorAll(".history-legend-item");
+    for (const item of legendItems) {
+      const rect = item.getBoundingClientRect();
+      if (rect.height > 32) return { ok: false, reason: `图例项折行: ${item.textContent?.trim()}` };
+    }
+    return { ok: true, rootWidth: Math.round(rootRect.width) };
+  }, { selector: rootSelector, vp: viewport });
+  assert.equal(result.ok, true, `${viewport.width}x${viewport.height} ${rootSelector}: ${result.reason ?? ""}`);
+
+  const root = page.locator(rootSelector);
+  for (const label of ["过滤", "自定义"]) {
+    const trigger = root.getByRole("button", { name: label, exact: true });
+    await trigger.click();
+    const popSelector = label === "过滤" ? ".history-filter-popover" : ".history-custom-popover";
+    const popover = root.locator(popSelector);
+    await popover.waitFor({ state: "visible" });
+    const popCheck = await popover.evaluate((el, vpWidth) => {
+      const rect = el.getBoundingClientRect();
+      return {
+        leftOk: rect.left >= -1,
+        rightOk: rect.right <= vpWidth + 1,
+        overflowX: el.scrollWidth - el.clientWidth,
+      };
+    }, viewport.width);
+    assert.equal(popCheck.leftOk && popCheck.rightOk && popCheck.overflowX <= 1, true, `${viewport.width}x${viewport.height} ${popSelector} 越界或溢出: ${JSON.stringify(popCheck)}`);
+    await trigger.click();
+    await popover.waitFor({ state: "hidden" });
+  }
+  return result.rootWidth;
+}
+
+async function verifyResponsiveTimelineLayouts(page, panel) {
+  const viewports = [
+    { width: 1920, height: 1080 },
+    { width: 1440, height: 900 },
+    { width: 1280, height: 800 },
+    { width: 1024, height: 768 },
+    { width: 860, height: 760 },
+    { width: 768, height: 900 },
+    { width: 560, height: 800 },
+    { width: 390, height: 844 },
+    { width: 360, height: 780 },
+  ];
+  const checked = [];
+  for (const vp of viewports) {
+    await page.setViewportSize(vp);
+    await page.waitForTimeout(80);
+    const drawerWidth = await assertContainerLayoutHealthy(page, ".history-panel", vp);
+    await panel.getByTitle("放大查看时间线").click();
+    const dialog = page.locator(".history-expanded-dialog");
+    await dialog.waitFor({ state: "visible" });
+    const dialogWidth = await assertContainerLayoutHealthy(page, ".history-expanded-dialog", vp);
+    await dialog.getByTitle("关闭放大时间线").click();
+    await dialog.waitFor({ state: "hidden" });
+    checked.push({ viewport: `${vp.width}x${vp.height}`, drawerWidth, dialogWidth });
+  }
+  await page.setViewportSize({ width: 1100, height: 800 });
+  return checked;
 }
 
 async function dispatchTouchScroll(page, x, startY, endY) {
@@ -1609,7 +2003,18 @@ async function runMobileScenario(browser) {
   const page = await context.newPage();
   const log = createMockLog();
   try {
-    const { track, pageErrors } = await openTimeline(page, 390, log);
+    const { panel, track, pageErrors } = await openTimeline(page, log);
+    await panel.getByRole("button", { name: "6h", exact: true }).click();
+    await track.waitFor({ state: "visible" });
+    const tabStyle = await panel.locator(".history-range-tabs").evaluate((tabs) => {
+      const active = tabs.querySelector("button.active");
+      return {
+        verticalOverflow: tabs.scrollHeight - tabs.clientHeight,
+        scrollbarWidth: getComputedStyle(tabs).scrollbarWidth,
+        underlineHeight: getComputedStyle(active).borderBottomWidth,
+      };
+    });
+    assert.deepEqual(tabStyle, { verticalOverflow: 0, scrollbarWidth: "none", underlineHeight: "2px" });
     const box = await track.boundingBox();
     assert.ok(box, "无法定位移动端时间轴");
     await page.touchscreen.tap(box.x + box.width * 0.52, box.y + box.height * 0.3);
@@ -1620,8 +2025,8 @@ async function runMobileScenario(browser) {
     assert.equal(log.eventPageRequests.length, 0, "移动端 tap 不应预取桌面精细事件分页数据");
     if (await page.locator(".history-lightbox").isVisible()) await page.getByTitle("关闭大图").click();
 
-    const modal = page.locator(".modal.node-detail-modal");
-    await modal.evaluate((element) => {
+    const scroller = page.locator(".node-detail-modal .node-modal-body");
+    await scroller.evaluate((element) => {
       const trackElement = element.querySelector(".history-timeline-track");
       if (!(trackElement instanceof HTMLElement)) return;
       const modalRect = element.getBoundingClientRect();
@@ -1634,10 +2039,10 @@ async function runMobileScenario(browser) {
       ));
     });
     await page.waitForTimeout(50);
-    const beforeScroll = await modal.evaluate((element) => element.scrollTop);
+    const beforeScroll = await scroller.evaluate((element) => element.scrollTop);
     const preScrollTrackBox = await track.boundingBox();
     assert.ok(preScrollTrackBox, "无法定位滚动前的移动端时间轴");
-    const scrollMetrics = await modal.evaluate((element) => ({
+    const scrollMetrics = await scroller.evaluate((element) => ({
       maxScrollTop: Math.max(0, element.scrollHeight - element.clientHeight),
     }));
     const touchX = preScrollTrackBox.x + preScrollTrackBox.width / 2;
@@ -1645,7 +2050,7 @@ async function runMobileScenario(browser) {
     const scrollDown = beforeScroll + 40 <= scrollMetrics.maxScrollTop;
     await dispatchTouchScroll(page, touchX, touchStartY, touchStartY + (scrollDown ? -40 : 40));
     await page.waitForTimeout(100);
-    const afterScroll = await modal.evaluate((element) => element.scrollTop);
+    const afterScroll = await scroller.evaluate((element) => element.scrollTop);
     assert.ok(Math.abs(afterScroll - beforeScroll) > 20, `移动端真实触控滚动未生效: ${beforeScroll} -> ${afterScroll}`);
     assert.equal(await page.locator(".history-precision-overlay").count(), 0, "移动端滚动不应打开精细浮层");
     const postScrollTrackBox = await track.boundingBox();
@@ -1670,6 +2075,7 @@ async function runMobileScenario(browser) {
     assert.deepEqual(pageErrors, [], `页面运行异常: ${pageErrors.join("; ")}`);
     return {
       viewport: "390x844",
+      tabsWithoutScrollbar: true,
       nearestQueries: log.nearestRequests.length,
       postScrollNearestQueries: log.nearestRequests.length - nearestBeforePostScrollTap,
       scrollDelta: afterScroll - beforeScroll,

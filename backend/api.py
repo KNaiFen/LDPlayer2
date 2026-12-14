@@ -989,8 +989,9 @@ def _initialize_backend_runtime() -> None:
 NODE_EVENT_LIMIT_MAX = 200
 SIGNIFICANT_DETECTION_RESULTS = {"warned", "threshold_reboot", "reboot", "quit_success", "click"}
 SIGNIFICANT_DETECTION_SKIPS = {"not_moved", "invalid_screenshot"}
-STUCK_PREVIEW_DETECTION_RESULTS = {"threshold_reboot", "reboot", "quit_success"}
-STUCK_PREVIEW_OPERATIONAL_ACTIONS = {"scheduler_timeout_stop", "scheduler_policy_stop"}
+STUCK_PREVIEW_DETECTION_TYPES = {"threshold_reboot": "stuck", "reboot": "stuck", "quit_success": "stop_success"}
+STUCK_PREVIEW_OPERATIONAL_TYPES = {"scheduler_timeout_stop": "timeout", "scheduler_policy_stop": "policy_stop"}
+STUCK_PREVIEW_EVENT_TYPES = ("stuck", "timeout", "stop_success", "policy_stop", "other")
 NEARBY_DETECTION_EVENT_SECONDS = 180
 STUCK_PREVIEW_PAGE_LIMIT_DEFAULT = 100
 STUCK_PREVIEW_PAGE_LIMIT_MAX = 200
@@ -1237,22 +1238,6 @@ def _stuck_detection_label(result: str) -> str:
     }.get(result, "卡死事件")
 
 
-def _stuck_detection_event_type(result: str) -> str:
-    if result in {"threshold_reboot", "reboot"}:
-        return "stuck"
-    if result == "quit_success":
-        return "stop_success"
-    return "other"
-
-
-def _stuck_operational_event_type(kind: str) -> str:
-    if kind == "timeout_stop":
-        return "timeout"
-    if kind == "stop_policy":
-        return "policy_stop"
-    return "other"
-
-
 def _stuck_operational_label(kind: str, fallback: str) -> str:
     return {
         "timeout_stop": "超时停止",
@@ -1273,7 +1258,7 @@ def _stuck_preview_event_item(
         "node_id": int(event["node_id"]),
         "node_key": event["node_key"],
         "result": event["result"],
-        "event_type": _stuck_detection_event_type(str(event.get("result") or "")),
+        "event_type": STUCK_PREVIEW_DETECTION_TYPES.get(event["result"], "other"),
         "label": _stuck_detection_label(str(event.get("result") or "")),
         "matched_rule_id": event.get("matched_rule_id"),
         "matched_action": event.get("matched_action"),
@@ -1313,7 +1298,7 @@ def _stuck_preview_operational_item(
         "node_id": int(event["node_id"]),
         "node_key": str(event.get("node_key") or node_key(str(event["core_id"]), int(event["node_id"]))),
         "result": kind,
-        "event_type": _stuck_operational_event_type(kind),
+        "event_type": STUCK_PREVIEW_OPERATIONAL_TYPES.get(event["action"], "other"),
         "label": _stuck_operational_label(kind, str(normalized.get("label") or "")),
         "matched_rule_id": None,
         "matched_action": None,
@@ -1405,7 +1390,7 @@ def _operational_detection_events_by_node(rows: list[dict[str, Any]]) -> dict[st
     detection_rows = task_center.metrics.list_detection_events_between(
         min(event_times) - timedelta(seconds=NEARBY_DETECTION_EVENT_SECONDS),
         max(event_times) + timedelta(microseconds=1),
-        results=STUCK_PREVIEW_DETECTION_RESULTS,
+        results=STUCK_PREVIEW_DETECTION_TYPES,
         node_keys=node_keys,
         limit=query_limit,
     )
@@ -1484,6 +1469,8 @@ def _stuck_preview_dashboard_response(
     summary: bool = False,
     limit: int = STUCK_PREVIEW_PAGE_LIMIT_DEFAULT,
     cursor: str | None = None,
+    event_types: str | None = None,
+    node_key: str | None = None,
 ) -> dict[str, Any]:
     if start_day or end_day:
         start_day_text = start_day or day or date.today().isoformat()
@@ -1496,40 +1483,34 @@ def _stuck_preview_dashboard_response(
     if start_date > end_date:
         raise HTTPException(status_code=422, detail="start_day must be before end_day")
     start_at = datetime.fromisoformat(start_date.isoformat())
-    end_at = datetime.fromisoformat(end_date.isoformat()) + timedelta(days=1)
+    end_at = datetime.combine(end_date, datetime.max.time())
     page_limit = _stuck_preview_page_limit(limit)
     decoded_cursor = _stuck_preview_decode_cursor(cursor)
-    configured_node_keys = sorted(str(key) for key in task_center.nodes)
-    detection_total = task_center.metrics.count_detection_events_for_range(
-        start_date,
-        end_date,
-        results=STUCK_PREVIEW_DETECTION_RESULTS,
-    )
-    operational_total = 0
-    if configured_node_keys:
-        operational_total = operational_events.count(
-            category="node",
-            actions=STUCK_PREVIEW_OPERATIONAL_ACTIONS,
-            node_keys=configured_node_keys,
-            start_at=start_at,
-            end_at=end_at,
-        )
+    requested_types = {part.strip() for part in event_types.split(",")} if event_types and event_types.strip() else set(STUCK_PREVIEW_EVENT_TYPES)
+    if requested_types.difference(STUCK_PREVIEW_EVENT_TYPES):
+        raise HTTPException(status_code=422, detail="invalid event_types")
+    configured_node_keys = list(task_center.nodes)
+    operational_range = {"category": "node", "start_at": start_at, "end_at": end_at}
     if summary:
+        detection_total = task_center.metrics.count_detection_events_for_range(
+            start_date, end_date, results=STUCK_PREVIEW_DETECTION_TYPES,
+        )
+        operational_total = operational_events.count(
+            **operational_range, actions=STUCK_PREVIEW_OPERATIONAL_TYPES, node_keys=configured_node_keys,
+        ) if configured_node_keys else 0
         summary_node_keys = {
             _stuck_preview_node_key_from_event(ref)
             for ref in task_center.metrics.list_detection_event_node_refs_for_range(
                 start_date,
                 end_date,
-                results=STUCK_PREVIEW_DETECTION_RESULTS,
+                results=STUCK_PREVIEW_DETECTION_TYPES,
             )
         }
         if configured_node_keys:
             for ref in operational_events.list_node_refs(
-                category="node",
-                actions=STUCK_PREVIEW_OPERATIONAL_ACTIONS,
+                **operational_range,
+                actions=STUCK_PREVIEW_OPERATIONAL_TYPES,
                 node_keys=configured_node_keys,
-                start_at=start_at,
-                end_at=end_at,
             ):
                 ref_node_key = _stuck_preview_node_key_from_event(ref)
                 if ref_node_key in task_center.nodes:
@@ -1547,21 +1528,62 @@ def _stuck_preview_dashboard_response(
             has_more=False,
             next_cursor=None,
         )
+    results = [result for result, kind in STUCK_PREVIEW_DETECTION_TYPES.items() if kind in requested_types]
+    actions = [action for action, kind in STUCK_PREVIEW_OPERATIONAL_TYPES.items() if kind in requested_types]
+    detection_node_keys = [node_key] if node_key else None
+    operational_node_keys = [key for key in configured_node_keys if not node_key or key == node_key]
+    stats: dict[str, Any] = {}
+    if decoded_cursor is None:
+        detection_counts = task_center.metrics.count_detection_events_by_node_and_result(
+            start_date, end_date, results=STUCK_PREVIEW_DETECTION_TYPES,
+        )
+        operational_counts = operational_events.count_by_node_and_action(
+            **operational_range, actions=STUCK_PREVIEW_OPERATIONAL_TYPES, node_keys=configured_node_keys,
+        ) if configured_node_keys else []
+        node_counts: dict[str, int] = {}
+        event_type_counts = dict.fromkeys(STUCK_PREVIEW_EVENT_TYPES, 0)
+        for row, kind in (
+            [(row, STUCK_PREVIEW_DETECTION_TYPES[row["result"]]) for row in detection_counts]
+            + [(row, STUCK_PREVIEW_OPERATIONAL_TYPES[row["action"]]) for row in operational_counts]
+        ):
+            key = row["node_key"]
+            count = row["count"]
+            node_counts[key] = node_counts.get(key, 0) + count
+            if not node_key or key == node_key:
+                event_type_counts[kind] += count
+        node_order = {key: index for index, key in enumerate(task_center.indexes)}
+        stats["available_nodes"] = [
+            {
+                "node_key": key,
+                "name": task_center.node_configs[key].name if key in task_center.node_configs else key.rsplit(":", 1)[-1],
+                "event_count": node_counts[key],
+            }
+            for key in sorted(node_counts, key=lambda key: (node_order.get(key, len(node_order)), key))
+        ]
+        stats["event_type_counts"] = event_type_counts
+        total_events = sum(event_type_counts[kind] for kind in requested_types)
+    else:
+        total_events = task_center.metrics.count_detection_events_for_range(
+            start_date, end_date, results=results, node_keys=detection_node_keys,
+        ) if results else 0
+        if actions and operational_node_keys:
+            total_events += operational_events.count(
+                **operational_range, actions=actions, node_keys=operational_node_keys,
+            )
     detection_events = task_center.metrics.list_detection_events_for_range(
         start_date,
         end_date,
-        results=STUCK_PREVIEW_DETECTION_RESULTS,
+        results=results,
+        node_keys=detection_node_keys,
         limit=page_limit + 1,
         **_stuck_preview_cursor_filter("detection", decoded_cursor),
-    )
+    ) if results else []
     operational_rows: list[dict[str, Any]] = []
-    if configured_node_keys:
+    if actions and operational_node_keys:
         operational_rows = operational_events.list(
-            category="node",
-            actions=STUCK_PREVIEW_OPERATIONAL_ACTIONS,
-            node_keys=configured_node_keys,
-            start_at=start_at,
-            end_at=end_at,
+            **operational_range,
+            actions=actions,
+            node_keys=operational_node_keys,
             limit=page_limit + 1,
             max_limit=page_limit + 1,
             **_stuck_preview_cursor_filter("operational", decoded_cursor),
@@ -1611,10 +1633,10 @@ def _stuck_preview_dashboard_response(
         if item is not None:
             items.append(item)
     nodes = _stuck_preview_grouped_nodes(items)
-    return _stuck_preview_range_response_base(
+    response = _stuck_preview_range_response_base(
         start_date,
         end_date,
-        total_events=detection_total + operational_total,
+        total_events=total_events,
         preview_count=sum(group["preview_count"] for group in nodes),
         node_count=len(nodes),
         summary_only=False,
@@ -1624,6 +1646,7 @@ def _stuck_preview_dashboard_response(
         has_more=has_more,
         next_cursor=next_cursor,
     )
+    return {**response, **stats}
 
 
 def _nearby_detection_screenshot_payload(
@@ -2148,6 +2171,32 @@ def _timeline_events_for_node(
     )
 
 
+def _iter_numbered_timeline_events(
+    core_id: str,
+    node_id: int,
+    *,
+    start_at: datetime,
+    end_at: datetime,
+    snapshot: dict[str, int],
+    cursor_key: tuple[datetime, int, int] | None = None,
+) -> Iterator[dict[str, Any]]:
+    scan_start = (cursor_key[0] if cursor_key else start_at).replace(hour=0, minute=0, second=0, microsecond=0)
+    day = None
+    counts: dict[str, int] = {}
+    for event in _iter_timeline_events_for_node(core_id, node_id, start_at=scan_start, end_at=end_at, **snapshot):
+        key = _timeline_event_sort_key(event)
+        event_day = key[0].date()
+        if event_day != day:
+            day = event_day
+            counts.clear()
+        group = _timeline_event_group(event)
+        if group is not None:
+            counts[group] = counts.get(group, 0) + 1
+            event["daily_occurrence_index"] = counts[group]
+        if key[0] >= start_at and (cursor_key is None or key > cursor_key):
+            yield event
+
+
 def _timeline_event_metadata(core_id: str, node_id: int) -> dict[str, Any]:
     key = node_key(core_id, node_id)
     operational = operational_events.timeline_event_metadata(core_id=core_id, node_id=node_id)
@@ -2228,7 +2277,7 @@ def _timeline_revision(
         "bucket_count": bucket_count,
         "global_version": global_version,
         "events": [
-            [event.get("id"), event.get("created_at"), event.get("timeline_kind")]
+            [event.get("id"), event.get("created_at"), event.get("timeline_kind"), event.get("daily_occurrence_index")]
             for event in events
         ],
     }
@@ -2386,18 +2435,15 @@ def _timeline_events_page_response(
         revision = str(decoded_cursor["revision"])
         cursor_key = decoded_cursor["key"]
         total_count = int(decoded_cursor["total_count"])
-        scan_start_at = max(start_at, cursor_key[0])
         events_probe: list[dict[str, Any]] = []
-        for event in _iter_timeline_events_for_node(
+        for event in _iter_numbered_timeline_events(
             core_id,
             node_id,
-            start_at=scan_start_at,
+            start_at=start_at,
             end_at=end_at,
-            operational_max_id=snapshot["operational_max_id"],
-            detection_max_id=snapshot["detection_max_id"],
+            snapshot=snapshot,
+            cursor_key=cursor_key,
         ):
-            if _timeline_event_sort_key(event) <= cursor_key:
-                continue
             events_probe.append(event)
             if len(events_probe) >= probe_limit:
                 break
@@ -2406,13 +2452,12 @@ def _timeline_events_page_response(
         cursor_key = None
         events_probe = []
         total_count = 0
-        for event in _iter_timeline_events_for_node(
+        for event in _iter_numbered_timeline_events(
             core_id,
             node_id,
             start_at=start_at,
             end_at=end_at,
-            operational_max_id=snapshot["operational_max_id"],
-            detection_max_id=snapshot["detection_max_id"],
+            snapshot=snapshot,
         ):
             total_count += 1
             if len(events_probe) < probe_limit:
@@ -2466,7 +2511,16 @@ def _timeline_events_summary_response(
     metadata = _timeline_event_metadata(core_id, node_id)
     window_start_ms = int(start_ms)
     window_end_ms = int(end_ms)
-    window_events = _timeline_events_for_node(core_id, node_id, start_at=start_at, end_at=end_at)
+    window_events = list(_iter_numbered_timeline_events(
+        core_id,
+        node_id,
+        start_at=start_at,
+        end_at=end_at,
+        snapshot={
+            "operational_max_id": int(metadata["version"]["operational"].get("max_id") or 0),
+            "detection_max_id": int(metadata["version"]["detection"].get("max_id") or 0),
+        },
+    ))
     safe_bucket_count = max(1, min(1024, int(bucket_count)))
     duration_ms = max(1, window_end_ms - window_start_ms)
     buckets_by_index: dict[int, dict[str, Any]] = {}
@@ -3714,6 +3768,8 @@ async def dashboard_stuck_previews(
     summary: bool = False,
     limit: int = STUCK_PREVIEW_PAGE_LIMIT_DEFAULT,
     cursor: str | None = None,
+    event_types: str | None = None,
+    node_key: str | None = None,
     _: None = Depends(_require_auth),
 ) -> dict[str, Any]:
     return await read_aggregation_limiter.run(
@@ -3726,6 +3782,8 @@ async def dashboard_stuck_previews(
             summary,
             limit,
             cursor,
+            event_types,
+            node_key,
         ),
     )
 
@@ -3739,6 +3797,7 @@ async def dashboard_events(
     node_id: int | None = None,
     start_at: str | None = None,
     end_at: str | None = None,
+    cursor: str | None = None,
     _: None = Depends(_require_auth),
 ) -> dict[str, Any]:
     parsed_start_at = _parse_iso_datetime(start_at) if start_at else None
@@ -3750,23 +3809,49 @@ async def dashboard_events(
     if parsed_start_at is not None and parsed_end_at is not None and parsed_start_at > parsed_end_at:
         raise HTTPException(status_code=400, detail="start_at must be before end_at")
     bounded_limit = max(1, min(1000, int(limit)))
-    events = await read_aggregation_limiter.run(
-        "dashboard_events",
-        lambda: asyncio.to_thread(
-            operational_events.list,
-            limit=bounded_limit,
-            category=category,
-            severity=severity,
-            core_id=core_id,
-            node_id=node_id,
-            start_at=parsed_start_at,
-            end_at=parsed_end_at,
-            max_limit=1000,
-        ),
+    probe_limit = bounded_limit + 1
+    before: str | None = None
+    before_id: int | None = None
+    if cursor is not None:
+        try:
+            raw = cursor.encode("ascii")
+            if b"+" in raw or b"/" in raw:
+                raise ValueError("cursor must be URL safe")
+            payload = json.loads(base64.b64decode(raw + b"=" * (-len(raw) % 4), altchars=b"-_", validate=True))
+            if not isinstance(payload, dict) or set(payload) != {"created_at", "id"}:
+                raise ValueError("invalid cursor payload")
+            before, before_id = payload["created_at"], payload["id"]
+            if _parse_iso_datetime(before) is None or type(before_id) is not int or not 0 < before_id <= 2**63 - 1:
+                raise ValueError("invalid cursor position")
+        except (ValueError, UnicodeError, binascii.Error) as error:
+            raise HTTPException(status_code=422, detail="invalid cursor") from error
+    filters = dict(
+        category=category, severity=severity, core_id=core_id, node_id=node_id,
+        start_at=parsed_start_at, end_at=parsed_end_at,
     )
+
+    def load_page() -> tuple[list[dict[str, Any]], int]:
+        return (
+            operational_events.list(limit=probe_limit, max_limit=probe_limit, before=before, before_id=before_id, **filters),
+            operational_events.count(**filters),
+        )
+
+    rows, total_count = await read_aggregation_limiter.run(
+        "dashboard_events", lambda: asyncio.to_thread(load_page),
+    )
+    events = rows[:bounded_limit]
+    has_more = len(rows) > bounded_limit
+    next_cursor = None
+    if has_more:
+        last = events[-1]
+        payload = json.dumps({"created_at": last["created_at"], "id": last["id"]}, separators=(",", ":"))
+        next_cursor = base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii").rstrip("=")
     return {
         "events": events,
         "limit": bounded_limit,
+        "has_more": has_more,
+        "next_cursor": next_cursor,
+        "total_count": total_count,
         "start_at": parsed_start_at.isoformat() if parsed_start_at else None,
         "end_at": parsed_end_at.isoformat() if parsed_end_at else None,
     }

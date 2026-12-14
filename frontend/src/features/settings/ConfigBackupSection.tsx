@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useState } from "react";
 import { X } from "lucide-react";
 import type { ConfigBackup, ConfigDiffResponse } from "../../types";
 import { formatDateTime } from "../../utils";
@@ -6,17 +6,27 @@ import { ModalShell } from "../shared/ui";
 
 export function ConfigBackupSection({
   backups,
+  totalCount,
+  hasMore,
+  loadingMore,
   backupError,
   busy,
+  onLoadMore,
   onDiff,
   onRequestRestore,
 }: {
   backups: ConfigBackup[];
+  totalCount: number;
+  hasMore: boolean;
+  loadingMore: boolean;
   backupError: string;
   busy: boolean;
+  onLoadMore: () => void;
   onDiff: (backup: ConfigBackup) => void;
   onRequestRestore: (backup: ConfigBackup) => void;
 }) {
+  const [expanded, setExpanded] = useState(false);
+  const visibleBackups = expanded ? backups : backups.slice(0, 5);
   return (
     <section className="config-backup-panel">
       <div className="section-heading compact">
@@ -26,7 +36,7 @@ export function ConfigBackupSection({
       </div>
       {backupError && <div className="backup-error">{backupError}</div>}
       <div className="backup-list">
-        {backups.slice(0, 5).map((backup) => (
+        {visibleBackups.map((backup) => (
           <div className="backup-row" key={backup.id}>
             <div>
               <strong>{formatDateTime(backup.created_at)}</strong>
@@ -44,6 +54,18 @@ export function ConfigBackupSection({
         ))}
         {backups.length === 0 && <div className="empty-inline">暂无配置备份</div>}
       </div>
+      {(backups.length > 5 || hasMore) && (
+        <div className="button-row backup-list-actions">
+          <button className="secondary-button" type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+            {expanded ? "收起" : `展开全部已加载（当前 ${visibleBackups.length} / 已加载 ${backups.length} 条）`}
+          </button>
+          {expanded && hasMore && (
+            <button className="secondary-button" type="button" disabled={busy || loadingMore} onClick={onLoadMore}>
+              {loadingMore ? "加载中…" : `加载更多备份（已加载 ${backups.length} / 共 ${totalCount} 条）`}
+            </button>
+          )}
+        </div>
+      )}
     </section>
   );
 }

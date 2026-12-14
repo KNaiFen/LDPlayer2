@@ -12,6 +12,7 @@ import {
 import type {
   AppSettingsConfig,
   ConfigBackup,
+  ConfigBackupsResponse,
   ConfigDiffResponse,
   SchedulerConfig,
   SettingsConfigResponse,
@@ -49,7 +50,9 @@ export function useSettingsPageState({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [pendingReloadDiscard, setPendingReloadDiscard] = useState(false);
-  const [backups, setBackups] = useState<ConfigBackup[]>([]);
+  const [backupPage, setBackupPage] = useState<ConfigBackupsResponse | null>(null);
+  const [backupsLoadingMore, setBackupsLoadingMore] = useState(false);
+  const backupRequestRef = useRef<AbortController | null>(null);
   const [backupError, setBackupError] = useState("");
   const [diffResult, setDiffResult] = useState<ConfigDiffResponse | null>(null);
   const [diffOpen, setDiffOpen] = useState(false);
@@ -59,16 +62,35 @@ export function useSettingsPageState({
   const [testEmailError, setTestEmailError] = useState("");
   const [testEmailNotice, setTestEmailNotice] = useState("");
 
-  async function loadConfigBackups(): Promise<boolean> {
+  async function loadConfigBackups(cursor?: string): Promise<boolean> {
+    if (cursor && backupRequestRef.current) return false;
+    backupRequestRef.current?.abort();
+    const controller = new AbortController();
+    backupRequestRef.current = controller;
+    setBackupsLoadingMore(Boolean(cursor));
     try {
-      const backupData = await fetchConfigBackups();
-      setBackups(backupData.backups);
+      const backupData = await fetchConfigBackups({ cursor }, controller.signal);
+      if (backupRequestRef.current !== controller) return false;
+      setBackupPage((current) => cursor && current
+        ? { ...backupData, backups: [...current.backups, ...backupData.backups] }
+        : backupData);
       setBackupError("");
       return true;
     } catch (err) {
-      setBackupError(`备份列表刷新失败：${err instanceof Error ? err.message : "接口请求失败"}`);
+      if (backupRequestRef.current === controller) {
+        setBackupError(`${cursor ? "加载更多备份失败" : "备份列表刷新失败"}：${err instanceof Error ? err.message : "接口请求失败"}`);
+      }
       return false;
+    } finally {
+      if (backupRequestRef.current === controller) {
+        backupRequestRef.current = null;
+        setBackupsLoadingMore(false);
+      }
     }
+  }
+
+  function loadMoreBackups() {
+    if (backupPage?.has_more && backupPage.next_cursor) void loadConfigBackups(backupPage.next_cursor);
   }
 
   async function load(options: { force?: boolean } = {}) {
@@ -76,6 +98,7 @@ export function useSettingsPageState({
       setPendingReloadDiscard(true);
       return;
     }
+    void loadConfigBackups();
     try {
       setLoading(true);
       const next = await fetchSettingsConfig();
@@ -86,7 +109,6 @@ export function useSettingsPageState({
       setTestEmailError("");
       setTestEmailNotice("");
       setPendingReloadDiscard(false);
-      void loadConfigBackups();
     } catch (err) {
       setError(err instanceof Error ? err.message : "加载设置失败");
     } finally {
@@ -223,6 +245,10 @@ export function useSettingsPageState({
 
   useEffect(() => {
     void load({ force: true });
+    return () => {
+      backupRequestRef.current?.abort();
+      backupRequestRef.current = null;
+    };
   }, []);
 
   const dirty = isSettingsDraftDirty(draft, response);
@@ -293,7 +319,11 @@ export function useSettingsPageState({
     error,
     notice,
     pendingReloadDiscard,
-    backups,
+    backups: backupPage?.backups ?? [],
+    backupsTotalCount: backupPage?.total_count ?? 0,
+    backupsHasMore: backupPage?.has_more ?? false,
+    backupsNextCursor: backupPage?.next_cursor ?? null,
+    backupsLoadingMore,
     backupError,
     diffResult,
     diffOpen,
@@ -310,6 +340,7 @@ export function useSettingsPageState({
     setRecognitionTab,
     setError,
     load,
+    loadMoreBackups,
     save,
     showCurrentDiff,
     showBackupDiff,

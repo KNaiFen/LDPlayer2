@@ -27,16 +27,19 @@ export type NodeRuntimeMetricGroup = RuntimeMetricsGroup & { nodeMetric: Runtime
 
 export const SCREENSHOT_HISTORY_REFRESH_MS = 15000;
 export const NODE_EVENTS_PAGE_SIZE = 100;
-export const DETECTION_EVENTS_PAGE_SIZE = 20;
+export const DETECTION_EVENTS_PAGE_SIZE = 50;
 export const NODE_LOG_SCROLL_THRESHOLD_PX = 48;
 export const DETAIL_NODE_REFRESH_MS = 5000;
-export const SCREENSHOT_HISTORY_RANGE_OPTIONS: Array<{ label: string; hours: number | null }> = [
-  { label: "1h", hours: 1 },
-  { label: "6h", hours: 6 },
-  { label: "12h", hours: 12 },
-  { label: "24h", hours: 24 },
-  { label: "七天", hours: null },
-];
+export type TimelineRelativePreset = "1h" | "6h" | "12h";
+export type TimelineNaturalRange = "today" | "yesterday" | "3d" | "7d";
+export type TimelineFixedRange = { startMs: number; endMs: number; kind: TimelineNaturalRange | "custom" };
+
+export const SCREENSHOT_HISTORY_RANGE_OPTIONS = [
+  { label: "1h", value: "1h" },
+  { label: "6h", value: "6h" },
+  { label: "今天", value: "today" },
+  { label: "昨天", value: "yesterday" },
+] as const;
 export type TimelineEventFilterKey = "launch" | "stop_success" | "timeout_stop" | "reboot" | "other";
 export type TimelineFilters = {
   preview: {
@@ -501,15 +504,62 @@ export function nodeTimelinePointLabel(event: NodeTimelineEvent): string {
   return event.label;
 }
 
+export function formatTimelineEventDailyOccurrence(event: NodeTimelineEvent, now = new Date()): string {
+  const index = event.daily_occurrence_index;
+  if (index == null || !Number.isInteger(index) || index <= 0) return "";
+  const today = toDateInputValue(new Date(event.created_at)) === toDateInputValue(now);
+  return `${today ? "今日" : "当日"}第 ${index} 次`;
+}
+
 export function nodeTimelineEventTitle(event: NodeTimelineEvent): string {
   const parts = [
     nodeTimelinePointLabel(event),
+    formatTimelineEventDailyOccurrence(event),
     formatDateTime(event.created_at),
     nodeTimelineEventDisplayText(event),
   ];
   const screenshotText = nodeEventScreenshotText(event);
   if (screenshotText) parts.push(`截图 ${screenshotText}`);
   return parts.filter(Boolean).join(" · ");
+}
+
+export function hitTimelineEventBucket(
+  clientX: number,
+  trackRect: Pick<DOMRect, "left" | "width">,
+  buckets: readonly TimelineEventVisualBucket[],
+  bucketCount: number,
+): TimelineEventVisualBucket | null {
+  const offset = clientX - trackRect.left;
+  if (trackRect.width <= 0 || bucketCount <= 0 || offset < 0 || offset > trackRect.width) return null;
+  const bucketWidth = trackRect.width / bucketCount;
+  const radius = Math.max(14, bucketWidth / 2 + 6);
+  let nearest: TimelineEventVisualBucket | null = null;
+  let bestDistance = Infinity;
+  for (const bucket of buckets) {
+    if (!bucket.event || bucket.count <= 0) continue;
+    const distance = Math.abs(offset - (bucket.index + 0.5) * bucketWidth);
+    if (distance <= radius && distance < bestDistance) {
+      bestDistance = distance;
+      nearest = bucket;
+    }
+  }
+  return nearest;
+}
+
+export function timelineNaturalDayRange(
+  kind: TimelineNaturalRange,
+  nowMs = Date.now(),
+  latestCapturedAt = 0,
+): TimelineFixedRange {
+  const now = new Date(nowMs);
+  const year = now.getFullYear();
+  const month = now.getMonth();
+  const day = now.getDate();
+  const dayOffset = kind === "7d" ? 6 : kind === "3d" ? 2 : kind === "yesterday" ? 1 : 0;
+  const startMs = new Date(year, month, day - dayOffset).getTime();
+  const endCap = new Date(year, month, day + (kind === "yesterday" ? 0 : 1)).getTime() - 1;
+  const endMs = kind === "yesterday" ? endCap : Math.min(endCap, Math.max(nowMs, latestCapturedAt, startMs + 60_000));
+  return { kind, startMs, endMs };
 }
 
 export function screenshotHistoryPosition(item: ScreenshotHistoryItem, startMs: number, endMs: number): number {

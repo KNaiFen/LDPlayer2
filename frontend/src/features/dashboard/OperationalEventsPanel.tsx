@@ -1,11 +1,16 @@
 import React, { useEffect, useState } from "react";
 import { X } from "lucide-react";
 import { fetchDashboardEvents } from "../../api";
-import type { OperationalEvent } from "../../types";
+import type { OperationalEvent, OperationalEventsResponse } from "../../types";
 import { formatDateTime } from "../../utils";
 import { operationalEventDisplayText } from "../events/formatters";
 import { datetimeLocalInputToMs, toDatetimeLocalInputValue } from "../shared/date";
 import { ModalShell } from "../shared/ui";
+import { useDashboardHistoryPages } from "./useDashboardHistoryPages";
+
+function mergeEventPages(current: OperationalEventsResponse, page: OperationalEventsResponse): OperationalEventsResponse {
+  return { ...page, events: [...current.events, ...page.events] };
+}
 
 export function OperationalEventsPanel({ events }: { events: OperationalEvent[] }) {
   const [expandedEventsOpen, setExpandedEventsOpen] = useState(false);
@@ -48,19 +53,19 @@ export function OperationalEventsPanel({ events }: { events: OperationalEvent[] 
         </div>
       </div>
 
-      {expandedEventsOpen && <OperationalEventsModal events={events} onClose={() => setExpandedEventsOpen(false)} />}
+      {expandedEventsOpen && <OperationalEventsModal onClose={() => setExpandedEventsOpen(false)} />}
     </>
   );
 }
 
-function OperationalEventsModal({ events, onClose }: { events: OperationalEvent[]; onClose: () => void }) {
-  const [modalEvents, setModalEvents] = useState<OperationalEvent[]>(events);
+function OperationalEventsModal({ onClose }: { onClose: () => void }) {
   const [eventRangeStart, setEventRangeStart] = useState("");
   const [eventRangeEnd, setEventRangeEnd] = useState("");
-  const [eventRangeLoading, setEventRangeLoading] = useState(false);
   const [eventRangeError, setEventRangeError] = useState("");
+  const { data, loading, error, canLoadMore, start, loadMore } = useDashboardHistoryPages(mergeEventPages);
+  const modalEvents = data?.events ?? [];
 
-  async function loadEventHistory(startValue = eventRangeStart, endValue = eventRangeEnd) {
+  function loadEventHistory(startValue = eventRangeStart, endValue = eventRangeEnd) {
     const startMs = datetimeLocalInputToMs(startValue);
     const endMs = datetimeLocalInputToMs(endValue);
     if (startValue && startMs === null) {
@@ -76,19 +81,9 @@ function OperationalEventsModal({ events, onClose }: { events: OperationalEvent[
       return;
     }
     setEventRangeError("");
-    setEventRangeLoading(true);
-    try {
-      const response = await fetchDashboardEvents({
-        limit: 500,
-        startAt: startMs === null ? undefined : new Date(startMs).toISOString(),
-        endAt: endMs === null ? undefined : new Date(endMs).toISOString(),
-      });
-      setModalEvents(response.events);
-    } catch (loadError) {
-      setEventRangeError(loadError instanceof Error ? loadError.message : "最近事件加载失败。");
-    } finally {
-      setEventRangeLoading(false);
-    }
+    const startAt = startMs === null ? undefined : new Date(startMs).toISOString();
+    const endAt = endMs === null ? undefined : new Date(endMs).toISOString();
+    start((cursor, limit, signal) => fetchDashboardEvents({ cursor, limit, startAt, endAt }, signal));
   }
 
   function resetToRecentWeek() {
@@ -108,7 +103,10 @@ function OperationalEventsModal({ events, onClose }: { events: OperationalEvent[
       <div className="modal-header">
         <div>
           <h2>最近事件历史</h2>
-          <p className="mono">最多 500 条 · 当前 {modalEvents.length} 条</p>
+          <p className="mono" role="status">
+            已加载 {modalEvents.length.toLocaleString()} / 共 {data?.total_count.toLocaleString() ?? "—"} 条
+            {loading && " · 补全中…"}
+          </p>
         </div>
         <button className="icon-button" type="button" title="关闭" aria-label="关闭" onClick={onClose}><X size={16} /></button>
       </div>
@@ -138,24 +136,29 @@ function OperationalEventsModal({ events, onClose }: { events: OperationalEvent[
           </label>
         </div>
         <div className="event-filter-actions">
-          <button className="secondary-button" type="button" onClick={resetToRecentWeek} disabled={eventRangeLoading}>
+          <button className="secondary-button" type="button" onClick={resetToRecentWeek}>
             近 7 天
           </button>
-          <button className="dark-button" type="submit" disabled={eventRangeLoading}>
+          <button className="dark-button" type="submit">
             查询
           </button>
         </div>
       </form>
-      {eventRangeError && <div className="form-error">{eventRangeError}</div>}
+      {(eventRangeError || error) && <div className="form-error">{eventRangeError || error}</div>}
       <div className="operations-list events modal-events-list">
-        {eventRangeLoading && <span>正在加载最近事件...</span>}
-        {!eventRangeLoading && modalEvents.map((event) => (
+        {loading && !data && <span>正在加载最近事件...</span>}
+        {modalEvents.map((event) => (
           <span className={`event-line ${event.severity}`} key={event.id}>
             <em className="mono">{formatDateTime(event.created_at)}</em>
             {operationalEventDisplayText(event)}
           </span>
         ))}
-        {!eventRangeLoading && modalEvents.length === 0 && <span>当前时间范围内暂无运维事件</span>}
+        {!loading && !error && modalEvents.length === 0 && <span>当前时间范围内暂无运维事件</span>}
+        {canLoadMore && !loading && (
+          <button className="secondary-button" type="button" onClick={loadMore}>
+            {error ? "重试加载更多" : "继续加载更多（+1,000）"}
+          </button>
+        )}
       </div>
     </ModalShell>
   );

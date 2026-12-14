@@ -1,9 +1,9 @@
-import type { StuckPreviewEvent, StuckPreviewResponse } from "../../types";
+import type { StuckPreviewEvent, StuckPreviewEventType, StuckPreviewResponse } from "../../types";
 import { stateText } from "../../utils";
 import { toDateInputValue } from "../shared/date";
 
 export type StuckPreviewRangePreset = "today" | "yesterday" | "3d" | "7d" | "custom";
-export type StuckPreviewEventType = "stuck" | "timeout" | "stop_success" | "policy_stop" | "other";
+export type { StuckPreviewEventType } from "../../types";
 
 export const STUCK_PREVIEW_RANGE_PRESETS: Array<{ value: StuckPreviewRangePreset; label: string }> = [
   { value: "today", label: "今天" },
@@ -54,12 +54,19 @@ export function mergeStuckPreviewResponses(current: StuckPreviewResponse, next: 
       preview_count: events.filter((event) => event.image_id).length,
     };
   });
+  const availableNodes = next.available_nodes ?? current.available_nodes;
+  if (availableNodes) {
+    const nodeOrder = new Map(availableNodes.map((node, index) => [node.node_key, index]));
+    nodes.sort((left, right) => (nodeOrder.get(left.node_key) ?? nodeOrder.size) - (nodeOrder.get(right.node_key) ?? nodeOrder.size));
+  }
   return {
     ...next,
     summary_only: false,
     nodes,
     node_count: nodes.length,
     preview_count: nodes.reduce((total, node) => total + node.preview_count, 0),
+    available_nodes: availableNodes,
+    event_type_counts: next.event_type_counts ?? current.event_type_counts,
   };
 }
 

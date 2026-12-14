@@ -423,6 +423,59 @@ class OperationalDashboardApiTests(unittest.TestCase):
         self.assertEqual(first.json()["total_events"], 2)
         self.assertEqual(second.json()["total_events"], 2)
 
+    def test_stuck_preview_filters_before_limit_and_reports_range_wide_facets(self) -> None:
+        from ldplayer2_core.operational_events import OperationalEventStore
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = make_config(str(Path(temp_dir) / "metrics.sqlite3"))
+            task_center = TaskCenter(commands=FakeCommands(config), config=config)
+            store = OperationalEventStore(Path(temp_dir) / "events.sqlite3", retention=20)
+            base = datetime.now().replace(hour=12, minute=0, second=0, microsecond=0)
+            for offset, node_id, result in [(0, 2, "quit_success"), (1, 2, "reboot"), (2, 2, "reboot"), (3, 1, "reboot")]:
+                task_center.metrics.record_detection_event(
+                    core_id="default", node_id=node_id, node_key=f"default:{node_id}", screenshot_name=None,
+                    previous_screenshot_name=None, result=result, matched_rule_id=None, matched_action=None,
+                    warning_before=0, warning_after=0, need_quit=False, need_reboot=False, need_click=None,
+                    skipped_reason=None, details={}, when=base + timedelta(minutes=offset),
+                )
+            for node_id, when in [(2, base), (2, base.replace(hour=0) + timedelta(days=1)), (99, base)]:
+                store.record(
+                    category="node", action="scheduler_timeout_stop", message="timeout", core_id="default",
+                    node_id=node_id, node_key=f"default:{node_id}", when=when,
+                )
+
+            path = "/dashboard/stuck-previews"
+            params = {"day": base.date().isoformat(), "node_key": "default:2", "limit": 1}
+            with (
+                patch.object(api, "task_center", task_center),
+                patch.object(api, "operational_events", store),
+                TestClient(api.app, raise_server_exceptions=False) as client,
+            ):
+                headers = auth_headers(client)
+                filtered = {**params, "event_types": "timeout,stop_success"}
+                first = client.get(path, params=filtered, headers=headers)
+                self.assertEqual(first.status_code, 200, first.text)
+                first_body = first.json()
+                second = client.get(path, params={**filtered, "cursor": first_body["next_cursor"]}, headers=headers)
+                self.assertEqual(second.status_code, 200, second.text)
+                other = client.get(path, params={**params, "event_types": "other"}, headers=headers)
+                invalid = client.get(path, params={**params, "event_types": "stuck,bad"}, headers=headers)
+                missing_node = client.get(path, params={**params, "node_key": "default:99", "event_types": "timeout"}, headers=headers)
+
+        second_body = second.json()
+        self.assertEqual(first_body["total_events"], 2)
+        self.assertEqual(second_body["total_events"], 2)
+        self.assertEqual(first_body["event_type_counts"], {"stuck": 2, "timeout": 1, "stop_success": 1, "policy_stop": 0, "other": 0})
+        self.assertEqual([(item["node_key"], item["event_count"]) for item in first_body["available_nodes"]], [("default:1", 1), ("default:2", 4)])
+        self.assertEqual([page["nodes"][0]["events"][0]["event_type"] for page in [first_body, second_body]], ["stop_success", "timeout"])
+        self.assertFalse(second_body["has_more"])
+        self.assertIsNone(second_body.get("available_nodes"))
+        for empty in (other, missing_node):
+            self.assertEqual(empty.status_code, 200, empty.text)
+            self.assertEqual(empty.json()["nodes"], [])
+            self.assertEqual(empty.json()["total_events"], 0)
+        self.assertEqual(invalid.status_code, 422)
+
     def test_stuck_preview_dashboard_summary_skips_preview_history_scan(self) -> None:
         from ldplayer2_core.operational_events import OperationalEventStore
 
@@ -959,6 +1012,35 @@ class OperationalDashboardApiTests(unittest.TestCase):
         self.assertEqual(body["limit"], 500)
         self.assertEqual(body["start_at"], "2026-06-01T12:00:00")
         self.assertEqual(body["end_at"], "2026-06-01T13:00:00")
+
+    def test_events_cursor_probes_past_max_page_and_breaks_timestamp_ties(self) -> None:
+        from ldplayer2_core.operational_events import OperationalEventStore
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = OperationalEventStore(Path(temp_dir) / "events.sqlite3", retention=1500)
+            when = datetime(2026, 6, 1, 12, 30, 0, 123456)
+            for index in range(1001):
+                store.record(category="preview", action="warning", message=str(index), severity="warning", when=when)
+            store.record(category="preview", action="ok", message="outside filter", severity="info", when=when)
+            with patch.object(api, "operational_events", store), TestClient(api.app, raise_server_exceptions=False) as client:
+                headers = auth_headers(client)
+                params = {"category": "preview", "severity": "warning", "limit": 1000}
+                first = client.get("/dashboard/events", params=params, headers=headers)
+                self.assertEqual(first.status_code, 200, first.text)
+                first_body = first.json()
+                self.assertEqual(first_body["limit"], 1000)
+                self.assertTrue(first_body["has_more"])
+                second = client.get("/dashboard/events", params={**params, "cursor": first_body["next_cursor"]}, headers=headers)
+                self.assertEqual(second.status_code, 200, second.text)
+                invalid = client.get("/dashboard/events", params={"cursor": "bad!"}, headers=headers)
+
+        second_body = second.json()
+        self.assertEqual(first_body["total_count"], 1001)
+        self.assertEqual(second_body["total_count"], 1001)
+        self.assertEqual([event["id"] for event in first_body["events"] + second_body["events"]], list(range(1001, 0, -1)))
+        self.assertFalse(second_body["has_more"])
+        self.assertIsNone(second_body["next_cursor"])
+        self.assertEqual(invalid.status_code, 422)
 
     def test_node_events_endpoint_merges_lifecycle_and_key_detection_events(self) -> None:
         from ldplayer2_core.operational_events import OperationalEventStore

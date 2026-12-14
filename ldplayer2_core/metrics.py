@@ -413,6 +413,7 @@ class DailyMetricsStore:
         end_day: str | date,
         *,
         results: Iterable[str] | None = None,
+        node_keys: Iterable[str] | None = None,
         limit: int = 1000,
         before: datetime | str | None = None,
         before_id: int | None = None,
@@ -428,6 +429,7 @@ class DailyMetricsStore:
             start_at,
             end_at,
             results=results,
+            node_keys=node_keys,
             limit=limit,
             before=before,
             before_id=before_id,
@@ -539,7 +541,27 @@ class DailyMetricsStore:
         end_day: str | date,
         *,
         results: Iterable[str] | None = None,
+        node_keys: Iterable[str] | None = None,
     ) -> int:
+        rows = self._count_detection_events_for_range(start_day, end_day, results=results, node_keys=node_keys)
+        return int(rows[0]["count"])
+
+    def count_detection_events_by_node_and_result(
+        self, start_day: date, end_day: date, *, results: Iterable[str],
+    ) -> list[dict[str, Any]]:
+        return [
+            dict(row) for row in self._count_detection_events_for_range(start_day, end_day, results=results, grouped=True)
+        ]
+
+    def _count_detection_events_for_range(
+        self,
+        start_day: str | date,
+        end_day: str | date,
+        *,
+        results: Iterable[str] | None,
+        node_keys: Iterable[str] | None = None,
+        grouped: bool = False,
+    ) -> list[sqlite3.Row]:
         start_day_text = self._normalize_day(start_day)
         end_day_text = self._normalize_day(end_day)
         if date.fromisoformat(start_day_text) > date.fromisoformat(end_day_text):
@@ -552,17 +574,23 @@ class DailyMetricsStore:
         if result_values:
             clauses.append(f"result IN ({', '.join('?' for _ in result_values)})")
             params.extend(result_values)
-        def _count(conn: sqlite3.Connection) -> sqlite3.Row | None:
+        node_key_values = [str(key) for key in (node_keys or []) if str(key)]
+        if node_key_values:
+            clauses.append(f"node_key IN ({', '.join('?' for _ in node_key_values)})")
+            params.extend(node_key_values)
+        columns = "node_key, result, COUNT(*) AS count" if grouped else "COUNT(*) AS count"
+        group_by = "GROUP BY node_key, result" if grouped else ""
+        def _count(conn: sqlite3.Connection) -> list[sqlite3.Row]:
             return conn.execute(
                 f"""
-                SELECT COUNT(*) AS count
+                SELECT {columns}
                 FROM node_detection_events
                 WHERE {' AND '.join(clauses)}
+                {group_by}
                 """,
                 params,
-            ).fetchone()
-        row = self._read("count detection events for range", _count)
-        return int(row["count"]) if row is not None else 0
+            ).fetchall()
+        return self._read("count detection events for range", _count)
 
     def list_detection_event_node_refs_for_range(
         self,

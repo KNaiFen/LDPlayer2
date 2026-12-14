@@ -1,6 +1,10 @@
 import React, { useEffect } from "react";
 import { clampNumber } from "./number";
 
+export function BrandMark({ size = 18 }: { size?: number }) {
+  return <img className="brand-mark" src="/favicon.svg" width={size} height={size} alt="" aria-hidden="true" />;
+}
+
 export function ConfirmModal({
   title,
   description,

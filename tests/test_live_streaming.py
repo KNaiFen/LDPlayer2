@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager, suppress
+from contextlib import aclosing, asynccontextmanager, contextmanager, suppress
 from dataclasses import replace
 from datetime import datetime, timedelta
 import json
@@ -22,9 +22,23 @@ from starlette.websockets import WebSocketDisconnect
 import websockets
 
 from backend import api
+from ldplayer2_core.h264_fmp4 import (
+    LDMP_DELTA,
+    LDMP_INIT,
+    LDMP_KEYFRAME,
+    AccessUnit,
+    AnnexBStreamParser,
+    Fmp4Muxer,
+    pack_ldmp_packet,
+    parse_ldmp_packet,
+    parse_sps,
+)
 from ldplayer2_core.live_capture import (
+    AdbH264CaptureError,
+    AdbH264StreamCapturer,
     AdbRawCaptureError,
     AdbRawScreencapCapturer,
+    compute_h264_dimensions,
     decode_raw_screencap_view,
 )
 from ldplayer2_core.safe_command_api import LDPlayerCommandAPI
@@ -36,6 +50,204 @@ from tests.test_core_agent_test_mode import test_config as agent_config
 def raw_frame(level=0, *, pixel_format=1, long_header=False):
     channels = 3 if pixel_format == 3 else 4
     return struct.pack("<III", 8, 4, pixel_format) + bytes(4 * long_header) + bytes([level]) * (32 * channels)
+
+
+SPS_960 = bytes.fromhex("6742c01fd900f0117ef011000003000100000300320f183248")
+SPS_480 = bytes.fromhex("6742c015d901e08feb011000000300100000030320f162e480")
+SPS_HIGH = bytes.fromhex("6764001eacd940a02ff97011000003000100000300320f162d96")
+PPS = bytes.fromhex("68cb83cb20")
+IDR = b"\x65\x88\x84"
+DELTA = b"\x41\x9a\x21"
+SEI = b"\x06\x80"
+IDR_AU = AccessUnit((SEI, IDR), True, SPS_480, PPS)
+DELTA_AU = AccessUnit((DELTA,), False, SPS_480, PPS)
+
+
+def annex_b(*nals):
+    codes = (b"\0\0\0\1", b"\0\0\1")
+    return b"".join(codes[i % 2] + nal for i, nal in enumerate(nals))
+
+
+def live_fragments():
+    muxer = Fmp4Muxer()
+    gen, _, _, _, init = muxer.update_init(SPS_480, PPS)
+    return pack_ldmp_packet(LDMP_INIT, gen, 0, init), muxer
+
+
+def live_media(muxer, au):
+    media = muxer.mux_access_unit(au)
+    return pack_ldmp_packet(LDMP_KEYFRAME if au.is_keyframe else LDMP_DELTA, muxer.init_gen, muxer.sequence_number, media)
+
+
+def decode_time(packet):
+    payload = packet.payload.tobytes()
+    return struct.unpack_from(">Q", payload, payload.index(b"tfdt") + 8)[0]
+
+
+class H264Fmp4Tests(unittest.TestCase):
+    def test_sps_baseline_cropped_and_high_profile(self):
+        for nal, dimensions, codec in (
+            (SPS_960, (960, 540), "avc1.42c01f"),
+            (SPS_480, (480, 270), "avc1.42c015"),
+            (SPS_HIGH, (640, 360), "avc1.64001e"),
+        ):
+            with self.subTest(codec=codec):
+                sps = parse_sps(nal)
+                self.assertEqual((sps.width, sps.height), dimensions)
+                self.assertEqual(sps.codec, codec)
+                self.assertEqual(sps.codec_mime, f'video/mp4; codecs="{codec}"')
+        with self.assertRaises(ValueError):
+            parse_sps(SPS_480[:7])
+        self.assertEqual([compute_h264_dimensions(1280, 720, edge) for edge in (480, 960, 1280)],
+                         [(480, 270), (960, 540), (1280, 720)])
+
+    def test_annex_b_fragmentation_access_units_idle_flush_and_limit(self):
+        second_slice = b"\x65\x40\x81"
+        stream = annex_b(b"\x09\xf0", SPS_480, PPS, SEI, IDR, second_slice, DELTA, SPS_960, PPS, IDR)
+        for size in range(1, 8):
+            with self.subTest(size=size):
+                parser = AnnexBStreamParser()
+                units = []
+                for start in range(0, len(stream), size):
+                    units.extend(parser.feed(stream[start:start + size]))
+                self.assertEqual(units, [AccessUnit((SEI, IDR, second_slice), True, SPS_480, PPS), DELTA_AU])
+                self.assertTrue(parser.has_pending_vcl())
+                self.assertEqual(parser.flush_pending(), [AccessUnit((IDR,), True, SPS_960, PPS)])
+                self.assertFalse(parser.has_pending_vcl())
+                self.assertEqual(parser.flush_pending(), [])
+                self.assertEqual(parser.feed(annex_b(DELTA)), [])
+                self.assertEqual(parser.flush_pending(), [AccessUnit((DELTA,), False, SPS_960, PPS)])
+        parser = AnnexBStreamParser()
+        parser.feed(b"\0\0\1" + b"\x65" * (4 * 1024 * 1024))
+        with self.assertRaisesRegex(ValueError, "byte limit"):
+            parser.feed(b"\x65")
+
+    def test_fmp4_offsets_flags_continuity_and_generation_wrap(self):
+        init, muxer = live_fragments()
+        header = struct.pack(">4sBHBI", b"LDMP", 1, 1, 0, 0)
+        self.assertEqual(init[:12], header)
+        avcc = parse_ldmp_packet(init).payload.tobytes()
+        for box in (b"ftyp", b"moov", b"mvex", b"avcC", b"stsd", b"stts", b"stsc", b"stsz", b"stco"):
+            self.assertIn(box, avcc)
+        self.assertIn(SPS_480, avcc)
+        self.assertIn(PPS, avcc)
+        self.assertIsNone(muxer.update_init(SPS_480, PPS))
+        for seq, au, flags in ((1, IDR_AU, 0x02000000), (2, DELTA_AU, 0x01010000)):
+            packet = parse_ldmp_packet(live_media(muxer, au))
+            self.assertEqual((packet.kind, packet.init_gen, packet.seq), (seq + 1, 1, seq))
+            self.assertEqual(decode_time(packet), (seq - 1) * 3750)
+            payload = packet.payload.tobytes()
+            trun = payload.index(b"trun")
+            version_flags, count, offset, duration, size, sample_flags = struct.unpack_from(">IIiIII", payload, trun + 4)
+            self.assertEqual((version_flags, count, duration, sample_flags), (0x701, 1, 3750, flags))
+            self.assertEqual(payload[offset - 4:offset], b"mdat")
+            self.assertEqual(payload[offset:offset + size], b"".join(struct.pack(">I", len(nal)) + nal for nal in au.nals))
+        muxer.init_gen = 65535
+        gen, mime, width, height, _ = muxer.update_init(SPS_HIGH, PPS)
+        self.assertEqual((gen, mime, width, height), (1, 'video/mp4; codecs="avc1.64001e"', 640, 360))
+        packet = parse_ldmp_packet(live_media(muxer, replace(IDR_AU, sps=SPS_HIGH)))
+        self.assertEqual((packet.seq, decode_time(packet)), (3, 7500))
+
+    def test_ldmp_rejects_invalid_envelope_truncated_boxes_and_byte_limit(self):
+        init, muxer = live_fragments()
+        media = live_media(muxer, IDR_AU)
+        for data in (
+            b"FAIL" + init[4:], init[:4] + b"\x04" + init[5:], init[:5] + b"\0\0" + init[7:],
+            init[:7] + b"\x01" + init[8:], init[:11] + b"\x01" + init[12:],
+            media[:8] + b"\0" * 4 + media[12:], media[:-1], media + b"\0",
+            init[:12] + b"\0\0\0\x07ftyp", init[:12] + b"\0\0\0\x08ftyp",
+            init[:12] + b"\0\0\0\x08moov", media + b"\0" * (8 * 1024 * 1024),
+        ):
+            with self.subTest(header=data[:20]):
+                with self.assertRaises(ValueError):
+                    parse_ldmp_packet(data)
+        with self.assertRaisesRegex(ValueError, "length"):
+            parse_ldmp_packet(media, max_bytes=len(media) - 1)
+
+
+class AdbH264CaptureTests(unittest.IsolatedAsyncioTestCase):
+    @asynccontextmanager
+    async def adb(self, recording):
+        services, completed, handlers = [], asyncio.Event(), set()
+
+        async def handle(reader, writer):
+            handlers.add(asyncio.current_task())
+
+            async def service():
+                command = (await reader.readexactly(int(await reader.readexactly(4), 16))).decode("ascii")
+                services.append(command)
+                return command
+
+            try:
+                if await service() == "host:devices":
+                    serials = b"emulator-5556\tdevice\n"
+                    writer.write(b"OKAY" + f"{len(serials):04x}".encode() + serials)
+                else:
+                    writer.write(b"OKAY")
+                    await writer.drain()
+                    command = await service()
+                    if command == "exec:wm size":
+                        writer.write(b"OKAYPhysical size: 1280x720\r\nOverride size: 960x540\r\n")
+                    else:
+                        await recording(reader, writer)
+                        completed.set()
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        async with await asyncio.start_server(handle, "127.0.0.1", 0) as server:
+            try:
+                yield AdbH264StreamCapturer(port=server.sockets[0].getsockname()[1]), services, completed
+            finally:
+                if handlers:
+                    await asyncio.wait_for(asyncio.gather(*handlers), 1)
+
+    async def test_stream_uses_override_size_and_flushes_on_eof(self):
+        async def recording(_, writer):
+            writer.write(b"OKAY" + annex_b(SPS_480, PPS, IDR, DELTA))
+
+        async with self.adb(recording) as (capture, services, _):
+            self.assertEqual(await capture.query_display_size(1), (960, 540))
+            units = [au async for au in capture.stream_segment(1, 480, 270, 800_000)]
+        self.assertEqual(units, [replace(IDR_AU, nals=(IDR,)), DELTA_AU])
+        self.assertEqual(services, [
+            "host:devices", "host:transport:emulator-5556", "exec:wm size",
+            "host:transport:emulator-5556",
+            "exec:exec screenrecord --output-format=h264 --bit-rate 800000 --size 480x270 --time-limit 180 -",
+        ])
+
+    async def test_static_idr_flush_heartbeat_and_event_closes_socket(self):
+        async def recording(reader, writer):
+            writer.write(b"OKAY" + annex_b(SPS_480, PPS, IDR))
+            await writer.drain()
+            self.assertEqual(await reader.read(), b"")
+
+        cancel = asyncio.Event()
+        async with self.adb(recording) as (capture, _, completed):
+            async with aclosing(capture.stream_segment(
+                1, 480, 270, 800_000, heartbeat_interval=0.15, cancel_event=cancel,
+            )) as stream:
+                started = time.monotonic()
+                self.assertEqual(await asyncio.wait_for(anext(stream), 0.4), replace(IDR_AU, nals=(IDR,)))
+                self.assertGreaterEqual(time.monotonic() - started, 0.07)
+                self.assertFalse(completed.is_set())
+                self.assertIsNone(await asyncio.wait_for(anext(stream), 0.8))
+                cancel.set()
+                with self.assertRaises(StopAsyncIteration):
+                    await anext(stream)
+            await asyncio.wait_for(completed.wait(), 0.5)
+
+    async def test_first_frame_timeout_ignores_non_idr_and_closes_socket(self):
+        async def recording(reader, writer):
+            writer.write(b"OKAY" + annex_b(SPS_480, PPS, DELTA))
+            await writer.drain()
+            self.assertEqual(await reader.read(), b"")
+
+        async with self.adb(recording) as (capture, _, completed):
+            with self.assertRaisesRegex(AdbH264CaptureError, "first H.264 IDR"):
+                await asyncio.wait_for(anext(capture.stream_segment(1, 480, 270, 800_000, first_frame_timeout=0.12)), 0.5)
+            await asyncio.wait_for(completed.wait(), 0.5)
 
 
 class AdbScreencapTests(unittest.IsolatedAsyncioTestCase):
@@ -450,6 +662,151 @@ class CoreLiveStreamingTests(unittest.IsolatedAsyncioTestCase):
             await agent._run_live_stream("s1", 1, 960, 78, "core", 8.0)
         self.assertIs(seen_kwargs.get("compression"), None)
 
+    async def test_h264_eof_and_coalesced_keyframe_reopen_without_resetting_timeline(self):
+        seen = asyncio.Queue()
+        allow_reopen = asyncio.Event()
+        closed_segments = []
+        active = 0
+        opened = 0
+
+        async def segment(node_id, width, height, bitrate, *, cancel_event):
+            nonlocal opened, active
+            self.assertEqual((node_id, width, height, bitrate), (1, 480, 270, 800_000))
+            self.assertFalse(cancel_event.is_set())
+            self.assertEqual(active, 0)
+            opened += 1
+            active += 1
+            index = opened
+            try:
+                yield IDR_AU
+                if index == 1:
+                    yield DELTA_AU
+                elif index == 2:
+                    await cancel_event.wait()
+                    await allow_reopen.wait()
+                else:
+                    yield None
+                    await asyncio.Future()
+            finally:
+                active -= 1
+                closed_segments.append(index)
+
+        capturer = SimpleNamespace(query_display_size=AsyncMock(return_value=(1280, 720)), stream_segment=segment)
+        agent = CoreAgent(agent_config(), h264_live_capturer=capturer)
+        agent._live_stream_session_id = "current"
+
+        async def control(*session_ids):
+            for session_id in session_ids:
+                yield json.dumps({"type": "live.keyframe", "payload": {"session_id": session_id}})
+
+        async def receive():
+            message = await asyncio.wait_for(seen.get(), 1)
+            return parse_ldmp_packet(message) if isinstance(message, bytes) else json.loads(message)
+
+        websocket = SimpleNamespace(send=AsyncMock(side_effect=seen.put_nowait))
+        with patch("run_core_agent.LIVE_STATS_INTERVAL_SECONDS", 0):
+            running = asyncio.create_task(agent._send_live_h264_frames(websocket, capturer, 1, 480))
+            try:
+                self.assertEqual(await receive(), {
+                    "type": "live.meta", "capture_mode": "h264", "codec": "h264",
+                    "codec_mime": 'video/mp4; codecs="avc1.42c015"', "width": 480, "height": 270,
+                })
+                self.assertEqual((await receive()).kind, LDMP_INIT)
+                for seq, kind in ((1, LDMP_KEYFRAME), (2, LDMP_DELTA), (3, LDMP_KEYFRAME)):
+                    packet = await receive()
+                    self.assertEqual((packet.kind, packet.init_gen, packet.seq, decode_time(packet)),
+                                     (kind, 1, seq, (seq - 1) * 3750))
+                    stats = await receive()
+                    self.assertEqual((stats["type"], stats["captured"], stats["sent"]), ("live.stats", 1, 1))
+                    self.assertGreater(stats["bitrate_kb_s"], 0)
+                self.assertEqual(closed_segments, [1])
+                await agent._websocket_reader(control("previous"), None)
+                self.assertFalse(agent._live_stream_keyframe_event.is_set())
+                await asyncio.wait_for(agent._websocket_reader(control("current", "current"), None), 0.2)
+                self.assertTrue(agent._live_stream_keyframe_event.is_set())
+                self.assertEqual(opened, 2)
+                allow_reopen.set()
+                packet = await receive()
+                self.assertEqual((packet.kind, packet.init_gen, packet.seq, decode_time(packet)), (LDMP_KEYFRAME, 1, 4, 11250))
+                self.assertEqual((await receive())["type"], "live.stats")
+                self.assertEqual((await receive())["type"], "live.heartbeat")
+                self.assertEqual(closed_segments, [1, 2])
+            finally:
+                running.cancel()
+                with suppress(asyncio.CancelledError):
+                    await running
+        self.assertEqual(closed_segments, [1, 2, 3])
+
+    async def test_h264_initial_failure_is_silent_and_sends_jpeg_meta_before_each_wire_format(self):
+        async def failed_segment(*args, **kwargs):
+            if False:
+                yield
+            raise AdbH264CaptureError("h264 is unsupported")
+
+        for compression_mode, signature in (("core", b"\xff\xd8"), ("backend", b"\x89PNG\r\n\x1a\n")):
+            with self.subTest(compression_mode=compression_mode):
+                received = asyncio.Queue()
+
+                async def backend(websocket):
+                    await received.put(json.loads(await websocket.recv()))
+                    await websocket.send('{"type":"live.hello.ok"}')
+                    await received.put(json.loads(await websocket.recv()))
+                    await received.put(await websocket.recv())
+                    await websocket.wait_closed()
+
+                capturer = SimpleNamespace(
+                    query_display_size=AsyncMock(return_value=(1280, 720)), stream_segment=failed_segment,
+                )
+                async with websockets.serve(backend, "127.0.0.1", 0) as server:
+                    port = server.sockets[0].getsockname()[1]
+                    config = replace(agent_config(), backend_ws_url=f"ws://127.0.0.1:{port}/core/ws")
+                    raw = SimpleNamespace(capture_raw=AsyncMock(return_value=raw_frame()))
+                    agent = CoreAgent(config, raw_live_capturer=raw, h264_live_capturer=capturer)
+                    with self.assertLogs(agent.logger, level="WARNING") as logs:
+                        await agent._start_live_stream({**self.payload(), "codec": "h264", "compression_mode": compression_mode})
+                        try:
+                            self.assertEqual((await asyncio.wait_for(received.get(), 1))["session_id"], "session")
+                            self.assertEqual(await asyncio.wait_for(received.get(), 1),
+                                             {"type": "live.meta", "capture_mode": "raw", "codec": "jpeg"})
+                            self.assertTrue((await asyncio.wait_for(received.get(), 1)).startswith(signature))
+                        finally:
+                            await agent._stop_live_stream("session")
+                    self.assertEqual(len(logs.output), 1)
+                    self.assertIn("switching to JPEG", logs.output[0])
+
+    async def test_h264_after_first_frame_stops_after_two_failed_segments(self):
+        opened = 0
+
+        async def segment(*args, **kwargs):
+            nonlocal opened
+            opened += 1
+            if opened == 1:
+                yield IDR_AU
+            else:
+                raise AdbH264CaptureError("recorder stopped")
+
+        capturer = SimpleNamespace(query_display_size=AsyncMock(return_value=(1280, 720)), stream_segment=segment)
+        agent = CoreAgent(agent_config(), h264_live_capturer=capturer)
+        websocket = SimpleNamespace(send=AsyncMock())
+        with self.assertLogs(agent.logger, level="WARNING"):
+            self.assertTrue(await asyncio.wait_for(agent._send_live_h264_frames(websocket, capturer, 1, 480), 1))
+        self.assertEqual(opened, 3)
+        self.assertEqual(json.loads(websocket.send.await_args.args[0]), {"type": "live.error", "error": "recorder stopped"})
+
+    def test_h264_capabilities_with_test_mode_fake_and_later_replaced_commands(self):
+        self.assertNotIn("live_stream_codecs", CoreAgent(agent_config(), test_mode=True)._capabilities())
+        with patch("run_core_agent.LDPlayerCommandAPI", return_value=AsyncMock(spec=LDPlayerCommandAPI)):
+            agent = CoreAgent(agent_config())
+            self.assertEqual(agent._capabilities()["live_stream_codecs"], ["jpeg"])
+            self.assertIsNone(agent.h264_live_capturer)
+            agent = CoreAgent(agent_config(), h264_live_capturer=AdbH264StreamCapturer())
+            self.assertIsNone(agent._active_h264_capturer())
+        agent = CoreAgent(agent_config())
+        self.assertEqual(agent._capabilities()["live_stream_codecs"], ["h264", "jpeg"])
+        agent.commands = AsyncMock(spec=LDPlayerCommandAPI)
+        self.assertIsNone(agent._active_h264_capturer())
+        self.assertEqual(agent._capabilities()["live_stream_codecs"], ["jpeg"])
+
 
 @contextmanager
 def backend_fixture(mode="core", *, capabilities=None):
@@ -612,8 +969,10 @@ class BackendLiveRaceTests(unittest.IsolatedAsyncioTestCase):
         receive.put_nowait({"type": "websocket.receive", "text": json.dumps(hello)})
         return AsyncMock(receive=receive.get), receive
 
-    async def start(self, core, node):
-        return (await api.start_live_preview(api.LivePreviewRequest(core_id=core.id, node_id=node.node_id)))["session_id"]
+    async def start(self, core, node, *, codec="jpeg"):
+        return (await api.start_live_preview(api.LivePreviewRequest(
+            core_id=core.id, node_id=node.node_id, preferred_codec=codec,
+        )))["session_id"]
 
     async def connect_core(self, core, node, session_id):
         source, incoming = self.socket({
@@ -812,3 +1171,225 @@ class BackendLiveRaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(failure.exception.status_code, 502)
             self.assertIsNone(api.live_session)
             self.assertEqual(api.preview_worker_state["last_wakeup_reason"], "live_preview_core_offline")
+
+    @staticmethod
+    async def push_live(session, incoming, *messages):
+        session["frame_event"].clear()
+        for message in messages:
+            field = {"bytes": message} if isinstance(message, bytes) else {"text": json.dumps(message)}
+            incoming.put_nowait({"type": "websocket.receive", **field})
+        await asyncio.wait_for(session["frame_event"].wait(), 1)
+
+    @staticmethod
+    def h264_viewer(session):
+        received = asyncio.Queue()
+        viewer = AsyncMock()
+        viewer.send_json.side_effect = received.put_nowait
+        viewer.send_bytes.side_effect = received.put_nowait
+        session["viewer_ws"] = viewer
+        session["frame_event"].set()
+        return viewer, received, asyncio.create_task(api._send_live_viewer(viewer, session, "viewer-token"))
+
+    async def test_h264_negotiation_status_before_fragments_late_join_and_jpeg_fallback(self):
+        caps = {"live_stream": "ws", "live_stream_codecs": ["h264", "jpeg"]}
+        for capabilities, request_codec in ((caps, None), ({"live_stream": "ws"}, "h264")):
+            with self.subTest(capabilities=capabilities), backend_fixture(capabilities=capabilities) as (core, node, control):
+                body = {"core_id": core.id, "node_id": node.node_id}
+                if request_codec:
+                    body["preferred_codec"] = request_codec
+                status = await api.start_live_preview(api.LivePreviewRequest(**body))
+                self.assertEqual((status["codec"], status["codec_mime"]), ("jpeg", None))
+                self.assertNotIn("codec", control.websocket.send_json.await_args.args[0]["payload"])
+                await api._stop_live_session(status["session_id"], "closed")
+
+        with backend_fixture(capabilities=caps) as (core, node, control):
+            session_id = await self.start(core, node, codec="h264")
+            session = api.live_session
+            self.assertEqual(control.websocket.send_json.await_args.args[0]["payload"]["codec"], "h264")
+            with self.assertRaises(api.HTTPException) as conflict:
+                await api.get_live_preview_frame(session_id)
+            self.assertEqual((conflict.exception.status_code, conflict.exception.detail), (409, "live session uses h264 stream"))
+            _, incoming, source_task = await self.connect_core(core, node, session_id)
+            _, received, viewer_task = self.h264_viewer(session)
+            late_task = None
+
+            async def receive_media(queue):
+                status = None
+                while True:
+                    message = await asyncio.wait_for(queue.get(), 1)
+                    if isinstance(message, bytes):
+                        return status, message
+                    status = message["payload"]
+
+            try:
+                initial_status = (await asyncio.wait_for(received.get(), 1))["payload"]
+                self.assertEqual((initial_status["codec"], initial_status["codec_mime"]), ("h264", None))
+                mime = 'video/mp4; codecs="avc1.42c015"'
+                meta = {"type": "live.meta", "capture_mode": "h264", "codec": "h264",
+                        "codec_mime": mime, "width": 480, "height": 270}
+                init, muxer = live_fragments()
+                idr = live_media(muxer, IDR_AU)
+                await self.push_live(session, incoming, meta, init, idr)
+                status, packet = await receive_media(received)
+                self.assertEqual((status["codec"], status["codec_mime"], status["width"], status["height"]),
+                                 ("h264", mime, 480, 270))
+                self.assertEqual(packet, init)
+                self.assertEqual(await receive_media(received), (None, idr))
+                for au in (DELTA_AU, IDR_AU, DELTA_AU):
+                    packet = live_media(muxer, au)
+                    await self.push_live(session, incoming, packet)
+                    _, delivered = await receive_media(received)
+                    self.assertEqual(packet, delivered)
+
+                _, received_late, late_task = self.h264_viewer(session)
+                status, packet = await receive_media(received_late)
+                self.assertEqual((status["codec_mime"], packet), (mime, init))
+                self.assertEqual([parse_ldmp_packet((await receive_media(received_late))[1]).seq for _ in range(2)], [3, 4])
+
+                # A new SPS changes the status and replaces the previously queued generation.
+                gen, new_mime, width, height, init_bytes = muxer.update_init(SPS_960, PPS)
+                new_init = pack_ldmp_packet(LDMP_INIT, gen, 0, init_bytes)
+                new_idr = live_media(muxer, replace(IDR_AU, sps=SPS_960))
+                new_meta = {**meta, "codec_mime": new_mime, "width": width, "height": height}
+                await self.push_live(session, incoming, new_meta, new_init, new_idr)
+                status, packet = await receive_media(received_late)
+                self.assertEqual((status["codec_mime"], status["width"], packet), (new_mime, 960, new_init))
+                self.assertEqual(await receive_media(received_late), (None, new_idr))
+                self.assertEqual(tuple(chunk[0] for chunk in session["fmp4_chunks"]), (5,))
+
+                jpg = preview_jpeg(10)
+                await self.push_live(session, incoming, {"type": "live.meta", "codec": "jpeg", "capture_mode": "raw"}, jpg)
+                status, packet = await receive_media(received_late)
+                self.assertEqual((status["codec"], status["codec_mime"], packet), ("jpeg", None, jpg))
+                self.assertEqual((session["fmp4_init"], session["fmp4_init_gen"], session["fmp4_bytes"]), (None, 0, 0))
+                self.assertFalse(session["fmp4_chunks"])
+                self.assertEqual((await api.get_live_preview_frame(session_id)).body, jpg)
+            finally:
+                incoming.put_nowait({"type": "websocket.disconnect"})
+                await asyncio.wait_for(source_task, 2)
+                await asyncio.wait_for(viewer_task, 2)
+                if late_task is not None:
+                    await asyncio.wait_for(late_task, 2)
+
+    async def test_h264_overflow_caps_count_and_bytes_and_merges_late_viewer_keyframe_requests(self):
+        caps = {"live_stream": "ws", "live_stream_codecs": ["h264"]}
+        with backend_fixture(capabilities=caps) as (core, node, control):
+            session_id = await self.start(core, node, codec="h264")
+            session = api.live_session
+            _, incoming, source_task = await self.connect_core(core, node, session_id)
+            viewers = []
+            signal = asyncio.Event()
+            control.websocket.send_json.side_effect = lambda _: signal.set()
+            init, muxer = live_fragments()
+            try:
+                await self.push_live(session, incoming, init, live_media(muxer, IDR_AU),
+                                     *(live_media(muxer, DELTA_AU) for _ in range(120)))
+                self.assertEqual(len(session["fmp4_chunks"]), 120)
+                self.assertEqual(session["fmp4_chunks"][0][:2], (2, False))
+                arbitrary_top_box = struct.pack(">I4s", 1024 * 1024, b"free") + b"\0" * (1024 * 1024 - 8)
+                await self.push_live(session, incoming, *(live_media(muxer, DELTA_AU) + arbitrary_top_box for _ in range(4)))
+                self.assertEqual(session["fmp4_bytes"], sum(len(chunk[3]) for chunk in session["fmp4_chunks"]))
+                self.assertLessEqual(session["fmp4_bytes"], 4 * 1024 * 1024)
+                self.assertLess(len(session["fmp4_chunks"]), 120)
+
+                first, _, first_task = self.h264_viewer(session)
+                viewers.append(first_task)
+                await asyncio.wait_for(signal.wait(), 1)
+                first.send_bytes.assert_not_called()
+                self.assertEqual(control.websocket.send_json.await_args.args[0], {
+                    "type": "live.keyframe", "payload": {"session_id": session_id},
+                })
+                _, received, late_task = self.h264_viewer(session)
+                viewers.append(late_task)
+                await asyncio.wait_for(received.get(), 1)
+                gained = [live_media(muxer, au) for au in (IDR_AU, DELTA_AU)]
+                await self.push_live(session, incoming, *gained)
+                observed = []
+                while len(observed) < 3:
+                    if isinstance(message := await asyncio.wait_for(received.get(), 1), bytes):
+                        observed.append(message)
+                self.assertEqual(observed, [init, *gained])
+                self.assertEqual(sum(call.args[0]["type"] == "live.keyframe" for call in control.websocket.send_json.await_args_list), 1)
+            finally:
+                incoming.put_nowait({"type": "websocket.disconnect"})
+                await asyncio.wait_for(source_task, 2)
+                await asyncio.wait_for(asyncio.gather(*viewers), 2)
+
+    async def test_h264_slow_viewer_does_not_send_orphan_deltas_and_closes_without_idr(self):
+        caps = {"live_stream": "ws", "live_stream_codecs": ["h264"]}
+        with (
+            backend_fixture(capabilities=caps) as (core, node, control),
+            patch.object(api, "LIVE_FMP4_MAX_CHUNKS", 3),
+            patch.object(api, "LIVE_KEYFRAME_WAIT_SECONDS", 0.1),
+        ):
+            session_id = await self.start(core, node, codec="h264")
+            session = api.live_session
+            _, incoming, source_task = await self.connect_core(core, node, session_id)
+            init, muxer = live_fragments()
+            viewer, received, viewer_task = self.h264_viewer(session)
+            entered, release = asyncio.Event(), asyncio.Event()
+            idr, held = (live_media(muxer, au) for au in (IDR_AU, DELTA_AU))
+
+            async def send(packet):
+                if packet == held:
+                    entered.set()
+                    await release.wait()
+                received.put_nowait(packet)
+
+            viewer.send_bytes.side_effect = send
+            try:
+                await self.push_live(session, incoming, init, idr, held)
+                await asyncio.wait_for(entered.wait(), 1)
+                await self.push_live(session, incoming, *(live_media(muxer, DELTA_AU) for _ in range(4)))
+                release.set()
+                await asyncio.wait_for(viewer_task, 1)
+                self.assertEqual([c.args[0] for c in viewer.send_bytes.await_args_list], [init, idr, held])
+                viewer.close.assert_awaited_once_with(code=1000)
+                self.assertIs(api.live_session, session)
+                self.assertEqual(control.websocket.send_json.await_args.args[0]["type"], "live.keyframe")
+            finally:
+                release.set()
+                incoming.put_nowait({"type": "websocket.disconnect"})
+                await asyncio.wait_for(source_task, 2)
+                await asyncio.wait_for(viewer_task, 2)
+
+    async def test_h264_invalid_packets_do_not_refresh_activity_and_stale_core_cannot_publish(self):
+        caps = {"live_stream": "ws", "live_stream_codecs": ["h264"]}
+        with backend_fixture(capabilities=caps) as (core, node, original):
+            session_id = await self.start(core, node, codec="h264")
+            session = api.live_session
+            _, incoming, source_task = await self.connect_core(core, node, session_id)
+            init, muxer = live_fragments()
+            idr = live_media(muxer, IDR_AU)
+            await self.push_live(session, incoming, init)
+            self.assertIsNone(session["last_activity_at"])
+            self.assertEqual(session["frame_version"], 0)
+            await self.push_live(session, incoming, idr)
+            activity = session["last_activity_at"]
+            with patch.object(api, "PREVIEW_UPLOAD_MAX_BYTES", 1024):
+                for invalid in (idr[:-1], idr + b"\0" * 1024, idr, idr[:5] + b"\0\x02" + idr[7:]):
+                    await self.push_live(session, incoming, invalid)
+                    self.assertIsNotNone(session["last_error"])
+                    self.assertEqual((session["last_activity_at"], session["frame_version"]), (activity, 1))
+            session["last_activity_at"] = datetime.now() - timedelta(seconds=19)
+            await self.push_live(session, incoming, {"type": "live.heartbeat", "capture_mode": "h264"})
+            self.assertGreaterEqual(session["last_activity_at"], activity)
+            replacement = await api.core_registry.register(core.id, AsyncMock(), capabilities=caps)
+            self.assertFalse(await api._handle_core_disconnect(core.id, original))
+            await asyncio.wait_for(api.live_lease_task, 1)
+            new_id = await self.start(core, node, codec="h264")
+            current = api.live_session
+            incoming.put_nowait({"type": "websocket.receive", "bytes": live_media(muxer, DELTA_AU)})
+            await asyncio.wait_for(source_task, 1)
+            self.assertIs(current["core_connection"], replacement)
+            self.assertIs(api.live_session, current)
+            self.assertEqual(current["frame_version"], 0)
+            self.assertIsNone(current["last_activity_at"])
+            await api._stop_live_session(new_id, "closed")
+
+    def test_live_stats_only_accept_optional_non_negative_finite_bitrate(self):
+        base = {"capture_ms": 0, "encode_ms": 0, "send_ms": 0.12, "captured": 24, "sent": 24, "skipped_static": 0, "avg_kb": 5.1}
+        self.assertIsNone(api._sanitize_live_stream_stats(base)["bitrate_kb_s"])
+        self.assertEqual(api._sanitize_live_stream_stats({**base, "bitrate_kb_s": 196.43})["bitrate_kb_s"], 196.4)
+        for invalid in (False, -1, float("nan"), float("inf"), 100001):
+            self.assertIsNone(api._sanitize_live_stream_stats({**base, "bitrate_kb_s": invalid}))

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from contextlib import suppress
+from contextlib import aclosing, suppress
 import hashlib
 import json
 import logging
@@ -38,12 +38,17 @@ from ldplayer2_core.config_recovery import (
     write_json_with_last_good,
 )
 from ldplayer2_core.detection import inspect_screenshot_pair_detailed
+from ldplayer2_core.h264_fmp4 import LDMP_DELTA, LDMP_INIT, LDMP_KEYFRAME, Fmp4Muxer, pack_ldmp_packet
 from ldplayer2_core.identity import validate_core_id
 from ldplayer2_core.live_capture import (
+    AdbH264CaptureError,
+    AdbH264StreamCapturer,
     AdbRawScreencapCapturer,
+    compute_h264_dimensions,
     compute_motion_thumb,
     decode_raw_screencap_view,
     encode_bgr_frame,
+    h264_target_bitrate,
     is_frame_static,
     raw_view_to_bgr,
     resize_image_to_max_edge,
@@ -444,6 +449,7 @@ class CoreAgent:
         logger: logging.Logger | None = None,
         status_stream: TextIO | None = None,
         raw_live_capturer: Any | None = None,
+        h264_live_capturer: AdbH264StreamCapturer | None = None,
     ) -> None:
         self.config = config
         self.config_path = Path(config_path)
@@ -454,14 +460,20 @@ class CoreAgent:
         self.commands = LDPlayerCommandAPI(paths=config.paths, global_settings=config.global_settings)
         self._raw_live_commands = None
         self.raw_live_capturer = raw_live_capturer
+        self.h264_live_capturer = h264_live_capturer
         # A mock with an LDPlayerCommandAPI spec passes isinstance without using real commands.
         if raw_live_capturer is None and not self.test_mode and issubclass(type(self.commands), safe_command_api.LDPlayerCommandAPI):
             self.raw_live_capturer = AdbRawScreencapCapturer(
                 adb_executable=lambda: getattr(self.commands.paths, "adb", None),
             )
+            if h264_live_capturer is None:
+                self.h264_live_capturer = AdbH264StreamCapturer(
+                    adb_executable=lambda: getattr(self.commands.paths, "adb", None),
+                )
             self._raw_live_commands = self.commands
         self._live_stream_task: asyncio.Task | None = None
         self._live_stream_session_id: str | None = None
+        self._live_stream_keyframe_event = asyncio.Event()
         self.cpu_affinity = CPUAffinityController()
         self.config_applied = True
         self.config_updated_at: str | None = None
@@ -579,6 +591,13 @@ class CoreAgent:
                 payload = message.get("payload")
                 if isinstance(payload, dict) and isinstance(payload.get("session_id"), str):
                     await self._stop_live_stream(payload["session_id"])
+            elif message_type == "live.keyframe":
+                payload = message.get("payload")
+                if (
+                    isinstance(payload, dict) and isinstance(payload.get("session_id"), str)
+                    and payload["session_id"] == self._live_stream_session_id
+                ):
+                    self._live_stream_keyframe_event.set()
 
     async def _start_live_stream(self, payload: dict[str, Any]) -> None:
         session_id = payload.get("session_id")
@@ -587,12 +606,14 @@ class CoreAgent:
         quality = payload.get("quality")
         compression_mode = payload.get("compression_mode")
         max_fps = payload.get("max_fps")
+        codec = payload.get("codec", "jpeg")
         if not (
             isinstance(session_id, str) and session_id
             and type(node_id) is int and node_id >= 0
             and type(max_edge) is int and max_edge >= 1
             and type(quality) is int and 1 <= quality <= 100
             and compression_mode in ("core", "backend")
+            and codec in ("jpeg", "h264")
             and (max_fps is None or (type(max_fps) in (int, float) and 0 <= max_fps < math.inf))
         ):
             self.logger.warning("invalid live.start payload")
@@ -600,8 +621,9 @@ class CoreAgent:
         await self._stop_live_stream()
         fps_limit = 8.0 if compression_mode == "core" else 3.0
         self._live_stream_session_id = session_id
+        self._live_stream_keyframe_event.clear()
         self._live_stream_task = asyncio.create_task(self._run_live_stream(
-            session_id, node_id, max_edge, quality, compression_mode, min(fps_limit, max_fps or fps_limit),
+            session_id, node_id, max_edge, quality, compression_mode, min(fps_limit, max_fps or fps_limit), codec=codec,
         ))
 
     async def _stop_live_stream(self, session_id: str | None = None) -> None:
@@ -618,6 +640,7 @@ class CoreAgent:
 
     async def _run_live_stream(
         self, session_id: str, node_id: int, max_edge: int, quality: int, compression_mode: str, fps: float,
+        *, codec: str = "jpeg",
     ) -> None:
         backend_url = urlsplit(self.config.backend_ws_url)
         stream_url = backend_url._replace(
@@ -645,10 +668,21 @@ class CoreAgent:
                     async for _ in websocket:
                         pass
 
+                async def send_frames() -> None:
+                    if codec == "h264":
+                        capturer = self._active_h264_capturer()
+                        if capturer is not None:
+                            if await self._send_live_h264_frames(websocket, capturer, node_id, max_edge):
+                                return
+                        else:
+                            self.logger.warning("live H.264 unavailable node_id=%s, switching to JPEG", node_id)
+                    await self._send_live_frames(
+                        websocket, node_id, max_edge, quality, compression_mode, fps, session_id=session_id,
+                        force_codec_meta="jpeg" if codec == "h264" else None,
+                    )
+
                 recv_task = asyncio.create_task(receive_until_closed())
-                frame_task = asyncio.create_task(self._send_live_frames(
-                    websocket, node_id, max_edge, quality, compression_mode, fps, session_id=session_id,
-                ))
+                frame_task = asyncio.create_task(send_frames())
                 try:
                     done, _ = await asyncio.wait((recv_task, frame_task), return_when=asyncio.FIRST_COMPLETED)
                     for task in done:
@@ -666,9 +700,98 @@ class CoreAgent:
                 self._live_stream_task = None
                 self._live_stream_session_id = None
 
+    def _active_h264_capturer(self) -> AdbH264StreamCapturer | None:
+        if (
+            self.test_mode or not issubclass(type(self.commands), safe_command_api.LDPlayerCommandAPI)
+            or (self._raw_live_commands is not None and self.commands is not self._raw_live_commands)
+        ):
+            return None
+        return self.h264_live_capturer
+
+    async def _send_live_h264_frames(
+        self, websocket: Any, capturer: AdbH264StreamCapturer, node_id: int, max_edge: int,
+    ) -> bool:
+        """Return False only when JPEG should take over before the first media packet."""
+        keyframe_event = self._live_stream_keyframe_event
+        width, height = compute_h264_dimensions(*await capturer.query_display_size(node_id), max_edge)
+        bitrate = h264_target_bitrate(max_edge)
+        muxer = Fmp4Muxer()
+        sent_media = False
+        failures = 0
+        stats_started = perf_counter()
+        stat_frames = stat_bytes = 0
+        stat_send_ms = 0.0
+        while True:
+            keyframe_event.clear()
+            segment_sent = False
+            try:
+                async with aclosing(capturer.stream_segment(
+                    node_id, width, height, bitrate, cancel_event=keyframe_event,
+                )) as stream:
+                    async for au in stream:
+                        if keyframe_event.is_set():
+                            break
+                        if au is None:
+                            if not segment_sent:
+                                continue
+                            await websocket.send(json.dumps({
+                                "type": "live.heartbeat", "capture_mode": "h264",
+                                "width": display_width, "height": display_height, "skipped_static": True,
+                            }))
+                        else:
+                            if not au.sps or not au.pps or (
+                                not au.is_keyframe and (not segment_sent or (au.sps, au.pps) != muxer.parameter_sets)
+                            ):
+                                continue
+                            if (init := muxer.update_init(au.sps, au.pps)) is not None:
+                                generation, mime, display_width, display_height, init_bytes = init
+                                await websocket.send(json.dumps({
+                                    "type": "live.meta", "capture_mode": "h264", "codec": "h264",
+                                    "codec_mime": mime, "width": display_width, "height": display_height,
+                                }))
+                                init_packet = pack_ldmp_packet(LDMP_INIT, generation, 0, init_bytes)
+                                await websocket.send(init_packet)
+                            media = muxer.mux_access_unit(au)
+                            packet = pack_ldmp_packet(
+                                LDMP_KEYFRAME if au.is_keyframe else LDMP_DELTA,
+                                muxer.init_gen, muxer.sequence_number, media,
+                            )
+                            sending = perf_counter()
+                            await websocket.send(packet)
+                            stat_send_ms += (perf_counter() - sending) * 1000.0
+                            stat_frames += 1
+                            stat_bytes += len(packet)
+                            sent_media = segment_sent = True
+                            failures = 0
+
+                        now = perf_counter()
+                        elapsed = now - stats_started
+                        if elapsed >= LIVE_STATS_INTERVAL_SECONDS and elapsed > 0:
+                            await websocket.send(json.dumps({
+                                "type": "live.stats", "capture_ms": 0.0, "encode_ms": 0.0,
+                                "send_ms": round(stat_send_ms / stat_frames, 1) if stat_frames else 0.0,
+                                "captured": stat_frames, "sent": stat_frames, "skipped_static": 0,
+                                "avg_kb": round(stat_bytes / stat_frames / 1024, 1) if stat_frames else 0.0,
+                                "bitrate_kb_s": round(stat_bytes / elapsed / 1000, 1),
+                            }))
+                            stats_started = now
+                            stat_frames = stat_bytes = 0
+                            stat_send_ms = 0.0
+                if not segment_sent and not keyframe_event.is_set():
+                    raise AdbH264CaptureError("recording ended without a usable H.264 keyframe")
+            except (AdbH264CaptureError, ValueError) as error:
+                if not sent_media:
+                    self.logger.warning("live H.264 failed to start node_id=%s, switching to JPEG: %s", node_id, error)
+                    return False
+                failures += 1
+                if failures >= 2:
+                    self.logger.warning("live H.264 failed to resume node_id=%s: %s", node_id, error)
+                    await websocket.send(json.dumps({"type": "live.error", "error": str(error)[:512]}))
+                    return True
+
     async def _send_live_frames(
         self, websocket: Any, node_id: int, max_edge: int, quality: int, compression_mode: str, fps: float,
-        *, session_id: str | None = None,
+        *, session_id: str | None = None, force_codec_meta: str | None = None,
     ) -> None:
         capturer = self.raw_live_capturer
         if self._raw_live_commands is not None and self.commands is not self._raw_live_commands:
@@ -739,7 +862,10 @@ class CoreAgent:
                 static_since = None
                 width, height = out_w, out_h
                 if frame_capture_mode != reported_capture_mode:
-                    await websocket.send(json.dumps({"type": "live.meta", "capture_mode": frame_capture_mode}))
+                    meta = {"type": "live.meta", "capture_mode": frame_capture_mode}
+                    if force_codec_meta is not None:
+                        meta["codec"] = force_codec_meta
+                    await websocket.send(json.dumps(meta))
                     reported_capture_mode = frame_capture_mode
                 t_send0 = perf_counter()
                 assert data is not None
@@ -1254,6 +1380,9 @@ class CoreAgent:
             "preview_upload": "http",
             "local_detection": True,
             "live_stream": "ws",
+            "live_stream_codecs": ["h264", "jpeg"] if (
+                self.raw_live_capturer is not None and self._active_h264_capturer() is not None
+            ) else ["jpeg"],
         }
 
     async def _send_json(self, websocket: Any, message: dict[str, Any]) -> None:

@@ -61,6 +61,76 @@ export function resolveLiveWebSocketUrl(
   return `${wsProtocol}//${location.host}${prefix}${normalizedPath}`;
 }
 
+export const DEFAULT_H264_PROBE_MIME = 'video/mp4; codecs="avc1.42E01E"';
+export const LDMP_KIND_INIT = 1;
+export const LDMP_KIND_KEYFRAME = 2;
+export const LDMP_KIND_DELTA = 3;
+
+export type ParsedLiveBinaryFrame =
+  | {
+    format: "ldmp";
+    kind: 1 | 2 | 3;
+    initGen: number;
+    seq: number;
+    payload: Uint8Array;
+  }
+  | {
+    format: "jpeg";
+    buffer: ArrayBuffer;
+  }
+  | {
+    format: "unknown";
+  };
+
+export function supportsH264Mse(
+  mediaSourceCtor?: Pick<typeof MediaSource, "isTypeSupported"> | null,
+): boolean {
+  const ctor = mediaSourceCtor !== undefined
+    ? mediaSourceCtor
+    : (typeof MediaSource !== "undefined" ? MediaSource : null);
+  try {
+    return Boolean(ctor && typeof ctor.isTypeSupported === "function" && ctor.isTypeSupported(DEFAULT_H264_PROBE_MIME));
+  } catch {
+    return false;
+  }
+}
+
+export function parseLiveBinaryFrame(buffer: ArrayBuffer): ParsedLiveBinaryFrame {
+  if (buffer.byteLength >= 12) {
+    const view = new DataView(buffer);
+    if (
+      view.getUint8(0) === 0x4c // L
+      && view.getUint8(1) === 0x44 // D
+      && view.getUint8(2) === 0x4d // M
+      && view.getUint8(3) === 0x50 // P
+    ) {
+      const kind = view.getUint8(4);
+      const initGen = view.getUint16(5, false);
+      const flags = view.getUint8(7);
+      const seq = view.getUint32(8, false);
+      const validKind = kind === LDMP_KIND_INIT || kind === LDMP_KIND_KEYFRAME || kind === LDMP_KIND_DELTA;
+      const validSeq = (seq === 0) === (kind === LDMP_KIND_INIT);
+      if (validKind && initGen >= 1 && flags === 0 && validSeq && buffer.byteLength > 12) {
+        return {
+          format: "ldmp",
+          kind,
+          initGen,
+          seq,
+          payload: new Uint8Array(buffer, 12),
+        };
+      }
+      return { format: "unknown" };
+    }
+  }
+  if (buffer.byteLength >= 2) {
+    const bytes = new Uint8Array(buffer, 0, 2);
+    if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+      return { format: "jpeg", buffer };
+    }
+  }
+  return { format: "unknown" };
+}
+
 export function formatLiveStreamTelemetry(params: {
   width?: number | null;
   height?: number | null;
@@ -68,6 +138,7 @@ export function formatLiveStreamTelemetry(params: {
   hasFrame: boolean;
   transportMode: "ws" | "poll";
   captureMode?: string | null;
+  codec?: string | null;
 }): string {
   const parts: string[] = [];
   if (params.width && params.height && params.width > 0 && params.height > 0) {
@@ -81,29 +152,46 @@ export function formatLiveStreamTelemetry(params: {
         parts.push("画面静止");
       }
     }
-    parts.push(
-      params.captureMode === "raw"
+    const modeLabel = params.captureMode === "h264" || params.codec === "h264"
+      ? "WS H.264"
+      : params.captureMode === "raw"
         ? "WS 原始流"
         : params.captureMode === "fallback_png"
           ? "WS 兼容抓帧"
-          : "WS 推流",
-    );
+          : "WS 推流";
+    parts.push(modeLabel);
   } else {
     parts.push("HTTP 兼容轮询");
   }
   return parts.join(" · ");
 }
 
-export function formatLiveStreamPipelineStats(stats: {
-  capture_ms: number;
-  encode_ms: number;
-  send_ms: number;
-  captured: number;
-  sent: number;
-  skipped_static: number;
-  avg_kb: number;
-} | null | undefined): string {
+export function formatLiveStreamPipelineStats(
+  stats: {
+    capture_ms: number;
+    encode_ms: number;
+    send_ms: number;
+    captured: number;
+    sent: number;
+    skipped_static: number;
+    avg_kb: number;
+    bitrate_kb_s?: number | null;
+  } | null | undefined,
+  options?: { codec?: string | null; captureMode?: string | null },
+): string {
   if (!stats || stats.captured <= 0) return "";
+  const isH264 = options?.codec === "h264" || options?.captureMode === "h264" || typeof stats.bitrate_kb_s === "number";
+  if (isH264) {
+    const parts: string[] = [];
+    if (typeof stats.bitrate_kb_s === "number" && Number.isFinite(stats.bitrate_kb_s)) {
+      parts.push(`码率 ${Math.round(stats.bitrate_kb_s)} KB/s`);
+    }
+    if (stats.avg_kb > 0) {
+      parts.push(`均帧 ${Math.round(stats.avg_kb)}KB`);
+    }
+    parts.push(`发送 ${Math.round(stats.send_ms)}ms`);
+    return parts.join(" · ");
+  }
   const parts = [
     `抓帧 ${Math.round(stats.capture_ms)}ms`,
     `编码 ${Math.round(stats.encode_ms)}ms`,

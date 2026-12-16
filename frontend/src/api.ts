@@ -354,9 +354,9 @@ export function livePreviewWebSocketUrl(sessionId: string, streamPath?: string |
   return resolveLiveWebSocketUrl(path, API_BASE, window.location);
 }
 
-export function startLivePreview(
+export async function startLivePreview(
   node: NodeTarget,
-  options?: { max_edge?: number; quality?: number },
+  options?: { max_edge?: number; quality?: number; preferred_codec?: "jpeg" | "h264" },
 ): Promise<LivePreviewStatus> {
   const payload: Record<string, unknown> = { ...nodeTarget(node) };
   if (typeof options?.max_edge === "number" && Number.isFinite(options.max_edge)) {
@@ -365,10 +365,31 @@ export function startLivePreview(
   if (typeof options?.quality === "number" && Number.isFinite(options.quality)) {
     payload.quality = Math.round(options.quality);
   }
-  return request<LivePreviewStatus>("/viewer/live", {
-    method: "POST",
-    body: JSON.stringify(payload),
-  });
+  if (options?.preferred_codec === "h264") {
+    payload.preferred_codec = "h264";
+  }
+  try {
+    return await request<LivePreviewStatus>("/viewer/live", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  } catch (error) {
+    // Rolling-upgrade compatibility: older backends enforce extra="forbid" on LivePreviewRequest.
+    if (
+      payload.preferred_codec === "h264"
+      && isHttpStatusError(error, 422)
+      && error instanceof Error
+      && error.message.includes("preferred_codec")
+    ) {
+      const legacyPayload = { ...payload };
+      delete legacyPayload.preferred_codec;
+      return request<LivePreviewStatus>("/viewer/live", {
+        method: "POST",
+        body: JSON.stringify(legacyPayload),
+      });
+    }
+    throw error;
+  }
 }
 
 export function pingLivePreview(sessionId: string, signal?: AbortSignal): Promise<LivePreviewStatus> {

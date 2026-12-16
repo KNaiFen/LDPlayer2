@@ -21,7 +21,7 @@ import re
 from secrets import compare_digest, token_urlsafe
 from threading import Lock
 import time
-from typing import Any, AsyncIterator, Awaitable, Callable, Iterator, TypeVar
+from typing import Any, AsyncIterator, Awaitable, Callable, Iterator, Literal, TypeVar
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -57,6 +57,7 @@ from ldplayer2_core.config import (
     write_raw_config,
 )
 from ldplayer2_core.config_recovery import ConfigLoadResult, load_json_config
+from ldplayer2_core.h264_fmp4 import LDMP_INIT, LDMP_KEYFRAME, parse_ldmp_packet
 from ldplayer2_core.identity import node_key, validate_core_id
 from ldplayer2_core.config_backups import ConfigBackupStore
 from ldplayer2_core.live_capture import validate_png_ihdr_dimensions
@@ -169,6 +170,10 @@ LIVE_PREVIEW_WATCHDOG_SECONDS = 0.25
 LIVE_PREVIEW_COMMAND_TIMEOUT_SECONDS = 20
 LIVE_STREAM_CONNECT_TIMEOUT_SECONDS = 10
 LIVE_STREAM_TEXT_MAX_BYTES = 4096
+LIVE_FMP4_MAX_CHUNKS = 120
+LIVE_FMP4_MAX_BYTES = 4 * 1024 * 1024
+LIVE_KEYFRAME_COOLDOWN_SECONDS = 3.0
+LIVE_KEYFRAME_WAIT_SECONDS = 5.0
 LIVE_PREVIEW_ENDED_RETENTION_SECONDS = 60
 CARD_PREVIEW_COMMAND_TIMEOUT_SECONDS = 20
 PREVIEW_HISTORY_PRESET_SPANS: dict[str, timedelta | None] = {
@@ -368,6 +373,8 @@ def _live_session_status(session: dict[str, Any] | None = None) -> dict[str, Any
         "refresh_interval_ms": int(LIVE_PREVIEW_REFRESH_SECONDS * 1000),
         "lease_expires_at": _iso_or_none(current.get("lease_expires_at")),
         "transport": current.get("stream_mode", "poll"),
+        "codec": current.get("codec", "jpeg"),
+        "codec_mime": current.get("codec_mime"),
         "capture_mode": current.get("capture_mode"),
         "width": current.get("frame_width"),
         "height": current.get("frame_height"),
@@ -2780,6 +2787,7 @@ class CardPreviewRequest(BaseModel):
 class LivePreviewRequest(CardPreviewRequest):
     max_edge: int | None = Field(default=None, ge=1, le=4096, strict=True)
     quality: int | None = Field(default=None, ge=1, le=100, strict=True)
+    preferred_codec: Literal["jpeg", "h264"] = "jpeg"
 
 
 class CoreDiagnosticsRequest(BaseModel):
@@ -3011,6 +3019,17 @@ def _update_live_fps(session: dict[str, Any]) -> None:
     session["fps"] = len(timestamps) / 2.0
 
 
+def _mark_live_frame(session: dict[str, Any]) -> None:
+    session["frame_version"] = int(session.get("frame_version") or 0) + 1
+    session["last_frame_at"] = session["last_activity_at"] = datetime.now()
+    session["last_error"] = None
+    session["state"] = "streaming"
+    if (frame_event := session.get("frame_event")) is not None:
+        session["frame_timestamps"].append(time.monotonic())
+        _update_live_fps(session)
+        frame_event.set()
+
+
 async def _set_live_session_frame(
     session_id: str, data: bytes, *,
     websocket: WebSocket | None = None, size: tuple[int, int] | None = None,
@@ -3024,18 +3043,10 @@ async def _set_live_session_frame(
             return False
         if websocket is not None and not _live_core_ws_is_current(session, websocket):
             return False
-        now = datetime.now()
         session["frame_data"] = data
-        session["frame_version"] = int(session.get("frame_version") or 0) + 1
-        session["last_frame_at"] = session["last_activity_at"] = now
-        session["last_error"] = None
-        session["state"] = "streaming"
         if size is not None:
             session["frame_width"], session["frame_height"] = size
-        if (frame_event := session.get("frame_event")) is not None:
-            session["frame_timestamps"].append(time.monotonic())
-            _update_live_fps(session)
-            frame_event.set()
+        _mark_live_frame(session)
         return True
 
 
@@ -3715,6 +3726,10 @@ async def start_live_preview(
         connection = core_registry.connections.get(core_id)
         capabilities = connection.capabilities if connection is not None else {}
         stream_mode = "ws" if not capabilities.get("test_mode") and capabilities.get("live_stream") == "ws" else "poll"
+        codecs = capabilities.get("live_stream_codecs")
+        codec = "h264" if (
+            stream_mode == "ws" and payload.preferred_codec == "h264" and isinstance(codecs, list) and "h264" in codecs
+        ) else "jpeg"
         compression_mode = config.console.preview_compression_mode
         max_edge = payload.max_edge or config.console.preview_live_max_edge
         quality = payload.quality or config.console.preview_live_jpeg_quality
@@ -3734,6 +3749,14 @@ async def start_live_preview(
             "max_edge": max_edge,
             "quality": quality,
             "stream_mode": stream_mode,
+            "codec": codec,
+            "codec_mime": None,
+            "fmp4_init": None,
+            "fmp4_init_gen": 0,
+            "fmp4_chunks": deque(),
+            "fmp4_bytes": 0,
+            "fmp4_last_seq": 0,
+            "fmp4_keyframe_requested_at": None,
             "core_connection": connection,
             "started_at": now,
             "last_activity_at": None,
@@ -3759,14 +3782,17 @@ async def start_live_preview(
     _wake_preview_worker("live_preview_started")
     if stream_mode == "ws":
         try:
-            await _send_live_control(connection, "live.start", {
+            start = {
                 "session_id": session_id,
                 "node_id": node_id,
                 "max_edge": max_edge,
                 "quality": quality,
                 "compression_mode": compression_mode,
                 "max_fps": 8.0,
-            })
+            }
+            if codec == "h264":
+                start["codec"] = codec
+            await _send_live_control(connection, "live.start", start)
         except (TimeoutError, OSError, RuntimeError, WebSocketDisconnect) as error:
             await _stop_live_session(session_id, "core_offline")
             raise HTTPException(status_code=502, detail="failed to start core live stream") from error
@@ -3818,6 +3844,8 @@ async def get_live_preview_frame(
         if not _live_session_matches(session_id):
             raise _live_session_missing_error(session_id)
     session = live_session
+    if session is not None and session.get("codec") == "h264":
+        raise HTTPException(status_code=409, detail="live session uses h264 stream")
     data = session.get("frame_data") if session is not None else None
     if not isinstance(data, bytes) or not data:
         raise HTTPException(status_code=404, detail="live preview frame is not available")
@@ -3881,7 +3909,7 @@ def _live_jpeg_dimensions(data: bytes) -> tuple[int, int] | None:
 def _sanitize_live_stream_stats(payload: dict[str, Any]) -> dict[str, Any] | None:
     def _non_neg_float(key: str, limit: float = 60_000.0) -> float | None:
         val = payload.get(key)
-        if type(val) not in (int, float) or not math.isfinite(val) or not (0.0 <= float(val) <= limit):
+        if type(val) not in (int, float) or not (0.0 <= val <= limit):
             return None
         return round(float(val), 1)
 
@@ -3898,7 +3926,10 @@ def _sanitize_live_stream_stats(payload: dict[str, Any]) -> dict[str, Any] | Non
     captured = _non_neg_int("captured")
     sent = _non_neg_int("sent")
     skipped_static = _non_neg_int("skipped_static")
+    bitrate_kb_s = _non_neg_float("bitrate_kb_s", limit=100_000.0)
     if None in (capture_ms, encode_ms, send_ms, avg_kb, captured, sent, skipped_static):
+        return None
+    if "bitrate_kb_s" in payload and bitrate_kb_s is None:
         return None
     return {
         "capture_ms": capture_ms,
@@ -3908,7 +3939,70 @@ def _sanitize_live_stream_stats(payload: dict[str, Any]) -> dict[str, Any] | Non
         "sent": sent,
         "skipped_static": skipped_static,
         "avg_kb": avg_kb,
+        "bitrate_kb_s": bitrate_kb_s,
     }
+
+
+def _set_live_fmp4_init(session: dict[str, Any], data: bytes | None, init_gen: int = 0) -> None:
+    session["fmp4_init"] = data
+    session["fmp4_init_gen"] = init_gen
+    session["fmp4_chunks"].clear()
+    session["fmp4_bytes"] = 0
+
+
+def _accept_live_fmp4(session: dict[str, Any], data: bytes) -> None:
+    packet = parse_ldmp_packet(data, max_bytes=PREVIEW_UPLOAD_MAX_BYTES)
+    if packet.kind == LDMP_INIT:
+        _set_live_fmp4_init(session, data, packet.init_gen)
+        session["frame_event"].set()
+        return
+    if session["fmp4_init"] is None or packet.init_gen != session["fmp4_init_gen"]:
+        raise ValueError("LDMP media does not match the current init segment")
+    if packet.seq <= session["fmp4_last_seq"]:
+        raise ValueError("LDMP media sequence is out of order")
+    chunks = session["fmp4_chunks"]
+    chunks.append((packet.seq, packet.kind == LDMP_KEYFRAME, packet.init_gen, data))
+    session["fmp4_last_seq"] = packet.seq
+    total = session["fmp4_bytes"] + len(data)
+    while len(chunks) > LIVE_FMP4_MAX_CHUNKS or total > LIVE_FMP4_MAX_BYTES:
+        total -= len(chunks.popleft()[3])
+    session["fmp4_bytes"] = total
+    _mark_live_frame(session)
+
+
+def _accept_live_meta(session: dict[str, Any], payload: dict[str, Any]) -> None:
+    capture_mode, codec, mime = (payload.get(key) for key in ("capture_mode", "codec", "codec_mime"))
+    width, height = payload.get("width"), payload.get("height")
+    if capture_mode not in ("raw", "fallback_png", "h264"):
+        return
+    if "codec" in payload and codec not in ("jpeg", "h264"):
+        return
+    if "codec_mime" in payload and not (
+        isinstance(mime, str) and len(mime) <= 64 and mime.isprintable() and mime.isascii()
+        and re.fullmatch(r'video/mp4;\s*codecs="avc1\.[0-9a-fA-F]{6}"', mime)
+    ):
+        return
+    for field, value in (("width", width), ("height", height)):
+        if field in payload and not (type(value) is int and 1 <= value <= 4096):
+            return
+    current_codec = session["codec"]
+    if current_codec == "jpeg" and (codec == "h264" or capture_mode == "h264"):
+        return
+    if current_codec == "h264":
+        if codec == "jpeg":
+            _set_live_fmp4_init(session, None)
+            session["codec"] = "jpeg"
+            session["codec_mime"] = None
+        elif capture_mode == "h264" and mime is not None:
+            # New metadata precedes its init; old fragments must not follow the new status.
+            _set_live_fmp4_init(session, None)
+            session["codec_mime"] = mime
+    session["capture_mode"] = capture_mode
+    if width is not None:
+        session["frame_width"] = width
+    if height is not None:
+        session["frame_height"] = height
+    session["frame_event"].set()
 
 
 def _live_core_ws_is_current(session: dict[str, Any], websocket: WebSocket) -> bool:
@@ -3970,6 +4064,9 @@ async def core_live_stream(websocket: WebSocket, core_id: str, node_id: int) -> 
                 try:
                     if not 0 < len(data) <= PREVIEW_UPLOAD_MAX_BYTES:
                         raise ValueError("live frame length is invalid")
+                    if session["codec"] == "h264":
+                        _accept_live_fmp4(session, data)
+                        continue
                     if session["compression_mode"] == "backend":
                         validate_png_ihdr_dimensions(data)
                         data = await asyncio.to_thread(
@@ -3994,18 +4091,22 @@ async def core_live_stream(websocket: WebSocket, core_id: str, node_id: int) -> 
                 async with live_session_lock:
                     if not _live_core_ws_is_current(session, websocket):
                         break
+                    valid_size = type(width) is int and 1 <= width <= 4096 and type(height) is int and 1 <= height <= 4096
                     if (
                         payload.get("type") == "live.heartbeat" and session["frame_version"] > 0
-                        and payload.get("skipped_static") is True and capture_mode in ("raw", "fallback_png")
-                        and type(width) is int and 1 <= width <= 4096 and type(height) is int and 1 <= height <= 4096
+                        and (
+                            (session["codec"] == "h264" and capture_mode == "h264")
+                            or (session["codec"] == "jpeg" and capture_mode in ("raw", "fallback_png")
+                                and payload.get("skipped_static") is True and valid_size)
+                        )
                     ):
                         session["last_activity_at"] = datetime.now()
                         session["capture_mode"] = capture_mode
-                        session["frame_width"], session["frame_height"] = width, height
+                        if valid_size:
+                            session["frame_width"], session["frame_height"] = width, height
                         session["frame_event"].set()
-                    elif payload.get("type") == "live.meta" and capture_mode in ("raw", "fallback_png"):
-                        session["capture_mode"] = capture_mode
-                        session["frame_event"].set()
+                    elif payload.get("type") == "live.meta":
+                        _accept_live_meta(session, payload)
                     elif payload.get("type") == "live.stats":
                         stats = _sanitize_live_stream_stats(payload)
                         if stats is not None:
@@ -4029,41 +4130,115 @@ async def core_live_stream(websocket: WebSocket, core_id: str, node_id: int) -> 
             await _close_live_ws(websocket)
 
 
+async def _request_live_keyframe(session: dict[str, Any]) -> None:
+    connection = session["core_connection"]
+    if live_session is not session or core_registry.connections.get(session["core_id"]) is not connection:
+        return
+    try:
+        await _send_live_control(connection, "live.keyframe", {"session_id": session["session_id"]})
+    except (TimeoutError, OSError, RuntimeError, WebSocketDisconnect):
+        # The viewer can still recover on the next natural IDR, or reconnect on timeout.
+        pass
+
+
 async def _send_live_viewer(websocket: WebSocket, session: dict[str, Any], token: str) -> None:
     event = session["frame_event"]
     last_status = None
     frame_version = 0
+    sent_init_gen = 0
+    next_seq: int | None = None
+    keyframe_requested_at: float | None = None
+
+    def still_current() -> bool:
+        return (
+            live_session is session and _live_session_is_active()
+            and session["viewer_ws"] is websocket and token in active_auth_tokens
+        )
+
     try:
         while True:
-            async with asyncio.timeout(2.0):
-                if token not in active_auth_tokens:
-                    return
-                if session["viewer_ws"] is not websocket:
-                    return
-                if live_session is not session or not _live_session_is_active():
+            if token not in active_auth_tokens or session["viewer_ws"] is not websocket:
+                return
+            if live_session is not session or not _live_session_is_active():
+                async with asyncio.timeout(2.0):
                     await websocket.send_json({"type": "ended", "reason": session.get("ended_reason", "lease_expired")})
+                return
+            event.clear()
+            status = _live_session_status(session)
+            codec = status["codec"]
+            is_h264 = codec == "h264"
+            data = session["frame_data"]
+            if is_h264:
+                init = session["fmp4_init"]
+                init_gen = session["fmp4_init_gen"]
+                chunks = tuple(session["fmp4_chunks"])
+            if status != last_status and (is_h264 or last_status is None or codec != last_status["codec"]):
+                async with asyncio.timeout(2.0):
+                    await websocket.send_json({"type": "status", "payload": status})
+                last_status = status
+            if not still_current() or session.get("codec", "jpeg") != codec:
+                continue
+
+            if is_h264:
+                if session["fmp4_init"] is not init:
+                    continue
+                if init is not None and chunks:
+                    pending = ()
+                    if sent_init_gen == init_gen and next_seq is not None:
+                        pending = tuple(chunk for chunk in chunks if chunk[0] >= next_seq)
+                        if pending and pending[0][0] != next_seq:
+                            sent_init_gen = 0
+                    if sent_init_gen != init_gen:
+                        # A usable IDR starts a contiguous suffix of this generation.
+                        head = len(chunks) - 1
+                        for index in range(head, -1, -1):
+                            seq, is_keyframe, generation, _ = chunks[index]
+                            if generation != init_gen or (index < head and chunks[index + 1][0] != seq + 1):
+                                break
+                            if is_keyframe:
+                                async with asyncio.timeout(2.0):
+                                    await websocket.send_bytes(init)
+                                sent_init_gen = init_gen
+                                next_seq = seq
+                                pending = chunks[index:]
+                                keyframe_requested_at = None
+                                break
+                        if sent_init_gen != init_gen and keyframe_requested_at is None:
+                            now = time.monotonic()
+                            last_request = session["fmp4_keyframe_requested_at"]
+                            if last_request is None or now - last_request >= LIVE_KEYFRAME_COOLDOWN_SECONDS:
+                                last_request = session["fmp4_keyframe_requested_at"] = now
+                                asyncio.create_task(_request_live_keyframe(session))
+                            keyframe_requested_at = last_request
+                    if sent_init_gen == init_gen:
+                        for seq, _, _, packet in pending:
+                            if not still_current() or session["fmp4_init"] is not init:
+                                break
+                            current_chunks = session["fmp4_chunks"]
+                            if seq != next_seq or not current_chunks or current_chunks[0][0] > seq:
+                                sent_init_gen = 0
+                                break
+                            async with asyncio.timeout(2.0):
+                                await websocket.send_bytes(packet)
+                            next_seq = seq + 1
+                        if sent_init_gen == 0:
+                            continue
+                if keyframe_requested_at is not None and time.monotonic() - keyframe_requested_at >= LIVE_KEYFRAME_WAIT_SECONDS:
                     return
-                event.clear()
-                status = _live_session_status(session)
-                data = session["frame_data"]
-                if last_status is None:
-                    await websocket.send_json({"type": "status", "payload": status})
-                    last_status = status
-                if (
-                    data is not None and status["frame_version"] != frame_version
-                    and live_session is session and _live_session_is_active()
-                    and session["viewer_ws"] is websocket and token in active_auth_tokens
-                ):
-                    await asyncio.wait_for(websocket.send_bytes(data), timeout=2.0)
+            else:
+                if data is not None and status["frame_version"] != frame_version:
+                    async with asyncio.timeout(2.0):
+                        await websocket.send_bytes(data)
                     frame_version = status["frame_version"]
-                if (
-                    status != last_status and live_session is session and _live_session_is_active()
-                    and session["viewer_ws"] is websocket and token in active_auth_tokens
-                ):
-                    await websocket.send_json({"type": "status", "payload": status})
+                if status != last_status and still_current():
+                    async with asyncio.timeout(2.0):
+                        await websocket.send_json({"type": "status", "payload": status})
                     last_status = status
+            wait_seconds = 1.0
+            if keyframe_requested_at is not None and is_h264:
+                wait_seconds = min(wait_seconds, keyframe_requested_at + LIVE_KEYFRAME_WAIT_SECONDS - time.monotonic())
             try:
-                async with asyncio.timeout(1.0):
+                async with asyncio.timeout(wait_seconds):
                     await event.wait()
             except TimeoutError:
                 pass

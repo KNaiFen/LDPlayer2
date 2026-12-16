@@ -1038,8 +1038,10 @@ test("live preview logic resolves clarity presets, websocket URLs, and stream te
     formatLiveStreamTelemetry,
     getLiveQualityPreset,
     loadLiveQualityPreset,
+    parseLiveBinaryFrame,
     resolveLiveWebSocketUrl,
     saveLiveQualityPreset,
+    supportsH264Mse,
   } = moduleUnderTest;
 
   assert.strictEqual(DEFAULT_LIVE_QUALITY_PRESET, "hd");
@@ -1094,6 +1096,14 @@ test("live preview logic resolves clarity presets, websocket URLs, and stream te
     "960×540 · 1.5 FPS · WS 推流",
   );
   assert.strictEqual(
+    formatLiveStreamTelemetry({ width: 960, height: 540, fps: 24.0, hasFrame: true, transportMode: "ws", captureMode: "h264", codec: "h264" }),
+    "960×540 · 24.0 FPS · WS H.264",
+  );
+  assert.strictEqual(
+    formatLiveStreamTelemetry({ width: 960, height: 540, fps: 0, hasFrame: true, transportMode: "ws", captureMode: "h264", codec: "h264" }),
+    "960×540 · 画面静止 · WS H.264",
+  );
+  assert.strictEqual(
     formatLiveStreamTelemetry({ width: 480, height: 270, fps: null, hasFrame: true, transportMode: "poll" }),
     "480×270 · HTTP 兼容轮询",
   );
@@ -1110,4 +1120,62 @@ test("live preview logic resolves clarity presets, websocket URLs, and stream te
     }),
     "抓帧 185ms · 编码 7ms · 发送 2ms · 跳帧 2/14 · 48KB",
   );
+  assert.strictEqual(
+    formatLiveStreamPipelineStats(
+      {
+        capture_ms: 0,
+        encode_ms: 0,
+        send_ms: 1.6,
+        captured: 120,
+        sent: 120,
+        skipped_static: 0,
+        avg_kb: 8.2,
+        bitrate_kb_s: 196.4,
+      },
+      { codec: "h264", captureMode: "h264" },
+    ),
+    "码率 196 KB/s · 均帧 8KB · 发送 2ms",
+  );
+
+  assert.strictEqual(supportsH264Mse({ isTypeSupported: (mime) => mime.includes("avc1.") }), true);
+  assert.strictEqual(supportsH264Mse({ isTypeSupported: () => false }), false);
+  assert.strictEqual(supportsH264Mse(null), false);
+
+  const ldmpInit = new ArrayBuffer(16);
+  const initView = new DataView(ldmpInit);
+  initView.setUint32(0, 0x4c444d50, false); // LDMP
+  initView.setUint8(4, 1); // init
+  initView.setUint16(5, 2, false); // initGen=2
+  initView.setUint8(7, 0); // flags=0
+  initView.setUint32(8, 0, false); // seq=0
+  initView.setUint32(12, 0x66747970, false); // ftyp
+  const parsedInit = parseLiveBinaryFrame(ldmpInit);
+  assert.strictEqual(parsedInit.format, "ldmp");
+  assert.strictEqual(parsedInit.kind, 1);
+  assert.strictEqual(parsedInit.initGen, 2);
+  assert.strictEqual(parsedInit.seq, 0);
+  assert.strictEqual(parsedInit.payload.byteLength, 4);
+
+  const ldmpKeyframe = new ArrayBuffer(16);
+  const kfView = new DataView(ldmpKeyframe);
+  kfView.setUint32(0, 0x4c444d50, false);
+  kfView.setUint8(4, 2);
+  kfView.setUint16(5, 2, false);
+  kfView.setUint8(7, 0);
+  kfView.setUint32(8, 5, false);
+  kfView.setUint32(12, 0x6d6f6f66, false);
+  const parsedKf = parseLiveBinaryFrame(ldmpKeyframe);
+  assert.strictEqual(parsedKf.format, "ldmp");
+  assert.strictEqual(parsedKf.kind, 2);
+  assert.strictEqual(parsedKf.seq, 5);
+
+  const invalidLdmp = new ArrayBuffer(16);
+  new DataView(invalidLdmp).setUint32(0, 0x4c444d50, false);
+  new DataView(invalidLdmp).setUint8(4, 2);
+  new DataView(invalidLdmp).setUint16(5, 1, false);
+  new DataView(invalidLdmp).setUint32(8, 0, false); // media with seq=0 is invalid
+  assert.strictEqual(parseLiveBinaryFrame(invalidLdmp).format, "unknown");
+
+  const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]).buffer;
+  assert.strictEqual(parseLiveBinaryFrame(jpegBytes).format, "jpeg");
 });

@@ -18,14 +18,18 @@ import {
   getLiveQualityPreset,
   LIVE_QUALITY_PRESETS,
   loadLiveQualityPreset,
+  parseLiveBinaryFrame,
   saveLiveQualityPreset,
+  supportsH264Mse,
   type LiveQualityPresetId,
 } from "./livePreviewLogic";
+import { LiveMsePlayer } from "./liveMsePlayer";
 import { nodeIdentity } from "./utils";
 
 const LIVE_POLL_MS = 1000;
 const WS_HANDSHAKE_TIMEOUT_MS = 2000;
 const WS_PING_MS = 2000;
+const MSE_FIRST_FRAME_TIMEOUT_MS = 8000;
 const TERMINAL_STATES = new Set(["ended", "error", "expired", "stopped"]);
 
 type LivePreviewPhase = "starting" | "active" | "ended" | "error";
@@ -56,9 +60,11 @@ export function LivePreviewLightbox({
   const [hasFrame, setHasFrame] = useState(false);
   const [frameDims, setFrameDims] = useState<{ width: number; height: number } | null>(null);
   const [transportMode, setTransportMode] = useState<"ws" | "poll">("ws");
+  const [activeCodec, setActiveCodec] = useState<"h264" | "jpeg">("jpeg");
   const [sessionError, setSessionError] = useState("");
   const [frameError, setFrameError] = useState("");
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
   const coreId = node.core_id ?? "default";
   const nodeId = node.node_id ?? node.index;
   const activePreset = getLiveQualityPreset(qualityPresetId);
@@ -81,7 +87,13 @@ export function LivePreviewLightbox({
     let pollTimer: number | null = null;
     let wsPingTimer: number | null = null;
     let handshakeTimer: number | null = null;
+    let mseFirstFrameTimer: number | null = null;
     let ws: WebSocket | null = null;
+    let msePlayer: LiveMsePlayer | null = null;
+    let currentCodec: "h264" | "jpeg" = "jpeg";
+    let h264FrameDelivered = false;
+    let downgradeAttempted = false;
+    let downgradingToJpeg = false;
     let wsEndedByServer = false;
     let fallbackStarted = false;
     let pingInFlight = false;
@@ -96,6 +108,7 @@ export function LivePreviewLightbox({
     setHasFrame(false);
     setFrameDims(null);
     setTransportMode("ws");
+    setActiveCodec("jpeg");
     setSessionError("");
     setFrameError("");
     onActiveChange(true);
@@ -113,6 +126,61 @@ export function LivePreviewLightbox({
         window.clearTimeout(handshakeTimer);
         handshakeTimer = null;
       }
+      if (mseFirstFrameTimer !== null) {
+        window.clearTimeout(mseFirstFrameTimer);
+        mseFirstFrameTimer = null;
+      }
+    }
+
+    function disposeMsePlayer() {
+      if (mseFirstFrameTimer !== null) {
+        window.clearTimeout(mseFirstFrameTimer);
+        mseFirstFrameTimer = null;
+      }
+      if (msePlayer) {
+        msePlayer.dispose();
+        msePlayer = null;
+      }
+    }
+
+    function ensureMsePlayer(): LiveMsePlayer | null {
+      if (cancelled) return null;
+      if (msePlayer) return msePlayer;
+      const video = videoRef.current;
+      if (!video) return null;
+      msePlayer = new LiveMsePlayer(video, {
+        onFrameReady: (dims) => {
+          if (cancelled || currentCodec !== "h264") return;
+          h264FrameDelivered = true;
+          if (mseFirstFrameTimer !== null) {
+            window.clearTimeout(mseFirstFrameTimer);
+            mseFirstFrameTimer = null;
+          }
+          setFrameDims((prev) => (
+            prev && prev.width === dims.width && prev.height === dims.height ? prev : dims
+          ));
+          setHasFrame(true);
+          setFrameError("");
+        },
+        onError: () => {
+          if (cancelled) return;
+          void downgradeFromH264ToJpeg({ forcePoll: false });
+        },
+      });
+      if (latestStatus?.codec_mime) {
+        msePlayer.setCodecMime(latestStatus.codec_mime);
+      }
+      return msePlayer;
+    }
+
+    function armMseFirstFrameTimeout() {
+      if (h264FrameDelivered || mseFirstFrameTimer !== null || cancelled) return;
+      mseFirstFrameTimer = window.setTimeout(() => {
+        mseFirstFrameTimer = null;
+        if (!cancelled && !h264FrameDelivered && currentCodec === "h264") {
+          void downgradeFromH264ToJpeg({ forcePoll: false });
+        }
+      }, MSE_FIRST_FRAME_TIMEOUT_MS);
     }
 
     function closeSocket(sendStop: boolean) {
@@ -143,6 +211,7 @@ export function LivePreviewLightbox({
       if (cancelled) return;
       clearTimers();
       closeSocket(sendStop);
+      disposeMsePlayer();
       pollingController.abort();
       const endingSessionId = sessionId;
       sessionId = null;
@@ -254,6 +323,18 @@ export function LivePreviewLightbox({
       if (cancelled) return;
       latestStatus = nextStatus;
       setStatus(nextStatus);
+      const nextCodec: "h264" | "jpeg" = nextStatus.codec === "h264" ? "h264" : "jpeg";
+      if (nextCodec !== currentCodec) {
+        currentCodec = nextCodec;
+        setActiveCodec(nextCodec);
+        if (nextCodec === "jpeg") {
+          disposeMsePlayer();
+          h264FrameDelivered = false;
+        }
+      }
+      if (nextCodec === "h264" && nextStatus.codec_mime && msePlayer) {
+        msePlayer.setCodecMime(nextStatus.codec_mime);
+      }
       if (TERMINAL_STATES.has(nextStatus.state)) {
         releaseSession(nextStatus, nextStatus.last_error || "直播会话已结束", { sendStop: false });
         return;
@@ -262,6 +343,63 @@ export function LivePreviewLightbox({
       setSessionError(nextStatus.last_error ?? "");
       if (fetchFrame) {
         void loadFrameViaHttp(nextStatus);
+      }
+    }
+
+    async function downgradeFromH264ToJpeg({ forcePoll }: { forcePoll: boolean }) {
+      if (cancelled || downgradingToJpeg) return;
+      if (downgradeAttempted) {
+        releaseSession(latestStatus, "直播播放失败，请点击重试", { sendStop: true });
+        return;
+      }
+      downgradeAttempted = true;
+      downgradingToJpeg = true;
+      clearTimers();
+      closeSocket(true);
+      disposeMsePlayer();
+      const endingSessionId = sessionId;
+      sessionId = null;
+      currentCodec = "jpeg";
+      h264FrameDelivered = false;
+      displayedFrameVersion = 0;
+      fallbackStarted = false;
+      setActiveCodec("jpeg");
+      setHasFrame(false);
+      setFrameDims(null);
+      setFrameError("");
+      setSessionError("");
+      setPhase("starting");
+
+      if (endingSessionId) {
+        await stopLivePreview(endingSessionId).catch(() => undefined);
+      }
+      if (cancelled) return;
+
+      try {
+        const nextStatus = await startLivePreview(
+          { core_id: coreId, node_id: nodeId, index: node.index },
+          { max_edge: activePreset.max_edge, quality: activePreset.quality },
+        );
+        if (cancelled) {
+          void stopLivePreview(nextStatus.session_id).catch(() => undefined);
+          return;
+        }
+        sessionId = nextStatus.session_id;
+        downgradingToJpeg = false;
+        applyStatus(nextStatus, { fetchFrame: false });
+        if (sessionId) {
+          if (forcePoll || nextStatus.transport === "poll") {
+            startHttpFallback();
+          } else {
+            connectWebSocket(sessionId, nextStatus.stream_url);
+          }
+        }
+      } catch (error) {
+        downgradingToJpeg = false;
+        if (cancelled) return;
+        setPhase("error");
+        setSessionError(readableError(error, "切换兼容直播失败"));
+        onActiveChange(false);
       }
     }
 
@@ -283,8 +421,12 @@ export function LivePreviewLightbox({
       }
     }
 
-    function startHttpFallback() {
+    function startHttpFallback(forcePoll = true) {
       if (cancelled || !sessionId || fallbackStarted) return;
+      if (currentCodec === "h264") {
+        void downgradeFromH264ToJpeg({ forcePoll });
+        return;
+      }
       fallbackStarted = true;
       if (wsPingTimer !== null) {
         window.clearInterval(wsPingTimer);
@@ -302,6 +444,26 @@ export function LivePreviewLightbox({
       }
     }
 
+    function handleBinaryBuffer(buffer: ArrayBuffer) {
+      const parsed = parseLiveBinaryFrame(buffer);
+      if (parsed.format === "ldmp") {
+        if (currentCodec !== "h264") return;
+        const player = ensureMsePlayer();
+        if (!player) return;
+        armMseFirstFrameTimeout();
+        player.pushPacket(parsed.kind, parsed.initGen, parsed.payload);
+        return;
+      }
+      if (parsed.format === "jpeg") {
+        if (currentCodec === "h264") {
+          currentCodec = "jpeg";
+          setActiveCodec("jpeg");
+          disposeMsePlayer();
+        }
+        enqueueFrameBlob(new Blob([parsed.buffer], { type: "image/jpeg" }));
+      }
+    }
+
     function connectWebSocket(activeSessionId: string, streamPath?: string | null) {
       if (typeof WebSocket === "undefined") {
         startHttpFallback();
@@ -315,7 +477,7 @@ export function LivePreviewLightbox({
         return;
       }
       ws = socket;
-      socket.binaryType = "blob";
+      socket.binaryType = "arraybuffer";
 
       let receivedServerMessage = false;
       handshakeTimer = window.setTimeout(() => {
@@ -351,12 +513,16 @@ export function LivePreviewLightbox({
             handshakeTimer = null;
           }
         }
-        if (event.data instanceof Blob) {
-          enqueueFrameBlob(event.data);
+        if (event.data instanceof ArrayBuffer) {
+          handleBinaryBuffer(event.data);
           return;
         }
-        if (event.data instanceof ArrayBuffer) {
-          enqueueFrameBlob(new Blob([event.data], { type: "image/jpeg" }));
+        if (event.data instanceof Blob) {
+          void event.data.arrayBuffer().then((buffer) => {
+            if (!cancelled && ws === socket) {
+              handleBinaryBuffer(buffer);
+            }
+          }).catch(() => undefined);
           return;
         }
         if (typeof event.data === "string") {
@@ -382,26 +548,31 @@ export function LivePreviewLightbox({
       };
 
       socket.onerror = () => {
-        if (cancelled || ws !== socket || wsEndedByServer) return;
-        startHttpFallback();
+        if (cancelled || ws !== socket || wsEndedByServer || downgradingToJpeg) return;
+        startHttpFallback(!receivedServerMessage);
       };
 
       socket.onclose = (event) => {
-        if (cancelled || ws !== socket || wsEndedByServer) return;
+        if (cancelled || ws !== socket || wsEndedByServer || downgradingToJpeg) return;
         ws = null;
         if (event.code === 1008) {
           releaseSession(latestStatus, event.reason || "直播认证失效或会话已结束", { sendStop: false });
           return;
         }
-        startHttpFallback();
+        startHttpFallback(!receivedServerMessage);
       };
     }
 
     async function openSession() {
       try {
+        const preferredCodec = supportsH264Mse() ? "h264" : undefined;
         const nextStatus = await startLivePreview(
           { core_id: coreId, node_id: nodeId, index: node.index },
-          { max_edge: activePreset.max_edge, quality: activePreset.quality },
+          {
+            max_edge: activePreset.max_edge,
+            quality: activePreset.quality,
+            ...(preferredCodec ? { preferred_codec: preferredCodec } : {}),
+          },
         );
         if (cancelled) {
           void stopLivePreview(nextStatus.session_id).catch(() => undefined);
@@ -410,7 +581,11 @@ export function LivePreviewLightbox({
         sessionId = nextStatus.session_id;
         applyStatus(nextStatus, { fetchFrame: false });
         if (sessionId) {
-          connectWebSocket(sessionId, nextStatus.stream_url);
+          if (nextStatus.transport === "poll") {
+            startHttpFallback();
+          } else {
+            connectWebSocket(sessionId, nextStatus.stream_url);
+          }
         }
       } catch (error) {
         if (cancelled) return;
@@ -425,6 +600,7 @@ export function LivePreviewLightbox({
       cancelled = true;
       clearTimers();
       closeSocket(true);
+      disposeMsePlayer();
       pollingController.abort();
       const endingSessionId = sessionId;
       sessionId = null;
@@ -455,8 +631,14 @@ export function LivePreviewLightbox({
     hasFrame,
     transportMode,
     captureMode: status?.capture_mode,
+    codec: activeCodec,
   });
-  const pipelineStatsText = transportMode === "ws" ? formatLiveStreamPipelineStats(status?.stream_stats) : "";
+  const pipelineStatsText = transportMode === "ws"
+    ? formatLiveStreamPipelineStats(status?.stream_stats, {
+      codec: activeCodec,
+      captureMode: status?.capture_mode,
+    })
+    : "";
 
   return createPortal(
     <div className="history-lightbox-backdrop" onMouseDown={onClose}>
@@ -492,9 +674,17 @@ export function LivePreviewLightbox({
           </div>
         </div>
         <div className="history-lightbox-stage">
+          <video
+            ref={videoRef}
+            className={`live-preview-video ${activeCodec === "h264" && hasFrame ? "" : "is-hidden"}`.trim()}
+            autoPlay
+            muted
+            playsInline
+            aria-label={`节点 ${node.index} H.264 直播画面`}
+          />
           <canvas
             ref={canvasRef}
-            className={`live-preview-canvas ${hasFrame ? "" : "is-hidden"}`.trim()}
+            className={`live-preview-canvas ${activeCodec !== "h264" && hasFrame ? "" : "is-hidden"}`.trim()}
             aria-label={`节点 ${node.index} 直播画面`}
           />
           {!hasFrame && (

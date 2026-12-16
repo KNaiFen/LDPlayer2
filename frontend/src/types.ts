@@ -405,6 +405,7 @@ export type LiveStreamStats = {
   sent: number;
   skipped_static: number;
   avg_kb: number;
+  bitrate_kb_s?: number | null;
 };
 
 export type LivePreviewStatus = {
@@ -419,7 +420,9 @@ export type LivePreviewStatus = {
   refresh_interval_ms: number;
   lease_expires_at: string;
   transport?: "ws" | "poll" | string;
-  capture_mode?: "raw" | "fallback_png" | string | null;
+  codec?: "h264" | "jpeg" | string;
+  codec_mime?: string | null;
+  capture_mode?: "raw" | "fallback_png" | "h264" | string | null;
   width?: number | null;
   height?: number | null;
   fps?: number | null;

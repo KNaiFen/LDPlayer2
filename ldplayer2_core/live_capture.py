@@ -3,14 +3,17 @@ from __future__ import annotations
 import asyncio
 from contextlib import suppress
 import os
+import re
 import socket
 import struct
 import subprocess
 import time
-from typing import Callable
+from typing import AsyncIterator, Callable
 
 import cv2
 import numpy as np
+
+from ldplayer2_core.h264_fmp4 import AccessUnit, AnnexBStreamParser
 
 
 def decode_raw_screencap_view(raw: bytes) -> tuple[np.ndarray, int, int, int]:
@@ -94,6 +97,19 @@ def validate_png_ihdr_dimensions(
 
 class AdbRawCaptureError(RuntimeError):
     pass
+
+
+class AdbH264CaptureError(AdbRawCaptureError):
+    pass
+
+
+def compute_h264_dimensions(src_w: int, src_h: int, max_edge: int) -> tuple[int, int]:
+    scale = min(1.0, max_edge / max(src_w, src_h))
+    return max(160, round(src_w * scale / 2) * 2), max(160, round(src_h * scale / 2) * 2)
+
+
+def h264_target_bitrate(max_edge: int) -> int:
+    return 800_000 if max_edge <= 480 else 1_500_000 if max_edge <= 960 else 2_500_000
 
 
 class AdbRawScreencapCapturer:
@@ -257,3 +273,109 @@ class AdbRawScreencapCapturer:
         finally:
             if not success:
                 self._serial_cache.pop(node_id, None)
+
+
+class AdbH264StreamCapturer(AdbRawScreencapCapturer):
+    async def _open_device_service(
+        self, node_id: int, service: str,
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        serial = self._serial_cache.get(node_id) or await self._find_serial(node_id)
+        reader, writer = await asyncio.open_connection(self.host, self.port)
+        self._configure_socket(writer)
+        try:
+            await self._request(reader, writer, f"host:transport:{serial}")
+            await self._request(reader, writer, service)
+        except (asyncio.CancelledError, AdbRawCaptureError, OSError, EOFError, ValueError):
+            writer.close()
+            raise
+        return reader, writer
+
+    async def query_display_size(self, node_id: int) -> tuple[int, int]:
+        try:
+            async with asyncio.timeout(2.0):
+                reader, writer = await self._open_device_service(node_id, "exec:wm size")
+                try:
+                    response = await reader.read()
+                finally:
+                    writer.close()
+            sizes = dict((kind, (int(w), int(h))) for kind, w, h in re.findall(
+                rb"^(Physical|Override) size:\s*(\d{1,4})x(\d{1,4})\s*$", response, re.MULTILINE,
+            ) if 1 <= int(w) <= 4096 and 1 <= int(h) <= 4096)
+            if size := sizes.get(b"Override", sizes.get(b"Physical")):
+                return size
+        except (AdbRawCaptureError, OSError, EOFError, ValueError):
+            self._serial_cache.pop(node_id, None)
+        return 1280, 720
+
+    async def stream_segment(
+        self, node_id: int, width: int, height: int, bitrate: int, *,
+        time_limit: int = 180, first_frame_timeout: float = 4.5, idle_flush_seconds: float = 0.08,
+        heartbeat_interval: float = 2.0, cancel_event: asyncio.Event | None = None,
+    ) -> AsyncIterator[AccessUnit | None]:
+        """Yield access units, or None on a heartbeat, from one screenrecord socket."""
+        loop = asyncio.get_running_loop()
+        # Replace the Android shell so adbd reaps screenrecord directly on disconnect.
+        service = (
+            f"exec:exec screenrecord --output-format=h264 --bit-rate {bitrate} "
+            f"--size {width}x{height} --time-limit {time_limit} -"
+        )
+        writer = None
+        try:
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            first_deadline = loop.time() + first_frame_timeout
+            try:
+                async with asyncio.timeout_at(first_deadline):
+                    reader, writer = await self._open_device_service(node_id, service)
+            except ConnectionRefusedError:
+                self._serial_cache.clear()
+                if not await self._ensure_adb_server():
+                    raise
+                first_deadline = loop.time() + first_frame_timeout
+                async with asyncio.timeout_at(first_deadline):
+                    reader, writer = await self._open_device_service(node_id, service)
+
+            parser = AnnexBStreamParser()
+            started = False
+            last_emitted = loop.time()
+            segment_deadline = last_emitted + time_limit + 5.0
+            while cancel_event is None or not cancel_event.is_set():
+                deadline = segment_deadline if started else min(first_deadline, segment_deadline)
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    break
+                eof = False
+                interval = idle_flush_seconds if parser.has_pending_vcl() else 0.5
+                try:
+                    async with asyncio.timeout(min(remaining, interval)):
+                        chunk = await reader.read(256 * 1024)
+                except TimeoutError:
+                    units = parser.flush_pending() if parser.has_pending_vcl() else []
+                else:
+                    eof = not chunk
+                    units = parser.flush_pending() if eof else parser.feed(chunk)
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                for unit in units:
+                    if not started:
+                        if loop.time() >= first_deadline:
+                            break
+                        if not (unit.is_keyframe and unit.sps and unit.pps):
+                            continue
+                        started = True
+                    last_emitted = loop.time()
+                    yield unit
+                if eof:
+                    break
+                if started and loop.time() - last_emitted >= heartbeat_interval:
+                    last_emitted = loop.time()
+                    yield None
+            if not started and (cancel_event is None or not cancel_event.is_set()):
+                raise AdbRawCaptureError("screenrecord did not produce a first H.264 IDR")
+        except (AdbRawCaptureError, OSError, EOFError, ValueError) as error:
+            self._serial_cache.pop(node_id, None)
+            detail = str(error) or "screenrecord first frame timed out"
+            raise AdbH264CaptureError(f"ADB H.264 capture failed: {detail}") from error
+        finally:
+            if writer is not None:
+                writer.close()

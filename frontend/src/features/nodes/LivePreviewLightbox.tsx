@@ -1,21 +1,43 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Radio, RefreshCw, X } from "lucide-react";
 import {
-  fetchLivePreviewFrameObjectUrl,
+  fetchLivePreviewFrameBlob,
+  getAuthToken,
   isHttpStatusError,
+  livePreviewWebSocketUrl,
   pingLivePreview,
   startLivePreview,
   stopLivePreview,
 } from "../../api";
 import type { LivePreviewStatus, NodeInfo } from "../../types";
 import { formatDateTime } from "../../utils";
+import {
+  formatLiveStreamTelemetry,
+  getLiveQualityPreset,
+  LIVE_QUALITY_PRESETS,
+  loadLiveQualityPreset,
+  saveLiveQualityPreset,
+  type LiveQualityPresetId,
+} from "./livePreviewLogic";
 import { nodeIdentity } from "./utils";
 
 const LIVE_POLL_MS = 1000;
+const WS_HANDSHAKE_TIMEOUT_MS = 2000;
+const WS_PING_MS = 2000;
 const TERMINAL_STATES = new Set(["ended", "error", "expired", "stopped"]);
 
 type LivePreviewPhase = "starting" | "active" | "ended" | "error";
+
+const ENDED_REASON_LABELS: Record<string, string> = {
+  closed: "直播已关闭",
+  lease_expired: "直播租约已失效",
+  core_offline: "核心已离线，直播已结束",
+  core_stream_closed: "核心推流连接已断开",
+  node_stopped: "节点已停止运行，直播已结束",
+  frame_timeout: "长时间未收到新画面，直播已超时结束",
+  shutdown: "后端正在重启，直播已结束",
+};
 
 export function LivePreviewLightbox({
   node,
@@ -27,13 +49,18 @@ export function LivePreviewLightbox({
   onActiveChange: (active: boolean) => void;
 }) {
   const [attempt, setAttempt] = useState(0);
+  const [qualityPresetId, setQualityPresetId] = useState<LiveQualityPresetId>(() => loadLiveQualityPreset());
   const [phase, setPhase] = useState<LivePreviewPhase>("starting");
   const [status, setStatus] = useState<LivePreviewStatus | null>(null);
-  const [imageUrl, setImageUrl] = useState<string | null>(null);
+  const [hasFrame, setHasFrame] = useState(false);
+  const [frameDims, setFrameDims] = useState<{ width: number; height: number } | null>(null);
+  const [transportMode, setTransportMode] = useState<"ws" | "poll">("ws");
   const [sessionError, setSessionError] = useState("");
   const [frameError, setFrameError] = useState("");
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const coreId = node.core_id ?? "default";
   const nodeId = node.node_id ?? node.index;
+  const activePreset = getLiveQualityPreset(qualityPresetId);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -51,55 +78,166 @@ export function LivePreviewLightbox({
     const pollingController = new AbortController();
     let sessionId: string | null = null;
     let pollTimer: number | null = null;
+    let wsPingTimer: number | null = null;
+    let handshakeTimer: number | null = null;
+    let ws: WebSocket | null = null;
+    let wsEndedByServer = false;
+    let fallbackStarted = false;
     let pingInFlight = false;
     let frameInFlight = false;
     let displayedFrameVersion = 0;
-    let currentObjectUrl: string | null = null;
     let latestStatus: LivePreviewStatus | null = null;
+    let decoding = false;
+    let pendingBlob: Blob | null = null;
 
     setPhase("starting");
     setStatus(null);
-    setImageUrl(null);
+    setHasFrame(false);
+    setFrameDims(null);
+    setTransportMode("ws");
     setSessionError("");
     setFrameError("");
     onActiveChange(true);
 
-    function clearPollTimer() {
-      if (pollTimer === null) return;
-      window.clearInterval(pollTimer);
-      pollTimer = null;
+    function clearTimers() {
+      if (pollTimer !== null) {
+        window.clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      if (wsPingTimer !== null) {
+        window.clearInterval(wsPingTimer);
+        wsPingTimer = null;
+      }
+      if (handshakeTimer !== null) {
+        window.clearTimeout(handshakeTimer);
+        handshakeTimer = null;
+      }
     }
 
-    function releaseSession(nextStatus: LivePreviewStatus | null, message: string) {
+    function closeSocket(sendStop: boolean) {
+      const current = ws;
+      ws = null;
+      if (!current) return;
+      if (sendStop && current.readyState === WebSocket.OPEN) {
+        try {
+          current.send(JSON.stringify({ type: "stop" }));
+        } catch {
+          // Ignore send failures during close.
+        }
+      }
+      try {
+        current.onopen = null;
+        current.onmessage = null;
+        current.onerror = null;
+        current.onclose = null;
+        if (current.readyState === WebSocket.CONNECTING || current.readyState === WebSocket.OPEN) {
+          current.close(1000);
+        }
+      } catch {
+        // Ignore close errors.
+      }
+    }
+
+    function releaseSession(nextStatus: LivePreviewStatus | null, message: string, { sendStop = true } = {}) {
       if (cancelled) return;
-      clearPollTimer();
+      clearTimers();
+      closeSocket(sendStop);
       pollingController.abort();
       const endingSessionId = sessionId;
       sessionId = null;
-      if (endingSessionId) void stopLivePreview(endingSessionId).catch(() => undefined);
+      if (sendStop && endingSessionId) {
+        void stopLivePreview(endingSessionId).catch(() => undefined);
+      }
       if (nextStatus) setStatus(nextStatus);
       setPhase("ended");
       setSessionError(message);
       onActiveChange(false);
     }
 
-    async function loadFrame(nextStatus: LivePreviewStatus) {
+    async function paintBlob(blob: Blob) {
+      const canvas = canvasRef.current;
+      if (!canvas || cancelled) return;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+
+      if (typeof createImageBitmap === "function") {
+        const bitmap = await createImageBitmap(blob);
+        try {
+          if (cancelled) return;
+          if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+            canvas.width = bitmap.width;
+            canvas.height = bitmap.height;
+          }
+          ctx.drawImage(bitmap, 0, 0);
+          setFrameDims((prev) => (
+            prev && prev.width === bitmap.width && prev.height === bitmap.height
+              ? prev
+              : { width: bitmap.width, height: bitmap.height }
+          ));
+          setHasFrame(true);
+          setFrameError("");
+        } finally {
+          bitmap.close();
+        }
+        return;
+      }
+
+      const objectUrl = URL.createObjectURL(blob);
+      try {
+        const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+          const element = new Image();
+          element.onload = () => resolve(element);
+          element.onerror = () => reject(new Error("frame decode failed"));
+          element.src = objectUrl;
+        });
+        if (cancelled) return;
+        const width = img.naturalWidth || img.width;
+        const height = img.naturalHeight || img.height;
+        if (canvas.width !== width || canvas.height !== height) {
+          canvas.width = width;
+          canvas.height = height;
+        }
+        ctx.drawImage(img, 0, 0);
+        setFrameDims((prev) => (prev && prev.width === width && prev.height === height ? prev : { width, height }));
+        setHasFrame(true);
+        setFrameError("");
+      } finally {
+        URL.revokeObjectURL(objectUrl);
+      }
+    }
+
+    function enqueueFrameBlob(blob: Blob) {
+      if (cancelled) return;
+      if (decoding) {
+        pendingBlob = blob;
+        return;
+      }
+      decoding = true;
+      void (async () => {
+        let current: Blob | null = blob;
+        while (current && !cancelled) {
+          try {
+            await paintBlob(current);
+          } catch (error) {
+            if (!cancelled) setFrameError(readableError(error, "直播画面解码失败"));
+          }
+          current = pendingBlob;
+          pendingBlob = null;
+        }
+        decoding = false;
+      })();
+    }
+
+    async function loadFrameViaHttp(nextStatus: LivePreviewStatus) {
       const nextVersion = Number(nextStatus.frame_version) || 0;
       if (!sessionId || nextVersion <= displayedFrameVersion || frameInFlight) return;
       const expectedSessionId = sessionId;
       frameInFlight = true;
       try {
-        const nextObjectUrl = await fetchLivePreviewFrameObjectUrl(expectedSessionId, pollingController.signal);
-        if (cancelled || sessionId !== expectedSessionId) {
-          if (nextObjectUrl) URL.revokeObjectURL(nextObjectUrl);
-          return;
-        }
-        if (!nextObjectUrl) return;
-        if (currentObjectUrl) URL.revokeObjectURL(currentObjectUrl);
-        currentObjectUrl = nextObjectUrl;
+        const blob = await fetchLivePreviewFrameBlob(expectedSessionId, pollingController.signal);
+        if (cancelled || sessionId !== expectedSessionId || !blob) return;
         displayedFrameVersion = nextVersion;
-        setImageUrl(nextObjectUrl);
-        setFrameError("");
+        enqueueFrameBlob(blob);
       } catch (error) {
         if (!pollingController.signal.aborted) setFrameError(readableError(error, "直播画面加载失败"));
       } finally {
@@ -107,17 +245,19 @@ export function LivePreviewLightbox({
       }
     }
 
-    function applyStatus(nextStatus: LivePreviewStatus) {
+    function applyStatus(nextStatus: LivePreviewStatus, { fetchFrame }: { fetchFrame: boolean }) {
       if (cancelled) return;
       latestStatus = nextStatus;
       setStatus(nextStatus);
       if (TERMINAL_STATES.has(nextStatus.state)) {
-        releaseSession(nextStatus, nextStatus.last_error || "直播会话已结束");
+        releaseSession(nextStatus, nextStatus.last_error || "直播会话已结束", { sendStop: false });
         return;
       }
       setPhase("active");
       setSessionError(nextStatus.last_error ?? "");
-      void loadFrame(nextStatus);
+      if (fetchFrame) {
+        void loadFrameViaHttp(nextStatus);
+      }
     }
 
     async function pollStatus() {
@@ -125,11 +265,11 @@ export function LivePreviewLightbox({
       pingInFlight = true;
       try {
         const nextStatus = await pingLivePreview(sessionId, pollingController.signal);
-        applyStatus(nextStatus);
+        applyStatus(nextStatus, { fetchFrame: true });
       } catch (error) {
         if (cancelled) return;
         if (isHttpStatusError(error, 404) || isHttpStatusError(error, 410)) {
-          releaseSession(latestStatus, "直播租约已失效");
+          releaseSession(latestStatus, "直播租约已失效", { sendStop: false });
         } else {
           setSessionError(readableError(error, "直播连接中断，正在重试"));
         }
@@ -138,21 +278,134 @@ export function LivePreviewLightbox({
       }
     }
 
+    function startHttpFallback() {
+      if (cancelled || !sessionId || fallbackStarted) return;
+      fallbackStarted = true;
+      if (wsPingTimer !== null) {
+        window.clearInterval(wsPingTimer);
+        wsPingTimer = null;
+      }
+      if (handshakeTimer !== null) {
+        window.clearTimeout(handshakeTimer);
+        handshakeTimer = null;
+      }
+      closeSocket(false);
+      setTransportMode("poll");
+      void pollStatus();
+      if (pollTimer === null) {
+        pollTimer = window.setInterval(() => void pollStatus(), LIVE_POLL_MS);
+      }
+    }
+
+    function connectWebSocket(activeSessionId: string, streamPath?: string | null) {
+      if (typeof WebSocket === "undefined") {
+        startHttpFallback();
+        return;
+      }
+      let socket: WebSocket;
+      try {
+        socket = new WebSocket(livePreviewWebSocketUrl(activeSessionId, streamPath));
+      } catch {
+        startHttpFallback();
+        return;
+      }
+      ws = socket;
+      socket.binaryType = "blob";
+
+      let receivedServerMessage = false;
+      handshakeTimer = window.setTimeout(() => {
+        if (!cancelled && !receivedServerMessage && ws === socket) {
+          startHttpFallback();
+        }
+      }, WS_HANDSHAKE_TIMEOUT_MS);
+
+      socket.onopen = () => {
+        if (cancelled || ws !== socket) return;
+        try {
+          socket.send(JSON.stringify({ type: "auth", token: getAuthToken() }));
+        } catch {
+          startHttpFallback();
+          return;
+        }
+        wsPingTimer = window.setInterval(() => {
+          if (ws !== socket || socket.readyState !== WebSocket.OPEN) return;
+          try {
+            socket.send(JSON.stringify({ type: "ping" }));
+          } catch {
+            startHttpFallback();
+          }
+        }, WS_PING_MS);
+      };
+
+      socket.onmessage = (event) => {
+        if (cancelled || ws !== socket) return;
+        if (!receivedServerMessage) {
+          receivedServerMessage = true;
+          if (handshakeTimer !== null) {
+            window.clearTimeout(handshakeTimer);
+            handshakeTimer = null;
+          }
+        }
+        if (event.data instanceof Blob) {
+          enqueueFrameBlob(event.data);
+          return;
+        }
+        if (event.data instanceof ArrayBuffer) {
+          enqueueFrameBlob(new Blob([event.data], { type: "image/jpeg" }));
+          return;
+        }
+        if (typeof event.data === "string") {
+          try {
+            const message = JSON.parse(event.data) as {
+              type?: string;
+              payload?: LivePreviewStatus;
+              reason?: string;
+            };
+            if (message.type === "status" && message.payload) {
+              applyStatus(message.payload, { fetchFrame: false });
+            } else if (message.type === "ended") {
+              wsEndedByServer = true;
+              const reasonText = (message.reason && ENDED_REASON_LABELS[message.reason])
+                || latestStatus?.last_error
+                || "直播会话已结束";
+              releaseSession(latestStatus, reasonText, { sendStop: false });
+            }
+          } catch {
+            // Ignore malformed status frame.
+          }
+        }
+      };
+
+      socket.onerror = () => {
+        if (cancelled || ws !== socket || wsEndedByServer) return;
+        startHttpFallback();
+      };
+
+      socket.onclose = (event) => {
+        if (cancelled || ws !== socket || wsEndedByServer) return;
+        ws = null;
+        if (event.code === 1008) {
+          releaseSession(latestStatus, event.reason || "直播认证失效或会话已结束", { sendStop: false });
+          return;
+        }
+        startHttpFallback();
+      };
+    }
+
     async function openSession() {
       try {
-        const nextStatus = await startLivePreview({
-          core_id: coreId,
-          node_id: nodeId,
-          index: node.index,
-        });
+        const nextStatus = await startLivePreview(
+          { core_id: coreId, node_id: nodeId, index: node.index },
+          { max_edge: activePreset.max_edge, quality: activePreset.quality },
+        );
         if (cancelled) {
           void stopLivePreview(nextStatus.session_id).catch(() => undefined);
           return;
         }
         sessionId = nextStatus.session_id;
-        applyStatus(nextStatus);
-        if (sessionId && pollTimer === null) {
-          pollTimer = window.setInterval(() => void pollStatus(), LIVE_POLL_MS);
+        applyStatus(nextStatus, { fetchFrame: false });
+        if (sessionId) {
+          connectWebSocket(sessionId, nextStatus.stream_url);
         }
       } catch (error) {
         if (cancelled) return;
@@ -165,15 +418,21 @@ export function LivePreviewLightbox({
     void openSession();
     return () => {
       cancelled = true;
+      clearTimers();
+      closeSocket(true);
       pollingController.abort();
-      clearPollTimer();
       const endingSessionId = sessionId;
       sessionId = null;
       if (endingSessionId) void stopLivePreview(endingSessionId).catch(() => undefined);
-      if (currentObjectUrl) URL.revokeObjectURL(currentObjectUrl);
       onActiveChange(false);
     };
-  }, [attempt, coreId, node.index, nodeId, onActiveChange]);
+  }, [activePreset.max_edge, activePreset.quality, attempt, coreId, node.index, nodeId, onActiveChange]);
+
+  function handlePresetChange(nextId: LiveQualityPresetId) {
+    if (nextId === qualityPresetId) return;
+    saveLiveQualityPreset(nextId);
+    setQualityPresetId(nextId);
+  }
 
   const emptyMessage = phase === "starting"
     ? "正在建立直播..."
@@ -181,9 +440,17 @@ export function LivePreviewLightbox({
   const statusLabel = phase === "starting"
     ? "连接中"
     : phase === "active"
-      ? imageUrl ? "直播中" : "等待画面"
+      ? hasFrame ? "直播中" : "等待画面"
       : phase === "error" ? "启动失败" : "已结束";
   const canRetry = phase === "error" || phase === "ended";
+  const telemetryText = formatLiveStreamTelemetry({
+    width: frameDims?.width ?? status?.width,
+    height: frameDims?.height ?? status?.height,
+    fps: status?.fps,
+    hasFrame,
+    transportMode,
+    captureMode: status?.capture_mode,
+  });
 
   return createPortal(
     <div className="history-lightbox-backdrop" onMouseDown={onClose}>
@@ -199,14 +466,32 @@ export function LivePreviewLightbox({
             <strong>节点 {node.index} 直播</strong>
             <span>{nodeIdentity(node)}</span>
           </div>
-          <button className="icon-button" type="button" title="关闭直播" aria-label="关闭直播" onClick={onClose}>
-            <X size={18} />
-          </button>
+          <div className="live-preview-header-actions">
+            <div className="live-quality-switch" role="group" aria-label="直播清晰度">
+              {LIVE_QUALITY_PRESETS.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  className={`live-quality-option ${qualityPresetId === preset.id ? "active" : ""}`.trim()}
+                  aria-pressed={qualityPresetId === preset.id}
+                  onClick={() => handlePresetChange(preset.id)}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+            <button className="icon-button" type="button" title="关闭直播" aria-label="关闭直播" onClick={onClose}>
+              <X size={18} />
+            </button>
+          </div>
         </div>
         <div className="history-lightbox-stage">
-          {imageUrl ? (
-            <img src={imageUrl} alt={`节点 ${node.index} 直播画面`} />
-          ) : (
+          <canvas
+            ref={canvasRef}
+            className={`live-preview-canvas ${hasFrame ? "" : "is-hidden"}`.trim()}
+            aria-label={`节点 ${node.index} 直播画面`}
+          />
+          {!hasFrame && (
             <div className={`history-lightbox-empty ${phase === "error" || phase === "ended" ? "error" : ""}`}>
               {emptyMessage}
             </div>
@@ -217,8 +502,13 @@ export function LivePreviewLightbox({
             <Radio size={15} aria-hidden="true" />
             {statusLabel}
           </span>
-          <span className="live-preview-timestamp tabular-nums">{status?.last_frame_at ? `最近画面 ${formatDateTime(status.last_frame_at)}` : "尚无画面"}</span>
-          {(frameError || (sessionError && imageUrl)) && (
+          {telemetryText && (
+            <span className="live-preview-telemetry mono tabular-nums">{telemetryText}</span>
+          )}
+          <span className="live-preview-timestamp tabular-nums">
+            {status?.last_frame_at ? `最近画面 ${formatDateTime(status.last_frame_at)}` : "尚无画面"}
+          </span>
+          {(frameError || (sessionError && hasFrame)) && (
             <span className="live-preview-error">{frameError || sessionError}</span>
           )}
           {canRetry && (

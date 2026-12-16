@@ -467,6 +467,16 @@
     flex-wrap: wrap;
   }
 
+  .live-preview-header-actions {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .live-preview-lightbox .history-lightbox-header {
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+
   .live-preview-footer button {
     width: 100%;
     margin-left: 0;

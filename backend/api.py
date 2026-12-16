@@ -27,7 +27,7 @@ from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, R
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ldplayer2_core import Mode, TaskCenter
 from ldplayer2_core.auto_restart import consume_backend_restart_marker, peek_backend_restart_marker
@@ -59,6 +59,7 @@ from ldplayer2_core.config import (
 from ldplayer2_core.config_recovery import ConfigLoadResult, load_json_config
 from ldplayer2_core.identity import node_key, validate_core_id
 from ldplayer2_core.config_backups import ConfigBackupStore
+from ldplayer2_core.live_capture import validate_png_ihdr_dimensions
 from ldplayer2_core.logger import log
 from ldplayer2_core.operational_events import OperationalEventStore
 from ldplayer2_core.remote_commands import (
@@ -166,6 +167,8 @@ LIVE_PREVIEW_REFRESH_SECONDS = 1.0
 LIVE_PREVIEW_LEASE_SECONDS = 5.0
 LIVE_PREVIEW_WATCHDOG_SECONDS = 0.25
 LIVE_PREVIEW_COMMAND_TIMEOUT_SECONDS = 20
+LIVE_STREAM_CONNECT_TIMEOUT_SECONDS = 10
+LIVE_STREAM_TEXT_MAX_BYTES = 4096
 LIVE_PREVIEW_ENDED_RETENTION_SECONDS = 60
 CARD_PREVIEW_COMMAND_TIMEOUT_SECONDS = 20
 PREVIEW_HISTORY_PRESET_SPANS: dict[str, timedelta | None] = {
@@ -351,6 +354,8 @@ def _live_session_status(session: dict[str, Any] | None = None) -> dict[str, Any
     current = session if session is not None else live_session
     if current is None:
         return None
+    if "frame_timestamps" in current:
+        _update_live_fps(current)
     return {
         "session_id": str(current["session_id"]),
         "core_id": str(current["core_id"]),
@@ -362,12 +367,18 @@ def _live_session_status(session: dict[str, Any] | None = None) -> dict[str, Any
         "last_error": current.get("last_error"),
         "refresh_interval_ms": int(LIVE_PREVIEW_REFRESH_SECONDS * 1000),
         "lease_expires_at": _iso_or_none(current.get("lease_expires_at")),
+        "transport": current.get("stream_mode", "poll"),
+        "capture_mode": current.get("capture_mode"),
+        "width": current.get("frame_width"),
+        "height": current.get("frame_height"),
+        "fps": round(current.get("fps", 0.0), 1),
+        "stream_url": f"/viewer/live/{current['session_id']}/ws",
     }
 
 
 def _live_session_matches(session_id: str, *, core_id: str | None = None, node_id: int | None = None) -> bool:
     session = live_session
-    if session is None or not compare_digest(str(session.get("session_id")), str(session_id)):
+    if session is None or not session_id.isascii() or not compare_digest(str(session.get("session_id")), session_id):
         return False
     if core_id is not None and str(session.get("core_id")) != str(core_id):
         return False
@@ -452,22 +463,17 @@ async def _capture_transient_preview(
     node_id: int,
     session_id: str | None = None,
     deadline_monotonic: float | None = None,
+    live_settings: tuple[str, int, int] | None = None,
 ) -> bytes:
     now = time.monotonic()
     timeout_seconds = LIVE_PREVIEW_COMMAND_TIMEOUT_SECONDS if kind == "live" else CARD_PREVIEW_COMMAND_TIMEOUT_SECONDS
     deadline = deadline_monotonic if deadline_monotonic is not None else now + timeout_seconds
     if deadline <= now:
         raise asyncio.TimeoutError
-    console_settings = config.console
-    compression_mode = str(
-        getattr(console_settings, "preview_compression_mode", "core") or "core"
-    ).strip().lower()
-    if compression_mode not in {"core", "backend"}:
-        compression_mode = "core"
-    preview_live_max_edge = max(1, int(getattr(console_settings, "preview_live_max_edge", 480)))
-    preview_live_jpeg_quality = max(
-        1,
-        min(100, int(getattr(console_settings, "preview_live_jpeg_quality", 65))),
+    compression_mode, preview_live_max_edge, preview_live_jpeg_quality = live_settings or (
+        config.console.preview_compression_mode,
+        config.console.preview_live_max_edge,
+        config.console.preview_live_jpeg_quality,
     )
     capture_id, upload_future = _register_preview_capture(
         kind=kind,
@@ -2762,12 +2768,17 @@ class SessionRequest(BaseModel):
     token: str
 
 
-class LivePreviewRequest(BaseModel):
+class CardPreviewRequest(BaseModel):
     core_id: str
     node_id: int
 
     class Config:
         extra = "forbid"
+
+
+class LivePreviewRequest(CardPreviewRequest):
+    max_edge: int | None = Field(default=None, ge=1, le=4096, strict=True)
+    quality: int | None = Field(default=None, ge=1, le=100, strict=True)
 
 
 class CoreDiagnosticsRequest(BaseModel):
@@ -2879,11 +2890,39 @@ def _live_stop_condition_still_applies(reason: str, session: dict[str, Any]) -> 
     if reason == "lease_expired":
         return not _live_session_is_active()
     if reason == "core_offline":
-        return str(session["core_id"]) not in _connected_non_test_core_ids()
+        core_id = session["core_id"]
+        connection = session.get("core_connection")
+        return (
+            core_id not in _connected_non_test_core_ids()
+            or (connection is not None and core_registry.connections.get(core_id) is not connection)
+        )
     if reason == "node_stopped":
         node = task_center.nodes.get(str(session["node_key"]))
         return node is None or _node_is_config_tombstone(str(session["node_key"])) or not bool(node.status)
+    if reason == "frame_timeout" and session.get("stream_mode") == "ws":
+        now = datetime.now()
+        waited = (now - session["started_at"]).total_seconds()
+        if not session["core_ws_connected"] and waited > LIVE_STREAM_CONNECT_TIMEOUT_SECONDS:
+            return True
+        if session["frame_version"] == 0:
+            return waited > LIVE_PREVIEW_COMMAND_TIMEOUT_SECONDS
+        activity = session["last_activity_at"]
+        return activity is not None and (now - activity).total_seconds() > LIVE_PREVIEW_COMMAND_TIMEOUT_SECONDS
     return True
+
+
+async def _send_live_control(connection: CoreConnection, message_type: str, payload: dict[str, Any]) -> None:
+    async with asyncio.timeout(1.0):
+        async with connection.send_lock:
+            await connection.websocket.send_json({"type": message_type, "payload": payload})
+
+
+async def _close_live_ws(websocket: WebSocket, code: int = 1000) -> None:
+    try:
+        async with asyncio.timeout(1.0):
+            await websocket.close(code=code)
+    except (TimeoutError, OSError, RuntimeError, WebSocketDisconnect):
+        pass
 
 
 async def _stop_live_session(
@@ -2891,26 +2930,32 @@ async def _stop_live_session(
     reason: str,
     *,
     only_if_invalid: bool = False,
+    requesting_viewer: tuple[WebSocket, str] | None = None,
 ) -> dict[str, Any] | None:
     global live_session, live_preview_task, live_lease_task
-    preview_task: asyncio.Task | None = None
-    lease_task: asyncio.Task | None = None
-    stopped_status: dict[str, Any] | None = None
     async with live_session_lock:
-        if not _live_session_matches(session_id):
-            return None
         current = live_session
-        if current is None:
+        if current is None or not _live_session_matches(session_id):
             return None
         if only_if_invalid and not _live_stop_condition_still_applies(reason, current):
             return None
+        if requesting_viewer is not None:
+            viewer, token = requesting_viewer
+            if current.get("viewer_ws") is not viewer or token not in active_auth_tokens or not _live_session_is_active():
+                return None
         current["state"] = "stopped"
+        current["ended_reason"] = reason
         if reason not in {"closed", "shutdown"}:
             current["last_error"] = reason
         stopped_status = _live_session_status(current)
         current["frame_data"] = None
-        preview_task = live_preview_task
-        lease_task = live_lease_task
+        preview_task, lease_task = live_preview_task, live_lease_task
+        core_ws = current.get("core_ws")
+        viewer_task = current.get("viewer_ws_task")
+        connection = current.get("core_connection")
+        stream_mode = current.get("stream_mode")
+        if (frame_event := current.get("frame_event")) is not None:
+            frame_event.set()
         live_session = None
         live_preview_task = None
         live_lease_task = None
@@ -2923,14 +2968,27 @@ async def _stop_live_session(
         ]
         for ended_id in stale_ids:
             ended_live_sessions.pop(ended_id, None)
+    _wake_preview_worker(f"live_preview_{reason}")
+    _cancel_preview_captures("live preview session ended", session_id=session_id)
     current_task = asyncio.current_task()
-    tasks_to_cancel = [task for task in (preview_task, lease_task) if task is not None and task is not current_task]
+    tasks_to_cancel = {task for task in (preview_task, lease_task) if task is not None and task is not current_task}
     for task in tasks_to_cancel:
         task.cancel()
-    if tasks_to_cancel:
-        await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
-    _cancel_preview_captures("live preview session ended", session_id=session_id)
-    _wake_preview_worker(f"live_preview_{reason}")
+    tasks_to_wait = tasks_to_cancel.copy()
+    if viewer_task is not None and viewer_task is not current_task:
+        tasks_to_wait.add(viewer_task)
+    cleanup = []
+    if stream_mode == "ws" and connection is not None:
+        cleanup.append(_send_live_control(connection, "live.stop", {"session_id": session_id}))
+    if core_ws is not None:
+        cleanup.append(_close_live_ws(core_ws))
+    if tasks_to_wait:
+        cleanup.append(asyncio.wait(tasks_to_wait, timeout=1.0))
+    if cleanup:
+        # Each teardown operation has its own deadline and runs independently.
+        await asyncio.gather(*cleanup, return_exceptions=True)
+    if viewer_task is not None and viewer_task is not current_task and not viewer_task.done():
+        viewer_task.cancel()
     return stopped_status
 
 
@@ -2940,18 +2998,43 @@ async def _set_live_session_error(session_id: str, error: Exception | str) -> No
             return
         live_session["state"] = "streaming" if int(live_session.get("frame_version") or 0) > 0 else "waiting"
         live_session["last_error"] = str(error)
+        if (frame_event := live_session.get("frame_event")) is not None:
+            frame_event.set()
 
 
-async def _set_live_session_frame(session_id: str, data: bytes) -> bool:
+def _update_live_fps(session: dict[str, Any]) -> None:
+    timestamps = session["frame_timestamps"]
+    cutoff = time.monotonic() - 2.0
+    while timestamps and timestamps[0] <= cutoff:
+        timestamps.popleft()
+    session["fps"] = len(timestamps) / 2.0
+
+
+async def _set_live_session_frame(
+    session_id: str, data: bytes, *,
+    websocket: WebSocket | None = None, size: tuple[int, int] | None = None,
+) -> bool:
     async with live_session_lock:
-        if not _live_session_matches(session_id) or live_session is None or not _live_session_is_active():
+        session = live_session
+        if session is None or not _live_session_matches(session_id) or not _live_session_is_active():
+            return False
+        connection = session.get("core_connection")
+        if connection is not None and core_registry.connections.get(session["core_id"]) is not connection:
+            return False
+        if websocket is not None and not _live_core_ws_is_current(session, websocket):
             return False
         now = datetime.now()
-        live_session["frame_data"] = data
-        live_session["frame_version"] = int(live_session.get("frame_version") or 0) + 1
-        live_session["last_frame_at"] = now
-        live_session["last_error"] = None
-        live_session["state"] = "streaming"
+        session["frame_data"] = data
+        session["frame_version"] = int(session.get("frame_version") or 0) + 1
+        session["last_frame_at"] = session["last_activity_at"] = now
+        session["last_error"] = None
+        session["state"] = "streaming"
+        if size is not None:
+            session["frame_width"], session["frame_height"] = size
+        if (frame_event := session.get("frame_event")) is not None:
+            session["frame_timestamps"].append(time.monotonic())
+            _update_live_fps(session)
+            frame_event.set()
         return True
 
 
@@ -2974,8 +3057,9 @@ async def _live_preview_loop(session_id: str) -> None:
                 core_id=str(session["core_id"]),
                 node_id=int(session["node_id"]),
                 session_id=session_id,
+                live_settings=(session["compression_mode"], session["max_edge"], session["quality"]),
             )
-            await _set_live_session_frame(session_id, data)
+            await _set_live_session_frame(session_id, data, size=_live_jpeg_dimensions(data))
         except asyncio.TimeoutError:
             await _stop_live_session(session_id, "frame_timeout")
             return
@@ -2995,14 +3079,15 @@ async def _live_preview_watchdog(session_id: str) -> None:
         if session is None or str(session.get("session_id")) != session_id:
             return
         reason: str | None = None
-        if not _live_session_is_active():
+        now = datetime.now()
+        if not _live_session_is_active(now):
             reason = "lease_expired"
-        elif str(session["core_id"]) not in _connected_non_test_core_ids():
+        elif _live_stop_condition_still_applies("core_offline", session):
             reason = "core_offline"
-        else:
-            node = task_center.nodes.get(str(session["node_key"]))
-            if node is None or _node_is_config_tombstone(str(session["node_key"])) or not bool(node.status):
-                reason = "node_stopped"
+        elif _live_stop_condition_still_applies("node_stopped", session):
+            reason = "node_stopped"
+        elif session.get("stream_mode") == "ws" and _live_stop_condition_still_applies("frame_timeout", session):
+            reason = "frame_timeout"
         if reason is not None:
             stopped = await _stop_live_session(session_id, reason, only_if_invalid=True)
             if stopped is not None:
@@ -3416,7 +3501,11 @@ async def _handle_core_disconnect(core_id: str, connection: Any) -> bool:
     _cancel_card_preview_tasks(core_id=core_id)
     _cancel_preview_captures("core disconnected", core_id=core_id)
     current_live_session = live_session
-    if current_live_session is not None and str(current_live_session.get("core_id")) == core_id:
+    if (
+        current_live_session is not None
+        and str(current_live_session.get("core_id")) == core_id
+        and (current_live_session.get("core_connection") is None or current_live_session["core_connection"] is connection)
+    ):
         await _stop_live_session(
             str(current_live_session["session_id"]),
             "core_offline",
@@ -3557,7 +3646,7 @@ async def viewer_ping(_: None = Depends(_require_auth)) -> dict[str, str]:
 
 @router.post("/viewer/card-preview")
 async def card_preview(
-    payload: LivePreviewRequest,
+    payload: CardPreviewRequest,
     _: None = Depends(_require_auth),
 ) -> Response:
     core_id = _validate_core_id_for_http(payload.core_id)
@@ -3622,8 +3711,14 @@ async def start_live_preview(
     async with live_session_lock:
         if live_session is not None:
             raise HTTPException(status_code=409, detail="another live preview session is active")
+        connection = core_registry.connections.get(core_id)
+        capabilities = connection.capabilities if connection is not None else {}
+        stream_mode = "ws" if not capabilities.get("test_mode") and capabilities.get("live_stream") == "ws" else "poll"
+        compression_mode = config.console.preview_compression_mode
+        max_edge = payload.max_edge or config.console.preview_live_max_edge
+        quality = payload.quality or config.console.preview_live_jpeg_quality
         session_id = token_urlsafe(24)
-        live_session = {
+        session = live_session = {
             "session_id": session_id,
             "core_id": core_id,
             "node_id": node_id,
@@ -3634,13 +3729,48 @@ async def start_live_preview(
             "last_frame_at": None,
             "last_error": None,
             "lease_expires_at": now + timedelta(seconds=LIVE_PREVIEW_LEASE_SECONDS),
+            "compression_mode": compression_mode,
+            "max_edge": max_edge,
+            "quality": quality,
+            "stream_mode": stream_mode,
+            "core_connection": connection,
+            "started_at": now,
+            "last_activity_at": None,
+            "core_ws_connected": False,
+            "core_ws": None,
+            "viewer_ws": None,
+            "viewer_ws_token": None,
+            "viewer_ws_task": None,
+            "frame_event": asyncio.Event(),
+            "capture_mode": None,
+            "frame_width": None,
+            "frame_height": None,
+            "fps": 0.0,
+            "frame_timestamps": deque(),
         }
-        live_preview_task = asyncio.create_task(_live_preview_loop(session_id))
+        if stream_mode == "poll":
+            live_preview_task = asyncio.create_task(_live_preview_loop(session_id))
         live_lease_task = asyncio.create_task(_live_preview_watchdog(session_id))
-        response = _live_session_status(live_session)
+        response = _live_session_status(session)
     _cancel_card_preview_tasks()
     _cancel_preview_captures("live preview started", kind="card")
     _wake_preview_worker("live_preview_started")
+    if stream_mode == "ws":
+        try:
+            await _send_live_control(connection, "live.start", {
+                "session_id": session_id,
+                "node_id": node_id,
+                "max_edge": max_edge,
+                "quality": quality,
+                "compression_mode": compression_mode,
+                "max_fps": 8.0,
+            })
+        except (TimeoutError, OSError, RuntimeError, WebSocketDisconnect) as error:
+            await _stop_live_session(session_id, "core_offline")
+            raise HTTPException(status_code=502, detail="failed to start core live stream") from error
+        if live_session is not session or core_registry.connections.get(core_id) is not connection:
+            await _stop_live_session(session_id, "core_offline")
+            raise HTTPException(status_code=409, detail="core live stream is no longer active")
     return response or {}
 
 
@@ -3701,6 +3831,269 @@ async def stop_live_preview(
     if status is None:
         raise _live_session_missing_error(session_id)
     return status
+
+
+def _live_ws_json(message: dict[str, Any]) -> dict[str, Any] | None:
+    text = message.get("text")
+    try:
+        if (
+            not isinstance(text, str) or len(text) > LIVE_STREAM_TEXT_MAX_BYTES
+            or len(text.encode("utf-8")) > LIVE_STREAM_TEXT_MAX_BYTES
+        ):
+            return None
+        value = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+async def _live_ws_hello(websocket: WebSocket) -> dict[str, Any]:
+    try:
+        async with asyncio.timeout(CORE_WS_HELLO_TIMEOUT_SECONDS):
+            return _live_ws_json(await websocket.receive()) or {}
+    except (TimeoutError, WebSocketDisconnect):
+        return {}
+
+
+def _live_jpeg_dimensions(data: bytes) -> tuple[int, int] | None:
+    if not data.startswith(b"\xff\xd8") or not data.endswith(b"\xff\xd9"):
+        return None
+    # Read SOF before scan data; JPEG dimensions do not require decoding the image.
+    offset = 2
+    while offset + 3 < len(data) and data[offset] == 0xFF:
+        offset += 1
+        if data[offset] == 0xFF:
+            continue
+        marker = data[offset]
+        length = int.from_bytes(data[offset + 1:offset + 3], "big")
+        if marker in (0xDA, 0xD9) or length < 2 or offset + 1 + length > len(data):
+            return None
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC) and length >= 8:
+            height = int.from_bytes(data[offset + 4:offset + 6], "big")
+            width = int.from_bytes(data[offset + 6:offset + 8], "big")
+            return (width, height) if 1 <= width <= 4096 and 1 <= height <= 4096 else None
+        offset += 1 + length
+    return None
+
+
+def _live_core_ws_is_current(session: dict[str, Any], websocket: WebSocket) -> bool:
+    connection = session["core_connection"]
+    return (
+        live_session is session
+        and session["core_ws"] is websocket
+        and core_registry.connections.get(session["core_id"]) is connection
+        and connection.revoked_reason is None
+        and _live_session_is_active()
+        and not _live_stop_condition_still_applies("node_stopped", session)
+    )
+
+
+@router.websocket("/cores/{core_id}/nodes/{node_id}/live-stream")
+async def core_live_stream(websocket: WebSocket, core_id: str, node_id: int) -> None:
+    await websocket.accept()
+    hello = await _live_ws_hello(websocket)
+    session_id, token = hello.get("session_id"), hello.get("token")
+    if not (
+        hello.get("type") == "live.hello" and hello.get("core_id") == core_id
+        and isinstance(session_id, str) and isinstance(token, str) and token.isascii()
+    ):
+        await _close_live_ws(websocket, 1008)
+        return
+
+    async with live_session_lock:
+        current = live_session
+        session = None
+        if (
+            current is not None and _live_session_matches(session_id, core_id=core_id, node_id=node_id)
+            and _live_session_is_active() and current["stream_mode"] == "ws" and current["core_ws"] is None
+            and core_registry.connections.get(core_id) is current["core_connection"]
+            and current["core_connection"].revoked_reason is None
+            and not _live_stop_condition_still_applies("node_stopped", current)
+            and core_registry.has_configured_node(core_id, node_id)
+            and core_registry.authenticate(core_id, token)
+        ):
+            session = current
+            session["core_ws"] = websocket
+            session["core_ws_connected"] = True
+    if session is None:
+        await _close_live_ws(websocket, 1008)
+        return
+
+    disconnected = False
+    try:
+        async with asyncio.timeout(1.0):
+            await websocket.send_json({"type": "live.hello.ok"})
+        while True:
+            message = await websocket.receive()
+            if message["type"] == "websocket.disconnect":
+                disconnected = True
+                break
+            if not _live_core_ws_is_current(session, websocket):
+                break
+            data = message.get("bytes")
+            if data is not None:
+                try:
+                    if not 0 < len(data) <= PREVIEW_UPLOAD_MAX_BYTES:
+                        raise ValueError("live frame length is invalid")
+                    if session["compression_mode"] == "backend":
+                        validate_png_ihdr_dimensions(data)
+                        data = await asyncio.to_thread(
+                            core_registry._normalize_preview_jpeg, data, "image/png",
+                            quality=session["quality"], max_edge=session["max_edge"],
+                        )
+                    size = _live_jpeg_dimensions(data)
+                    if size is None:
+                        raise ValueError("live frame must be a JPEG with valid dimensions")
+                except ValueError as error:
+                    async with live_session_lock:
+                        if not _live_core_ws_is_current(session, websocket):
+                            break
+                        session["last_error"] = str(error)
+                        session["frame_event"].set()
+                    continue
+                if not await _set_live_session_frame(session_id, data, websocket=websocket, size=size):
+                    break
+            elif (payload := _live_ws_json(message)) is not None:
+                width, height = payload.get("width"), payload.get("height")
+                capture_mode = payload.get("capture_mode")
+                async with live_session_lock:
+                    if not _live_core_ws_is_current(session, websocket):
+                        break
+                    if (
+                        payload.get("type") == "live.heartbeat" and session["frame_version"] > 0
+                        and payload.get("skipped_static") is True and capture_mode in ("raw", "fallback_png")
+                        and type(width) is int and 1 <= width <= 4096 and type(height) is int and 1 <= height <= 4096
+                    ):
+                        session["last_activity_at"] = datetime.now()
+                        session["capture_mode"] = capture_mode
+                        session["frame_width"], session["frame_height"] = width, height
+                        session["frame_event"].set()
+                    elif payload.get("type") == "live.error" and isinstance(error := payload.get("error"), str):
+                        session["last_error"] = error
+                        session["frame_event"].set()
+    except (TimeoutError, WebSocketDisconnect, OSError, RuntimeError):
+        pass
+    finally:
+        async with live_session_lock:
+            owns_stream = live_session is session and session["core_ws"] is websocket
+            if owns_stream:
+                session["core_ws"] = None
+                session["core_ws_connected"] = False
+        if owns_stream:
+            reason = "core_offline" if _live_stop_condition_still_applies("core_offline", session) else "core_stream_closed"
+            await _stop_live_session(session_id, reason)
+        if not disconnected:
+            await _close_live_ws(websocket)
+
+
+async def _send_live_viewer(websocket: WebSocket, session: dict[str, Any], token: str) -> None:
+    event = session["frame_event"]
+    last_status = None
+    frame_version = 0
+    try:
+        while True:
+            async with asyncio.timeout(2.0):
+                if token not in active_auth_tokens:
+                    return
+                if session["viewer_ws"] is not websocket:
+                    return
+                if live_session is not session or not _live_session_is_active():
+                    await websocket.send_json({"type": "ended", "reason": session.get("ended_reason", "lease_expired")})
+                    return
+                event.clear()
+                status = _live_session_status(session)
+                data = session["frame_data"]
+                if last_status is None:
+                    await websocket.send_json({"type": "status", "payload": status})
+                    last_status = status
+                if (
+                    data is not None and status["frame_version"] != frame_version
+                    and live_session is session and _live_session_is_active()
+                    and session["viewer_ws"] is websocket and token in active_auth_tokens
+                ):
+                    await asyncio.wait_for(websocket.send_bytes(data), timeout=2.0)
+                    frame_version = status["frame_version"]
+                if (
+                    status != last_status and live_session is session and _live_session_is_active()
+                    and session["viewer_ws"] is websocket and token in active_auth_tokens
+                ):
+                    await websocket.send_json({"type": "status", "payload": status})
+                    last_status = status
+            try:
+                async with asyncio.timeout(1.0):
+                    await event.wait()
+            except TimeoutError:
+                pass
+    except (TimeoutError, OSError, RuntimeError, WebSocketDisconnect):
+        pass
+    finally:
+        await _close_live_ws(websocket, 1008 if token not in active_auth_tokens else 1000)
+
+
+async def _receive_live_viewer(websocket: WebSocket, session: dict[str, Any], token: str) -> bool:
+    while True:
+        try:
+            message = await websocket.receive()
+        except (OSError, WebSocketDisconnect):
+            return False
+        if message["type"] == "websocket.disconnect":
+            return False
+        payload = _live_ws_json(message)
+        async with live_session_lock:
+            if (
+                live_session is not session or session["viewer_ws"] is not websocket
+                or token not in active_auth_tokens or not _live_session_is_active()
+            ):
+                return False
+            if payload is not None and payload.get("type") == "ping":
+                session["lease_expires_at"] = datetime.now() + timedelta(seconds=LIVE_PREVIEW_LEASE_SECONDS)
+                session["frame_event"].set()
+            elif payload is not None and payload.get("type") == "stop":
+                return True
+
+
+@router.websocket("/viewer/live/{session_id}/ws")
+async def viewer_live_stream(websocket: WebSocket, session_id: str) -> None:
+    await websocket.accept()
+    hello = await _live_ws_hello(websocket)
+    token = hello.get("token")
+    if hello.get("type") != "auth" or not isinstance(token, str) or not token:
+        await _close_live_ws(websocket, 1008)
+        return
+    async with live_session_lock:
+        current = live_session
+        session = None
+        if (
+            current is not None and _live_session_matches(session_id) and _live_session_is_active()
+            and token in active_auth_tokens
+        ):
+            session = current
+            session["viewer_ws"] = websocket
+            session["viewer_ws_token"] = token
+            session["frame_event"].set()  # Wake the previous sender so it can close its own socket.
+            sender = asyncio.create_task(_send_live_viewer(websocket, session, token))
+            session["viewer_ws_task"] = sender
+    if session is None:
+        await _close_live_ws(websocket, 1008)
+        return
+
+    receiver = asyncio.create_task(_receive_live_viewer(websocket, session, token))
+    try:
+        done, _ = await asyncio.wait((sender, receiver), return_when=asyncio.FIRST_COMPLETED)
+        if receiver in done and receiver.result():
+            await _stop_live_session(session_id, "closed", requesting_viewer=(websocket, token))
+    finally:
+        for task in (sender, receiver):
+            if not task.done():
+                task.cancel()
+        try:
+            await asyncio.gather(sender, receiver, return_exceptions=True)
+        finally:
+            async with live_session_lock:
+                if session["viewer_ws"] is websocket:
+                    session["viewer_ws"] = None
+                    session["viewer_ws_token"] = None
+                    session["viewer_ws_task"] = None
 
 
 @router.post("/auth/login")
@@ -4208,6 +4601,7 @@ async def upload_live_node_preview(
         if content_type != "image/png" or not data.startswith(b"\x89PNG\r\n\x1a\n"):
             raise HTTPException(status_code=422, detail="backend-compressed live preview must be a png image")
         try:
+            validate_png_ihdr_dimensions(data)
             preview_data = await asyncio.to_thread(
                 core_registry._normalize_preview_jpeg,
                 data,
@@ -4980,6 +5374,9 @@ async def _disconnect_invalidated_core_credentials(
         _cancel_preview_captures("core credentials changed", core_id=core_id)
         current_live_session = live_session
         if current_live_session is None or str(current_live_session.get("core_id")) != core_id:
+            continue
+        connection = current_live_session.get("core_connection")
+        if connection is not None and not any(item.connection is connection for item in invalidations):
             continue
         try:
             await _stop_live_session(

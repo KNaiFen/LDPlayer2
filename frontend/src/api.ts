@@ -1,3 +1,4 @@
+import { resolveLiveWebSocketUrl } from "./features/nodes/livePreviewLogic";
 import type {
   AppSettingsConfig,
   ConfigBackupsResponse,
@@ -342,10 +343,31 @@ export function pingViewer(signal?: AbortSignal): Promise<{ last_seen_at: string
   return request("/viewer/ping", { method: "POST", signal }, VIEWER_TIMEOUT_MS);
 }
 
-export function startLivePreview(node: NodeTarget): Promise<LivePreviewStatus> {
+export function getAuthToken(): string {
+  return currentAuthToken();
+}
+
+export function livePreviewWebSocketUrl(sessionId: string, streamPath?: string | null): string {
+  const path = streamPath && streamPath.startsWith("/")
+    ? streamPath
+    : `/viewer/live/${encodeURIComponent(sessionId)}/ws`;
+  return resolveLiveWebSocketUrl(path, API_BASE, window.location);
+}
+
+export function startLivePreview(
+  node: NodeTarget,
+  options?: { max_edge?: number; quality?: number },
+): Promise<LivePreviewStatus> {
+  const payload: Record<string, unknown> = { ...nodeTarget(node) };
+  if (typeof options?.max_edge === "number" && Number.isFinite(options.max_edge)) {
+    payload.max_edge = Math.round(options.max_edge);
+  }
+  if (typeof options?.quality === "number" && Number.isFinite(options.quality)) {
+    payload.quality = Math.round(options.quality);
+  }
   return request<LivePreviewStatus>("/viewer/live", {
     method: "POST",
-    body: JSON.stringify(nodeTarget(node)),
+    body: JSON.stringify(payload),
   });
 }
 
@@ -362,7 +384,7 @@ export function stopLivePreview(sessionId: string): Promise<LivePreviewStatus> {
   });
 }
 
-export function fetchLivePreviewFrameObjectUrl(sessionId: string, signal?: AbortSignal): Promise<string | null> {
+export function fetchLivePreviewFrameBlob(sessionId: string, signal?: AbortSignal): Promise<Blob | null> {
   return withRequestTimeout(VIEWER_TIMEOUT_MS, signal, async (signal) => {
     const response = await authedFetch(`/viewer/live/${encodeURIComponent(sessionId)}/frame`, {
       headers: { Accept: "image/jpeg" },
@@ -374,8 +396,13 @@ export function fetchLivePreviewFrameObjectUrl(sessionId: string, signal?: Abort
       const text = await response.text();
       throw new HttpStatusError(response.status, text || `HTTP ${response.status}`);
     }
-    return URL.createObjectURL(await response.blob());
+    return response.blob();
   });
+}
+
+export async function fetchLivePreviewFrameObjectUrl(sessionId: string, signal?: AbortSignal): Promise<string | null> {
+  const blob = await fetchLivePreviewFrameBlob(sessionId, signal);
+  return blob ? URL.createObjectURL(blob) : null;
 }
 
 export async function fetchCardPreviewObjectUrl(node: NodeTarget, signal?: AbortSignal): Promise<string> {

@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import suppress
 import hashlib
 import json
 import logging
+import math
 import re
 import ssl
 import sys
@@ -23,7 +25,9 @@ from urllib.request import Request, urlopen
 import cv2
 import numpy as np
 import websockets
+from websockets.exceptions import ConnectionClosedOK, WebSocketException
 
+from ldplayer2_core import safe_command_api
 from ldplayer2_core.config import EmulatorPaths, GlobalSettings, parse_screenshot_detection
 from ldplayer2_core.cpu_affinity import CPUAffinityController
 from ldplayer2_core.config_recovery import (
@@ -35,6 +39,14 @@ from ldplayer2_core.config_recovery import (
 )
 from ldplayer2_core.detection import inspect_screenshot_pair_detailed
 from ldplayer2_core.identity import validate_core_id
+from ldplayer2_core.live_capture import (
+    AdbRawScreencapCapturer,
+    compute_motion_thumb,
+    decode_raw_screencap_view,
+    encode_bgr_frame,
+    is_frame_static,
+    raw_view_to_bgr,
+)
 from ldplayer2_core.safe_command_api import LDPlayerCommandAPI
 from ldplayer2_core.screenshot_paths import resolve_screenshot_path, validate_screenshot_name
 from ldplayer2_core.utils import CommandExecutionError
@@ -429,6 +441,7 @@ class CoreAgent:
         test_mode: bool = False,
         logger: logging.Logger | None = None,
         status_stream: TextIO | None = None,
+        raw_live_capturer: Any | None = None,
     ) -> None:
         self.config = config
         self.config_path = Path(config_path)
@@ -437,6 +450,14 @@ class CoreAgent:
         if not self.logger.handlers:
             self.logger.addHandler(logging.NullHandler())
         self.commands = LDPlayerCommandAPI(paths=config.paths, global_settings=config.global_settings)
+        self._raw_live_commands = None
+        self.raw_live_capturer = raw_live_capturer
+        # A mock with an LDPlayerCommandAPI spec passes isinstance without using real commands.
+        if raw_live_capturer is None and not self.test_mode and issubclass(type(self.commands), safe_command_api.LDPlayerCommandAPI):
+            self.raw_live_capturer = AdbRawScreencapCapturer()
+            self._raw_live_commands = self.commands
+        self._live_stream_task: asyncio.Task | None = None
+        self._live_stream_session_id: str | None = None
         self.cpu_affinity = CPUAffinityController()
         self.config_applied = True
         self.config_updated_at: str | None = None
@@ -519,6 +540,7 @@ class CoreAgent:
                 heartbeat_task.cancel()
                 worker_task.cancel()
                 await asyncio.gather(reader_task, heartbeat_task, worker_task, return_exceptions=True)
+                await self._stop_live_stream()
                 self._command_cancellations.clear()
                 self._send_lock = None
 
@@ -545,6 +567,192 @@ class CoreAgent:
             elif message_type == "core.config.update":
                 self.logger.info("core config update message received")
                 await self._apply_config_message(websocket, message)
+            elif message_type == "live.start" and not self.test_mode:
+                payload = message.get("payload")
+                if isinstance(payload, dict):
+                    await self._start_live_stream(payload)
+            elif message_type == "live.stop":
+                payload = message.get("payload")
+                if isinstance(payload, dict) and isinstance(payload.get("session_id"), str):
+                    await self._stop_live_stream(payload["session_id"])
+
+    async def _start_live_stream(self, payload: dict[str, Any]) -> None:
+        session_id = payload.get("session_id")
+        node_id = payload.get("node_id")
+        max_edge = payload.get("max_edge")
+        quality = payload.get("quality")
+        compression_mode = payload.get("compression_mode")
+        max_fps = payload.get("max_fps")
+        if not (
+            isinstance(session_id, str) and session_id
+            and type(node_id) is int and node_id >= 0
+            and type(max_edge) is int and max_edge >= 1
+            and type(quality) is int and 1 <= quality <= 100
+            and compression_mode in ("core", "backend")
+            and (max_fps is None or (type(max_fps) in (int, float) and 0 <= max_fps < math.inf))
+        ):
+            self.logger.warning("invalid live.start payload")
+            return
+        await self._stop_live_stream()
+        fps_limit = 8.0 if compression_mode == "core" else 3.0
+        self._live_stream_session_id = session_id
+        self._live_stream_task = asyncio.create_task(self._run_live_stream(
+            session_id, node_id, max_edge, quality, compression_mode, min(fps_limit, max_fps or fps_limit),
+        ))
+
+    async def _stop_live_stream(self, session_id: str | None = None) -> None:
+        task = self._live_stream_task
+        if task is None or (session_id is not None and session_id != self._live_stream_session_id):
+            return
+        if not task.cancelling():
+            task.cancel()
+        await asyncio.shield(asyncio.gather(task, return_exceptions=True))
+        if self._live_stream_task is task:
+            # A task cancelled before its first step never enters its finally block.
+            self._live_stream_task = None
+            self._live_stream_session_id = None
+
+    async def _run_live_stream(
+        self, session_id: str, node_id: int, max_edge: int, quality: int, compression_mode: str, fps: float,
+    ) -> None:
+        backend_url = urlsplit(self.config.backend_ws_url)
+        stream_url = backend_url._replace(
+            path=f"/cores/{self.config.core_id}/nodes/{node_id}/live-stream", query="", fragment="",
+        ).geturl()
+        try:
+            async with websockets.connect(
+                stream_url, ssl=self._ssl_context("ws"), max_size=1024 * 1024, close_timeout=1.0,
+            ) as websocket:
+                await websocket.send(json.dumps({
+                    "type": "live.hello",
+                    "core_id": self.config.core_id,
+                    "token": self.config.token,
+                    "session_id": session_id,
+                }))
+                hello = json.loads(await asyncio.wait_for(websocket.recv(), timeout=5.0))
+                if not isinstance(hello, dict) or hello.get("type") != "live.hello.ok":
+                    raise ValueError("backend did not accept live.hello")
+
+                async def receive_until_closed() -> None:
+                    async for _ in websocket:
+                        pass
+
+                recv_task = asyncio.create_task(receive_until_closed())
+                frame_task = asyncio.create_task(self._send_live_frames(
+                    websocket, node_id, max_edge, quality, compression_mode, fps,
+                ))
+                try:
+                    done, _ = await asyncio.wait((recv_task, frame_task), return_when=asyncio.FIRST_COMPLETED)
+                    for task in done:
+                        task.result()
+                finally:
+                    recv_task.cancel()
+                    frame_task.cancel()
+                    await asyncio.gather(recv_task, frame_task, return_exceptions=True)
+        except ConnectionClosedOK:
+            pass
+        except (OSError, TimeoutError, ValueError, WebSocketException) as error:
+            self.logger.warning("live stream ended node_id=%s error=%s", node_id, error)
+        finally:
+            if self._live_stream_task is asyncio.current_task():
+                self._live_stream_task = None
+                self._live_stream_session_id = None
+
+    async def _send_live_frames(
+        self, websocket: Any, node_id: int, max_edge: int, quality: int, compression_mode: str, fps: float,
+    ) -> None:
+        capturer = self.raw_live_capturer
+        if self._raw_live_commands is not None and self.commands is not self._raw_live_commands:
+            capturer = None
+        previous_thumb = None
+        previous_size = None
+        width = height = 0
+        static_since = None
+        last_sent_at = 0.0
+        failures = raw_failures = 0
+        while True:
+            tick = perf_counter()
+            capture_mode = "raw" if capturer is not None else "fallback_png"
+            interval = 1.0 / (min(fps, 2.0) if capturer is None else fps)
+            try:
+                if capturer is not None:
+                    try:
+                        async with asyncio.timeout(4.0):
+                            raw = await capturer.capture_raw(node_id)
+                        view, _, _, pixel_format = decode_raw_screencap_view(raw)
+                    except NotImplementedError:
+                        capturer = None
+                        raise
+                    except (OSError, TimeoutError, ValueError, RuntimeError):
+                        raw_failures += 1
+                        if raw_failures >= 2:
+                            capturer = None
+                        raise
+                    raw_failures = 0
+                    order = "rgb" if pixel_format == 3 else "rgba"
+                else:
+                    view = await self._capture_live_fallback(node_id)
+                    pixel_format = None
+                    order = "bgr"
+                thumb = await asyncio.to_thread(compute_motion_thumb, view, channels_order=order)
+                source_size = view.shape[:2]
+                if source_size == previous_size and is_frame_static(previous_thumb, thumb):
+                    if static_since is None:
+                        static_since = tick
+                    if tick - static_since >= 1.5:
+                        interval = max(interval, 0.5)
+                    if perf_counter() - last_sent_at >= 2.0:
+                        await websocket.send(json.dumps({
+                            "type": "live.heartbeat", "capture_mode": capture_mode,
+                            "width": width, "height": height, "skipped_static": True,
+                        }))
+                        last_sent_at = perf_counter()
+                else:
+                    static_since = None
+                    if pixel_format is not None:
+                        view = await asyncio.to_thread(raw_view_to_bgr, view, pixel_format)
+                    data, width, height = await asyncio.to_thread(
+                        encode_bgr_frame, view, compression_mode=compression_mode, quality=quality, max_edge=max_edge,
+                    )
+                    await websocket.send(data)
+                    previous_thumb, previous_size = thumb, source_size
+                    last_sent_at = perf_counter()
+                failures = 0
+            except (CommandExecutionError, OSError, TimeoutError, ValueError, RuntimeError, cv2.error) as error:
+                failures += 1
+                static_since = None
+                await websocket.send(json.dumps({"type": "live.error", "error": str(error)[:512]}, ensure_ascii=False))
+                if failures >= 5:
+                    return
+            await asyncio.sleep(max(0.0, tick + interval - perf_counter()))
+
+    async def _capture_live_fallback(self, node_id: int) -> np.ndarray:
+        screenshot_name, _ = self._resolve_screenshot_target(f"{self.config.core_id}_{node_id}_livestream")
+        paths = self.commands.paths
+
+        async def move_and_read() -> bytes:
+            if not await self.commands.move_shared_screenshot_to_temp(screenshot_name):
+                raise ValueError("live screenshot was not moved to temp")
+            _, png_path = self._resolve_existing_screenshot(screenshot_name)
+            return await asyncio.to_thread(png_path.read_bytes)
+
+        try:
+            await self.commands.screencap_to_shared_pictures(node_id, screenshot_name)
+            read = asyncio.create_task(move_and_read())
+            try:
+                png_bytes = await asyncio.shield(read)
+            except asyncio.CancelledError:
+                try:
+                    await read
+                except (OSError, ValueError, RuntimeError) as error:
+                    self.logger.warning("cancelled live preview file operation failed: %s", error)
+                raise
+        finally:
+            await asyncio.to_thread(self._remove_capture_pngs, paths, screenshot_name)
+        image = await asyncio.to_thread(cv2.imdecode, np.frombuffer(png_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if image is None:
+            raise ValueError("live screenshot could not be decoded")
+        return image
 
     async def _enqueue_command(self, command_queue: Any, message: dict[str, Any] | None) -> None:
         operation_key = self._command_operation_key(message) if message is not None else None
@@ -928,6 +1136,7 @@ class CoreAgent:
         return {
             "preview_upload": "http",
             "local_detection": True,
+            "live_stream": "ws",
         }
 
     async def _send_json(self, websocket: Any, message: dict[str, Any]) -> None:

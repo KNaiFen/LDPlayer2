@@ -408,6 +408,12 @@ export type LivePreviewStatus = {
   last_error: string | null;
   refresh_interval_ms: number;
   lease_expires_at: string;
+  transport?: "ws" | "poll" | string;
+  capture_mode?: "raw" | "fallback_png" | string | null;
+  width?: number | null;
+  height?: number | null;
+  fps?: number | null;
+  stream_url?: string | null;
 };
 
 export type ScreenshotHistoryItem = {

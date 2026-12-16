@@ -19,7 +19,10 @@ export default defineConfig({
       "/scheduler": "http://127.0.0.1:8000",
       "/settings": "http://127.0.0.1:8000",
       "/task-center": "http://127.0.0.1:8000",
-      "/viewer": "http://127.0.0.1:8000",
+      "/viewer": {
+        target: "http://127.0.0.1:8000",
+        ws: true,
+      },
     },
   },
   preview: {

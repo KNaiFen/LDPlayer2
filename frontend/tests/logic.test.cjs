@@ -1029,3 +1029,63 @@ test("collective burst alert formatter summarizes core, rule, action, and affect
   assert.ok(summary.tooltip.includes("Core_1:1、Core_1:2"));
   assert.ok(summary.tooltip.includes("等 10 个"));
 });
+
+test("live preview logic resolves clarity presets, websocket URLs, and stream telemetry", () => {
+  const moduleUnderTest = loadTsModule("features/nodes/livePreviewLogic.ts");
+  const {
+    DEFAULT_LIVE_QUALITY_PRESET,
+    formatLiveStreamTelemetry,
+    getLiveQualityPreset,
+    loadLiveQualityPreset,
+    resolveLiveWebSocketUrl,
+    saveLiveQualityPreset,
+  } = moduleUnderTest;
+
+  assert.strictEqual(DEFAULT_LIVE_QUALITY_PRESET, "hd");
+  assert.deepStrictEqual(getLiveQualityPreset("hd"), {
+    id: "hd",
+    label: "高清 960p",
+    max_edge: 960,
+    quality: 78,
+  });
+  assert.strictEqual(getLiveQualityPreset("unknown").id, "hd");
+
+  const memory = new Map();
+  const fakeStorage = {
+    getItem: (key) => memory.get(key) ?? null,
+    setItem: (key, value) => { memory.set(key, value); },
+  };
+  assert.strictEqual(loadLiveQualityPreset(fakeStorage), "hd");
+  saveLiveQualityPreset("source", fakeStorage);
+  assert.strictEqual(loadLiveQualityPreset(fakeStorage), "source");
+
+  assert.strictEqual(
+    resolveLiveWebSocketUrl("/viewer/live/s1/ws", "", { protocol: "http:", host: "10.0.0.5:8000" }),
+    "ws://10.0.0.5:8000/viewer/live/s1/ws",
+  );
+  assert.strictEqual(
+    resolveLiveWebSocketUrl("/viewer/live/s1/ws", "", { protocol: "https:", host: "ops.example.com" }),
+    "wss://ops.example.com/viewer/live/s1/ws",
+  );
+  assert.strictEqual(
+    resolveLiveWebSocketUrl("/viewer/live/s1/ws", "https://api.example.com/", { protocol: "http:", host: "localhost:5173" }),
+    "wss://api.example.com/viewer/live/s1/ws",
+  );
+  assert.strictEqual(
+    resolveLiveWebSocketUrl("/viewer/live/s1/ws", "/prefix/", { protocol: "http:", host: "127.0.0.1:5173" }),
+    "ws://127.0.0.1:5173/prefix/viewer/live/s1/ws",
+  );
+
+  assert.strictEqual(
+    formatLiveStreamTelemetry({ width: 1280, height: 720, fps: 6.4, hasFrame: true, transportMode: "ws", captureMode: "raw" }),
+    "1280×720 · 6.4 FPS · WS 直推",
+  );
+  assert.strictEqual(
+    formatLiveStreamTelemetry({ width: 960, height: 540, fps: 0, hasFrame: true, transportMode: "ws", captureMode: "raw" }),
+    "960×540 · 画面静止 · WS 直推",
+  );
+  assert.strictEqual(
+    formatLiveStreamTelemetry({ width: 480, height: 270, fps: null, hasFrame: true, transportMode: "poll" }),
+    "480×270 · HTTP 兼容轮询",
+  );
+});

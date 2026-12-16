@@ -41,6 +41,7 @@ def raw_frame(level=0, *, pixel_format=1, long_header=False):
 class AdbScreencapTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.devices = b"emulator-5556\toffline\nemulator-5558\tdevice\n127.0.0.1:5557\tdevice\n"
+        self.connectable_serials: set[str] = set()
         self.devices_delay = 0
         self.services = []
         self.done = asyncio.Event()
@@ -80,6 +81,17 @@ class AdbScreencapTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(self.devices_delay)
                 writer.write(b"OKAY" + f"{len(self.devices):04x}".encode("ascii") + self.devices)
                 await writer.drain()
+            elif name.startswith("host:connect:"):
+                target = name.removeprefix("host:connect:")
+                if target in self.connectable_serials:
+                    line = f"{target}\tdevice\n".encode("utf-8")
+                    if line not in self.devices:
+                        self.devices += line
+                    reply = f"connected to {target}".encode("utf-8")
+                else:
+                    reply = f"cannot connect to {target}: refused".encode("utf-8")
+                writer.write(b"OKAY" + f"{len(reply):04x}".encode("ascii") + reply)
+                await writer.drain()
             else:
                 writer.write(b"OKAY")
                 await writer.drain()
@@ -89,7 +101,7 @@ class AdbScreencapTests(unittest.IsolatedAsyncioTestCase):
             pass
         finally:
             writer.close()
-            if name != "host:devices":
+            if name != "host:devices" and not (name or "").startswith("host:connect:"):
                 self.done.set()
             with suppress(OSError):
                 await writer.wait_closed()
@@ -108,7 +120,7 @@ class AdbScreencapTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.services[1::2], ["host:transport:127.0.0.1:5557"] * 4)
         with self.assertRaisesRegex(AdbRawCaptureError, "target emulator adb serial not found"):
             await self.capture.capture_raw(0)
-        self.assertEqual(self.services[-1], "host:devices")
+        self.assertEqual(self.services[-2:], ["host:devices", "host:connect:127.0.0.1:5555"])
         self.raw = raw_frame()[:-1]
         with self.assertRaisesRegex(ValueError, "length"):
             decode_raw_screencap_view(await self.capture.capture_raw(1))
@@ -176,6 +188,56 @@ class AdbScreencapTests(unittest.IsolatedAsyncioTestCase):
             await task
         await asyncio.wait_for(self.done.wait(), 1)
 
+    async def test_high_node_index_connects_network_serial_and_rejects_other_serials(self):
+        self.connectable_serials.add("127.0.0.1:5653")
+        data = await self.capture.capture_raw(49)
+        _, width, height, _ = decode_raw_screencap_view(data)
+        self.assertEqual((width, height), (8, 4))
+        self.assertEqual(
+            self.services,
+            ["host:devices", "host:connect:127.0.0.1:5653", "host:devices", "host:transport:127.0.0.1:5653", "exec:/system/bin/screencap"],
+        )
+        await self.capture.capture_raw(49)
+        self.assertEqual(self.services[-2:], ["host:transport:127.0.0.1:5653", "exec:/system/bin/screencap"])
+        with self.assertRaisesRegex(AdbRawCaptureError, "target emulator adb serial not found"):
+            await self.capture.capture_raw(50)
+
+    async def test_connection_refused_starts_adb_server_and_retries(self):
+        capturer = AdbRawScreencapCapturer(port=self.port, adb_executable="C:/fake/adb.exe")
+        capturer._serial_cache[1] = "stale-serial"
+        real_open = asyncio.open_connection
+        refused_once = False
+
+        async def flaky_open(host, port):
+            nonlocal refused_once
+            if not refused_once:
+                refused_once = True
+                raise ConnectionRefusedError("adb server not running")
+            return await real_open(host, port)
+
+        fake_proc = SimpleNamespace(returncode=0, wait=AsyncMock(return_value=0), kill=lambda: None)
+        spawn = AsyncMock(return_value=fake_proc)
+        with (
+            patch("ldplayer2_core.live_capture.asyncio.open_connection", side_effect=flaky_open),
+            patch("ldplayer2_core.live_capture.asyncio.create_subprocess_exec", spawn),
+        ):
+            data = await capturer.capture_raw(1)
+            self.assertEqual(decode_raw_screencap_view(data)[1:3], (8, 4))
+        spawn.assert_awaited_once()
+        self.assertEqual(spawn.await_args.args, ("C:/fake/adb.exe", "start-server"))
+        self.assertEqual(spawn.await_args.kwargs["stdin"], asyncio.subprocess.DEVNULL)
+        self.assertEqual(spawn.await_args.kwargs["stdout"], asyncio.subprocess.DEVNULL)
+        self.assertEqual(spawn.await_args.kwargs["stderr"], asyncio.subprocess.DEVNULL)
+
+        # Within the 10s throttle window, a repeated ConnectionRefusedError fails without respawning adb.
+        with (
+            patch("ldplayer2_core.live_capture.asyncio.open_connection", side_effect=ConnectionRefusedError("still down")),
+            patch("ldplayer2_core.live_capture.asyncio.create_subprocess_exec", spawn),
+        ):
+            with self.assertRaisesRegex(AdbRawCaptureError, "still down"):
+                await capturer.capture_raw(1)
+        self.assertEqual(spawn.await_count, 1)
+
 
 class CoreLiveStreamingTests(unittest.IsolatedAsyncioTestCase):
     @staticmethod
@@ -206,6 +268,8 @@ class CoreLiveStreamingTests(unittest.IsolatedAsyncioTestCase):
                 })
                 self.assertEqual(websocket.request.path, "/cores/default/nodes/1/live-stream")
                 await websocket.send('{"type":"live.hello.ok"}')
+                meta = json.loads(await websocket.recv())
+                self.assertEqual(meta, {"type": "live.meta", "capture_mode": "raw"})
                 first = await websocket.recv()
                 heartbeat = json.loads(await websocket.recv())
                 self.assertEqual(heartbeat, {
@@ -262,14 +326,15 @@ class CoreLiveStreamingTests(unittest.IsolatedAsyncioTestCase):
             await test_agent._websocket_reader(control(), None)
             self.assertIsNone(test_agent._live_stream_task)
             send = asyncio.Event()
-            stream = SimpleNamespace(send=AsyncMock(side_effect=lambda _: send.set()))
+            stream = SimpleNamespace(send=AsyncMock(side_effect=lambda item: send.set() if isinstance(item, bytes) else None))
             with patch.object(fake_agent, "_capture_live_fallback", return_value=np.zeros((8, 4, 3), dtype=np.uint8)):
                 running = asyncio.create_task(fake_agent._send_live_frames(stream, 1, 480, 65, "core", 8.0))
                 await asyncio.wait_for(send.wait(), 1)
                 running.cancel()
                 with self.assertRaises(asyncio.CancelledError):
                     await running
-            self.assertTrue(stream.send.await_args.args[0].startswith(b"\xff\xd8"))
+            self.assertEqual(json.loads(stream.send.await_args_list[0].args[0]), {"type": "live.meta", "capture_mode": "fallback_png"})
+            self.assertTrue(stream.send.await_args_list[1].args[0].startswith(b"\xff\xd8"))
             forbidden.assert_not_called()
 
     async def test_failed_raw_capture_falls_back_and_cancel_cleans_independent_pngs(self):
@@ -288,7 +353,7 @@ class CoreLiveStreamingTests(unittest.IsolatedAsyncioTestCase):
             keep.write_bytes(b"old protocol")
 
             async def screencap(node_id, name):
-                self.assertEqual((node_id, name), (1, "default_1_livestream"))
+                self.assertEqual((node_id, name), (1, "default_1_livestream_abc123"))
                 (shared / (name + ".png")).write_bytes(preview_png(50))
 
             async def move(name):
@@ -298,7 +363,7 @@ class CoreLiveStreamingTests(unittest.IsolatedAsyncioTestCase):
                 return True
 
             agent.commands = SimpleNamespace(paths=paths, screencap_to_shared_pictures=screencap, move_shared_screenshot_to_temp=move)
-            task = asyncio.create_task(agent._send_live_frames(socket, 1, 480, 65, "core", 8.0))
+            task = asyncio.create_task(agent._send_live_frames(socket, 1, 480, 65, "core", 8.0, session_id="abc-123456"))
             await asyncio.wait_for(moving.wait(), 1)
             task.cancel()
             await asyncio.sleep(0)
@@ -306,10 +371,24 @@ class CoreLiveStreamingTests(unittest.IsolatedAsyncioTestCase):
             release.set()
             with self.assertRaises(asyncio.CancelledError):
                 await asyncio.wait_for(task, 1)
-            self.assertEqual(raw_capture.await_count, 2)
-            self.assertEqual([json.loads(call.args[0])["type"] for call in socket.send.await_args_list], ["live.error"] * 2)
+            self.assertEqual(raw_capture.await_count, 1)
+            self.assertEqual(socket.send.await_args_list, [])
             self.assertEqual(list(shared.iterdir()), [])
             self.assertEqual(list(temp.iterdir()), [keep])
+
+            # Non-canceled silent fallback delivers live.meta(fallback_png) + JPEG without live.error.
+            frame_sent = asyncio.Event()
+            socket = SimpleNamespace(send=AsyncMock(side_effect=lambda item: frame_sent.set() if isinstance(item, bytes) else None))
+            raw_capture.reset_mock()
+            release.set()
+            task = asyncio.create_task(agent._send_live_frames(socket, 1, 480, 65, "core", 8.0, session_id="abc-123456"))
+            await asyncio.wait_for(frame_sent.wait(), 1)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 1)
+            self.assertEqual(raw_capture.await_count, 1)
+            self.assertEqual(json.loads(socket.send.await_args_list[0].args[0]), {"type": "live.meta", "capture_mode": "fallback_png"})
+            self.assertTrue(socket.send.await_args_list[1].args[0].startswith(b"\xff\xd8"))
 
 
 @contextmanager
@@ -605,10 +684,15 @@ class BackendLiveRaceTests(unittest.IsolatedAsyncioTestCase):
                 session = api.live_session
                 if connected:
                     _, incoming, handling = await self.connect_core(core, node, session_id)
+                    incoming.put_nowait({"type": "websocket.receive", "text": '{"type":"live.meta","capture_mode":"fallback_png"}'})
+                    await asyncio.wait_for(session["frame_event"].wait(), 1)
+                    self.assertEqual(session["capture_mode"], "fallback_png")
+                    session["frame_event"].clear()
                     heartbeat = {"type": "live.heartbeat", "capture_mode": "raw", "width": 8, "height": 4, "skipped_static": True}
                     incoming.put_nowait({"type": "websocket.receive", "text": json.dumps(heartbeat)})
                     incoming.put_nowait({"type": "websocket.receive", "text": '{"type":"live.error","error":"failed"}'})
                     await asyncio.wait_for(session["frame_event"].wait(), 1)
+                    self.assertEqual(session["capture_mode"], "fallback_png")
                     self.assertEqual(session["last_error"], "failed")
                 self.assertIsNone(session["last_activity_at"])
                 session["started_at"] -= timedelta(seconds=21 if connected else 11)

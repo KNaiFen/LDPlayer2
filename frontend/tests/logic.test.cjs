@@ -1078,11 +1078,19 @@ test("live preview logic resolves clarity presets, websocket URLs, and stream te
 
   assert.strictEqual(
     formatLiveStreamTelemetry({ width: 1280, height: 720, fps: 6.4, hasFrame: true, transportMode: "ws", captureMode: "raw" }),
-    "1280×720 · 6.4 FPS · WS 直推",
+    "1280×720 · 6.4 FPS · WS 原始流",
   );
   assert.strictEqual(
     formatLiveStreamTelemetry({ width: 960, height: 540, fps: 0, hasFrame: true, transportMode: "ws", captureMode: "raw" }),
-    "960×540 · 画面静止 · WS 直推",
+    "960×540 · 画面静止 · WS 原始流",
+  );
+  assert.strictEqual(
+    formatLiveStreamTelemetry({ width: 960, height: 540, fps: 2.0, hasFrame: true, transportMode: "ws", captureMode: "fallback_png" }),
+    "960×540 · 2.0 FPS · WS 兼容抓帧",
+  );
+  assert.strictEqual(
+    formatLiveStreamTelemetry({ width: 960, height: 540, fps: 1.5, hasFrame: true, transportMode: "ws", captureMode: null }),
+    "960×540 · 1.5 FPS · WS 推流",
   );
   assert.strictEqual(
     formatLiveStreamTelemetry({ width: 480, height: 270, fps: null, hasFrame: true, transportMode: "poll" }),

@@ -81,7 +81,13 @@ export function formatLiveStreamTelemetry(params: {
         parts.push("画面静止");
       }
     }
-    parts.push(params.captureMode === "fallback_png" ? "WS 兼容抓帧" : "WS 直推");
+    parts.push(
+      params.captureMode === "raw"
+        ? "WS 原始流"
+        : params.captureMode === "fallback_png"
+          ? "WS 兼容抓帧"
+          : "WS 推流",
+    );
   } else {
     parts.push("HTTP 兼容轮询");
   }

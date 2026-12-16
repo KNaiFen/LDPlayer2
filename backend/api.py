@@ -3968,6 +3968,9 @@ async def core_live_stream(websocket: WebSocket, core_id: str, node_id: int) -> 
                         session["capture_mode"] = capture_mode
                         session["frame_width"], session["frame_height"] = width, height
                         session["frame_event"].set()
+                    elif payload.get("type") == "live.meta" and capture_mode in ("raw", "fallback_png"):
+                        session["capture_mode"] = capture_mode
+                        session["frame_event"].set()
                     elif payload.get("type") == "live.error" and isinstance(error := payload.get("error"), str):
                         session["last_error"] = error
                         session["frame_event"].set()

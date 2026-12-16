@@ -467,9 +467,14 @@
     flex-wrap: wrap;
   }
 
-  .live-preview-header-actions {
+  .history-lightbox-header .live-preview-header-actions {
     width: 100%;
     justify-content: space-between;
+  }
+
+  .live-quality-option {
+    padding: 0 8px;
+    font-size: 11px;
   }
 
   .live-preview-lightbox .history-lightbox-header {
@@ -477,9 +482,10 @@
     gap: 10px;
   }
 
-  .live-preview-footer button {
+  .live-preview-footer-meta {
     width: 100%;
     margin-left: 0;
+    justify-content: space-between;
   }
 
   .history-lightbox-actions {

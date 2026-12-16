@@ -164,16 +164,20 @@ export function LivePreviewLightbox({
         const bitmap = await createImageBitmap(blob);
         try {
           if (cancelled) return;
-          if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
-            canvas.width = bitmap.width;
-            canvas.height = bitmap.height;
+          const width = bitmap.width;
+          const height = bitmap.height;
+          if (canvas.width !== width || canvas.height !== height) {
+            canvas.width = width;
+            canvas.height = height;
           }
           ctx.drawImage(bitmap, 0, 0);
-          setFrameDims((prev) => (
-            prev && prev.width === bitmap.width && prev.height === bitmap.height
-              ? prev
-              : { width: bitmap.width, height: bitmap.height }
-          ));
+          if (width > 0 && height > 0) {
+            setFrameDims((prev) => (
+              prev && prev.width === width && prev.height === height
+                ? prev
+                : { width, height }
+            ));
+          }
           setHasFrame(true);
           setFrameError("");
         } finally {
@@ -444,8 +448,8 @@ export function LivePreviewLightbox({
       : phase === "error" ? "启动失败" : "已结束";
   const canRetry = phase === "error" || phase === "ended";
   const telemetryText = formatLiveStreamTelemetry({
-    width: frameDims?.width ?? status?.width,
-    height: frameDims?.height ?? status?.height,
+    width: frameDims?.width && frameDims.width > 0 ? frameDims.width : status?.width,
+    height: frameDims?.height && frameDims.height > 0 ? frameDims.height : status?.height,
     fps: status?.fps,
     hasFrame,
     transportMode,
@@ -462,7 +466,7 @@ export function LivePreviewLightbox({
         onMouseDown={(event) => event.stopPropagation()}
       >
         <div className="history-lightbox-header">
-          <div>
+          <div className="history-lightbox-title">
             <strong>节点 {node.index} 直播</strong>
             <span>{nodeIdentity(node)}</span>
           </div>
@@ -505,17 +509,19 @@ export function LivePreviewLightbox({
           {telemetryText && (
             <span className="live-preview-telemetry mono tabular-nums">{telemetryText}</span>
           )}
-          <span className="live-preview-timestamp tabular-nums">
-            {status?.last_frame_at ? `最近画面 ${formatDateTime(status.last_frame_at)}` : "尚无画面"}
-          </span>
           {(frameError || (sessionError && hasFrame)) && (
             <span className="live-preview-error">{frameError || sessionError}</span>
           )}
-          {canRetry && (
-            <button className="secondary-button" type="button" onClick={() => setAttempt((current) => current + 1)}>
-              <RefreshCw size={15} />重试
-            </button>
-          )}
+          <div className="live-preview-footer-meta">
+            <span className="live-preview-timestamp tabular-nums">
+              {status?.last_frame_at ? `最近画面 ${formatDateTime(status.last_frame_at)}` : "尚无画面"}
+            </span>
+            {canRetry && (
+              <button className="secondary-button" type="button" onClick={() => setAttempt((current) => current + 1)}>
+                <RefreshCw size={15} />重试
+              </button>
+            )}
+          </div>
         </div>
       </section>
     </div>,

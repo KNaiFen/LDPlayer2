@@ -2288,11 +2288,18 @@
   min-width: 0;
 }
 
-.history-lightbox-header > div {
+.history-lightbox-header > div:first-child {
   flex: 1 1 auto;
   display: grid;
-  gap: 4px;
+  gap: 2px;
   min-width: 0;
+}
+
+.history-lightbox-header > div:first-child span {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.3;
 }
 
 .history-lightbox-header strong {
@@ -2322,11 +2329,22 @@
   object-fit: contain;
 }
 
+.live-preview-lightbox {
+  width: min(1140px, calc(100vw - 48px));
+}
+
+.live-preview-lightbox .history-lightbox-header {
+  align-items: center;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+
 .live-preview-canvas.is-hidden {
   display: none;
 }
 
-.live-preview-header-actions {
+.history-lightbox-header .live-preview-header-actions {
+  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   gap: 10px;
@@ -2335,15 +2353,21 @@
 
 .live-quality-switch {
   display: inline-flex;
-  align-items: center;
+  align-items: stretch;
+  height: 34px;
   border: 1px solid var(--line-strong);
-  border-radius: var(--radius-xs);
+  border-radius: var(--radius-sm);
   background: var(--bg-secondary);
   overflow: hidden;
+  flex-shrink: 0;
 }
 
 .live-quality-option {
-  padding: 5px 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  padding: 0 11px;
   border: 0;
   border-right: 1px solid var(--line);
   background: transparent;
@@ -2351,7 +2375,9 @@
   font-family: var(--font-mono);
   font-size: 11.5px;
   font-weight: 600;
+  line-height: 1;
   white-space: nowrap;
+  cursor: pointer;
   transition:
     color var(--motion-fast) var(--ease-smooth),
     background-color var(--motion-fast) var(--ease-smooth);
@@ -2394,13 +2420,28 @@
   min-height: 36px;
   display: flex;
   align-items: center;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 10px 14px;
   color: var(--muted);
   font-size: 12.5px;
 }
 
 .live-preview-footer > span {
   min-width: 0;
+}
+
+.live-preview-footer-meta {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.live-preview-timestamp {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 .live-preview-state {
@@ -2433,13 +2474,9 @@
 }
 
 .live-preview-error {
-  flex: 1 1 220px;
+  flex: 1 1 200px;
   color: var(--error-text);
   overflow-wrap: anywhere;
-}
-
-.live-preview-footer button {
-  margin-left: auto;
 }
 
 .history-lightbox-actions {

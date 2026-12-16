@@ -454,7 +454,9 @@ class CoreAgent:
         self.raw_live_capturer = raw_live_capturer
         # A mock with an LDPlayerCommandAPI spec passes isinstance without using real commands.
         if raw_live_capturer is None and not self.test_mode and issubclass(type(self.commands), safe_command_api.LDPlayerCommandAPI):
-            self.raw_live_capturer = AdbRawScreencapCapturer()
+            self.raw_live_capturer = AdbRawScreencapCapturer(
+                adb_executable=lambda: getattr(self.commands.paths, "adb", None),
+            )
             self._raw_live_commands = self.commands
         self._live_stream_task: asyncio.Task | None = None
         self._live_stream_session_id: str | None = None
@@ -639,7 +641,7 @@ class CoreAgent:
 
                 recv_task = asyncio.create_task(receive_until_closed())
                 frame_task = asyncio.create_task(self._send_live_frames(
-                    websocket, node_id, max_edge, quality, compression_mode, fps,
+                    websocket, node_id, max_edge, quality, compression_mode, fps, session_id=session_id,
                 ))
                 try:
                     done, _ = await asyncio.wait((recv_task, frame_task), return_when=asyncio.FIRST_COMPLETED)
@@ -660,6 +662,7 @@ class CoreAgent:
 
     async def _send_live_frames(
         self, websocket: Any, node_id: int, max_edge: int, quality: int, compression_mode: str, fps: float,
+        *, session_id: str | None = None,
     ) -> None:
         capturer = self.raw_live_capturer
         if self._raw_live_commands is not None and self.commands is not self._raw_live_commands:
@@ -669,29 +672,35 @@ class CoreAgent:
         width = height = 0
         static_since = None
         last_sent_at = 0.0
-        failures = raw_failures = 0
+        reported_capture_mode: str | None = None
+        failures = 0
         while True:
             tick = perf_counter()
             capture_mode = "raw" if capturer is not None else "fallback_png"
             interval = 1.0 / (min(fps, 2.0) if capturer is None else fps)
             try:
+                view: np.ndarray | None = None
+                pixel_format: int | None = None
+                order = "bgr"
                 if capturer is not None:
                     try:
-                        async with asyncio.timeout(4.0):
+                        # First frame allows extra time for cold `adb start-server` bootstrap on Windows.
+                        raw_timeout = 12.0 if reported_capture_mode is None else 4.5
+                        async with asyncio.timeout(raw_timeout):
                             raw = await capturer.capture_raw(node_id)
                         view, _, _, pixel_format = decode_raw_screencap_view(raw)
-                    except NotImplementedError:
+                        order = "rgb" if pixel_format == 3 else "rgba"
+                    except (NotImplementedError, OSError, TimeoutError, ValueError, RuntimeError) as raw_error:
+                        self.logger.warning(
+                            "live raw capture unavailable node_id=%s, switching to fallback_png: %s",
+                            node_id,
+                            raw_error,
+                        )
                         capturer = None
-                        raise
-                    except (OSError, TimeoutError, ValueError, RuntimeError):
-                        raw_failures += 1
-                        if raw_failures >= 2:
-                            capturer = None
-                        raise
-                    raw_failures = 0
-                    order = "rgb" if pixel_format == 3 else "rgba"
-                else:
-                    view = await self._capture_live_fallback(node_id)
+                        capture_mode = "fallback_png"
+                        interval = 1.0 / min(fps, 2.0)
+                if view is None:
+                    view = await self._capture_live_fallback(node_id, session_id=session_id)
                     pixel_format = None
                     order = "bgr"
                 thumb = await asyncio.to_thread(compute_motion_thumb, view, channels_order=order)
@@ -706,6 +715,7 @@ class CoreAgent:
                             "type": "live.heartbeat", "capture_mode": capture_mode,
                             "width": width, "height": height, "skipped_static": True,
                         }))
+                        reported_capture_mode = capture_mode
                         last_sent_at = perf_counter()
                 else:
                     static_since = None
@@ -714,6 +724,9 @@ class CoreAgent:
                     data, width, height = await asyncio.to_thread(
                         encode_bgr_frame, view, compression_mode=compression_mode, quality=quality, max_edge=max_edge,
                     )
+                    if capture_mode != reported_capture_mode:
+                        await websocket.send(json.dumps({"type": "live.meta", "capture_mode": capture_mode}))
+                        reported_capture_mode = capture_mode
                     await websocket.send(data)
                     previous_thumb, previous_size = thumb, source_size
                     last_sent_at = perf_counter()
@@ -726,8 +739,13 @@ class CoreAgent:
                     return
             await asyncio.sleep(max(0.0, tick + interval - perf_counter()))
 
-    async def _capture_live_fallback(self, node_id: int) -> np.ndarray:
-        screenshot_name, _ = self._resolve_screenshot_target(f"{self.config.core_id}_{node_id}_livestream")
+    async def _capture_live_fallback(self, node_id: int, *, session_id: str | None = None) -> np.ndarray:
+        suffix = ""
+        if session_id:
+            clean = "".join(ch for ch in session_id if ch.isalnum())[:6]
+            if clean:
+                suffix = f"_{clean}"
+        screenshot_name, _ = self._resolve_screenshot_target(f"{self.config.core_id}_{node_id}_livestream{suffix}")
         paths = self.commands.paths
 
         async def move_and_read() -> bytes:

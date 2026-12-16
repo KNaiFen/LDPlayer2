@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
+import os
 import struct
+import subprocess
+import time
+from typing import Callable
 
 import cv2
 import numpy as np
@@ -89,12 +93,57 @@ class AdbRawScreencapCapturer:
     def __init__(
         self, host: str = "127.0.0.1", port: int = 5037, *,
         timeout_seconds: float = 4.0, max_bytes: int = 32 * 1024 * 1024,
+        adb_executable: str | Callable[[], str | None] | None = None,
     ) -> None:
         self.host = host
         self.port = port
         self.timeout_seconds = timeout_seconds
         self.max_bytes = max_bytes
+        self._adb_executable = adb_executable
+        self._last_start_server_attempt: float | None = None
         self._serial_cache: dict[int, str] = {}
+
+    def _resolve_adb_executable(self) -> str | None:
+        raw = self._adb_executable() if callable(self._adb_executable) else self._adb_executable
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+        return None
+
+    async def _ensure_adb_server(self) -> bool:
+        executable = self._resolve_adb_executable()
+        if not executable:
+            return False
+        now = time.monotonic()
+        if self._last_start_server_attempt is not None and now - self._last_start_server_attempt < 10.0:
+            return False
+        self._last_start_server_attempt = now
+        kwargs: dict[str, object] = {
+            "stdin": asyncio.subprocess.DEVNULL,
+            "stdout": asyncio.subprocess.DEVNULL,
+            "stderr": asyncio.subprocess.DEVNULL,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            proc = await asyncio.create_subprocess_exec(executable, "start-server", **kwargs)
+        except OSError:
+            return False
+        try:
+            async with asyncio.timeout(5.0):
+                await proc.wait()
+        except TimeoutError:
+            with suppress(ProcessLookupError, OSError):
+                proc.kill()
+            with suppress(ProcessLookupError, OSError):
+                await proc.wait()
+            return False
+        except asyncio.CancelledError:
+            with suppress(ProcessLookupError, OSError):
+                proc.kill()
+            with suppress(ProcessLookupError, OSError):
+                await proc.wait()
+            raise
+        return proc.returncode == 0
 
     @staticmethod
     async def _request(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, service: str) -> None:
@@ -108,7 +157,7 @@ class AdbRawScreencapCapturer:
         if status != b"OKAY":
             raise AdbRawCaptureError("invalid ADB service status")
 
-    async def _find_serial(self, node_id: int) -> str:
+    async def _list_online_devices(self) -> list[str]:
         reader, writer = await asyncio.open_connection(self.host, self.port)
         try:
             await self._request(reader, writer, "host:devices")
@@ -117,33 +166,71 @@ class AdbRawScreencapCapturer:
         finally:
             with suppress(OSError, RuntimeError):
                 writer.close()
-        devices = devices.splitlines()
-        for serial in (f"emulator-{5554 + node_id * 2}", f"127.0.0.1:{5555 + node_id * 2}"):
+        return devices.splitlines()
+
+    async def _try_connect_network_serial(self, network_serial: str) -> bool:
+        reader, writer = await asyncio.open_connection(self.host, self.port)
+        try:
+            await self._request(reader, writer, f"host:connect:{network_serial}")
+            size = int(await reader.readexactly(4), 16)
+            reply = (await reader.readexactly(size)).decode("utf-8", errors="replace").lower()
+            return "connected" in reply and "cannot" not in reply and "unable" not in reply
+        except (AdbRawCaptureError, OSError, EOFError, ValueError):
+            return False
+        finally:
+            with suppress(OSError, RuntimeError):
+                writer.close()
+
+    async def _find_serial(self, node_id: int) -> str:
+        emulator_serial = f"emulator-{5554 + node_id * 2}"
+        network_serial = f"127.0.0.1:{5555 + node_id * 2}"
+        candidates = (emulator_serial, network_serial)
+        devices = await self._list_online_devices()
+        for serial in candidates:
             if f"{serial}\tdevice" in devices:
                 self._serial_cache[node_id] = serial
                 return serial
+        # ADB auto-scans only ports 5555..5585 (indices 0..15); connect higher LDPlayer indices explicitly.
+        if await self._try_connect_network_serial(network_serial):
+            for attempt in range(3):
+                devices = await self._list_online_devices()
+                for serial in candidates:
+                    if f"{serial}\tdevice" in devices:
+                        self._serial_cache[node_id] = serial
+                        return serial
+                if attempt < 2:
+                    await asyncio.sleep(0.15)
         raise AdbRawCaptureError("target emulator adb serial not found")
+
+    async def _capture_raw_once(self, node_id: int) -> bytes:
+        async with asyncio.timeout(self.timeout_seconds):
+            serial = self._serial_cache.get(node_id) or await self._find_serial(node_id)
+            reader, writer = await asyncio.open_connection(self.host, self.port)
+            try:
+                await self._request(reader, writer, f"host:transport:{serial}")
+                await self._request(reader, writer, "exec:/system/bin/screencap")
+                chunks: list[bytes] = []
+                size = 0
+                while chunk := await reader.read(65536):
+                    size += len(chunk)
+                    if size > self.max_bytes:
+                        raise AdbRawCaptureError("raw screencap exceeds the byte limit")
+                    chunks.append(chunk)
+            finally:
+                with suppress(OSError, RuntimeError):
+                    writer.close()
+            return b"".join(chunks)
 
     async def capture_raw(self, node_id: int) -> bytes:
         success = False
         try:
-            async with asyncio.timeout(self.timeout_seconds):
-                serial = self._serial_cache.get(node_id) or await self._find_serial(node_id)
-                reader, writer = await asyncio.open_connection(self.host, self.port)
-                try:
-                    await self._request(reader, writer, f"host:transport:{serial}")
-                    await self._request(reader, writer, "exec:/system/bin/screencap")
-                    chunks: list[bytes] = []
-                    size = 0
-                    while chunk := await reader.read(65536):
-                        size += len(chunk)
-                        if size > self.max_bytes:
-                            raise AdbRawCaptureError("raw screencap exceeds the byte limit")
-                        chunks.append(chunk)
-                finally:
-                    with suppress(OSError, RuntimeError):
-                        writer.close()
-                result = b"".join(chunks)
+            try:
+                result = await self._capture_raw_once(node_id)
+            except ConnectionRefusedError:
+                self._serial_cache.clear()
+                if not await self._ensure_adb_server():
+                    raise
+                result = await self._capture_raw_once(node_id)
             success = True
             return result
         except TimeoutError as error:

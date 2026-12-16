@@ -239,6 +239,7 @@ def _snapshot_from_payload(payload: dict[str, Any]) -> TaskCenterRuntimeSnapshot
             "last_end_time",
             "last_reboot_time",
             "run_action_epoch_started_at",
+            "need_quit_detected_at",
         ):
             value = node_state.get(field)
             if value in ("", None):

@@ -1,17 +1,20 @@
 import React, { useState } from "react";
 import { X } from "lucide-react";
-import type { DashboardStatus, NodeInfo } from "../../types";
+import type { DashboardBurstAlert, DashboardStatus, NodeInfo } from "../../types";
 import { attentionText } from "../../utils";
 import { findNodeForRanking, rankingIdentity } from "../nodes/utils";
 import { ModalShell } from "../shared/ui";
+import { formatBurstAlertSummary } from "./logic";
 
 export function DashboardInsightsSidebar({
   ranking,
+  burstAlerts = [],
   nodes,
   privacyMode,
   onOpenNode,
 }: {
   ranking: DashboardStatus["anomaly_ranking"];
+  burstAlerts?: DashboardBurstAlert[];
   nodes: NodeInfo[];
   privacyMode: boolean;
   onOpenNode: (node: NodeInfo) => void;
@@ -44,6 +47,38 @@ export function DashboardInsightsSidebar({
             </button>
           )}
         </div>
+
+        {burstAlerts.length > 0 && (
+          <div className="burst-alert-panel" role="status" aria-label="集体异常聚合提示">
+            <div className="burst-alert-header">
+              <span className="burst-alert-kicker">
+                <span className="sq orange" aria-hidden="true" />
+                <span>疑似集体爆发 · 同规则高频重启</span>
+              </span>
+              <span className="burst-alert-count mono">{burstAlerts.length}</span>
+            </div>
+            <div className="burst-alert-list">
+              {burstAlerts.map((alert) => {
+                const summary = formatBurstAlertSummary(alert);
+                return (
+                  <div
+                    className="burst-alert-row"
+                    key={`${alert.core_id}:${alert.rule_id}`}
+                    title={summary.tooltip}
+                  >
+                    <div className="burst-alert-main">
+                      <strong className="burst-alert-rule mono">{summary.headline}</strong>
+                      <span className="burst-alert-meta">{summary.meta}</span>
+                    </div>
+                    <span className="burst-alert-stat mono">
+                      <strong>{alert.affected_nodes}</strong> 节点 · {alert.event_count} 次
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         <div className="anomaly-list">
           {ranking.length > 0 ? ranking.slice(0, 6).map((item, index) => (

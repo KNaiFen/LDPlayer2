@@ -24,6 +24,7 @@ class EmulatorNode:
     status: bool = False
     need_reboot: bool = False
     need_quit: bool = False
+    need_quit_detected_at: datetime | None = None
     need_click: list[int] | None = None
     death_time: datetime | None = None
     start_times: float | None = None
@@ -77,6 +78,7 @@ class EmulatorNode:
         run_source: str | None = None,
         active_tasks: list[dict[str, Any]] | None = None,
         before_launch: Callable[[], bool] | None = None,
+        preserve_reboot_count: bool = False,
     ) -> bool:
         if mode == Mode.Run:
             if priority == "quick":
@@ -97,11 +99,14 @@ class EmulatorNode:
             return False
         await commands.launch(self.index, core_id=self.core_id)
         self.status = True
+        self.need_quit = False
+        self.need_quit_detected_at = None
         self.death_time = death_time
         self.last_screen_time = datetime.now()
         now = datetime.now()
         self.start_times = now.timestamp()
-        self.current_reboot_count = 0
+        if not preserve_reboot_count:
+            self.current_reboot_count = 0
         self.health_status = "healthy"
         self.run_mode_id = mode_id
         self.run_plan_id = plan_id
@@ -136,6 +141,7 @@ class EmulatorNode:
         self.death_time = None
         self.status = False
         self.need_quit = False
+        self.need_quit_detected_at = None
         self.health_status = "idle"
         self._clear_run_context()
         if mode == Mode.Quit_Good:
@@ -167,6 +173,8 @@ class EmulatorNode:
             minutes = runtime.patch_death_extra_minutes if runtime else 10
             self.death_time += timedelta(minutes=minutes)
         self.need_reboot = False
+        self.need_quit = False
+        self.need_quit_detected_at = None
         if screenshot_before and screenshot_now:
             try:
                 await async_copy(
@@ -198,6 +206,7 @@ class EmulatorNode:
         self.status = False
         self.need_reboot = False
         self.need_quit = False
+        self.need_quit_detected_at = None
         self.start_times = None
         self.death_time = None
         self.current_reboot_count = 0
@@ -236,6 +245,7 @@ class EmulatorNode:
             "status",
             "need_reboot",
             "need_quit",
+            "need_quit_detected_at",
             "need_click",
             "death_time",
             "start_times",
@@ -289,7 +299,10 @@ class EmulatorNode:
         data = asdict(self)
         data["node_id"] = self.index
         data["node_key"] = self.key
-        for key in ("death_time", "last_screen_time", "last_end_time", "last_reboot_time", "run_action_epoch_started_at"):
+        for key in (
+            "death_time", "last_screen_time", "last_end_time", "last_reboot_time",
+            "run_action_epoch_started_at", "need_quit_detected_at",
+        ):
             value = data[key]
             if isinstance(value, datetime):
                 data[key] = value.isoformat()

@@ -93,11 +93,14 @@ class CommandProcessContractTests(unittest.IsolatedAsyncioTestCase):
         spawn.assert_not_called()
 
     async def test_nonzero_exit_raises_failure(self) -> None:
-        argv = [sys.executable, "-c", "import sys; sys.stderr.write('failed'); sys.exit(7)"]
+        argv = [sys.executable, "-c", "import sys; print('result details'); sys.stderr.write('failed'); sys.exit(7)"]
         command = subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv)
 
-        with self.assertRaisesRegex(RuntimeError, "exit code 7"):
+        with self.assertRaises(utils.CommandExecutionError) as failure:
             await utils.async_run_cmd(command, timeout=3)
+        self.assertEqual(str(failure.exception), "command exited with exit code 7")
+        self.assertEqual(failure.exception.signed_return_code, 7)
+        self.assertEqual(failure.exception.stdout, "result details")
 
     async def test_structured_exec_preserves_arguments_without_using_shell(self) -> None:
         literal = "$(this-must-not-run); & |"
@@ -228,6 +231,24 @@ class RemoteRegistryCommandContractTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(await request, {"output": "started"})
         self.assertEqual(self.connection.pending, {})
+
+    async def test_command_failure_preserves_optional_error_code(self) -> None:
+        message = "command exited with exit code -1001"
+        for number, fields in enumerate(({"error_code": "emulator_not_found"}, {}), start=1):
+            with self.subTest(fields=fields):
+                request = asyncio.create_task(self.registry.request("default", "quit", {"node_id": 1}, timeout=2))
+                await wait_for_messages(self.websocket, number)
+                await self.registry.handle_message(self.connection, {
+                    "type": "command.result",
+                    "request_id": self.websocket.messages[-1]["request_id"],
+                    "ok": False,
+                    "error": message,
+                    **fields,
+                })
+                with self.assertRaises(RemoteCoreError) as failure:
+                    await request
+                self.assertEqual(str(failure.exception), message)
+                self.assertEqual(failure.exception.error_code, fields.get("error_code"))
 
     async def test_timeout_sends_cancel_and_cleans_pending(self) -> None:
         with self.assertRaisesRegex(RemoteCoreError, "timed out"):
@@ -569,6 +590,37 @@ class CoreAgentCommandContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(handled, ["diagnostic_ping"])
         self.assertEqual([message["request_id"] for message in websocket.sent], ["duplicate-1", "duplicate-2"])
         self.assertEqual(websocket.sent[0]["payload"], websocket.sent[1]["payload"])
+
+    async def test_quit_reports_and_replays_emulator_not_found_without_changing_failure(self) -> None:
+        agent = CoreAgent(test_config(), test_mode=True)
+        websocket = CoreRecordingWebSocket()
+        message = "command exited with exit code -1001"
+        error = utils.CommandExecutionError(message, signed_return_code=-1001, stdout="Player don't exist!")
+        request = {
+            "idempotency_key": "missing-emulator",
+            "deadline_unix_ms": int((time.time() + 5) * 1000),
+            "command": "quit",
+            "payload": {"node_id": 1},
+        }
+
+        with patch.object(agent, "_handle_command", side_effect=error) as handle:
+            for request_id in ("first-quit", "second-quit"):
+                await agent._process_command_message(websocket, {**request, "request_id": request_id})
+            await agent._process_command_message(websocket, {
+                **request, "request_id": "failed-launch", "idempotency_key": "failed-launch", "command": "launch",
+            })
+
+        self.assertEqual(handle.await_count, 2)
+        expected = {
+            "type": "command.result", "ok": False, "idempotency_key": "missing-emulator",
+            "error": message, "error_code": "emulator_not_found",
+        }
+        self.assertEqual(websocket.sent[:2], [
+            {**expected, "request_id": "first-quit"},
+            {**expected, "request_id": "second-quit"},
+        ])
+        self.assertNotIn("error_code", websocket.sent[2])
+        self.assertEqual(websocket.sent[2]["error"], message)
 
     async def test_idempotency_key_reuse_with_different_payload_is_rejected(self) -> None:
         agent = CoreAgent(test_config(), test_mode=True)

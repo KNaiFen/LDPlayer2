@@ -1,4 +1,4 @@
-import type { DashboardStatus } from "../../types";
+import type { DashboardBurstAlert, DashboardStatus } from "../../types";
 
 type TaskCenterStatusTone = "running" | "paused" | "stopped" | "busy";
 type WindowProgressItem = DashboardStatus["window_progress"][number];
@@ -79,4 +79,31 @@ export function resolveWindowProgressSnapshot(
     percent,
     pendingTooltip,
   };
+}
+
+export function burstAlertActionText(result: string): string {
+  if (result === "threshold_reboot") {
+    return "连续告警重启";
+  }
+  if (result === "reboot") {
+    return "规则触发重启";
+  }
+  return "异常重启";
+}
+
+export function formatBurstAlertSummary(alert: DashboardBurstAlert): {
+  headline: string;
+  meta: string;
+  tooltip: string;
+} {
+  const actionText = burstAlertActionText(alert.result);
+  const headline = `${alert.core_id} · ${alert.rule_id}`;
+  const meta = `近 ${alert.window_minutes} 分钟 · ${actionText}`;
+  const previewNodes = alert.node_keys.slice(0, 8);
+  const remaining = Math.max(0, alert.node_keys.length - previewNodes.length);
+  const nodesText = previewNodes.length > 0
+    ? `；涉及节点：${previewNodes.join("、")}${remaining > 0 ? ` 等 ${alert.node_keys.length} 个` : ""}`
+    : "";
+  const tooltip = `${headline}（${meta}，${alert.affected_nodes} 节点 / ${alert.event_count} 次）${nodesText}`;
+  return { headline, meta, tooltip };
 }

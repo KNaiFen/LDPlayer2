@@ -15,7 +15,10 @@ from .logger import log
 
 
 class CommandExecutionError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, signed_return_code: int | None = None, stdout: str = "") -> None:
+        super().__init__(message)
+        self.signed_return_code = signed_return_code
+        self.stdout = stdout
 
 
 class CommandTimeoutError(CommandExecutionError):
@@ -231,7 +234,12 @@ async def _async_run_process(
     if proc.returncode != 0:
         await _terminate_process_tree(proc, windows_job)
         log.error(_command_failure_message(command_label, proc.returncode, stdout, stderr, encoding, timeout))
-        raise CommandExecutionError(f"command exited with exit code {_signed_return_code(proc.returncode)}")
+        signed_return_code = _signed_return_code(proc.returncode)
+        raise CommandExecutionError(
+            f"command exited with exit code {signed_return_code}",
+            signed_return_code=signed_return_code,
+            stdout=_short_command_output(stdout, encoding),
+        )
 
     if windows_job is not None:
         windows_job.close()

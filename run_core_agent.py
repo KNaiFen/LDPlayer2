@@ -37,6 +37,7 @@ from ldplayer2_core.detection import inspect_screenshot_pair_detailed
 from ldplayer2_core.identity import validate_core_id
 from ldplayer2_core.safe_command_api import LDPlayerCommandAPI
 from ldplayer2_core.screenshot_paths import resolve_screenshot_path, validate_screenshot_name
+from ldplayer2_core.utils import CommandExecutionError
 
 
 READ_ONLY_TEST_COMMANDS = ("get_running_list",)
@@ -730,6 +731,13 @@ class CoreAgent:
                 "ok": False,
                 "error": str(error),
             }
+            if (
+                command == "quit"
+                and isinstance(error, CommandExecutionError)
+                and error.signed_return_code == -1001
+                and "player don't exist" in error.stdout.lower()
+            ):
+                result_message["error_code"] = "emulator_not_found"
             idempotency_key = message.get("idempotency_key")
             if idempotency_key is not None:
                 result_message["idempotency_key"] = str(idempotency_key)

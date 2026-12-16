@@ -159,6 +159,8 @@ class SeededBackendApiTests(unittest.TestCase):
             self.assertGreaterEqual(payload["summary"]["total_nodes"], 12)
             self.assertGreater(payload["summary"]["total_run_seconds"], 0)
             self.assertTrue(payload["anomaly_ranking"])
+            self.assertTrue(all(item["attention_level"] in {"warning", "critical"} for item in payload["anomaly_ranking"]))
+            self.assertTrue(any("核心离线" in item["attention_reasons"] for item in payload["anomaly_ranking"]))
             self.assertTrue(payload["task_center"]["resume_available"])
             for path in (
                 "/dashboard/scheduler-preview", "/dashboard/preview-health", "/dashboard/stuck-previews",

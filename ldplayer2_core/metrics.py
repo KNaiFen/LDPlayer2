@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from .config import PROJECT_ROOT
 from .logger import log
+from .node_stability import STABILITY_EVENT_TYPES
 from .sqlite_helpers import SQLiteAccess, get_sqlite_background_writer
 
 
@@ -156,6 +157,48 @@ class DailyMetricsStore:
 
     def record_reboot(self, index: str, when: datetime | None = None) -> None:
         self._increment(index, "reboot_count", 1, "reboot", when=when)
+
+    def record_stability_event(
+        self, node_key: str, event_type: str, *, current_reboot_count: int = 0, when: datetime | None = None
+    ) -> None:
+        if event_type not in STABILITY_EVENT_TYPES:
+            raise ValueError(f"unsupported stability event: {event_type}")
+        when = when or datetime.now()
+        created_at = when.isoformat()
+        cutoff = (when - timedelta(hours=48)).isoformat()
+
+        def _record(conn: sqlite3.Connection) -> None:
+            cursor = conn.execute(
+                """
+                INSERT INTO node_stability_events (created_at, node_key, event_type, current_reboot_count)
+                VALUES (?, ?, ?, ?)
+                """,
+                (created_at, node_key, event_type, current_reboot_count),
+            )
+            if cursor.lastrowid % 100 == 1:
+                conn.execute("DELETE FROM node_stability_events WHERE created_at < ?", (cutoff,))
+
+        self._write_telemetry("record node stability event", _record)
+
+    def list_recent_stability_events(self, *, since: datetime, limit: int = 20000) -> list[dict[str, Any]]:
+        def _list(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            rows = conn.execute(
+                """
+                SELECT id, created_at, node_key, event_type, current_reboot_count
+                FROM (
+                    SELECT id, created_at, node_key, event_type, current_reboot_count
+                    FROM node_stability_events
+                    WHERE created_at >= ?
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT ?
+                )
+                ORDER BY created_at ASC, id ASC
+                """,
+                (since.isoformat(), max(0, limit)),
+            )
+            return [dict(row) for row in rows]
+
+        return self._read("list recent node stability events", _list)
 
     def record_screenshot(self, index: str, screenshot_name: str, when: datetime | None = None) -> None:
         event_time = self._event_time(when)
@@ -337,7 +380,7 @@ class DailyMetricsStore:
         details: dict[str, Any] | None = None,
         when: datetime | None = None,
     ) -> None:
-        created_at = self._event_time(when)
+        created_at = (when or datetime.now()).isoformat()
         need_click_json = json.dumps(need_click, ensure_ascii=False) if need_click is not None else None
         details_json = json.dumps(details or {}, ensure_ascii=False, default=str)
         def _record(conn: sqlite3.Connection) -> None:
@@ -372,6 +415,42 @@ class DailyMetricsStore:
             )
             self._prune_detection_events(conn, str(node_key))
         self._write_telemetry("record detection event", _record)
+
+    def list_recent_detection_events(
+        self,
+        *,
+        since: datetime,
+        results: Iterable[str] | None = None,
+        limit: int = 4096,
+    ) -> list[dict[str, Any]]:
+        clauses = ["created_at >= ?"]
+        params: list[Any] = [since.isoformat()]
+        if results is not None:
+            selected = tuple(results)
+            if not selected:
+                return []
+            clauses.append(f"result IN ({', '.join('?' for _ in selected)})")
+            params.extend(selected)
+        params.append(max(0, limit))
+
+        def _list(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            rows = conn.execute(
+                f"""
+                SELECT created_at, core_id, node_key, result, matched_rule_id
+                FROM (
+                    SELECT id, created_at, core_id, node_key, result, matched_rule_id
+                    FROM node_detection_events
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT ?
+                )
+                ORDER BY created_at ASC, id ASC
+                """,
+                params,
+            )
+            return [dict(row) for row in rows]
+
+        return self._read("list recent detection events", _list)
 
     def list_detection_events(self, node_key: str, *, limit: int = 20, before: datetime | str | None = None) -> list[dict[str, Any]]:
         bounded_limit = max(1, int(limit))
@@ -683,8 +762,8 @@ class DailyMetricsStore:
 
     def get_daily(self, day: str | date | None = None) -> dict[str, NodeDailyMetrics]:
         day_text = self._normalize_day(day)
-        def _daily(conn: sqlite3.Connection) -> tuple[list[sqlite3.Row], dict[str, int]]:
-            rows = conn.execute(
+        def _daily(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+            return conn.execute(
                 """
                 SELECT day, node_index, run_seconds, reboot_count, launch_count, quit_count,
                        screenshot_count, success_count, timeout_count, last_screenshot_name,
@@ -695,13 +774,8 @@ class DailyMetricsStore:
                 """,
                 (day_text,),
             ).fetchall()
-            expected_timeouts = self._expected_timeout_counts(conn, day_text)
-            return rows, expected_timeouts
-        rows, expected_timeouts = self._read("load daily node metrics", _daily)
-        return {
-            str(row["node_index"]): self._row_to_metrics(row, expected_timeouts.get(str(row["node_index"]), 0))
-            for row in rows
-        }
+        rows = self._read("load daily node metrics", _daily)
+        return {str(row["node_index"]): self._row_to_metrics(row) for row in rows}
 
     def get_node_daily(self, index: str, day: str | date | None = None) -> NodeDailyMetrics:
         day_text = self._normalize_day(day)
@@ -719,7 +793,7 @@ class DailyMetricsStore:
             ).fetchone()
             if row is None:
                 return NodeDailyMetrics(day=day_text, index=index)
-            return self._row_to_metrics(row, self._expected_timeout_count(conn, day_text, index))
+            return self._row_to_metrics(row)
         return self._read("load single daily node metrics", _node_daily)
 
     def _init_schema(self) -> None:
@@ -749,6 +823,23 @@ class DailyMetricsStore:
             self._ensure_column(conn, "timeout_count", "INTEGER NOT NULL DEFAULT 0")
             self._ensure_column(conn, "last_outcome", "TEXT")
             self._ensure_column(conn, "last_outcome_time", "TEXT")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS node_stability_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    node_key TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    current_reboot_count INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_node_stability_events_created_id
+                ON node_stability_events(created_at ASC, id ASC)
+                """
+            )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS runtime_mode_metrics (
@@ -1013,7 +1104,7 @@ class DailyMetricsStore:
         if column not in columns:
             conn.execute(f"ALTER TABLE daily_node_metrics ADD COLUMN {column} {declaration}")
 
-    def _row_to_metrics(self, row: sqlite3.Row, expected_timeout_count: int = 0) -> NodeDailyMetrics:
+    def _row_to_metrics(self, row: sqlite3.Row) -> NodeDailyMetrics:
         return NodeDailyMetrics(
             day=row["day"],
             index=str(row["node_index"]),
@@ -1023,36 +1114,13 @@ class DailyMetricsStore:
             quit_count=row["quit_count"],
             screenshot_count=row["screenshot_count"],
             success_count=row["success_count"],
-            timeout_count=max(0, int(row["timeout_count"]) - int(expected_timeout_count)),
+            timeout_count=row["timeout_count"],
             last_screenshot_name=row["last_screenshot_name"],
             last_event=row["last_event"],
             last_event_time=row["last_event_time"],
             last_outcome=row["last_outcome"],
             last_outcome_time=row["last_outcome_time"],
         )
-
-    def _expected_timeout_counts(self, conn: sqlite3.Connection, day: str) -> dict[str, int]:
-        rows = conn.execute(
-            """
-            SELECT node_key, COALESCE(SUM(timeout_count), 0) AS timeout_count
-            FROM runtime_mode_metrics
-            WHERE day = ? AND require_success = 0
-            GROUP BY node_key
-            """,
-            (day,),
-        ).fetchall()
-        return {str(row["node_key"]): int(row["timeout_count"]) for row in rows}
-
-    def _expected_timeout_count(self, conn: sqlite3.Connection, day: str, index: str) -> int:
-        row = conn.execute(
-            """
-            SELECT COALESCE(SUM(timeout_count), 0) AS timeout_count
-            FROM runtime_mode_metrics
-            WHERE day = ? AND node_key = ? AND require_success = 0
-            """,
-            (day, index),
-        ).fetchone()
-        return int(row["timeout_count"] or 0) if row else 0
 
     def _record_runtime_outcome_row(
         self,

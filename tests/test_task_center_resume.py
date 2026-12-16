@@ -902,6 +902,9 @@ class TaskCenterResumeTests(unittest.IsolatedAsyncioTestCase):
         node.run_priority = "normal"
         node.run_require_success = True
         node.run_death_minutes = 110
+        node.current_reboot_count = 2
+        last_reboot_time = now - timedelta(minutes=10)
+        node.last_reboot_time = last_reboot_time
 
         self.addAsyncCleanup(task_center.actors[node.key].stop)
         with patch("ldplayer2_core.task_center.datetime", frozen_datetime(now)):
@@ -911,7 +914,134 @@ class TaskCenterResumeTests(unittest.IsolatedAsyncioTestCase):
         remaining_minutes = (node.death_time - now).total_seconds() / 60
         self.assertEqual(node.run_cycle, 2)
         self.assertEqual(node.run_death_minutes, 110)
-        self.assertEqual(remaining_minutes, 110)
+        self.assertEqual(remaining_minutes, 100)
+        self.assertEqual(node.current_reboot_count, 3)
+        self.assertEqual(node.last_reboot_time, last_reboot_time)
+        snapshot = task_center.runtime_store.load(task_center.runtime_fingerprint())
+        assert snapshot is not None
+        self.assertEqual(snapshot.nodes[node.key]["current_reboot_count"], 3)
+        self.assertEqual(task_center.metrics.get_node_daily(node.key).reboot_count, 0)
+        events = task_center.metrics.list_recent_stability_events(since=datetime.now() - timedelta(hours=1))
+        self.assertEqual(
+            [(event["node_key"], event["event_type"], event["current_reboot_count"]) for event in events],
+            [(node.key, "relaunch", 3)],
+        )
+
+    async def test_repeated_relaunch_keeps_deadline_and_does_not_launch_at_expiry(self) -> None:
+        center = TaskCenter(commands=self.commands, config=self.config)
+        start = now = today_at_noon()
+        deadline = start + timedelta(minutes=10)
+        window = center.get_active_window(now)
+        assert window is not None
+        center.current_windows = (window,)
+        node = center.nodes["default:1"]
+        self.addAsyncCleanup(center.actors[node.key].stop)
+        plan = center._resolve_run_plan(node, window.mode, window, now=start)
+        assert plan is not None
+
+        class MovingDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls.fromtimestamp(now.timestamp(), tz)
+
+        async def finish_preparing_after_deadline(*args, **kwargs):
+            nonlocal now
+            now = deadline
+
+        with (
+            patch("ldplayer2_core.task_center.datetime", MovingDateTime),
+            patch("ldplayer2_core.node.datetime", MovingDateTime),
+            patch("ldplayer2_core.actor.datetime", MovingDateTime),
+        ):
+            await center._run_node(node, deadline, plan=plan, active_window=window)
+            for minutes in (3, 6):
+                now = start + timedelta(minutes=minutes)
+                self.commands.running.clear()
+                await center.reconcile_emulator_status_once()
+                self.assertEqual(node.death_time, deadline)
+                self.assertEqual(sum(call[0] == "launch" for call in self.commands.calls), 1 + minutes // 3)
+
+            now = start + timedelta(minutes=9)
+            self.commands.running.clear()
+            with patch.object(node_module, "_node_sleep", side_effect=finish_preparing_after_deadline) as prepare:
+                await center.reconcile_emulator_status_once()
+            prepare.assert_awaited_once_with(2)
+            self.assertTrue(node.status)
+            self.assertEqual(node.death_time, deadline)
+            self.commands.calls.clear()
+            self.assertFalse(await center._relaunch_unexpected_stopped_node(node, window, window.mode))
+            self.assertEqual(self.commands.calls, [])
+            await center.status_check((window,))
+
+        self.assertFalse(node.status)
+        self.assertEqual(self.commands.calls, [("quit", "default", 1), ("delete_number_temp_files", "default", 1)])
+        self.assertEqual(center.metrics.get_node_daily(node.key).timeout_count, 1)
+        rows = center.metrics.list_recent_stability_events(since=start)
+        self.assertEqual([row["event_type"] for row in rows], ["relaunch", "relaunch", "timeout"])
+
+    async def test_mode_reset_runs_keep_old_success_contract_without_advancing_new_sequence(self) -> None:
+        original = self._config_with_active_tasks()
+        mode = original.scheduler.modes["Run"]
+        old_step = mode.sequence[0]
+        now = today_at_noon()
+        deadline = now + timedelta(minutes=10)
+        for require_success in (False, True):
+            with self.subTest(require_success=require_success):
+                old_mode = replace(mode, sequence=(replace(old_step, require_success=require_success),))
+                old_scheduler = replace(original.scheduler, modes={"Run": old_mode})
+                metrics_db = str(Path(self.temp_dir.name) / f"mode-reset-{require_success}.sqlite3")
+                config = replace(original, scheduler=old_scheduler, console=replace(original.console, metrics_db=metrics_db))
+                commands = FakeCommands(config)
+                center = TaskCenter(commands=commands, config=config)
+                window = center.get_active_window(now)
+                assert window is not None
+                center.current_windows = (window,)
+                center.current_window = window
+                center.current_window_keys = (window.key,)
+                node = center.nodes["default:1"]
+                self.addAsyncCleanup(center.actors[node.key].stop)
+                plan = center._resolve_run_plan(node, window.mode, window, now=now)
+                assert plan is not None
+                await center._run_node(node, deadline, plan=plan, active_window=window)
+                active_tasks = list(node.run_active_tasks)
+                self.assertTrue(active_tasks)
+
+                new_step = replace(old_step, require_success=not require_success, active_tasks=())
+                new_scheduler = replace(old_scheduler, modes={"Run": replace(mode, sequence=(new_step,))})
+                await center.update_scheduler_config(new_scheduler, reconcile=False)
+                await center.actors[node.key].queue.join()
+                self.assertEqual(node.run_source, "config_reset")
+                self.assertEqual((node.run_plan_id, node.run_mode_id, node.run_cycle), (None, None, None))
+                if require_success:
+                    self.assertEqual(node.current_reboot_count, 0)
+                    center._apply_detection_result(node, {"type": "quit_success"})
+                    with patch("ldplayer2_core.task_center.datetime", frozen_datetime(now)):
+                        await center.status_check(center.current_windows)
+                    expected_events = ["clean_success"]
+                else:
+                    node.start_times = (now - timedelta(minutes=3)).timestamp()
+                    commands.running.clear()
+                    with patch("ldplayer2_core.task_center.datetime", frozen_datetime(now)):
+                        await center.reconcile_emulator_status_once()
+                    self.assertEqual(commands.calls.count(("launch", "default", 1)), 2)
+                    self.assertTrue(node.status)
+                    self.assertEqual(node.run_source, "config_reset")
+                    self.assertIs(node.run_require_success, False)
+                    self.assertEqual(node.run_active_tasks, active_tasks)
+                    self.assertEqual(node.death_time, deadline)
+                    self.assertEqual((node.run_plan_id, node.run_mode_id, node.run_cycle), (None, None, None))
+                    with patch("ldplayer2_core.task_center.datetime", frozen_datetime(deadline)):
+                        await center.reconcile_emulator_status_once()
+                    expected_events = ["relaunch"]
+
+                self.assertFalse(node.status)
+                self.assertEqual(center.metrics.get_node_daily(node.key).timeout_count, 0)
+                rows = center.metrics.list_recent_stability_events(since=now.replace(hour=0))
+                self.assertEqual([row["event_type"] for row in rows], expected_events)
+                self.assertEqual(center.window_node_attempts[window.key], {})
+                self.assertEqual(center.window_node_next_cycles[window.key], {})
+                self.assertEqual(center.window_node_success_cycles[window.key], {})
+                self.assertEqual(center.window_node_completed[window.key], set())
 
     async def test_repeat_last_cycle_progress_counts_nodes_that_completed_last_cycle_once(self) -> None:
         scheduler = SchedulerConfig(

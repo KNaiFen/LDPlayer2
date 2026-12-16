@@ -22,6 +22,7 @@ from ldplayer2_core.config import (
     screenshot_detection_to_raw,
 )
 from ldplayer2_core.events import NodeEventType
+from ldplayer2_core.sqlite_helpers import flush_sqlite_background_writes
 from ldplayer2_core.task_center import TaskCenter
 from tests.helpers import FakeCommands, frozen_datetime, make_config, today_at_noon
 
@@ -76,6 +77,7 @@ class SettingsTransactionTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
+        self.addAsyncCleanup(asyncio.to_thread, flush_sqlite_background_writes)
         self.config = make_config(str(Path(self.temp_dir.name) / "metrics.sqlite3"))
         self.commands = FakeCommands(self.config)
         self.task_center = TaskCenter(commands=self.commands, config=self.config)

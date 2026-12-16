@@ -993,3 +993,39 @@ test("paused state precedes a stale stop requested flag", () => {
   });
   assert.deepStrictEqual(stopping, { label: "正在停止", tone: "busy" });
 });
+
+test("collective burst alert formatter summarizes core, rule, action, and affected nodes", () => {
+  const moduleUnderTest = loadTsModule("features/dashboard/logic.ts");
+  const { burstAlertActionText, formatBurstAlertSummary } = moduleUnderTest;
+
+  assert.strictEqual(burstAlertActionText("reboot"), "规则触发重启");
+  assert.strictEqual(burstAlertActionText("threshold_reboot"), "连续告警重启");
+  assert.strictEqual(burstAlertActionText("other"), "异常重启");
+
+  const summary = formatBurstAlertSummary({
+    core_id: "Core_1",
+    rule_id: "stable_wangluo",
+    result: "reboot",
+    affected_nodes: 10,
+    event_count: 56,
+    window_minutes: 20,
+    latest_at: "2026-12-15T10:00:00",
+    node_keys: [
+      "Core_1:1",
+      "Core_1:2",
+      "Core_1:3",
+      "Core_1:4",
+      "Core_1:5",
+      "Core_1:6",
+      "Core_1:7",
+      "Core_1:8",
+      "Core_1:9",
+      "Core_1:10",
+    ],
+  });
+  assert.strictEqual(summary.headline, "Core_1 · stable_wangluo");
+  assert.strictEqual(summary.meta, "近 20 分钟 · 规则触发重启");
+  assert.ok(summary.tooltip.includes("10 节点 / 56 次"));
+  assert.ok(summary.tooltip.includes("Core_1:1、Core_1:2"));
+  assert.ok(summary.tooltip.includes("等 10 个"));
+});

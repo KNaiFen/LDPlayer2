@@ -285,6 +285,7 @@ export function DashboardPage({
         <aside className="dashboard-secondary-col">
           <DashboardInsightsSidebar
             ranking={dashboard?.anomaly_ranking ?? []}
+            burstAlerts={dashboard?.burst_alerts ?? []}
             nodes={nodes}
             privacyMode={privacyMode}
             onOpenNode={onOpenNode}

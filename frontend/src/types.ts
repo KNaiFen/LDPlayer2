@@ -643,7 +643,19 @@ export type DashboardStatus = {
     run_seconds: number;
     last_event_time: string | null;
   }>;
+  burst_alerts?: DashboardBurstAlert[];
   nodes: NodeInfo[];
+};
+
+export type DashboardBurstAlert = {
+  core_id: string;
+  rule_id: string;
+  result: "reboot" | "threshold_reboot" | string;
+  affected_nodes: number;
+  event_count: number;
+  window_minutes: number;
+  latest_at: string;
+  node_keys: string[];
 };
 
 export type NodesResponse = {

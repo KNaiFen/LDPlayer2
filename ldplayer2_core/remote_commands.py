@@ -71,7 +71,9 @@ def _validated_preview_file_size(path: Path) -> int | None:
 
 
 class RemoteCoreError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, error_code: str | None = None) -> None:
+        super().__init__(message)
+        self.error_code = error_code
 
 
 class PreviewHistoryStore:
@@ -1339,7 +1341,10 @@ class RemoteCoreRegistry:
             if message.get("ok"):
                 future.set_result(message.get("payload"))
             else:
-                future.set_exception(RemoteCoreError(str(message.get("error") or "remote command failed")))
+                future.set_exception(RemoteCoreError(
+                    str(message.get("error") or "remote command failed"),
+                    error_code=str(message["error_code"]) if message.get("error_code") else None,
+                ))
             return
         if message_type == "core.heartbeat":
             connection.capabilities["heartbeat"] = message.get("payload", {})

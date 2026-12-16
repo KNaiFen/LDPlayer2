@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 import hashlib
 import json
 import math
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Mapping
 
 from .actor import NodeActor
 from .command_base import EmulatorCommandAPI
@@ -25,14 +26,16 @@ from .config import (
     load_config,
     screenshot_detection_to_raw,
 )
-from .events import NodeActionResult, NodeEventType
+from .events import NodeActionResult, NodeEventType, NodeState
 from .identity import NodeKey
 from .logger import log
 from .metrics import DailyMetricsStore, NodeDailyMetrics
 from .node import EmulatorNode
+from .node_stability import HYDRATION_WINDOW, NodeStabilityTracker
+from .remote_commands import RemoteCoreError
 from .runtime_state import RuntimeWindowOccurrence, TaskCenterRuntimeSnapshot, TaskCenterRuntimeStore
 from .safe_command_api import LDPlayerCommandAPI
-from .utils import random_time
+from .utils import CommandExecutionError, random_time
 
 
 @dataclass(frozen=True)
@@ -95,6 +98,13 @@ class PreparedTaskCenterConfigUpdate:
 
 TaskCenterEventRecorder = Callable[..., None]
 RUNNING_LIST_SYNC_GRACE_SECONDS = 120
+BURST_WINDOW_MINUTES = 20
+BURST_WINDOW = timedelta(minutes=BURST_WINDOW_MINUTES)
+BURST_MIN_NODES = 4
+BURST_MIN_EVENTS = 8
+BURST_MAX_ALERTS = 5
+BURST_MAX_BUFFER_EVENTS = 4096
+BURST_DETECTION_RESULTS = frozenset({"reboot", "threshold_reboot"})
 TASK_CENTER_LIFECYCLE_TRANSITIONS: dict[str, frozenset[str]] = {
     "stopped": frozenset({"starting", "running", "paused"}),
     "starting": frozenset({"running", "paused", "stopped"}),
@@ -123,6 +133,19 @@ class TaskCenter:
             self.config.console.metrics_db,
             timeline_event_retention_days=self.config.console.timeline_event_retention_days,
         )
+        self.stability = NodeStabilityTracker()
+        self._recent_burst_events: deque[tuple[datetime, str, str, str, str]] = deque(maxlen=BURST_MAX_BUFFER_EVENTS)
+        now = datetime.now()
+        try:
+            self.hydrate_node_stability(self.metrics.list_recent_stability_events(since=now - HYDRATION_WINDOW), now=now)
+        except Exception as error:
+            log.warning(f"failed to hydrate node stability: {error}")
+        try:
+            self.hydrate_burst_events(self.metrics.list_recent_detection_events(
+                since=now - BURST_WINDOW, results=BURST_DETECTION_RESULTS, limit=BURST_MAX_BUFFER_EVENTS,
+            ), now=now)
+        except Exception as error:
+            log.warning(f"failed to hydrate detection bursts: {error}")
         self.runtime_store = TaskCenterRuntimeStore(self.config.console.metrics_db)
         self.hash_list = self.config.hash_list
         self.click_targets = self.config.click_targets
@@ -154,6 +177,9 @@ class TaskCenter:
         self.window_node_retry_positions: dict[str, dict[str, int]] = {}
         self.window_node_success_cycles: dict[str, dict[str, set[int]]] = {}
         self.window_node_completed: dict[str, set[str]] = {}
+        self._window_progress_generation: dict[str, int] = {}
+        self._pending_window_exit_stops: set[str] = set()
+        self._window_entry_reset_in_progress = False
         self.retry_sequence = 0
         self.current_times = 0
         self.launch_queue: list[str] = []
@@ -181,6 +207,27 @@ class TaskCenter:
 
     def set_operational_event_recorder(self, recorder: TaskCenterEventRecorder | None) -> None:
         self.operational_event_recorder = recorder
+
+    def hydrate_node_stability(self, events: Iterable[Mapping[str, Any]], now: datetime | None = None) -> None:
+        self.stability.hydrate(events, now=now)
+
+    def hydrate_burst_events(self, rows: Iterable[Mapping[str, Any]], *, now: datetime) -> None:
+        cutoff = now - BURST_WINDOW
+        for row in rows:
+            created_at = datetime.fromisoformat(row["created_at"])
+            result = row["result"]
+            if created_at >= cutoff and result in BURST_DETECTION_RESULTS:
+                self._recent_burst_events.append((
+                    created_at, row["core_id"], row["node_key"], str(row["matched_rule_id"] or result), result,
+                ))
+
+    def _record_stability_event(
+        self, node_key: str, event_type: str, current_reboot_count: int, when: datetime
+    ) -> None:
+        if event_type != "reset" and node_key in self.node_tombstones:
+            return
+        self.stability.record(node_key, event_type, when, current_reboot_count=current_reboot_count)
+        self.metrics.record_stability_event(node_key, event_type, current_reboot_count=current_reboot_count, when=when)
 
     def list_nodes(self, daily: dict[str, NodeDailyMetrics] | None = None) -> list[dict[str, Any]]:
         if daily is None:
@@ -573,6 +620,7 @@ class TaskCenter:
                         for key, actor in self.actors.items():
                             if key not in self.node_tombstones:
                                 actor.reset_all()
+                                self._pending_window_exit_stops.discard(key)
                         self._running_list_stop_grace_until.clear()
                         self._discard_stale_window_state(snapshot)
                 generation = self._next_lifecycle_generation()
@@ -636,13 +684,28 @@ class TaskCenter:
                         self.current_window = None
                         self.current_windows = ()
                         self.current_window_keys = ()
+                        self.rebuild_launch_queue(None)
+                        if any(node.status for node in self.nodes.values() if node.key not in self.node_tombstones):
+                            await self.reconcile_emulator_status_once(refresh_windows=True, policy_only=True)
+                            if self.get_active_windows():
+                                continue
+                        retry_stop = False
                         for node in list(self.nodes.values()):
                             if node.key in self.node_tombstones:
                                 continue
-                            self._actor_for(node.key).reset_all()
-                        self.rebuild_launch_queue(None)
+                            actor = self._actor_for(node.key)
+                            if node.status or actor.current_action is not None:
+                                retry_stop = True
+                                continue
+                            if self._node_needs_idle_reset(node, actor):
+                                actor.reset_all()
+                            self._pending_window_exit_stops.discard(node.key)
                         self._save_runtime_snapshot()
-                        await self._sleep(self.runtime.idle_reset_sleep_seconds)
+                        if self.get_active_windows():
+                            continue
+                        await self._sleep(
+                            self.runtime.loop_interval_seconds if retry_stop else self.runtime.idle_reset_sleep_seconds
+                        )
                 except KeyboardInterrupt:
                     self.stop_requested = True
                     break
@@ -654,6 +717,26 @@ class TaskCenter:
             if generation == self._lifecycle_generation:
                 self.stop_requested = True
             raise
+
+    @staticmethod
+    def _node_needs_idle_reset(node: EmulatorNode, actor: NodeActor) -> bool:
+        return (
+            node.times != 0
+            or node.last_end_time != datetime(1970, 1, 1)
+            or node.last_reboot_time is not None
+            or node.need_quit
+            or node.need_quit_detected_at is not None
+            or node.need_reboot
+            or node.need_click is not None
+            or node.death_time is not None
+            or node.run_source is not None
+            or node.run_plan_id is not None
+            or node.run_mode_id is not None
+            or node.run_cycle is not None
+            or actor.state != NodeState.IDLE
+            or actor.last_error is not None
+            or actor.cooldown_until is not None
+        )
 
     def get_active_window(self, now: datetime | None = None) -> ActiveWindow | None:
         windows = self.get_active_windows(now)
@@ -684,6 +767,8 @@ class TaskCenter:
         if active_windows != self.get_active_windows():
             return
         if active_keys != self.current_window_keys or occurrences != self._window_occurrences(self.current_windows):
+            for key in self.window_node_next_cycles.keys() | set(self.current_window_keys) | set(active_keys):
+                self._window_progress_generation[key] = self._window_progress_generation.get(key, 0) + 1
             self.current_window_keys = active_keys
             self.group_current_times = {window.plan_config.id: 0 for window in active_windows}
             self.window_node_attempts = {window.key: {} for window in active_windows}
@@ -705,15 +790,41 @@ class TaskCenter:
         self.current_windows = active_windows
         self.current_window = active_windows[0]
         if reset_on_entry:
-            if self._any_core_available():
-                try:
-                    await self.commands.quitall()
-                except Exception as error:
-                    log.warning(f"task center quitall before window entry failed: {error}")
-            for node in list(self.nodes.values()):
-                if node.key in self.node_tombstones:
-                    continue
-                self._actor_for(node.key).reset_after_quitall()
+            self._window_entry_reset_in_progress = True
+            try:
+                entry_nodes = [node for node in self.nodes.values() if node.key not in self.node_tombstones]
+                expected_versions = {node.key: self._actor_for(node.key).state_version for node in entry_nodes}
+                target_cores = [
+                    core_id for core_id in dict.fromkeys(node.core_id for node in entry_nodes)
+                    if self._core_available(core_id)
+                ]
+                confirmed_cores: set[str] = set()
+                for core_id in target_cores:
+                    try:
+                        await self.commands.quitall(core_id=core_id)
+                    except Exception as error:
+                        log.warning(f"task center quitall before window entry failed for core {core_id}: {error}")
+                    else:
+                        confirmed_cores.add(core_id)
+                for node in list(self.nodes.values()):
+                    if node.key in self.node_tombstones:
+                        continue
+                    actor = self._actor_for(node.key)
+                    if (
+                        (node.core_id in confirmed_cores or not node.status)
+                        and actor.current_action is None
+                        and actor.state_version == expected_versions.get(node.key)
+                    ):
+                        was_running = node.status
+                        actor.reset_after_quitall()
+                        self._pending_window_exit_stops.discard(node.key)
+                        if was_running:
+                            self._mark_running_list_stop_grace(node)
+                    elif node.status:
+                        self._detach_node_scheduler_context(node)
+                        self._pending_window_exit_stops.add(node.key)
+            finally:
+                self._window_entry_reset_in_progress = False
             if self._any_core_available():
                 try:
                     await self.commands.adb_restart()
@@ -734,7 +845,17 @@ class TaskCenter:
                         continue
                     if self._should_request_status_screenshot(node):
                         try:
-                            await self._actor_for(node.key).ask(NodeEventType.SCREENSHOT_REQUESTED, inspect=True)
+                            actor = self._actor_for(node.key)
+                            expected_state_version = actor.state_version
+                            await actor.ask(
+                                NodeEventType.SCREENSHOT_REQUESTED,
+                                inspect=True,
+                                expected_state_version=expected_state_version,
+                                can_dispatch=lambda n=node: (
+                                    n.status and n.run_require_success and not n.need_quit
+                                    and n.key not in self.node_tombstones and n.key not in self._pending_window_exit_stops
+                                ),
+                            )
                         except Exception:
                             continue
                 active_windows = self.get_active_windows()
@@ -808,47 +929,17 @@ class TaskCenter:
                 active_window = self._active_window_for_node(node.key, active_windows)
                 scheduler_mode = active_window.mode if active_window else self.scheduler.modes.get("Run")
                 if node.status and self._should_stop_for_policy(node, active_window):
-                    cycle = node.run_cycle
-                    accepted = await self._quit_node(
-                        node,
-                        Mode.Quit,
-                        event_source="scheduler",
-                        reason="policy_stop",
-                        expected_state_version=expected_state_version,
-                    )
-                    if accepted:
-                        node.need_quit = False
-                        node.need_reboot = False
-                        node.need_click = None
-                        self._record_node_retry(node.key, active_window, cycle)
-                elif node.status and node.death_time and now > node.death_time:
-                    cycle = node.run_cycle
-                    accepted = await self._quit_node(
-                        node,
-                        Mode.Quit,
-                        event_source="scheduler",
-                        reason="timeout",
-                        expected_state_version=expected_state_version,
-                    )
-                    if accepted:
-                        node.need_quit = False
-                        node.need_reboot = False
-                        node.need_click = None
-                        self._record_node_timeout(node.key, active_window, cycle)
+                    await self._settle_scheduled_quit(node, active_window, expected_state_version, "policy_stop")
+                elif self._has_pre_deadline_need_quit(node):
+                    await self._settle_scheduled_quit(node, active_window, expected_state_version, "detection_quit_success")
+                elif node.status and node.death_time and datetime.now() >= node.death_time:
+                    await self._settle_scheduled_quit(node, active_window, expected_state_version, "timeout")
                 elif node.need_quit:
                     if node.run_require_success:
-                        cycle = node.run_cycle
-                        accepted = await self._quit_node(
-                            node,
-                            Mode.Quit_Good,
-                            event_source="scheduler",
-                            reason="detection_quit_success",
-                            expected_state_version=expected_state_version,
-                        )
-                        if accepted:
-                            self._record_node_success(node.key, active_window, cycle)
+                        await self._settle_scheduled_quit(node, active_window, expected_state_version, "detection_quit_success")
                     else:
                         node.need_quit = False
+                        node.need_quit_detected_at = None
                         node.health_status = "healthy" if node.status else "idle"
                 elif node.need_reboot:
                     if node.run_require_success:
@@ -914,7 +1005,7 @@ class TaskCenter:
                 continue
             if not node.status or not node.run_action_epoch_started_at or not node.run_active_tasks:
                 continue
-            if node.need_quit or node.need_reboot:
+            if node.need_quit or node.need_reboot or node.key in self._pending_window_exit_stops:
                 continue
             elapsed_seconds = int((now - node.run_action_epoch_started_at).total_seconds())
             for due_action in self._due_active_task_actions(node, elapsed_seconds):
@@ -1096,7 +1187,7 @@ class TaskCenter:
         return datetime.now() + timedelta(minutes=self._fallback_death_minutes())
 
     def _should_request_status_screenshot(self, node: EmulatorNode) -> bool:
-        if not node.status or not node.last_screen_time:
+        if not node.status or not node.last_screen_time or node.need_quit or node.key in self._pending_window_exit_stops:
             return False
         if node.run_require_success is False:
             return False
@@ -1182,7 +1273,8 @@ class TaskCenter:
         action_type = action.get("type")
         if action_type == "quit_success":
             node.need_quit = True
-            node.health_status = "critical"
+            if node.need_quit_detected_at is None:
+                node.need_quit_detected_at = datetime.now()
         elif action_type == "reboot":
             node.need_reboot = True
             node.health_status = "critical"
@@ -1295,6 +1387,8 @@ class TaskCenter:
             "state": actor_state.get("state"),
             "current_action": actor_state.get("current_action"),
         }
+        when = datetime.now()
+        matched_rule_id = inspection.get("matched_rule_id")
         self.metrics.record_detection_event(
             core_id=node.core_id,
             node_id=node.node_id,
@@ -1302,7 +1396,7 @@ class TaskCenter:
             screenshot_name=screenshot_name,
             previous_screenshot_name=previous_screenshot_name,
             result=result,
-            matched_rule_id=inspection.get("matched_rule_id"),
+            matched_rule_id=matched_rule_id,
             matched_action=inspection.get("matched_action"),
             warning_before=int(warning_before or 0),
             warning_after=int(node.screenshot_warn or 0),
@@ -1311,7 +1405,11 @@ class TaskCenter:
             need_click=list(node.need_click) if node.need_click is not None else None,
             skipped_reason=inspection.get("skipped_reason"),
             details=details,
+            when=when,
         )
+        if result in BURST_DETECTION_RESULTS and node.key not in self.node_tombstones:
+            self._recent_burst_events.append((when, node.core_id, node.key, str(matched_rule_id or result), result))
+            self._prune_burst_events(when - BURST_WINDOW)
 
     async def _publish_detection_preview(
         self,
@@ -1363,6 +1461,7 @@ class TaskCenter:
             screenshot_handler=self._screenshot_for_actor,
             hard_stop_in_progress=self._hard_stop_in_progress,
             config_generation=lambda: self._config_generation,
+            stability_event_recorder=self._record_stability_event,
         )
 
     def _actor_for(self, index: str) -> NodeActor:
@@ -1666,6 +1765,9 @@ class TaskCenter:
         return restored
 
     def _reset_runtime_tracking(self) -> None:
+        self._pending_window_exit_stops.clear()
+        for key in self.window_node_next_cycles.keys() | set(self.current_window_keys):
+            self._window_progress_generation[key] = self._window_progress_generation.get(key, 0) + 1
         self.current_window = None
         self.current_windows = ()
         self.current_window_keys = ()
@@ -1695,7 +1797,10 @@ class TaskCenter:
         parsed = dict(state)
         parsed.pop("config_tombstone", None)
         parsed.pop("config_tombstone_requires_quit", None)
-        for key in ("death_time", "last_screen_time", "last_end_time", "last_reboot_time", "run_action_epoch_started_at"):
+        for key in (
+            "death_time", "last_screen_time", "last_end_time", "last_reboot_time",
+            "run_action_epoch_started_at", "need_quit_detected_at",
+        ):
             value = parsed.get(key)
             if isinstance(value, str) and value:
                 parsed[key] = datetime.fromisoformat(value)
@@ -1737,7 +1842,7 @@ class TaskCenter:
     async def reconcile_emulator_status_once(
         self, *, refresh_windows: bool = False, policy_only: bool = False
     ) -> None:
-        if self._hard_stop_in_progress():
+        if self._hard_stop_in_progress() or self._window_entry_reset_in_progress:
             return
         lifecycle_generation = self._lifecycle_generation
         await self.reconcile_node_tombstones()
@@ -1748,10 +1853,11 @@ class TaskCenter:
         if not policy_only:
             running_by_core, unavailable_cores = await self._running_indexes_by_core()
         now = datetime.now()
-        active_windows = self.get_active_windows(now) if refresh_windows else self.current_windows
-        tracked_windows = {(window.key, window.occurrence_date) for window in self.current_windows}
         for node in list(self.nodes.values()):
-            if self._hard_stop_in_progress() or lifecycle_generation != self._lifecycle_generation:
+            if (
+                self._hard_stop_in_progress() or self._window_entry_reset_in_progress
+                or lifecycle_generation != self._lifecycle_generation
+            ):
                 return
             if node.key in self.node_tombstones:
                 continue
@@ -1761,43 +1867,30 @@ class TaskCenter:
                 expected_state_version = decision_versions.get(node.key)
                 if expected_state_version is None:
                     continue
+                active_windows = self.get_active_windows() if refresh_windows else self.current_windows
                 active_window = self._active_window_for_node(node.key, active_windows)
                 progress_window = (
                     active_window
-                    if active_window is not None and (active_window.key, active_window.occurrence_date) in tracked_windows
+                    if active_window is not None and any(
+                        window.key == active_window.key and window.occurrence_date == active_window.occurrence_date
+                        for window in self.current_windows
+                    )
                     else None
                 )
                 scheduler_mode = active_window.mode if active_window else self.scheduler.modes.get("Run")
                 if node.status and self._should_stop_for_policy(node, active_window):
-                    cycle = node.run_cycle
-                    accepted = await self._quit_node(
-                        node,
-                        Mode.Quit,
-                        event_source="scheduler",
-                        reason="policy_stop",
-                        expected_state_version=expected_state_version,
+                    await self._settle_scheduled_quit(
+                        node, progress_window, expected_state_version, "policy_stop",
+                        can_dispatch=(lambda n=node: n.status and self._should_stop_for_policy(
+                            n, self._active_window_for_node(n.key, self.get_active_windows()),
+                        )) if refresh_windows else None,
                     )
-                    if accepted:
-                        node.need_quit = False
-                        node.need_reboot = False
-                        node.need_click = None
-                        self._record_node_retry(node.key, progress_window, cycle)
                 elif policy_only:
                     continue
-                elif node.status and node.death_time and now > node.death_time:
-                    cycle = node.run_cycle
-                    accepted = await self._quit_node(
-                        node,
-                        Mode.Quit,
-                        event_source="scheduler",
-                        reason="timeout",
-                        expected_state_version=expected_state_version,
-                    )
-                    if accepted:
-                        node.need_quit = False
-                        node.need_reboot = False
-                        node.need_click = None
-                        self._record_node_timeout(node.key, progress_window, cycle)
+                elif self._has_pre_deadline_need_quit(node):
+                    await self._settle_scheduled_quit(node, progress_window, expected_state_version, "detection_quit_success")
+                elif node.status and node.death_time and datetime.now() >= node.death_time:
+                    await self._settle_scheduled_quit(node, progress_window, expected_state_version, "timeout")
                 elif node.core_id in unavailable_cores:
                     continue
                 else:
@@ -2088,10 +2181,46 @@ class TaskCenter:
             "metrics_store": self.metrics.health_snapshot(),
             "attention_summary": self._summarize_attention(node_cards),
             "window_progress": self._build_window_progress(),
+            "burst_alerts": self._build_burst_alerts(),
             "anomaly_ranking": self._build_anomaly_ranking(node_cards),
             "reboot_ranking": self._build_reboot_ranking(daily),
             "nodes": node_cards,
         }
+
+    def _prune_burst_events(self, cutoff: datetime) -> None:
+        while self._recent_burst_events and self._recent_burst_events[0][0] < cutoff:
+            self._recent_burst_events.popleft()
+
+    def _build_burst_alerts(self, now: datetime | None = None) -> list[dict[str, Any]]:
+        now = now or datetime.now()
+        cutoff = now - BURST_WINDOW
+        self._prune_burst_events(cutoff)
+        groups: dict[tuple[str, str], list[tuple[datetime, str, str]]] = {}
+        for when, core_id, key, rule_id, result in self._recent_burst_events:
+            if cutoff <= when <= now and key in self.nodes and key not in self.node_tombstones:
+                groups.setdefault((core_id, rule_id), []).append((when, key, result))
+
+        alerts = []
+        for core_id, rule_id in sorted(groups):
+            events = groups[core_id, rule_id]
+            if len(events) < BURST_MIN_EVENTS:
+                continue
+            nodes = {key for _, key, _ in events}
+            if len(nodes) < BURST_MIN_NODES:
+                continue
+            latest_at, _, latest_result = max(reversed(events), key=lambda event: event[0])
+            alerts.append({
+                "core_id": core_id,
+                "rule_id": rule_id,
+                "result": latest_result,
+                "affected_nodes": len(nodes),
+                "event_count": len(events),
+                "window_minutes": BURST_WINDOW_MINUTES,
+                "latest_at": latest_at.isoformat(),
+                "node_keys": sorted(nodes),
+            })
+        alerts.sort(key=lambda alert: (alert["affected_nodes"], alert["event_count"], alert["latest_at"]), reverse=True)
+        return alerts[:BURST_MAX_ALERTS]
 
     def _select_next_launch_candidate(
         self,
@@ -2146,10 +2275,18 @@ class TaskCenter:
 
     def _should_stop_for_policy(self, node: EmulatorNode, active_window: ActiveWindow | None = None) -> bool:
         return (
-            active_window is None
+            node.key in self._pending_window_exit_stops
+            or active_window is None
             or not node.can_run_now()
             or (node.run_mode_id is not None and node.run_mode_id != active_window.mode.id)
         )
+
+    def _has_pre_deadline_need_quit(self, node: EmulatorNode) -> bool:
+        if not (node.status and node.need_quit and node.run_require_success):
+            return False
+        if node.death_time is None:
+            return True
+        return node.need_quit_detected_at is not None and node.need_quit_detected_at < node.death_time
 
     def _within_running_list_sync_grace(self, node: EmulatorNode, now: datetime | None = None) -> bool:
         now = now or datetime.now()
@@ -2387,23 +2524,28 @@ class TaskCenter:
         expected_state_version: int | None = None,
     ) -> bool:
         plan = self._running_run_plan_for_node(node)
+        preserved_death_time = node.death_time
         if plan is not None:
             payload: dict[str, Any] = {
-                "death_time": self.get_death_time(node, plan),
+                "death_time": preserved_death_time or self.get_death_time(node, plan),
                 "mode": Mode.Run_Patch,
                 "run_source": "scheduler",
                 **self._run_plan_to_dict(plan),
             }
         else:
             payload = {
-                "death_time": self.get_death_time(
+                "death_time": preserved_death_time or self.get_death_time(
                     node,
                     scheduler_mode or Mode.Run,
                     plan_config=active_window.plan_config if active_window else None,
                 ),
                 "mode": Mode.Run_Patch,
                 "run_source": node.run_source or "manual",
+                "require_success": node.run_require_success,
+                "active_tasks": list(node.run_active_tasks),
             }
+        if preserved_death_time is not None:
+            payload["can_dispatch"] = lambda deadline=preserved_death_time: datetime.now() < deadline
         event_payload = self._node_event_payload(node, source="scheduler", reason="unexpected_stopped", mode=Mode.Run_Patch)
         try:
             result = await self._ask_actor_if_current(
@@ -2428,7 +2570,10 @@ class TaskCenter:
                 payload={**event_payload, "error": str(error)},
             )
             raise
-        return result is not None and result.accepted
+        if result is None or not result.accepted:
+            return False
+        self._save_runtime_snapshot()
+        return True
 
     async def _quit_unexpected_running_node(
         self,
@@ -2471,6 +2616,42 @@ class TaskCenter:
         self._save_runtime_snapshot()
         return True
 
+    async def _settle_scheduled_quit(
+        self,
+        node: EmulatorNode,
+        target_window: ActiveWindow | None,
+        expected_state_version: int,
+        reason: str,
+        *,
+        can_dispatch: Callable[[], bool] | None = None,
+    ) -> None:
+        cycle = node.run_cycle
+        window_progress_gen = self._window_progress_generation.get(target_window.key, 0) if target_window else None
+        successful = reason == "detection_quit_success"
+        accepted = await self._quit_node(
+            node,
+            Mode.Quit_Good if successful else Mode.Quit,
+            event_source="scheduler",
+            reason=reason,
+            expected_state_version=expected_state_version,
+            can_dispatch=can_dispatch,
+        )
+        if not accepted:
+            return
+        if not successful:
+            node.need_quit = False
+            node.need_quit_detected_at = None
+            node.need_reboot = False
+            node.need_click = None
+        if target_window is None or self._window_progress_generation.get(target_window.key, 0) != window_progress_gen:
+            return
+        if successful:
+            self._record_node_success(node.key, target_window, cycle)
+        elif reason == "timeout":
+            self._record_node_timeout(node.key, target_window, cycle)
+        else:
+            self._record_node_retry(node.key, target_window, cycle)
+
     async def _quit_node(
         self,
         node: EmulatorNode,
@@ -2479,6 +2660,7 @@ class TaskCenter:
         event_source: str = "manual",
         reason: str | None = None,
         expected_state_version: int | None = None,
+        can_dispatch: Callable[[], bool] | None = None,
     ) -> bool:
         event_type = NodeEventType.TIMEOUT_REACHED if reason == "timeout" else NodeEventType.QUIT_REQUESTED
         event_payload = self._node_event_payload(node, source=event_source, reason=reason, mode=mode)
@@ -2512,8 +2694,10 @@ class TaskCenter:
                 event_type,
                 expected_state_version=expected_state_version,
                 before_ask=before_ask,
+                can_dispatch=can_dispatch,
                 mode=mode,
                 reason=reason,
+                event_source=event_source,
             )
         except Exception as error:
             if event_source == "scheduler" and action:
@@ -2525,8 +2709,12 @@ class TaskCenter:
                     payload={**event_payload, "error": str(error)},
                 )
             raise
+        finally:
+            if not node.status:
+                self._pending_window_exit_stops.discard(node.key)
         if result is None or not result.accepted:
             return False
+        self._pending_window_exit_stops.discard(node.key)
         self._mark_running_list_stop_grace(node)
         self._save_runtime_snapshot()
         return True
@@ -2662,8 +2850,9 @@ class TaskCenter:
 
     def _node_to_dict(self, node: EmulatorNode, metrics: NodeDailyMetrics | None = None) -> dict[str, Any]:
         data = node.to_dict()
+        now = datetime.now()
         if node.status:
-            data["current_run_seconds"] = int(datetime.now().timestamp() - node.start_times) if node.start_times else 0
+            data["current_run_seconds"] = int(now.timestamp() - node.start_times) if node.start_times else 0
         else:
             data["current_run_seconds"] = 0
         actor_state = self._actor_for(node.key).snapshot()
@@ -2680,26 +2869,11 @@ class TaskCenter:
         tombstone = self.node_tombstones.get(node.key)
         data["config_tombstone"] = tombstone is not None
         data["config_tombstone_error"] = tombstone.last_error if tombstone else None
-        core_online = self._core_available(node.core_id)
-        data["core_online"] = core_online
+        data["core_online"] = self._core_available(node.core_id)
         data["group_id"] = plan_id
         data["group_name"] = data["plan_name"]
         data["current_plan"] = self._current_plan_for_node(node)
-        attention = self._node_attention(node, data, metrics_data)
-        data["attention_level"] = attention["level"]
-        data["attention_score"] = attention["score"]
-        data["attention_reasons"] = attention["reasons"]
-        if not core_online:
-            data["health"] = "critical"
-            data["attention_level"] = "critical"
-            data["attention_score"] = max(data["attention_score"], 95)
-            data["attention_reasons"] = list(dict.fromkeys(["核心离线", *data["attention_reasons"]]))
-        if tombstone is not None:
-            data["attention_level"] = "critical"
-            data["attention_score"] = max(data["attention_score"], 95)
-            data["attention_reasons"] = list(
-                dict.fromkeys(["配置已删除，等待受控退出", *data["attention_reasons"]])
-            )
+        data.update(self._node_attention(node, data, now=now))
         data.pop("status", None)
         data.pop("need_reboot", None)
         data.pop("need_quit", None)
@@ -2978,74 +3152,50 @@ class TaskCenter:
             "death_minutes": death_minutes,
         }
 
-    def _node_attention(self, node: EmulatorNode, data: dict[str, Any], metrics: Any) -> dict[str, Any]:
-        reasons: list[str] = []
-        score = 0
-        if data.get("core_online") is False:
-            score += 95
-            reasons.append("核心离线")
-        health = data.get("health")
-        if health == "critical":
-            score += 90
-            reasons.append("当前异常")
-        elif health == "warning":
-            score += 55
-            reasons.append("当前警告")
-        last_error = data.get("last_error")
-        if last_error:
-            if self._is_transient_connection_error_message(str(last_error)):
-                connection_error_day = str(data.get("connection_error_day") or "")
-                connection_error_count = int(data.get("connection_error_count") or 0)
-                if connection_error_day == datetime.now().date().isoformat() and connection_error_count >= 2:
-                    score += 80
-                    reasons.append(f"最近断联 {connection_error_count} 次")
-            else:
-                score += 80
-                reasons.append("最近有错误")
-        if node.need_quit:
-            score += 70
-            reasons.append("等待成功退出")
+    def _node_attention(self, node: EmulatorNode, data: dict[str, Any], *, now: datetime) -> dict[str, Any]:
+        realtime: list[tuple[int, str]] = []
+        if data["core_online"] is False:
+            realtime.append((95, "核心离线"))
+        if data["config_tombstone"]:
+            realtime.append((95, "配置已删除，等待受控退出"))
+        if data["state"] == "error":
+            realtime.append((90, "当前异常"))
+        last_error = data["last_error"]
+        if last_error and self._is_transient_connection_error_message(last_error):
+            connection_error_count = data["connection_error_count"]
+            if data["connection_error_day"] == now.date().isoformat() and connection_error_count >= 2:
+                realtime.append((80, f"最近断联 {connection_error_count} 次"))
         if node.need_reboot:
-            score += 70
-            reasons.append("等待重启")
-        if node.screenshot_warn:
-            score += min(40, node.screenshot_warn * 15)
-            reasons.append(f"卡死警告分 {node.screenshot_warn}")
-        if node.current_reboot_count > 0:
-            score += min(45, node.current_reboot_count * 15)
-            reasons.append(f"本轮重启 {node.current_reboot_count} 次")
-        if metrics.timeout_count > 0:
-            score += min(45, metrics.timeout_count * 10)
-            reasons.append(f"今日超时 {metrics.timeout_count} 次")
-        if metrics.reboot_count > 0:
-            score += min(30, metrics.reboot_count * 6)
-            reasons.append(f"今日重启 {metrics.reboot_count} 次")
+            realtime.append((85, "等待重启"))
+        if (warning := node.screenshot_warn or 0) > 0:
+            realtime.append((85 if warning >= 2 else 45, f"卡死警告分 {warning}"))
         if node.status and node.death_time:
-            now = datetime.now()
-            remaining_seconds = (node.death_time - now).total_seconds()
             overdue_after = node.death_time + timedelta(seconds=self.runtime.loop_interval_seconds + 10)
             if now >= overdue_after:
-                score += 75
-                reasons.append("已超过计划结束时间")
-            elif 0 < remaining_seconds <= 10 * 60:
-                score += 18
-                reasons.append("距离计划结束不足 10 分钟")
-        if data.get("pending_events", 0) > 0:
-            score += min(20, int(data["pending_events"]) * 5)
-            reasons.append(f"待处理事件 {data['pending_events']} 个")
-        if metrics.success_count == 0 and metrics.launch_count > 0 and not node.status:
-            score += 22
-            reasons.append("今日启动过但未成功")
-        unique_reasons = list(dict.fromkeys(reasons))
-        if score >= 80:
-            level = "critical"
-        elif score >= 35:
-            level = "warning"
-        elif node.status:
-            level = "active"
+                realtime.append((80, "已超过计划结束时间"))
+
+        stability = self.stability.evaluate(node.key, now=now, running=node.status, current_reboot_count=node.current_reboot_count)
+        realtime_score = max((score for score, _ in realtime), default=0)
+        if realtime_score >= 80 or stability.level == "critical":
+            health = level = "critical"
+            score = max(realtime_score, stability.score + 20 if stability.level == "critical" else 0, 80)
+        elif realtime_score or stability.level == "warning":
+            health = level = "warning"
+            score = min(79, max(realtime_score, stability.score + 5 if stability.level == "warning" else 0, 35))
         else:
-            level = "normal"
-        return {"level": level, "score": score, "reasons": unique_reasons}
+            health, level = ("healthy", "active") if node.status else ("idle", "normal")
+            score = 0
+        realtime_reasons = [reason for _, reason in realtime]
+        if stability.level == "critical" and realtime_score < 80:
+            reasons = dict.fromkeys([*stability.reasons, *realtime_reasons])
+        else:
+            reasons = dict.fromkeys([*realtime_reasons, *stability.reasons])
+        return {
+            "health": health,
+            "attention_level": level,
+            "attention_score": score,
+            "attention_reasons": list(reasons),
+        }
 
     @staticmethod
     def _is_transient_connection_error_message(message: str) -> bool:
@@ -3083,7 +3233,7 @@ class TaskCenter:
                 "last_event_time": node.get("daily_metrics", {}).get("last_event_time"),
             }
             for node in node_cards
-            if node.get("attention_score", 0) > 0 or node.get("health") in {"warning", "critical"}
+            if node.get("attention_level") in {"warning", "critical"}
         ]
         ranked.sort(key=lambda item: (item["attention_score"], item["timeout_count"], item["reboot_count"]), reverse=True)
         return ranked[:10]
@@ -3517,6 +3667,7 @@ class TaskCenter:
                 key,
                 NodeTombstone(key=key, requires_quit=True),
             )
+            self._pending_window_exit_stops.discard(key)
             self._detach_node_scheduler_context(node)
 
         changed_plan_keys = {
@@ -3539,6 +3690,7 @@ class TaskCenter:
         self.current_window = self.current_windows[0] if self.current_windows else None
         self.current_window_keys = tuple(window.key for window in self.current_windows)
         for window_key in prepared.reset_window_keys:
+            self._window_progress_generation[window_key] = self._window_progress_generation.get(window_key, 0) + 1
             self.window_node_attempts[window_key] = {}
             self.window_node_next_cycles[window_key] = {}
             self.window_node_retry_positions[window_key] = {}
@@ -3638,9 +3790,10 @@ class TaskCenter:
                         try:
                             identity = NodeKey.parse(key)
                         except (TypeError, ValueError) as error:
-                            tombstone.last_error = str(error)
+                            if tombstone.last_error != str(error):
+                                tombstone.last_error = str(error)
+                                changed = True
                             log.warning(f"invalid node tombstone retained during cleanup: {key} {error}")
-                            changed = True
                             continue
                         node = EmulatorNode(core_id=identity.core_id, index=identity.node_id)
                     self.nodes[key] = node
@@ -3653,15 +3806,38 @@ class TaskCenter:
                 replacement_actor: NodeActor | None = None
                 try:
                     if tombstone.requires_quit:
-                        accepted = await self._quit_node(
-                            node,
-                            Mode.Quit_Patch,
-                            event_source="config",
-                            reason="node_removed_from_config",
-                        )
-                        if not accepted:
-                            raise RuntimeError("node removal quit was superseded")
+                        try:
+                            accepted = await self._quit_node(
+                                node,
+                                Mode.Quit_Patch,
+                                event_source="config",
+                                reason="node_removed_from_config",
+                            )
+                            if not accepted:
+                                raise RuntimeError("node removal quit was superseded")
+                        except Exception as error:
+                            missing = getattr(error, "error_code", None) == "emulator_not_found" or (
+                                isinstance(error, CommandExecutionError)
+                                and error.signed_return_code == -1001
+                                and "player don't exist" in error.stdout.lower()
+                            )
+                            if (
+                                isinstance(error, RemoteCoreError)
+                                and error.error_code is None
+                                and "exit code -1001" in str(error)
+                                and self._core_available(node.core_id)
+                            ):
+                                try:
+                                    running_list = await self.commands.get_running_list(core_id=node.core_id)
+                                    if isinstance(running_list, list):
+                                        missing = node.node_id not in {int(index) for index in running_list}
+                                except Exception as lookup_error:
+                                    log.warning(f"failed to verify node tombstone on core {node.core_id}: {lookup_error}")
+                            if not missing:
+                                raise
+                            log.info(f"node tombstone confirmed emulator does not exist: {key}")
                         tombstone.requires_quit = False
+                        changed = True
                     await actor.stop()
                     replacement_config = self.node_configs.get(key)
                     if replacement_config is not None:
@@ -3678,12 +3854,13 @@ class TaskCenter:
                 except asyncio.CancelledError:
                     raise
                 except Exception as error:
-                    tombstone.last_error = str(error)
+                    if tombstone.last_error != str(error):
+                        tombstone.last_error = str(error)
+                        changed = True
                     log.warning(
                         f"node tombstone cleanup failed: {key} "
                         f"attempt={tombstone.attempts} error={error}"
                     )
-                    changed = True
                     continue
                 if self.node_tombstones.get(key) is not tombstone:
                     continue
@@ -3692,6 +3869,7 @@ class TaskCenter:
                 self.nodes.pop(key, None)
                 self._node_decision_locks.pop(key, None)
                 self._running_list_stop_grace_until.pop(key, None)
+                self._record_stability_event(key, "reset", 0, datetime.now())
                 if replacement is not None and replacement_actor is not None:
                     self.nodes[key] = replacement
                     self.actors[key] = replacement_actor
@@ -3741,6 +3919,8 @@ class TaskCenter:
             "node_tombstones": dict(self.node_tombstones),
             "node_decision_locks": dict(self._node_decision_locks),
             "running_list_stop_grace_until": dict(self._running_list_stop_grace_until),
+            "pending_window_exit_stops": set(self._pending_window_exit_stops),
+            "window_progress_generation": dict(self._window_progress_generation),
             "group_current_times": dict(self.group_current_times),
             "window_node_attempts": deepcopy(self.window_node_attempts),
             "window_node_next_cycles": deepcopy(self.window_node_next_cycles),
@@ -3789,6 +3969,8 @@ class TaskCenter:
         self.node_tombstones = dict(state["node_tombstones"])
         self._node_decision_locks = dict(state["node_decision_locks"])
         self._running_list_stop_grace_until = dict(state["running_list_stop_grace_until"])
+        self._pending_window_exit_stops = set(state["pending_window_exit_stops"])
+        self._window_progress_generation = dict(state["window_progress_generation"])
         self.group_current_times = dict(state["group_current_times"])
         self.window_node_attempts = deepcopy(state["window_node_attempts"])
         self.window_node_next_cycles = deepcopy(state["window_node_next_cycles"])

@@ -216,23 +216,25 @@ class RuntimeMetricsStoreTests(unittest.TestCase):
         self.assertEqual(metrics["summary"]["timeout_count"], 0)
         self.assertEqual([group["cycle"] for group in metrics["groups"]], [2])
 
-    def test_expected_timeout_rows_are_subtracted_from_daily_metrics(self) -> None:
+    def test_daily_metrics_keep_real_timeout_when_expected_timeout_also_exists(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             store = DailyMetricsStore(Path(temp_dir) / "metrics.sqlite3")
             when = datetime(2026, 5, 30, 12, 0)
-            store.record_quit("default:1", run_seconds=660, outcome="timeout", when=when)
-            store.record_runtime_outcome(
-                **runtime_context(priority="quick", require_success=False, death_minutes=11),
-                outcome="timeout",
-                run_seconds=660,
-                when=when,
-            )
+            for cycle, require_success in ((1, False), (2, True)):
+                store.record_quit_with_runtime_outcome(
+                    index="default:1",
+                    run_seconds=660,
+                    daily_outcome="timeout" if require_success else None,
+                    runtime_context=runtime_context(cycle=cycle, require_success=require_success),
+                    runtime_outcome="timeout",
+                    when=when,
+                )
 
             daily = store.get_node_daily("default:1", day="2026-05-30")
             all_daily = store.get_daily(day="2026-05-30")
 
-        self.assertEqual(daily.timeout_count, 0)
-        self.assertEqual(all_daily["default:1"].timeout_count, 0)
+        self.assertEqual(daily.timeout_count, 1)
+        self.assertEqual(all_daily["default:1"].timeout_count, 1)
 
 
 class TaskCenterRuntimeMetricsTests(unittest.IsolatedAsyncioTestCase):
@@ -413,6 +415,35 @@ class TaskCenterRuntimeMetricsTests(unittest.IsolatedAsyncioTestCase):
         metrics = task_center.metrics.get_runtime_metrics(range_name="day")
         self.assertEqual(rendered["daily_metrics"]["timeout_count"], 0)
         self.assertEqual(metrics["groups"], [])
+
+    async def test_expected_timeout_after_mode_update_detaches_runtime_context(self) -> None:
+        mode = self.config.scheduler.modes["Run"]
+        original_step = replace(mode.sequence[0], require_success=False)
+        scheduler = replace(self.config.scheduler, modes={"Run": replace(mode, sequence=(original_step,))})
+        config = replace(self.config, scheduler=scheduler, nodes=(self.config.nodes[0],))
+        task_center = self.make_task_center(FakeCommands(config), config=config)
+        now = today_at_noon()
+        window = task_center.get_active_window(now)
+        assert window is not None
+        task_center.current_windows = (window,)
+        await task_center.launch((window,))
+        node = task_center.nodes["default:1"]
+        self.assertTrue(node.status)
+        self.assertIsNotNone(node.runtime_metric_context())
+
+        await task_center.update_scheduler_config(self.config.scheduler, reconcile=False)
+        await task_center.actors[node.key].queue.join()
+        self.assertIsNone(node.runtime_metric_context())
+        self.assertIs(node.run_require_success, False)
+        window = task_center.get_active_window(now)
+        assert window is not None
+        node.death_time = datetime.now() - timedelta(seconds=1)
+        await task_center.status_check((window,))
+
+        self.assertFalse(node.status)
+        daily = task_center.metrics.get_node_daily(node.key)
+        self.assertEqual((daily.quit_count, daily.timeout_count), (1, 0))
+        self.assertEqual(task_center.metrics.list_recent_stability_events(since=now - timedelta(days=1)), [])
 
     async def test_required_success_timeout_retries_same_scheduler_cycle(self) -> None:
         scheduler = SchedulerConfig(

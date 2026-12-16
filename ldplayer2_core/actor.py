@@ -30,6 +30,7 @@ class NodeActor:
         *,
         hard_stop_in_progress: Callable[[], bool] | None = None,
         config_generation: Callable[[], int] | None = None,
+        stability_event_recorder: Callable[[str, str, int, datetime], None] | None = None,
     ) -> None:
         self.node = node
         self.commands = commands
@@ -38,6 +39,7 @@ class NodeActor:
         self.screenshot_handler = screenshot_handler
         self._hard_stop_in_progress = hard_stop_in_progress
         self._config_generation = config_generation
+        self._stability_event_recorder = stability_event_recorder
         self.queue: asyncio.Queue[NodeEvent] = asyncio.Queue()
         self.worker_task: asyncio.Task | None = None
         self.state = NodeState.RUNNING if node.status else NodeState.IDLE
@@ -217,6 +219,8 @@ class NodeActor:
                 else:
                     self.state = NodeState.ERROR
                     self.node.health_status = NodeHealth.CRITICAL.value
+                    if attempted and event.type != NodeEventType.SCREENSHOT_REQUESTED:
+                        self._emit_stability_event("error", self.node.current_reboot_count, self.last_error_time)
                 if event.result_future and not event.result_future.done():
                     event.result_future.set_exception(error)
             finally:
@@ -264,6 +268,7 @@ class NodeActor:
 
     async def _launch(self, event: NodeEvent) -> Any:
         mode = event.payload.get("mode", Mode.Run)
+        is_relaunch = event.type == NodeEventType.UNEXPECTED_STOPPED
         self.state = NodeState.STARTING
         priority = str(event.payload.get("priority", "normal"))
         cycle = event.payload.get("cycle")
@@ -295,11 +300,15 @@ class NodeActor:
             run_source=event.payload.get("run_source"),
             active_tasks=event.payload.get("active_tasks") if isinstance(event.payload.get("active_tasks"), list) else None,
             before_launch=ready_to_launch if before_launch is not None or can_dispatch is not None else None,
+            preserve_reboot_count=is_relaunch,
         )
         if not launched:
             self.state = NodeState.IDLE
             self._sync_passive_state()
             return _STALE_EVENT_RESULT
+        if is_relaunch:
+            self.node.current_reboot_count += 1
+            self._emit_stability_event("relaunch", self.node.current_reboot_count, datetime.now())
         self._record_metrics("launch", self.metrics.record_launch, self.node.key)
         self.state = NodeState.RUNNING
         self.cooldown_until = None
@@ -309,17 +318,34 @@ class NodeActor:
         self.state = NodeState.STOPPING
         self.current_action = mode.value if isinstance(mode, Mode) else str(mode)
         started_at = self.node.start_times
+        was_running = self.node.status
+        pre_quit_reboot_count = self.node.current_reboot_count
+        pre_quit_require_success = self.node.run_require_success
+        pre_quit_run_source = self.node.run_source
         runtime_context = self.node.runtime_metric_context()
         reason = event.payload.get("reason")
         await self.node.quit(self.commands, mode=mode, reason=reason)
-        run_seconds = int(datetime.now().timestamp() - started_at) if started_at else 0
+        now = datetime.now()
+        run_seconds = int(now.timestamp() - started_at) if started_at else 0
         outcome = None
         if mode == Mode.Quit_Good:
             outcome = "success"
         elif mode == Mode.Quit and reason == "timeout":
             outcome = "timeout"
-        expected_timeout = outcome == "timeout" and runtime_context is not None and runtime_context.get("require_success") is False
+        require_success = runtime_context.get("require_success") if runtime_context is not None else pre_quit_require_success
+        expected_timeout = outcome == "timeout" and require_success is False
         daily_outcome = None if expected_timeout else outcome
+        if outcome == "timeout" and not expected_timeout:
+            self._emit_stability_event("timeout", pre_quit_reboot_count, now)
+        elif (
+            mode == Mode.Quit_Good
+            and was_running
+            and pre_quit_run_source in {"scheduler", "config_reset"}
+            and event.payload.get("event_source") != "manual"
+            and pre_quit_require_success is not False
+            and pre_quit_reboot_count == 0
+        ):
+            self._emit_stability_event("clean_success", 0, now)
         if outcome and runtime_context:
             self._record_metrics(
                 "quit",
@@ -350,6 +376,7 @@ class NodeActor:
         self.state = NodeState.REBOOTING
         self.current_action = mode.value if isinstance(mode, Mode) else str(mode)
         await self.node.reboot(self.commands, mode=mode, runtime=self.runtime)
+        self._emit_stability_event("reboot", self.node.current_reboot_count, datetime.now())
         self._record_metrics("reboot", self.metrics.record_reboot, self.node.key)
         self.state = NodeState.RUNNING if self.node.status else NodeState.IDLE
 
@@ -406,6 +433,13 @@ class NodeActor:
         except Exception as error:
             log.warning(f"client {self.node.label()}: metrics recording failed action={action} error={error}")
 
+    def _emit_stability_event(self, event_type: str, current_reboot_count: int, when: datetime) -> None:
+        if self._stability_event_recorder is not None:
+            try:
+                self._stability_event_recorder(self.node.key, event_type, current_reboot_count, when)
+            except Exception as error:
+                log.warning(f"client {self.node.label()}: stability event recording failed type={event_type} error={error}")
+
     def _record_connection_error(self, when: datetime) -> None:
         day = when.date().isoformat()
         if self.connection_error_day == day:
@@ -452,10 +486,10 @@ class NodeActor:
     def _resolve_health(self) -> NodeHealth:
         if self.state == NodeState.ERROR:
             return NodeHealth.CRITICAL
-        if self.node.need_quit or self.node.need_reboot or (self.node.screenshot_warn is not None and self.node.screenshot_warn >= 2):
+        if self.node.need_reboot or (self.node.screenshot_warn or 0) >= 2:
             return NodeHealth.CRITICAL
         if not self.node.status:
             return NodeHealth.IDLE
-        if self.node.current_reboot_count > 0 or (self.node.screenshot_warn is not None and self.node.screenshot_warn > 0):
+        if self.node.current_reboot_count >= 2 or (self.node.screenshot_warn or 0) > 0:
             return NodeHealth.WARNING
         return NodeHealth.HEALTHY

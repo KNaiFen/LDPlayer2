@@ -725,6 +725,110 @@
   line-height: 1.4;
 }
 
+/* Collective Burst Aggregation Strip (Inside Anomaly Ranking) */
+.burst-alert-panel {
+  display: grid;
+  gap: 0;
+  min-width: 0;
+  border-top: 1px solid var(--error-border);
+  border-bottom: 1px solid var(--error-border);
+  border-left: 2px solid var(--accent);
+  background: var(--panel);
+}
+
+.burst-alert-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--error-bg);
+  border-bottom: 1px solid var(--line);
+  min-width: 0;
+}
+
+.burst-alert-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  color: var(--error-text);
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+
+.burst-alert-kicker span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.burst-alert-count {
+  color: var(--error-text);
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.burst-alert-list {
+  display: grid;
+  gap: 0;
+  min-width: 0;
+}
+
+.burst-alert-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 12px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--line);
+  min-width: 0;
+}
+
+.burst-alert-row:last-child {
+  border-bottom: 0;
+}
+
+.burst-alert-main {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.burst-alert-rule {
+  color: var(--foreground);
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.burst-alert-meta {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.burst-alert-stat {
+  color: var(--muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+  text-align: right;
+  flex-shrink: 0;
+}
+
+.burst-alert-stat strong {
+  color: var(--error-text);
+  font-weight: 700;
+}
+
 /* Anomaly Ranking Section (Right Column) */
 .anomaly-list {
   display: grid;
@@ -1114,5 +1218,14 @@
 
   .kpi-sub {
     white-space: normal;
+  }
+
+  .burst-alert-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+
+  .burst-alert-stat {
+    text-align: left;
   }
 }

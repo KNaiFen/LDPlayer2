@@ -93,3 +93,25 @@ export function formatLiveStreamTelemetry(params: {
   }
   return parts.join(" · ");
 }
+
+export function formatLiveStreamPipelineStats(stats: {
+  capture_ms: number;
+  encode_ms: number;
+  send_ms: number;
+  captured: number;
+  sent: number;
+  skipped_static: number;
+  avg_kb: number;
+} | null | undefined): string {
+  if (!stats || stats.captured <= 0) return "";
+  const parts = [
+    `抓帧 ${Math.round(stats.capture_ms)}ms`,
+    `编码 ${Math.round(stats.encode_ms)}ms`,
+    `发送 ${Math.round(stats.send_ms)}ms`,
+    `跳帧 ${stats.skipped_static}/${stats.captured}`,
+  ];
+  if (stats.avg_kb > 0) {
+    parts.push(`${Math.round(stats.avg_kb)}KB`);
+  }
+  return parts.join(" · ");
+}

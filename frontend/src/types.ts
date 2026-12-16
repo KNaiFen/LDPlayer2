@@ -397,6 +397,16 @@ export type NodeInfo = {
   preview_health?: NodePreviewHealth;
 };
 
+export type LiveStreamStats = {
+  capture_ms: number;
+  encode_ms: number;
+  send_ms: number;
+  captured: number;
+  sent: number;
+  skipped_static: number;
+  avg_kb: number;
+};
+
 export type LivePreviewStatus = {
   session_id: string;
   core_id: string;
@@ -414,6 +424,7 @@ export type LivePreviewStatus = {
   height?: number | null;
   fps?: number | null;
   stream_url?: string | null;
+  stream_stats?: LiveStreamStats | null;
 };
 
 export type ScreenshotHistoryItem = {

@@ -46,6 +46,7 @@ from ldplayer2_core.live_capture import (
     encode_bgr_frame,
     is_frame_static,
     raw_view_to_bgr,
+    resize_image_to_max_edge,
 )
 from ldplayer2_core.safe_command_api import LDPlayerCommandAPI
 from ldplayer2_core.screenshot_paths import resolve_screenshot_path, validate_screenshot_name
@@ -71,6 +72,7 @@ SKIPPED_TEST_COMMANDS = {
     "delete_all_temp_files",
     "delete_number_temp_files",
 }
+LIVE_STATS_INTERVAL_SECONDS = 5.0
 CORE_AGENT_LOGGER_NAME = "ldplayer2.core_agent"
 SENSITIVE_LOG_KEY_PARTS = ("token", "password", "secret", "authorization", "x-core-token")
 UNVALIDATED_SCREENSHOT_LOG_KEYS = {"screenshot_name", "previous_screenshot_name"}
@@ -623,7 +625,11 @@ class CoreAgent:
         ).geturl()
         try:
             async with websockets.connect(
-                stream_url, ssl=self._ssl_context("ws"), max_size=1024 * 1024, close_timeout=1.0,
+                stream_url,
+                ssl=self._ssl_context("ws"),
+                max_size=1024 * 1024,
+                close_timeout=1.0,
+                compression=None,
             ) as websocket:
                 await websocket.send(json.dumps({
                     "type": "live.hello",
@@ -673,71 +679,164 @@ class CoreAgent:
         static_since = None
         last_sent_at = 0.0
         reported_capture_mode: str | None = None
+        first_raw_succeeded = False
         failures = 0
-        while True:
-            tick = perf_counter()
-            capture_mode = "raw" if capturer is not None else "fallback_png"
-            interval = 1.0 / (min(fps, 2.0) if capturer is None else fps)
-            try:
-                view: np.ndarray | None = None
-                pixel_format: int | None = None
-                order = "bgr"
-                if capturer is not None:
-                    try:
-                        # First frame allows extra time for cold `adb start-server` bootstrap on Windows.
-                        raw_timeout = 12.0 if reported_capture_mode is None else 4.5
-                        async with asyncio.timeout(raw_timeout):
-                            raw = await capturer.capture_raw(node_id)
-                        view, _, _, pixel_format = decode_raw_screencap_view(raw)
-                        order = "rgb" if pixel_format == 3 else "rgba"
-                    except (NotImplementedError, OSError, TimeoutError, ValueError, RuntimeError) as raw_error:
-                        self.logger.warning(
-                            "live raw capture unavailable node_id=%s, switching to fallback_png: %s",
-                            node_id,
-                            raw_error,
-                        )
-                        capturer = None
-                        capture_mode = "fallback_png"
-                        interval = 1.0 / min(fps, 2.0)
-                if view is None:
-                    view = await self._capture_live_fallback(node_id, session_id=session_id)
-                    pixel_format = None
-                    order = "bgr"
-                thumb = await asyncio.to_thread(compute_motion_thumb, view, channels_order=order)
-                source_size = view.shape[:2]
+        stats_window_started = perf_counter()
+        stat_captured = 0
+        stat_sent = 0
+        stat_skipped = 0
+        stat_capture_ms = 0.0
+        stat_encode_ms = 0.0
+        stat_send_ms = 0.0
+        stat_bytes = 0
+
+        async def process_and_send(
+            frame_view: np.ndarray,
+            frame_pixel_format: int | None,
+            frame_order: str,
+            frame_capture_mode: str,
+            frame_capture_ms: float,
+            frame_tick: float,
+        ) -> None:
+            nonlocal previous_thumb, previous_size, width, height
+            nonlocal static_since, last_sent_at, reported_capture_mode
+            nonlocal stats_window_started, stat_captured, stat_sent, stat_skipped
+            nonlocal stat_capture_ms, stat_encode_ms, stat_send_ms, stat_bytes
+
+            def _prepare_frame() -> tuple[bool, np.ndarray, tuple[int, int], bytes | None, int, int]:
+                thumb = compute_motion_thumb(frame_view, channels_order=frame_order)
+                source_size = frame_view.shape[:2]
                 if source_size == previous_size and is_frame_static(previous_thumb, thumb):
-                    if static_since is None:
-                        static_since = tick
-                    if tick - static_since >= 1.5:
-                        interval = max(interval, 0.5)
-                    if perf_counter() - last_sent_at >= 2.0:
-                        await websocket.send(json.dumps({
-                            "type": "live.heartbeat", "capture_mode": capture_mode,
-                            "width": width, "height": height, "skipped_static": True,
-                        }))
-                        reported_capture_mode = capture_mode
-                        last_sent_at = perf_counter()
+                    return True, thumb, source_size, None, 0, 0
+                if frame_pixel_format is not None:
+                    resized = resize_image_to_max_edge(frame_view, max_edge)
+                    bgr = raw_view_to_bgr(resized, frame_pixel_format)
                 else:
-                    static_since = None
-                    if pixel_format is not None:
-                        view = await asyncio.to_thread(raw_view_to_bgr, view, pixel_format)
-                    data, width, height = await asyncio.to_thread(
-                        encode_bgr_frame, view, compression_mode=compression_mode, quality=quality, max_edge=max_edge,
-                    )
-                    if capture_mode != reported_capture_mode:
-                        await websocket.send(json.dumps({"type": "live.meta", "capture_mode": capture_mode}))
-                        reported_capture_mode = capture_mode
-                    await websocket.send(data)
-                    previous_thumb, previous_size = thumb, source_size
+                    bgr = frame_view
+                encoded, out_w, out_h = encode_bgr_frame(
+                    bgr, compression_mode=compression_mode, quality=quality, max_edge=max_edge,
+                )
+                return False, thumb, source_size, encoded, out_w, out_h
+
+            t_enc0 = perf_counter()
+            is_static, thumb, source_size, data, out_w, out_h = await asyncio.to_thread(_prepare_frame)
+            encode_ms = (perf_counter() - t_enc0) * 1000.0
+            stat_captured += 1
+            stat_capture_ms += frame_capture_ms
+
+            if is_static:
+                stat_skipped += 1
+                if static_since is None:
+                    static_since = frame_tick
+                if perf_counter() - last_sent_at >= 2.0:
+                    await websocket.send(json.dumps({
+                        "type": "live.heartbeat", "capture_mode": frame_capture_mode,
+                        "width": width, "height": height, "skipped_static": True,
+                    }))
+                    reported_capture_mode = frame_capture_mode
                     last_sent_at = perf_counter()
-                failures = 0
-            except (CommandExecutionError, OSError, TimeoutError, ValueError, RuntimeError, cv2.error) as error:
-                failures += 1
+            else:
                 static_since = None
-                await websocket.send(json.dumps({"type": "live.error", "error": str(error)[:512]}, ensure_ascii=False))
-                if failures >= 5:
-                    return
-            await asyncio.sleep(max(0.0, tick + interval - perf_counter()))
+                width, height = out_w, out_h
+                if frame_capture_mode != reported_capture_mode:
+                    await websocket.send(json.dumps({"type": "live.meta", "capture_mode": frame_capture_mode}))
+                    reported_capture_mode = frame_capture_mode
+                t_send0 = perf_counter()
+                assert data is not None
+                await websocket.send(data)
+                send_ms = (perf_counter() - t_send0) * 1000.0
+                previous_thumb, previous_size = thumb, source_size
+                last_sent_at = perf_counter()
+                stat_sent += 1
+                stat_encode_ms += encode_ms
+                stat_send_ms += send_ms
+                stat_bytes += len(data)
+
+            now_stats = perf_counter()
+            if stat_captured > 0 and now_stats - stats_window_started >= LIVE_STATS_INTERVAL_SECONDS:
+                payload_stats = {
+                    "type": "live.stats",
+                    "capture_ms": round(stat_capture_ms / stat_captured, 1),
+                    "encode_ms": round(stat_encode_ms / stat_sent, 1) if stat_sent else 0.0,
+                    "send_ms": round(stat_send_ms / stat_sent, 1) if stat_sent else 0.0,
+                    "captured": stat_captured,
+                    "sent": stat_sent,
+                    "skipped_static": stat_skipped,
+                    "avg_kb": round((stat_bytes / stat_sent) / 1024.0, 1) if stat_sent else 0.0,
+                }
+                await websocket.send(json.dumps(payload_stats))
+                self.logger.info(
+                    "live stats node_id=%s mode=%s capture_ms=%.1f encode_ms=%.1f send_ms=%.1f sent=%s/%s skipped=%s avg_kb=%.1f",
+                    node_id, frame_capture_mode, payload_stats["capture_ms"], payload_stats["encode_ms"],
+                    payload_stats["send_ms"], stat_sent, stat_captured, stat_skipped, payload_stats["avg_kb"],
+                )
+                stats_window_started = now_stats
+                stat_captured = stat_sent = stat_skipped = stat_bytes = 0
+                stat_capture_ms = stat_encode_ms = stat_send_ms = 0.0
+
+        in_flight: asyncio.Task[None] | None = None
+        try:
+            while True:
+                tick = perf_counter()
+                capture_mode = "raw" if capturer is not None else "fallback_png"
+                interval = 1.0 / (min(fps, 2.0) if capturer is None else fps)
+                if static_since is not None and tick - static_since >= 1.5:
+                    interval = max(interval, 0.5)
+                try:
+                    t_cap0 = perf_counter()
+                    view: np.ndarray | None = None
+                    pixel_format: int | None = None
+                    order = "bgr"
+                    if capturer is not None:
+                        try:
+                            # First frame allows extra time for cold `adb start-server` bootstrap on Windows.
+                            raw_timeout = 12.0 if not first_raw_succeeded else 4.5
+                            async with asyncio.timeout(raw_timeout):
+                                raw = await capturer.capture_raw(node_id)
+                            view, _, _, pixel_format = decode_raw_screencap_view(raw)
+                            first_raw_succeeded = True
+                            order = "rgb" if pixel_format == 3 else "rgba"
+                        except (NotImplementedError, OSError, TimeoutError, ValueError, RuntimeError) as raw_error:
+                            self.logger.warning(
+                                "live raw capture unavailable node_id=%s, switching to fallback_png: %s",
+                                node_id,
+                                raw_error,
+                            )
+                            capturer = None
+                            capture_mode = "fallback_png"
+                            interval = 1.0 / min(fps, 2.0)
+                    if view is None:
+                        view = await self._capture_live_fallback(node_id, session_id=session_id)
+                        pixel_format = None
+                        order = "bgr"
+                    capture_ms = (perf_counter() - t_cap0) * 1000.0
+                    if in_flight is not None:
+                        await in_flight
+                        in_flight = None
+                    if static_since is not None:
+                        await process_and_send(view, pixel_format, order, capture_mode, capture_ms, tick)
+                    else:
+                        in_flight = asyncio.create_task(
+                            process_and_send(view, pixel_format, order, capture_mode, capture_ms, tick)
+                        )
+                    failures = 0
+                except (CommandExecutionError, OSError, TimeoutError, ValueError, RuntimeError, cv2.error) as error:
+                    if in_flight is not None:
+                        in_flight.cancel()
+                        await asyncio.gather(in_flight, return_exceptions=True)
+                        in_flight = None
+                    failures += 1
+                    static_since = None
+                    await websocket.send(json.dumps({"type": "live.error", "error": str(error)[:512]}, ensure_ascii=False))
+                    if failures >= 5:
+                        return
+                if static_since is not None and perf_counter() - static_since >= 1.5:
+                    interval = max(interval, 0.5)
+                await asyncio.sleep(max(0.0, tick + interval - perf_counter()))
+        finally:
+            if in_flight is not None:
+                in_flight.cancel()
+                await asyncio.gather(in_flight, return_exceptions=True)
 
     async def _capture_live_fallback(self, node_id: int, *, session_id: str | None = None) -> np.ndarray:
         suffix = ""

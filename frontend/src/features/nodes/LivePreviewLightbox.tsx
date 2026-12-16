@@ -13,6 +13,7 @@ import {
 import type { LivePreviewStatus, NodeInfo } from "../../types";
 import { formatDateTime } from "../../utils";
 import {
+  formatLiveStreamPipelineStats,
   formatLiveStreamTelemetry,
   getLiveQualityPreset,
   LIVE_QUALITY_PRESETS,
@@ -455,6 +456,7 @@ export function LivePreviewLightbox({
     transportMode,
     captureMode: status?.capture_mode,
   });
+  const pipelineStatsText = transportMode === "ws" ? formatLiveStreamPipelineStats(status?.stream_stats) : "";
 
   return createPortal(
     <div className="history-lightbox-backdrop" onMouseDown={onClose}>
@@ -507,7 +509,17 @@ export function LivePreviewLightbox({
             {statusLabel}
           </span>
           {telemetryText && (
-            <span className="live-preview-telemetry mono tabular-nums">{telemetryText}</span>
+            <span
+              className="live-preview-telemetry mono tabular-nums"
+              title={pipelineStatsText || undefined}
+            >
+              {telemetryText}
+            </span>
+          )}
+          {pipelineStatsText && (
+            <span className="live-preview-pipeline-stats mono tabular-nums">
+              {pipelineStatsText}
+            </span>
           )}
           {(frameError || (sessionError && hasFrame)) && (
             <span className="live-preview-error">{frameError || sessionError}</span>

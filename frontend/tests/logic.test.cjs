@@ -1034,6 +1034,7 @@ test("live preview logic resolves clarity presets, websocket URLs, and stream te
   const moduleUnderTest = loadTsModule("features/nodes/livePreviewLogic.ts");
   const {
     DEFAULT_LIVE_QUALITY_PRESET,
+    formatLiveStreamPipelineStats,
     formatLiveStreamTelemetry,
     getLiveQualityPreset,
     loadLiveQualityPreset,
@@ -1095,5 +1096,18 @@ test("live preview logic resolves clarity presets, websocket URLs, and stream te
   assert.strictEqual(
     formatLiveStreamTelemetry({ width: 480, height: 270, fps: null, hasFrame: true, transportMode: "poll" }),
     "480×270 · HTTP 兼容轮询",
+  );
+  assert.strictEqual(formatLiveStreamPipelineStats(null), "");
+  assert.strictEqual(
+    formatLiveStreamPipelineStats({
+      capture_ms: 184.6,
+      encode_ms: 7.2,
+      send_ms: 1.8,
+      captured: 14,
+      sent: 12,
+      skipped_static: 2,
+      avg_kb: 47.6,
+    }),
+    "抓帧 185ms · 编码 7ms · 发送 2ms · 跳帧 2/14 · 48KB",
   );
 });

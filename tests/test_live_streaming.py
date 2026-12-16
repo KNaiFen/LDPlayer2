@@ -390,6 +390,66 @@ class CoreLiveStreamingTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(json.loads(socket.send.await_args_list[0].args[0]), {"type": "live.meta", "capture_mode": "fallback_png"})
             self.assertTrue(socket.send.await_args_list[1].args[0].startswith(b"\xff\xd8"))
 
+    async def test_live_pipeline_disables_ws_compression_resizes_before_bgr_and_emits_stats(self):
+        import run_core_agent
+
+        big_raw = struct.pack("<III", 160, 80, 1) + bytes([120]) * (160 * 80 * 4)
+        stats_received = asyncio.Event()
+        received_stats = []
+
+        async def capture(_node):
+            return big_raw
+
+        async def record_send(payload):
+            if isinstance(payload, str):
+                parsed = json.loads(payload)
+                if parsed.get("type") == "live.stats":
+                    received_stats.append(parsed)
+                    stats_received.set()
+
+        socket = SimpleNamespace(send=AsyncMock(side_effect=record_send))
+        agent = CoreAgent(agent_config(), raw_live_capturer=SimpleNamespace(capture_raw=capture))
+        seen_shapes = []
+        real_convert = run_core_agent.raw_view_to_bgr
+
+        def spy_convert(view, pixel_format):
+            seen_shapes.append(view.shape)
+            return real_convert(view, pixel_format)
+
+        with (
+            patch.object(run_core_agent, "LIVE_STATS_INTERVAL_SECONDS", 0.0),
+            patch("run_core_agent.raw_view_to_bgr", side_effect=spy_convert),
+        ):
+            task = asyncio.create_task(agent._send_live_frames(socket, 1, 80, 65, "core", 8.0, session_id="stat01"))
+            await asyncio.wait_for(stats_received.wait(), 2)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 1)
+        self.assertEqual(seen_shapes[0], (40, 80, 4))
+        self.assertEqual(received_stats[0]["captured"], 1)
+        self.assertEqual(received_stats[0]["sent"], 1)
+        self.assertEqual(received_stats[0]["skipped_static"], 0)
+        self.assertGreaterEqual(received_stats[0]["capture_ms"], 0.0)
+        self.assertGreater(received_stats[0]["avg_kb"], 0.0)
+
+        # Verify live data websocket disables permessage-deflate compression.
+        seen_kwargs = {}
+
+        class DummyConnect:
+            async def __aenter__(self):
+                raise run_core_agent.ConnectionClosedOK(None, None)
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        def fake_connect(*_args, **kwargs):
+            seen_kwargs.update(kwargs)
+            return DummyConnect()
+
+        with patch("run_core_agent.websockets.connect", side_effect=fake_connect):
+            await agent._run_live_stream("s1", 1, 960, 78, "core", 8.0)
+        self.assertIs(seen_kwargs.get("compression"), None)
+
 
 @contextmanager
 def backend_fixture(mode="core", *, capabilities=None):
@@ -688,11 +748,27 @@ class BackendLiveRaceTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.wait_for(session["frame_event"].wait(), 1)
                     self.assertEqual(session["capture_mode"], "fallback_png")
                     session["frame_event"].clear()
+                    incoming.put_nowait({"type": "websocket.receive", "text": json.dumps({
+                        "type": "live.stats",
+                        "capture_ms": 182.4, "encode_ms": 6.5, "send_ms": 1.2,
+                        "captured": 10, "sent": 8, "skipped_static": 2, "avg_kb": 42.3,
+                    })})
+                    await asyncio.wait_for(session["frame_event"].wait(), 1)
+                    self.assertEqual(api._live_session_status()["stream_stats"]["capture_ms"], 182.4)
+                    self.assertIsNone(session["last_activity_at"])
+                    session["frame_event"].clear()
+                    # Malformed stats (negative/bool/NaN) are silently ignored.
+                    incoming.put_nowait({"type": "websocket.receive", "text": json.dumps({
+                        "type": "live.stats",
+                        "capture_ms": -1, "encode_ms": 0, "send_ms": 0,
+                        "captured": True, "sent": 0, "skipped_static": 0, "avg_kb": 0,
+                    })})
                     heartbeat = {"type": "live.heartbeat", "capture_mode": "raw", "width": 8, "height": 4, "skipped_static": True}
                     incoming.put_nowait({"type": "websocket.receive", "text": json.dumps(heartbeat)})
                     incoming.put_nowait({"type": "websocket.receive", "text": '{"type":"live.error","error":"failed"}'})
                     await asyncio.wait_for(session["frame_event"].wait(), 1)
                     self.assertEqual(session["capture_mode"], "fallback_png")
+                    self.assertEqual(api._live_session_status()["stream_stats"]["capture_ms"], 182.4)
                     self.assertEqual(session["last_error"], "failed")
                 self.assertIsNone(session["last_activity_at"])
                 session["started_at"] -= timedelta(seconds=21 if connected else 11)

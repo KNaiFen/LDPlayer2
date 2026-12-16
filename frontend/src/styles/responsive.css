@@ -193,6 +193,10 @@
   .runtime-stat-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
+
+  .live-preview-pipeline-stats {
+    display: none;
+  }
 }
 
 /* Mobile (< 768px): Bottom-Sheet Drawers, 16px Gutters & Tab Bar Clearance */

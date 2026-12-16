@@ -373,6 +373,7 @@ def _live_session_status(session: dict[str, Any] | None = None) -> dict[str, Any
         "height": current.get("frame_height"),
         "fps": round(current.get("fps", 0.0), 1),
         "stream_url": f"/viewer/live/{current['session_id']}/ws",
+        "stream_stats": current.get("stream_stats"),
     }
 
 
@@ -3747,6 +3748,7 @@ async def start_live_preview(
             "frame_height": None,
             "fps": 0.0,
             "frame_timestamps": deque(),
+            "stream_stats": None,
         }
         if stream_mode == "poll":
             live_preview_task = asyncio.create_task(_live_preview_loop(session_id))
@@ -3876,6 +3878,39 @@ def _live_jpeg_dimensions(data: bytes) -> tuple[int, int] | None:
     return None
 
 
+def _sanitize_live_stream_stats(payload: dict[str, Any]) -> dict[str, Any] | None:
+    def _non_neg_float(key: str, limit: float = 60_000.0) -> float | None:
+        val = payload.get(key)
+        if type(val) not in (int, float) or not math.isfinite(val) or not (0.0 <= float(val) <= limit):
+            return None
+        return round(float(val), 1)
+
+    def _non_neg_int(key: str, limit: int = 100_000) -> int | None:
+        val = payload.get(key)
+        if type(val) is not int or not (0 <= val <= limit):
+            return None
+        return val
+
+    capture_ms = _non_neg_float("capture_ms")
+    encode_ms = _non_neg_float("encode_ms")
+    send_ms = _non_neg_float("send_ms")
+    avg_kb = _non_neg_float("avg_kb", limit=32_768.0)
+    captured = _non_neg_int("captured")
+    sent = _non_neg_int("sent")
+    skipped_static = _non_neg_int("skipped_static")
+    if None in (capture_ms, encode_ms, send_ms, avg_kb, captured, sent, skipped_static):
+        return None
+    return {
+        "capture_ms": capture_ms,
+        "encode_ms": encode_ms,
+        "send_ms": send_ms,
+        "captured": captured,
+        "sent": sent,
+        "skipped_static": skipped_static,
+        "avg_kb": avg_kb,
+    }
+
+
 def _live_core_ws_is_current(session: dict[str, Any], websocket: WebSocket) -> bool:
     connection = session["core_connection"]
     return (
@@ -3971,6 +4006,11 @@ async def core_live_stream(websocket: WebSocket, core_id: str, node_id: int) -> 
                     elif payload.get("type") == "live.meta" and capture_mode in ("raw", "fallback_png"):
                         session["capture_mode"] = capture_mode
                         session["frame_event"].set()
+                    elif payload.get("type") == "live.stats":
+                        stats = _sanitize_live_stream_stats(payload)
+                        if stats is not None:
+                            session["stream_stats"] = stats
+                            session["frame_event"].set()
                     elif payload.get("type") == "live.error" and isinstance(error := payload.get("error"), str):
                         session["last_error"] = error
                         session["frame_event"].set()

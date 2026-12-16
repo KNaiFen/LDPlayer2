@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import suppress
 import os
+import socket
 import struct
 import subprocess
 import time
@@ -54,15 +55,21 @@ def is_frame_static(
     return bool(delta.mean() < mean_threshold and delta.max() < max_threshold)
 
 
-def encode_bgr_frame(
-    bgr: np.ndarray, *, compression_mode: str, quality: int, max_edge: int,
-) -> tuple[bytes, int, int]:
-    height, width = bgr.shape[:2]
+def resize_image_to_max_edge(image: np.ndarray, max_edge: int) -> np.ndarray:
+    height, width = image.shape[:2]
     edge = max(height, width)
     if 0 < max_edge < edge:
         width = max(1, round(width * max_edge / edge))
         height = max(1, round(height * max_edge / edge))
-        bgr = cv2.resize(bgr, (width, height), interpolation=cv2.INTER_AREA)
+        return cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
+    return image
+
+
+def encode_bgr_frame(
+    bgr: np.ndarray, *, compression_mode: str, quality: int, max_edge: int,
+) -> tuple[bytes, int, int]:
+    bgr = resize_image_to_max_edge(bgr, max_edge)
+    height, width = bgr.shape[:2]
     if compression_mode == "core":
         ok, encoded = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, quality])
     elif compression_mode == "backend":
@@ -146,6 +153,13 @@ class AdbRawScreencapCapturer:
         return proc.returncode == 0
 
     @staticmethod
+    def _configure_socket(writer: asyncio.StreamWriter) -> None:
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            with suppress(OSError):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+    @staticmethod
     async def _request(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, service: str) -> None:
         writer.write(f"{len(service):04x}{service}".encode("ascii"))
         await writer.drain()
@@ -159,6 +173,7 @@ class AdbRawScreencapCapturer:
 
     async def _list_online_devices(self) -> list[str]:
         reader, writer = await asyncio.open_connection(self.host, self.port)
+        self._configure_socket(writer)
         try:
             await self._request(reader, writer, "host:devices")
             size = int(await reader.readexactly(4), 16)
@@ -170,6 +185,7 @@ class AdbRawScreencapCapturer:
 
     async def _try_connect_network_serial(self, network_serial: str) -> bool:
         reader, writer = await asyncio.open_connection(self.host, self.port)
+        self._configure_socket(writer)
         try:
             await self._request(reader, writer, f"host:connect:{network_serial}")
             size = int(await reader.readexactly(4), 16)
@@ -206,12 +222,13 @@ class AdbRawScreencapCapturer:
         async with asyncio.timeout(self.timeout_seconds):
             serial = self._serial_cache.get(node_id) or await self._find_serial(node_id)
             reader, writer = await asyncio.open_connection(self.host, self.port)
+            self._configure_socket(writer)
             try:
                 await self._request(reader, writer, f"host:transport:{serial}")
                 await self._request(reader, writer, "exec:/system/bin/screencap")
                 chunks: list[bytes] = []
                 size = 0
-                while chunk := await reader.read(65536):
+                while chunk := await reader.read(262144):
                     size += len(chunk)
                     if size > self.max_bytes:
                         raise AdbRawCaptureError("raw screencap exceeds the byte limit")

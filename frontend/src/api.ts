@@ -635,7 +635,7 @@ export async function fetchStuckPreviewThumbnailObjectUrl(event: StuckPreviewEve
 
 function fetchScreenshotHistoryObjectUrl(path: string, requestSignal?: AbortSignal): Promise<string | null> {
   return withRequestTimeout(READ_TIMEOUT_MS, requestSignal, async (signal) => {
-    const response = await authedFetch(path, { headers: { Accept: "image/jpeg" }, signal });
+    const response = await authedFetch(path, { headers: { Accept: "image/png, image/jpeg, image/*" }, signal });
     if (response.status === 404) return null;
     if (!response.ok) {
       const text = await response.text();

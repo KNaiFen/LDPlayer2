@@ -5,24 +5,30 @@ from copy import deepcopy
 import io
 import json
 import logging
+import struct
 import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from time import perf_counter
+from types import SimpleNamespace
 from typing import Any
-from urllib.request import Request
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import cv2
+import httpx
 import numpy as np
 
-from ldplayer2_core.config import EmulatorPaths, GlobalSettings
+from ldplayer2_core.config import EmulatorPaths, GlobalSettings, parse_screenshot_detection
 from ldplayer2_core.config_recovery import (
     ConfigRecoveryError,
     corrupt_config_path,
     last_good_config_path,
     serialize_json,
 )
+from ldplayer2_core.detection import inspect_screenshot_pair_detailed
+from ldplayer2_core.image_hash import phash_image, read_screenshot_image
+from ldplayer2_core.live_capture import AdbRawCaptureError
 from run_core_agent import (
     CoreAgent,
     CoreAgentConfig,
@@ -62,6 +68,13 @@ def test_config() -> CoreAgentConfig:
 
 def valid_core_agent_raw() -> dict[str, Any]:
     return core_agent_config_to_raw(test_config())
+
+
+def detailed_test_frame() -> tuple[np.ndarray, bytes, bytes]:
+    bgr = np.random.default_rng(42).integers(0, 256, (24, 48, 3), dtype=np.uint8)
+    height, width = bgr.shape[:2]
+    raw = struct.pack("<4I", width, height, 1, 0) + cv2.cvtColor(bgr, cv2.COLOR_BGR2RGBA).tobytes()
+    return bgr, raw, cv2.imencode(".png", bgr)[1].tobytes()
 
 
 class FakeCommands:
@@ -963,6 +976,157 @@ class CoreAgentTestModeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(agent.last_screenshot_status["moved_to_host"])
         self.assertIsNone(agent.last_screenshot_status["error"])
 
+    async def test_periodic_and_card_previews_encode_raw_without_touching_shared_files(self) -> None:
+        bgr, raw, _ = detailed_test_frame()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            paths = replace(test_paths(), temp_folder=temp_dir, temp_screenshots=str(Path(temp_dir) / "shared"))
+            capturer = SimpleNamespace(capture_raw=AsyncMock(return_value=raw))
+            agent = CoreAgent(replace(test_config(), paths=paths), raw_live_capturer=capturer)
+            commands = SimpleNamespace(
+                paths=paths, screencap_to_shared_pictures=AsyncMock(), move_shared_screenshot_to_temp=AsyncMock(),
+            )
+            agent.commands = commands
+            with patch.object(agent, "_upload_preview") as periodic_upload, patch.object(agent, "_upload_live_preview") as card_upload:
+                periodic = await agent._handle_command("capture_preview", {
+                    "node_id": 1, "compression_mode": "core", "max_edge": 20,
+                })
+                card = await agent._handle_command("capture_live_preview", {
+                    "node_id": 1, "capture_id": "card-id", "compression_mode": "backend", "max_edge": 20,
+                    "_capture_deadline_monotonic": perf_counter() + 5.0,
+                })
+            commands.screencap_to_shared_pictures.assert_not_awaited()
+            commands.move_shared_screenshot_to_temp.assert_not_awaited()
+            self.assertEqual(list(Path(temp_dir).iterdir()), [])
+        self.assertEqual(capturer.capture_raw.await_count, 2)
+        for result in (periodic, card):
+            self.assertTrue(result["uploaded"])
+            self.assertTrue(result["moved_to_host"])
+            self.assertEqual(result["capture_mode"], "raw")
+        jpeg = periodic_upload.call_args.args[1]
+        self.assertTrue(jpeg.startswith(b"\xff\xd8\xff"))
+        self.assertEqual(cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR).shape[:2], (10, 20))
+        _, png, capture_id, session_id, content_type = card_upload.call_args.args
+        self.assertEqual((capture_id, session_id, content_type), ("card-id", None, "image/png"))
+        np.testing.assert_array_equal(cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_COLOR), bgr)
+
+    async def test_preview_raw_failure_and_card_timeout_fall_back_with_time_to_upload(self) -> None:
+        async def stall(_node_id: int) -> bytes:
+            await asyncio.Future()
+            raise AssertionError("raw capture should time out")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            paths = replace(test_paths(), temp_folder=temp_dir, temp_screenshots=str(Path(temp_dir) / "shared"))
+            raw = SimpleNamespace(capture_raw=AsyncMock(), clear_serial_cache=Mock())
+            h264 = SimpleNamespace(clear_serial_cache=Mock())
+            agent = CoreAgent(replace(test_config(), paths=paths), raw_live_capturer=raw, h264_live_capturer=h264)
+            agent.commands = PreviewFakeCommands(paths)
+            cases = (
+                ("capture_preview", AdbRawCaptureError("ADB disconnected"), None),
+                ("capture_live_preview", stall, 3.0),
+                ("capture_live_preview", AssertionError("raw should be skipped below 2.5s"), 2.0),
+            )
+            for command, failure, budget in cases:
+                with self.subTest(command=command, budget=budget):
+                    raw.capture_raw.reset_mock(side_effect=True)
+                    raw.capture_raw.side_effect = failure
+                    payload = {"node_id": 1, "compression_mode": "backend"}
+                    if budget is not None:
+                        payload.update(capture_id="card-id", _capture_deadline_monotonic=perf_counter() + budget)
+                    with (
+                        patch.object(agent, "_upload_preview") as periodic_upload,
+                        patch.object(agent, "_upload_live_preview") as card_upload,
+                        patch.object(agent.commands, "screencap_to_shared_pictures", wraps=agent.commands.screencap_to_shared_pictures) as fallback,
+                    ):
+                        async with asyncio.timeout(budget or 5.0):
+                            result = await agent._handle_command(command, payload)
+                        self.assertTrue(result["uploaded"])
+                        self.assertEqual(result["capture_mode"], "fallback_png")
+                        fallback.assert_awaited_once()
+                        upload = card_upload if budget is not None else periodic_upload
+                        upload.assert_called_once()
+                        self.assertTrue(upload.call_args.args[1].startswith(b"\x89PNG"))
+                    self.assertEqual(raw.capture_raw.await_count, 0 if budget == 2.0 else 1)
+                    self.assertEqual(list(Path(temp_dir).glob("*.png")), [])
+            self.assertEqual([call.args for call in raw.clear_serial_cache.call_args_list], [(1,), (1,)])
+            h264.clear_serial_cache.assert_not_called()
+
+    async def test_inspection_raw_png_pixels_phash_and_actions_match_across_capture_modes(self) -> None:
+        bgr, raw, png = detailed_test_frame()
+        region = (3, 2, 38, 21)
+        detection = {
+            "regions": {"detail": list(region)},
+            "rules": [{
+                "id": "same_detail", "conditions": [{"type": "image_distance", "region": "detail", "max_distance": 0}],
+                "action": {"type": "reboot"},
+            }],
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            paths = replace(test_paths(), temp_folder=temp_dir, temp_screenshots=str(Path(temp_dir) / "shared"))
+            capturer = SimpleNamespace(capture_raw=AsyncMock(side_effect=[raw, AdbRawCaptureError("offline"), raw]))
+            agent = CoreAgent(replace(test_config(), paths=paths), raw_live_capturer=capturer)
+
+            async def move_png(name: str) -> bool:
+                (Path(temp_dir) / f"{name}.png").write_bytes(png)
+                return True
+
+            commands = SimpleNamespace(paths=paths, screencap_to_shared_pictures=AsyncMock(), move_shared_screenshot_to_temp=AsyncMock(side_effect=move_png))
+            agent.commands = commands
+            payload = {"node_id": 1, "min_screenshot_bytes": 1024, "detection": detection}
+            first = await agent._handle_command("screenshot_inspect", {**payload, "screenshot_name": "first"})
+            self.assertEqual(first["capture_mode"], "raw")
+            self.assertEqual(first["inspection"]["skipped_reason"], "missing_previous_screenshot")
+            self.assertFalse((Path(temp_dir) / "first.png").exists())
+            name, memory_image, size, captured_at = agent._inspect_frame_cache[1]
+            self.assertEqual((name, size, captured_at), ("first", len(raw), first["captured_at"]))
+            second = await agent._handle_command("screenshot_inspect", {
+                **payload, "screenshot_name": "second", "previous_screenshot_name": "first",
+            })
+            self.assertNotIn(1, agent._inspect_frame_cache)
+            third = await agent._handle_command("screenshot_inspect", {
+                **payload, "screenshot_name": "third", "previous_screenshot_name": "second",
+            })
+            disk = Path(temp_dir) / "second.png"
+            disk_image = read_screenshot_image(disk)
+            np.testing.assert_array_equal(memory_image, bgr)
+            np.testing.assert_array_equal(memory_image, disk_image)
+            region_hash = phash_image(memory_image, *region)
+            self.assertIsNotNone(region_hash)
+            self.assertEqual(region_hash, phash_image(disk_image, *region))
+            rules = parse_screenshot_detection(detection, hash_list={}, click_targets={})
+            disk_actions = inspect_screenshot_pair_detailed(str(disk), str(disk), rules, {}, {})["actions"]
+            self.assertEqual(disk_actions, [{"type": "reboot", "rule_id": "same_detail"}])
+            for result, mode, before_size, now_size in (
+                (second, "fallback_png", len(raw), len(png)), (third, "raw", len(png), len(raw)),
+            ):
+                self.assertEqual(result["capture_mode"], mode)
+                self.assertEqual(result["actions"], disk_actions)
+                details = result["inspection"]["details"]
+                self.assertEqual((details["capture_mode"], details["previous_size"], details["now_size"]), (mode, before_size, now_size))
+            commands.screencap_to_shared_pictures.assert_awaited_once_with(1, "second")
+            commands.move_shared_screenshot_to_temp.assert_awaited_once_with("second")
+
+    async def test_inspection_cache_is_bounded_and_lifecycle_prevents_reusing_old_frames(self) -> None:
+        _, raw, _ = detailed_test_frame()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            paths = replace(test_paths(), temp_folder=temp_dir, temp_screenshots=str(Path(temp_dir) / "shared"))
+            agent = CoreAgent(replace(test_config(), paths=paths), raw_live_capturer=SimpleNamespace(capture_raw=AsyncMock(return_value=raw)))
+            commands = ("launch", "quit", "reboot", "quitall", "delete_number_temp_files", "delete_all_temp_files")
+            agent.commands = SimpleNamespace(paths=paths, **{name: AsyncMock() for name in commands})
+            for node_id in range(1, 34):
+                await agent._handle_command("screenshot_inspect", {"node_id": node_id, "screenshot_name": f"{node_id}_old"})
+            self.assertEqual(list(agent._inspect_frame_cache), list(range(2, 34)))
+            for command in commands:
+                with self.subTest(command=command):
+                    await agent._handle_command("screenshot_inspect", {"node_id": 33, "screenshot_name": "33_old"})
+                    await agent._handle_command(command, {"node_id": 33, "target_number": "33"})
+                    result = await agent._handle_command("screenshot_inspect", {
+                        "node_id": 33, "screenshot_name": "33_new", "previous_screenshot_name": "33_old",
+                    })
+                    self.assertEqual(result["inspection"]["skipped_reason"], "invalid_screenshot")
+                    self.assertFalse(result["inspection"]["details"]["previous_exists"])
+                    if command in {"quitall", "delete_all_temp_files"}:
+                        self.assertEqual(list(agent._inspect_frame_cache), [33])
+
     async def test_screenshot_inspect_success_updates_actions_count(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             paths = EmulatorPaths(
@@ -993,6 +1157,35 @@ class CoreAgentTestModeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(agent.last_screenshot_status["command"], "screenshot_inspect")
         self.assertEqual(agent.last_screenshot_status["actions_count"], 0)
         self.assertIsNone(agent.last_screenshot_status["error"])
+
+    async def test_event_preview_in_core_mode_preserves_full_resolution_from_memory_or_disk(self) -> None:
+        bgr, raw, png = detailed_test_frame()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            paths = replace(test_paths(), temp_folder=temp_dir, temp_screenshots=str(Path(temp_dir) / "shared"))
+            agent = CoreAgent(replace(test_config(), paths=paths), raw_live_capturer=SimpleNamespace(capture_raw=AsyncMock(return_value=raw)))
+            result = await agent._handle_command("screenshot_inspect", {"node_id": 1, "screenshot_name": "memory"})
+            self.assertFalse((Path(temp_dir) / "memory.png").exists())
+            (Path(temp_dir) / "disk.png").write_bytes(png)
+            with patch.object(agent, "_upload_preview") as upload:
+                for name in ("memory", "disk"):
+                    published = await agent._handle_command("publish_screenshot_preview", {
+                        "node_id": 1, "screenshot_name": name, "event_preview": True, "compression_mode": "core", "max_edge": 8,
+                    })
+                    self.assertTrue(published["uploaded"])
+                    self.assertEqual(published["uploaded_format"], "image/png")
+                    _, image_bytes, content_type, captured_at, event = upload.call_args.args
+                    self.assertTrue(event)
+                    self.assertEqual(content_type, "image/png")
+                    np.testing.assert_array_equal(cv2.imdecode(np.frombuffer(image_bytes, dtype=np.uint8), cv2.IMREAD_COLOR), bgr)
+                    if name == "disk":
+                        self.assertEqual(image_bytes, png)
+                    else:
+                        self.assertEqual(captured_at, result["captured_at"])
+                missing = await agent._handle_command("publish_screenshot_preview", {
+                    "node_id": 2, "screenshot_name": "memory", "event_preview": True,
+                })
+                self.assertEqual(missing["error"], "source screenshot png not found")
+                self.assertEqual(upload.call_count, 2)
 
     async def test_publish_screenshot_preview_uploads_existing_png_in_backend_mode(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1107,68 +1300,56 @@ class CoreAgentTestModeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_upload_preview_marks_event_preview_header(self) -> None:
         agent = CoreAgent(test_config())
-        requests: list[Request] = []
+        requests: list[httpx.Request] = []
 
-        class FakeResponse:
-            status = 200
-
-            def __enter__(self) -> "FakeResponse":
-                return self
-
-            def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> bool:
-                return False
-
-        def fake_urlopen(request: Request, *args: object, **kwargs: object) -> FakeResponse:
-            _ = args
-            _ = kwargs
+        def receive(request: httpx.Request) -> httpx.Response:
             requests.append(request)
-            return FakeResponse()
+            return httpx.Response(200)
 
-        with patch("run_core_agent.urlopen", fake_urlopen):
-            agent._upload_preview(
-                1,
-                b"\xff\xd8\xffevent",
-                "image/jpeg",
-                "2026-06-01T12:00:00",
-                event_preview=True,
-            )
-
-        self.assertEqual(len(requests), 1)
-        headers = dict(requests[0].header_items())
-        self.assertEqual(headers["X-preview-kind"], "event")
+        client = httpx.Client(transport=httpx.MockTransport(receive))
+        self.assertIsNone(agent._preview_http_client)
+        with patch("run_core_agent.httpx.Client", return_value=client) as create:
+            agent._upload_preview(1, b"\x89PNG\r\n\x1a\nevent", "image/png", "2026-06-01T12:00:00", event_preview=True)
+            agent._upload_live_preview(1, b"jpeg", "capture-id")
+        create.assert_called_once()
+        self.assertFalse(create.call_args.kwargs["trust_env"])
+        self.assertEqual(create.call_args.kwargs["timeout"], 30.0)
+        limits = create.call_args.kwargs["limits"]
+        self.assertEqual((limits.max_keepalive_connections, limits.max_connections, limits.keepalive_expiry), (4, 8, 60.0))
+        self.assertEqual([request.url.path.rsplit("/", 1)[-1] for request in requests], ["preview", "live-preview"])
+        self.assertEqual(requests[0].headers["x-preview-kind"], "event")
+        self.assertEqual(requests[0].headers["x-preview-captured-at"], "2026-06-01T12:00:00")
+        self.assertEqual(requests[0].headers["x-core-token"], "token")
+        self.assertEqual(requests[0].headers["content-type"], "image/png")
+        self.assertEqual(requests[0].content, b"\x89PNG\r\n\x1a\nevent")
+        agent.close()
+        self.assertTrue(client.is_closed)
 
     async def test_upload_live_preview_uses_requested_content_type(self) -> None:
         agent = CoreAgent(test_config())
-        requests: list[Request] = []
+        requests: list[httpx.Request] = []
 
-        class FakeResponse:
-            status = 200
-
-            def __enter__(self) -> "FakeResponse":
-                return self
-
-            def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> bool:
-                return False
-
-        def fake_urlopen(request: Request, *args: object, **kwargs: object) -> FakeResponse:
-            _ = args
-            _ = kwargs
+        def receive(request: httpx.Request) -> httpx.Response:
             requests.append(request)
-            return FakeResponse()
+            if len(requests) == 1:
+                return httpx.Response(200)
+            if len(requests) == 2:
+                return httpx.Response(307)
+            raise httpx.ConnectError("offline", request=request)
 
-        with patch("run_core_agent.urlopen", fake_urlopen):
-            agent._upload_live_preview(
-                1,
-                b"\x89PNG\r\n\x1a\nbody",
-                "capture-id",
-                "session-id",
-                "image/png",
-            )
+        with httpx.Client(transport=httpx.MockTransport(receive)) as client:
+            agent._preview_http_client = client
+            agent._upload_live_preview(1, b"\x89PNG\r\n\x1a\nbody", "capture-id", "session-id", "image/png")
+            with self.assertRaisesRegex(RuntimeError, "live preview upload failed: HTTP 307"):
+                agent._upload_live_preview(1, b"jpeg", "capture-id")
+            with self.assertRaisesRegex(RuntimeError, "preview upload failed: offline"):
+                agent._upload_preview(1, b"jpeg")
 
-        self.assertEqual(len(requests), 1)
-        self.assertEqual(requests[0].get_header("Content-type"), "image/png")
-        self.assertEqual(requests[0].get_header("X-preview-capture-id"), "capture-id")
-        self.assertEqual(requests[0].get_header("X-live-session-id"), "session-id")
+        self.assertEqual(len(requests), 3)
+        self.assertEqual(requests[0].headers["content-type"], "image/png")
+        self.assertEqual(requests[0].headers["x-preview-capture-id"], "capture-id")
+        self.assertEqual(requests[0].headers["x-live-session-id"], "session-id")
+        self.assertEqual(requests[0].content, b"\x89PNG\r\n\x1a\nbody")
 
     async def test_screenshot_failure_updates_last_screenshot_status(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

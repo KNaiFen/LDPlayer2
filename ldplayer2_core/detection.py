@@ -3,6 +3,8 @@ from __future__ import annotations
 from functools import cache
 from typing import Any, Callable
 
+import numpy as np
+
 from .config import ScreenshotDetectionCondition, ScreenshotDetectionConfig, ScreenshotDetectionRule
 from .image_hash import get_hanming, phash_image, read_screenshot_image
 
@@ -32,16 +34,37 @@ def inspect_screenshot_pair_detailed(
     click_targets: dict[str, tuple[int, int]] | dict[str, list[int]],
 ) -> dict[str, Any]:
     """Return detection actions plus rule diagnostics for observability."""
+    load_image = cache(read_screenshot_image)
+    return inspect_screenshot_images_detailed(
+        lambda: load_image(path_before),
+        lambda: load_image(path_now),
+        detection,
+        hash_list,
+        click_targets,
+    )
+
+
+def inspect_screenshot_images_detailed(
+    image_before: np.ndarray | Callable[[], np.ndarray | None] | None,
+    image_now: np.ndarray | Callable[[], np.ndarray | None] | None,
+    detection: ScreenshotDetectionConfig,
+    hash_list: dict[str, str],
+    click_targets: dict[str, tuple[int, int]] | dict[str, list[int]],
+) -> dict[str, Any]:
     actions: list[dict[str, Any]] = []
     matches: list[dict[str, Any]] = []
-    load_image = cache(read_screenshot_image)
+
+    @cache
+    def load_image(side: str) -> np.ndarray | None:
+        image = image_before if side == "before" else image_now
+        return image() if callable(image) else image
 
     @cache
     def phash(image: str, region: str) -> str | None:
         coords = detection.regions.get(region)
         if coords is None:
             return None
-        return phash_image(load_image(path_before if image == "before" else path_now), *coords)
+        return phash_image(load_image(image), *coords)
 
     for rule in detection.rules:
         if not rule.enabled:

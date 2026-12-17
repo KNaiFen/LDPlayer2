@@ -11,7 +11,7 @@ from .identity import node_key
 from .logger import log
 from .remote_commands import RemoteCoreError
 from .temp_cleanup import UnsafeTempCleanupError
-from .utils import async_copy, get_time_interval
+from .utils import get_time_interval
 
 
 _node_sleep = asyncio.sleep
@@ -160,7 +160,6 @@ class EmulatorNode:
             log.warning(f"client {self.label()}[{get_time_interval(self.start_times)}]: suspected stuck, reboot")
 
         await commands.reboot(self.index, core_id=self.core_id)
-        screenshot_before, screenshot_now = self.screenshot_before, self.screenshot_now
         now = datetime.now()
         self.current_reboot_count += 1
         self.last_reboot_time = now
@@ -175,18 +174,6 @@ class EmulatorNode:
         self.need_reboot = False
         self.need_quit = False
         self.need_quit_detected_at = None
-        if screenshot_before and screenshot_now:
-            try:
-                await async_copy(
-                    f"{commands.paths.temp_folder}/{screenshot_before}.png",
-                    f"{commands.paths.output_folder}/{screenshot_now}_A.png",
-                )
-                await async_copy(
-                    f"{commands.paths.temp_folder}/{screenshot_now}.png",
-                    f"{commands.paths.output_folder}/{screenshot_now}_B.png",
-                )
-            except OSError as error:
-                log.warning(f"client {self.label()}: screenshot archive after reboot failed: {error}")
         try:
             await commands.delete_number_temp_files(f"{self.index}", core_id=self.core_id)
         except (OSError, UnsafeTempCleanupError, RemoteCoreError) as error:

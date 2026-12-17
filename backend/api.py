@@ -4985,14 +4985,14 @@ async def get_core_node_preview_history_image(core_id: str, node_id: int, image_
     if not core_registry.has_configured_node(core_id, node_id):
         raise HTTPException(status_code=404, detail="preview history not found")
     try:
-        path = core_registry.preview_history_path(core_id, node_id, image_id)
+        path = await asyncio.to_thread(core_registry.preview_history_path, core_id, node_id, image_id)
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
-    if not path.exists() or not path.is_file():
+    if path.is_symlink() or not path.is_file():
         raise HTTPException(status_code=404, detail="preview history not found")
     return FileResponse(
         path,
-        media_type="image/jpeg",
+        media_type="image/png" if path.suffix.lower() == ".png" else "image/jpeg",
         headers={"Cache-Control": "public, max-age=31536000, immutable"},
     )
 

@@ -248,9 +248,21 @@ class ProductionSyncTests(unittest.TestCase):
             policy["recipients"] = ["person@example.invalid"]
         config_path.write_text(json.dumps(raw), encoding="utf-8")
         db = source / "data" / "ldplayer2_preview_history.sqlite3"
-        with closing(sqlite3.connect(db)) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             row = conn.execute("SELECT core_id,node_id,filename,thumbnail_filename FROM preview_history WHERE event_preview=1 ORDER BY captured_at DESC LIMIT 1").fetchone()
-        (source / "data" / "previews" / row[0] / "history" / str(row[1]) / row[3]).unlink()
+            history = source / "data" / "previews" / row[0] / "history" / str(row[1])
+            jpeg = history / row[2]
+            image = cv2.imdecode(np.frombuffer(jpeg.read_bytes(), np.uint8), cv2.IMREAD_COLOR)
+            png = jpeg.with_suffix(".png")
+            cls.event_png_data = cv2.imencode(".png", image)[1].tobytes()
+            png.write_bytes(cls.event_png_data)
+            jpeg.unlink()
+            (history / row[3]).unlink()
+            cls.event_png_path = png.relative_to(source)
+            conn.execute(
+                "UPDATE preview_history SET filename=?, size=? WHERE core_id=? AND node_id=? AND filename=?",
+                (png.name, len(cls.event_png_data), row[0], row[1], row[2]),
+            )
         cls.source_digest = cls._tree_digest(source)
 
     @staticmethod
@@ -282,6 +294,8 @@ class ProductionSyncTests(unittest.TestCase):
             self.assertTrue(report["runtime_snapshot_updated"])
             self.assertGreater(report["thumbnail_generated"], 0)
             self.assertEqual(report["history_copied"], 12 * 4)
+            self.assertTrue(self.event_png_path.name.endswith(".event.png"))
+            self.assertEqual((target / self.event_png_path).read_bytes(), self.event_png_data)
             self.assertEqual(report["verification"]["config_backup_files"], 2)
             raw = json.loads((target / "config.json").read_text(encoding="utf-8"))
             self.assertFalse(raw["console"]["backend_auto_restart_enabled"])

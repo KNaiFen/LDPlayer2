@@ -1296,13 +1296,14 @@ def verify_dataset(target_root: str | Path, *, sandbox_root: Path | None = None)
         ).fetchall()
         counts["preview_history"] = len(rows)
         counts["preview_history_events"] = sum(1 for r in rows if int(r[4]) == 1)
-        for cid, nid, fname, tname, _ in rows:
+        for cid, nid, fname, tname, event_preview in rows:
             hdir = previews_dir / str(cid) / "history" / str(nid)
             large_path = hdir / str(fname)
             thumb_path = hdir / str(tname)
             if (
                 Path(fname).name != fname or Path(tname).name != tname
-                or not str(fname).endswith(".jpg") or not str(tname).endswith(".thumb.jpg")
+                or not str(fname).endswith((".jpg", ".event.png") if int(event_preview) == 1 else ".jpg")
+                or not str(tname).endswith(".thumb.jpg")
                 or not large_path.resolve().is_relative_to(previews_dir) or not thumb_path.resolve().is_relative_to(previews_dir)
             ):
                 invalid_preview_paths += 1

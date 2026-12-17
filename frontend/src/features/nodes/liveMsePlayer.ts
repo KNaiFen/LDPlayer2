@@ -1,15 +1,29 @@
 import {
+  DEFAULT_FMP4_TIMESCALE,
   DEFAULT_H264_PROBE_MIME,
   LDMP_KIND_INIT,
   LDMP_KIND_KEYFRAME,
+  parseFmp4DecodeTimeSeconds,
+  parseFmp4Timescale,
+  selectSafeKeyframeTrimEnd,
 } from "./livePreviewLogic";
 
 const MAX_PENDING_CHUNKS = 60;
 const MAX_PENDING_BYTES = 4 * 1024 * 1024;
-const LIVE_EDGE_DRIFT_SECONDS = 0.35;
+const LIVE_EDGE_CATCHUP_START_SECONDS = 0.30;
+const LIVE_EDGE_CATCHUP_FAST_SECONDS = 0.80;
+const LIVE_EDGE_KEYFRAME_JUMP_SECONDS = 1.50;
+const LIVE_EDGE_HARD_SEEK_SECONDS = 6.0;
+const LIVE_EDGE_CATCHUP_STOP_SECONDS = 0.12;
 const LIVE_EDGE_TARGET_OFFSET_SECONDS = 0.04;
 const BUFFER_KEEP_BEHIND_SECONDS = 2.0;
 const BUFFER_TRIM_TRIGGER_SECONDS = 5.0;
+const KEYFRAME_TRIM_EPSILON_SECONDS = 0.01;
+
+type QueuedChunk = {
+  data: Uint8Array;
+  keyframePts: number | null;
+};
 
 export type LiveMseCallbacks = {
   onFrameReady: (dims: { width: number; height: number }) => void;
@@ -23,6 +37,7 @@ export class LiveMsePlayer {
   private objectUrl: string | null = null;
   private sourceBuffer: SourceBuffer | null = null;
   private codecMime: string = DEFAULT_H264_PROBE_MIME;
+  private timescale = DEFAULT_FMP4_TIMESCALE;
   private activeInitGen = 0;
   private initPayload: Uint8Array | null = null;
   private initAppended = false;
@@ -30,8 +45,10 @@ export class LiveMsePlayer {
   private hasPositioned = false;
   private hasReportedFrame = false;
   private disposed = false;
-  private queue: Uint8Array[] = [];
+  private queue: QueuedChunk[] = [];
   private queueBytes = 0;
+  private inFlightKeyframePts: number | null = null;
+  private appendedKeyframeTimes: number[] = [];
 
   private readonly handleVideoReady = () => {
     if (this.disposed) return;
@@ -72,6 +89,7 @@ export class LiveMsePlayer {
       }
       this.activeInitGen = initGen;
       this.initPayload = payload;
+      this.timescale = parseFmp4Timescale(payload);
       this.initAppended = false;
       this.waitingForKeyframe = true;
       this.ensureMediaSource();
@@ -88,12 +106,15 @@ export class LiveMsePlayer {
       }
       this.waitingForKeyframe = false;
       if (!this.initAppended) {
-        this.enqueue(this.initPayload);
+        this.enqueue(this.initPayload, null);
         this.initAppended = true;
       }
     }
 
-    this.enqueue(payload);
+    const keyframePts = kind === LDMP_KIND_KEYFRAME
+      ? parseFmp4DecodeTimeSeconds(payload, this.timescale)
+      : null;
+    this.enqueue(payload, keyframePts);
     this.pump();
   }
 
@@ -147,17 +168,47 @@ export class LiveMsePlayer {
     this.video.src = objectUrl;
   }
 
-  private enqueue(chunk: Uint8Array): void {
-    if (this.queue.length >= MAX_PENDING_CHUNKS || this.queueBytes + chunk.byteLength > MAX_PENDING_BYTES) {
+  private enqueue(data: Uint8Array, keyframePts: number | null): void {
+    if (this.queue.length >= MAX_PENDING_CHUNKS || this.queueBytes + data.byteLength > MAX_PENDING_BYTES) {
       this.fail("H.264 播放缓冲溢出，切换兼容模式");
       return;
     }
-    this.queue.push(chunk);
-    this.queueBytes += chunk.byteLength;
+    this.queue.push({ data, keyframePts });
+    this.queueBytes += data.byteLength;
+  }
+
+  private recordAppendedKeyframe(pts: number): void {
+    if (!Number.isFinite(pts) || pts < 0) return;
+    const prev = this.appendedKeyframeTimes[this.appendedKeyframeTimes.length - 1];
+    if (prev !== undefined && Math.abs(pts - prev) < 0.001) return;
+    this.appendedKeyframeTimes.push(pts);
+    if (prev !== undefined && pts < prev) {
+      this.appendedKeyframeTimes.sort((a, b) => a - b);
+    }
+  }
+
+  private findLatestKeyframeInRange(afterTime: number, rangeStart: number, rangeEnd: number): number | null {
+    for (let i = this.appendedKeyframeTimes.length - 1; i >= 0; i -= 1) {
+      const kf = this.appendedKeyframeTimes[i];
+      if (kf > afterTime && kf >= rangeStart - 0.005 && kf <= rangeEnd) {
+        return kf;
+      }
+    }
+    return null;
+  }
+
+  private setPlaybackRate(rate: number): void {
+    if (Math.abs(this.video.playbackRate - rate) > 0.01) {
+      this.video.playbackRate = rate;
+    }
   }
 
   private onUpdateEnd(buffer: SourceBuffer): void {
     if (this.disposed || this.sourceBuffer !== buffer) return;
+    if (this.inFlightKeyframePts !== null) {
+      this.recordAppendedKeyframe(this.inFlightKeyframePts);
+      this.inFlightKeyframePts = null;
+    }
     this.syncLiveEdge(buffer);
     if (this.tryTrimBuffer(buffer)) {
       return;
@@ -177,11 +228,33 @@ export class LiveMsePlayer {
     const targetTime = !this.hasPositioned && rangeEnd - rangeStart <= 0.15
       ? rangeStart
       : Math.max(rangeStart, rangeEnd - LIVE_EDGE_TARGET_OFFSET_SECONDS);
-    if (!this.hasPositioned || this.video.currentTime < rangeStart) {
-      this.video.currentTime = targetTime;
-      this.hasPositioned = true;
-    } else if (rangeEnd - this.video.currentTime > LIVE_EDGE_DRIFT_SECONDS) {
-      this.video.currentTime = targetTime;
+
+    if (!this.video.seeking) {
+      if (!this.hasPositioned || this.video.currentTime < rangeStart - 0.05) {
+        this.video.currentTime = targetTime;
+        this.setPlaybackRate(1.0);
+        this.hasPositioned = true;
+      } else {
+        const drift = rangeEnd - this.video.currentTime;
+        if (drift > LIVE_EDGE_KEYFRAME_JUMP_SECONDS) {
+          const newerKeyframe = this.findLatestKeyframeInRange(this.video.currentTime + 0.05, rangeStart, rangeEnd);
+          if (newerKeyframe !== null) {
+            this.video.currentTime = Math.max(newerKeyframe, rangeEnd - LIVE_EDGE_TARGET_OFFSET_SECONDS);
+            this.setPlaybackRate(1.0);
+          } else if (drift > LIVE_EDGE_HARD_SEEK_SECONDS) {
+            this.video.currentTime = targetTime;
+            this.setPlaybackRate(1.0);
+          } else {
+            this.setPlaybackRate(1.5);
+          }
+        } else if (drift > LIVE_EDGE_CATCHUP_FAST_SECONDS) {
+          this.setPlaybackRate(1.25);
+        } else if (drift > LIVE_EDGE_CATCHUP_START_SECONDS) {
+          this.setPlaybackRate(1.12);
+        } else if (drift <= LIVE_EDGE_CATCHUP_STOP_SECONDS) {
+          this.setPlaybackRate(1.0);
+        }
+      }
     }
 
     if (this.video.paused) {
@@ -195,18 +268,26 @@ export class LiveMsePlayer {
   }
 
   private tryTrimBuffer(buffer: SourceBuffer): boolean {
-    if (buffer.updating || buffer.buffered.length === 0) return false;
+    if (buffer.updating || buffer.buffered.length === 0 || this.video.seeking) return false;
     const earliest = buffer.buffered.start(0);
-    const trimEnd = this.video.currentTime - BUFFER_KEEP_BEHIND_SECONDS;
-    if (Number.isFinite(earliest) && trimEnd - earliest >= BUFFER_TRIM_TRIGGER_SECONDS) {
-      try {
-        buffer.remove(earliest, trimEnd);
-        return true;
-      } catch {
-        return false;
-      }
+    const trim = selectSafeKeyframeTrimEnd({
+      earliest,
+      currentTime: this.video.currentTime,
+      keyframeTimes: this.appendedKeyframeTimes,
+      keepBehindSeconds: BUFFER_KEEP_BEHIND_SECONDS,
+      minTriggerSeconds: BUFFER_TRIM_TRIGGER_SECONDS,
+      safetyEpsilonSeconds: KEYFRAME_TRIM_EPSILON_SECONDS,
+    });
+    if (!trim) return false;
+    try {
+      // Only remove completed GOPs strictly before an already-appended IDR; removing
+      // mid-GOP causes MSE to wipe the active GOP and silently drop subsequent P-frames.
+      buffer.remove(earliest, trim.trimEnd);
+      this.appendedKeyframeTimes = this.appendedKeyframeTimes.filter((t) => t >= trim.nextStartKeyframe - 0.001);
+      return true;
+    } catch {
+      return false;
     }
-    return false;
   }
 
   private pump(): void {
@@ -224,12 +305,14 @@ export class LiveMsePlayer {
     }
     const next = this.queue.shift();
     if (!next) return;
-    this.queueBytes = Math.max(0, this.queueBytes - next.byteLength);
+    this.queueBytes = Math.max(0, this.queueBytes - next.data.byteLength);
     try {
-      const copy = new Uint8Array(next.byteLength);
-      copy.set(next);
+      const copy = new Uint8Array(next.data.byteLength);
+      copy.set(next.data);
+      this.inFlightKeyframePts = next.keyframePts;
       buffer.appendBuffer(copy);
     } catch (error) {
+      this.inFlightKeyframePts = null;
       this.fail(error instanceof Error ? error.message : "写入 H.264 视频帧失败");
     }
   }
@@ -237,6 +320,8 @@ export class LiveMsePlayer {
   private teardownMediaSource(): void {
     this.queue = [];
     this.queueBytes = 0;
+    this.inFlightKeyframePts = null;
+    this.appendedKeyframeTimes = [];
     this.sourceBuffer = null;
     this.initAppended = false;
     this.waitingForKeyframe = true;
@@ -252,6 +337,7 @@ export class LiveMsePlayer {
     }
     try {
       this.video.pause();
+      this.video.playbackRate = 1.0;
       this.video.removeAttribute("src");
       this.video.load();
     } catch {

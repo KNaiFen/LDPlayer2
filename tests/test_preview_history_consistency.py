@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from backend import api
 from ldplayer2_core.remote_commands import PreviewHistoryStore, RemoteCoreRegistry
-from tests.helpers import preview_jpeg
+from tests.helpers import preview_jpeg, preview_png
 
 
 class PreviewHistorySchemaMigrationTests(unittest.TestCase):
@@ -233,6 +233,30 @@ class PreviewHistoryRebuildConsistencyTests(unittest.TestCase):
 
         self.assertEqual(status["state"], "completed")
         self.assertEqual(self.registry.preview_history_store.count(), 0)
+
+    def test_batched_rebuild_keeps_png_priority_and_falls_back_to_valid_same_id_jpeg(self) -> None:
+        history_dir = self._history_dir()
+        normal, legacy, event_png, damaged_png = ("a-normal", "b-legacy.event", "c-lossless.event", "d-damaged.event")
+        jpeg, png = preview_jpeg(40), preview_png(70)
+        candidates = {
+            f"{normal}.jpg": jpeg, f"{normal}.png": png, f"{legacy}.jpg": jpeg,
+            f"{event_png}.png": png, f"{event_png}.jpg": jpeg, f"{event_png}.thumb.jpg": jpeg,
+            f"{damaged_png}.png": png[:32], f"{damaged_png}.jpg": jpeg,
+        }
+        for name, data in candidates.items():
+            (history_dir / name).write_bytes(data)
+        self.assertEqual(self.registry.preview_history_store.count(), 0)
+        first = self.registry.rebuild_preview_history_index_batch(batch_size=1)
+        self.assertEqual(first["cursor_image_id"], normal)
+        self.registry._reset_preview_history_rebuild_session()
+        completed = self._run_rebuild(batch_size=1)
+
+        expected = {normal: ".jpg", legacy: ".jpg", event_png: ".png", damaged_png: ".jpg"}
+        self.assertEqual(completed["indexed_items"], len(expected))
+        rows = {item["id"]: item["filename"] for item in self.registry.preview_history_store.list(self.core_id, self.node_id)}
+        self.assertEqual(rows, {image_id: f"{image_id}{ext}" for image_id, ext in expected.items()})
+        for image_id, ext in expected.items():
+            self.assertEqual(self.registry.preview_history_path(self.core_id, self.node_id, image_id), history_dir / f"{image_id}{ext}")
 
     def test_failed_sweep_does_not_commit_completed_rebuild_status(self) -> None:
         stale_id = "20260701T110000000000-stale000"

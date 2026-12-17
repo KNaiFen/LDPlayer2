@@ -112,19 +112,47 @@ def h264_target_bitrate(max_edge: int) -> int:
     return 800_000 if max_edge <= 480 else 1_500_000 if max_edge <= 960 else 2_500_000
 
 
+class AdbServerCoordinator:
+    def __init__(self) -> None:
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._lock = asyncio.Lock()
+        self._last_start_server_attempt: float | None = None
+        self._last_start_server_succeeded_at: float | None = None
+
+    def lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._loop is not None and self._loop is not loop:
+            self._lock = asyncio.Lock()
+        self._loop = loop
+        return self._lock
+
+    def reset(self) -> None:
+        self._last_start_server_attempt = None
+        self._last_start_server_succeeded_at = None
+
+
 class AdbRawScreencapCapturer:
     def __init__(
         self, host: str = "127.0.0.1", port: int = 5037, *,
         timeout_seconds: float = 4.0, max_bytes: int = 32 * 1024 * 1024,
         adb_executable: str | Callable[[], str | None] | None = None,
+        server_coordinator: AdbServerCoordinator | None = None,
     ) -> None:
         self.host = host
         self.port = port
         self.timeout_seconds = timeout_seconds
         self.max_bytes = max_bytes
         self._adb_executable = adb_executable
-        self._last_start_server_attempt: float | None = None
+        self._server_coordinator = server_coordinator or AdbServerCoordinator()
         self._serial_cache: dict[int, str] = {}
+
+    def clear_serial_cache(self, node_id: int | None = None, *, reset_server_cooldown: bool = False) -> None:
+        if node_id is None:
+            self._serial_cache.clear()
+        else:
+            self._serial_cache.pop(node_id, None)
+        if reset_server_cooldown:
+            self._server_coordinator.reset()
 
     def _resolve_adb_executable(self) -> str | None:
         raw = self._adb_executable() if callable(self._adb_executable) else self._adb_executable
@@ -133,40 +161,55 @@ class AdbRawScreencapCapturer:
         return None
 
     async def _ensure_adb_server(self) -> bool:
-        executable = self._resolve_adb_executable()
-        if not executable:
-            return False
-        now = time.monotonic()
-        if self._last_start_server_attempt is not None and now - self._last_start_server_attempt < 10.0:
-            return False
-        self._last_start_server_attempt = now
-        kwargs: dict[str, object] = {
-            "stdin": asyncio.subprocess.DEVNULL,
-            "stdout": asyncio.subprocess.DEVNULL,
-            "stderr": asyncio.subprocess.DEVNULL,
-        }
-        if os.name == "nt":
-            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        try:
-            proc = await asyncio.create_subprocess_exec(executable, "start-server", **kwargs)
-        except OSError:
-            return False
-        try:
-            async with asyncio.timeout(5.0):
-                await proc.wait()
-        except TimeoutError:
-            with suppress(ProcessLookupError, OSError):
-                proc.kill()
-            with suppress(ProcessLookupError, OSError):
-                await proc.wait()
-            return False
-        except asyncio.CancelledError:
-            with suppress(ProcessLookupError, OSError):
-                proc.kill()
-            with suppress(ProcessLookupError, OSError):
-                await proc.wait()
-            raise
-        return proc.returncode == 0
+        coordinator = self._server_coordinator
+        async with coordinator.lock():
+            now = time.monotonic()
+            succeeded_at = coordinator._last_start_server_succeeded_at
+            if succeeded_at is not None and now - succeeded_at < 2.0:
+                return True
+            attempted_at = coordinator._last_start_server_attempt
+            if attempted_at is not None and now - attempted_at < 10.0:
+                return False
+            executable = self._resolve_adb_executable()
+            if not executable:
+                return False
+            coordinator._last_start_server_attempt = now
+            kwargs: dict[str, object] = {
+                "stdin": asyncio.subprocess.DEVNULL,
+                "stdout": asyncio.subprocess.DEVNULL,
+                "stderr": asyncio.subprocess.DEVNULL,
+            }
+            if os.name == "nt":
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            # Keep the process handle even when cancellation arrives during creation.
+            start = asyncio.create_task(asyncio.create_subprocess_exec(executable, "start-server", **kwargs))
+            try:
+                proc = await asyncio.shield(start)
+                async with asyncio.timeout(5.0):
+                    await proc.wait()
+            except (TimeoutError, asyncio.CancelledError) as error:
+                try:
+                    with suppress(OSError):
+                        proc = await start
+                        with suppress(OSError):
+                            proc.kill()
+                        await proc.wait()
+                finally:
+                    if isinstance(error, asyncio.CancelledError) and coordinator._last_start_server_attempt == now:
+                        coordinator._last_start_server_attempt = None
+                if isinstance(error, asyncio.CancelledError):
+                    raise
+                succeeded = False
+            except OSError:
+                succeeded = False
+            else:
+                succeeded = proc.returncode == 0
+            if coordinator._last_start_server_attempt == now:
+                finished_at = time.monotonic()
+                coordinator._last_start_server_attempt = None if succeeded else finished_at
+                if succeeded:
+                    coordinator._last_start_server_succeeded_at = finished_at
+            return succeeded
 
     @staticmethod
     def _configure_socket(writer: asyncio.StreamWriter) -> None:
@@ -260,7 +303,7 @@ class AdbRawScreencapCapturer:
             try:
                 result = await self._capture_raw_once(node_id)
             except ConnectionRefusedError:
-                self._serial_cache.clear()
+                self.clear_serial_cache(node_id)
                 if not await self._ensure_adb_server():
                     raise
                 result = await self._capture_raw_once(node_id)

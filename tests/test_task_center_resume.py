@@ -325,7 +325,7 @@ class TaskCenterResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(node.run_action_epoch_started_at)
         self.assertNotEqual(node.run_action_epoch_started_at, previous_epoch)
 
-    async def test_reboot_settles_before_archiving_remote_or_local_screenshots(self) -> None:
+    async def test_reboot_clears_inspection_state_and_temp_without_creating_archives(self) -> None:
         root = Path(self.temp_dir.name)
         source = root / "temp"
         output = root / "output"
@@ -356,11 +356,7 @@ class TaskCenterResumeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(node.last_screen_time, node.run_action_epoch_started_at)
                 self.assertEqual(node.run_active_task_results, {})
                 self.assertEqual(node.death_time, original_death + timedelta(minutes=10))
-                if commands is remote:
-                    self.assertFalse(list(output.iterdir()))
-                else:
-                    self.assertEqual((output / "1_20_A.png").read_bytes(), b"before")
-                    self.assertEqual((output / "1_20_B.png").read_bytes(), b"after")
+                self.assertFalse(list(output.iterdir()))
 
         self.assertEqual([call.args[1] for call in remote_requests.await_args_list], ["reboot", "delete_number_temp_files"])
         self.assertIn(("delete_number_temp_files", "default", 1), local.calls)

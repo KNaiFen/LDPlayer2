@@ -27,6 +27,7 @@ import numpy as np
 from .config import AppConfig, PROJECT_ROOT, load_config
 from .config_recovery import atomic_write_bytes
 from .identity import validate_core_id
+from .live_capture import validate_png_ihdr_dimensions
 from .logger import log
 from .sqlite_helpers import SQLiteAccess
 
@@ -64,9 +65,13 @@ def _validated_preview_file_size(path: Path) -> int | None:
         return None
     try:
         data = path.read_bytes()
-    except OSError:
+        if not data:
+            return None
+        if path.suffix == ".png":
+            validate_png_ihdr_dimensions(data)
+        image = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+    except (OSError, ValueError, cv2.error):
         return None
-    image = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
     return len(data) if image is not None else None
 
 
@@ -554,6 +559,16 @@ class PreviewHistoryStore:
         )
         return int(row["count"]) if row is not None else 0
 
+    def filename(self, core_id: str, node_id: int, image_id: str) -> str | None:
+        row = self._read(
+            "load preview history filename",
+            lambda conn: conn.execute(
+                "SELECT filename FROM preview_history WHERE core_id = ? AND node_id = ? AND image_id = ?",
+                (core_id, node_id, image_id),
+            ).fetchone(),
+        )
+        return str(row["filename"]) if row is not None else None
+
     def bulk_upsert(
         self,
         rows: Iterable[tuple[Any, ...]],
@@ -811,13 +826,13 @@ class PreviewHistoryStore:
     def preview_history_rebuild_rows(
         self,
         rebuild_generation: int,
-    ) -> list[tuple[str, int, str, str]]:
+    ) -> list[tuple[str, int, str, str, str]]:
         generation = max(1, int(rebuild_generation))
 
         def _rows(conn: sqlite3.Connection) -> list[sqlite3.Row]:
             return conn.execute(
                 """
-                SELECT core_id, node_id, image_id, indexed_at
+                SELECT core_id, node_id, image_id, indexed_at, filename
                 FROM preview_history
                 WHERE rebuild_generation = ?
                 ORDER BY core_id ASC, node_id ASC, image_id ASC
@@ -832,6 +847,7 @@ class PreviewHistoryStore:
                 int(row["node_id"]),
                 str(row["image_id"]),
                 str(row["indexed_at"]),
+                str(row["filename"]),
             )
             for row in rows
         ]
@@ -1191,7 +1207,7 @@ class RemoteCoreRegistry:
         self._preview_history_rebuild_total_nodes = 0
         self._preview_history_rebuild_scanned_nodes = 0
         self._preview_history_rebuild_node_index = 0
-        self._preview_history_rebuild_paths: list[Path] = []
+        self._preview_history_rebuild_paths: list[list[Path]] = []
         self._preview_history_rebuild_file_index = 0
         self._preview_history_rebuild_cursor: tuple[str | None, int | None, str | None] | None = None
         self._preview_history_index_verified = False
@@ -1532,7 +1548,29 @@ class RemoteCoreRegistry:
 
     def preview_history_path(self, core_id: str, node_id: int, image_id: str) -> Path:
         safe_id = self._validate_preview_history_id(image_id)
+        filename = self.preview_history_store.filename(validate_core_id(core_id), int(node_id), safe_id)
+        existing = self.resolve_existing_preview_history_path(core_id, node_id, safe_id, preferred_filename=filename)
+        if existing is not None:
+            return existing
         return self.preview_history_dir(core_id, node_id) / f"{safe_id}.jpg"
+
+    @staticmethod
+    def _preview_history_extensions(image_id: str) -> tuple[str, str]:
+        return (".png", ".jpg") if image_id.endswith(".event") else (".jpg", ".png")
+
+    def resolve_existing_preview_history_path(
+        self, core_id: str, node_id: int, image_id: str, *, preferred_filename: str | None = None,
+    ) -> Path | None:
+        safe_id = self._validate_preview_history_id(image_id)
+        history_dir = self.preview_history_dir(core_id, node_id)
+        filenames = [f"{safe_id}{extension}" for extension in self._preview_history_extensions(safe_id)]
+        if preferred_filename == filenames[1]:
+            filenames.reverse()
+        for filename in filenames:
+            path = history_dir / filename
+            if not path.is_symlink() and path.is_file():
+                return path
+        return None
 
     def preview_history_thumbnail_path(self, core_id: str, node_id: int, image_id: str) -> Path:
         safe_id = self._validate_preview_history_id(image_id)
@@ -1619,12 +1657,24 @@ class RemoteCoreRegistry:
         captured_at: datetime,
         event_preview: bool,
     ) -> Path:
-        preview_data, image = self._prepare_preview_jpeg(data, content_type)
+        normalized_type = (content_type or "").split(";", 1)[0].strip().lower()
+        event_png = event_preview and normalized_type == "image/png"
+        if event_png:
+            validate_png_ihdr_dimensions(data)
+            try:
+                preview_data, image = self._prepare_preview_jpeg(data, content_type, preserve_original=True)
+            except cv2.error as error:
+                raise ValueError("preview PNG could not be decoded") from error
+        else:
+            preview_data, image = self._prepare_preview_jpeg(data, content_type)
         path = self.preview_path(core_id, node_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         self._write_bytes_atomically(path, preview_data)
         self.preview_thumbnail_path(core_id, node_id).unlink(missing_ok=True)
-        self._save_preview_history(core_id, node_id, preview_data, captured_at, event_preview=event_preview, image=image)
+        self._save_preview_history(
+            core_id, node_id, data if event_png else preview_data, captured_at,
+            event_preview=event_preview, image=image, extension=".png" if event_png else ".jpg",
+        )
         self._prune_preview_history(core_id, node_id)
         return path
 
@@ -1645,6 +1695,7 @@ class RemoteCoreRegistry:
         *,
         quality: int | None = None,
         max_edge: int | None = None,
+        preserve_original: bool = False,
     ) -> tuple[bytes, np.ndarray]:
         normalized_type = (content_type or "").split(";", 1)[0].strip().lower()
         encoded = np.frombuffer(data, dtype=np.uint8)
@@ -1671,11 +1722,11 @@ class RemoteCoreRegistry:
             and not needs_resize
         ):
             return data, image
-        image = self._resize_preview_image(image, jpeg_max_edge)
-        ok, jpeg = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), jpeg_quality])
+        resized = self._resize_preview_image(image, jpeg_max_edge)
+        ok, jpeg = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), jpeg_quality])
         if not ok:
             raise ValueError("preview image could not be encoded as jpeg")
-        return jpeg.tobytes(), image
+        return jpeg.tobytes(), image if preserve_original else resized
 
     def list_preview_history(self, core_id: str, node_id: int) -> list[dict[str, Any]]:
         self._prune_preview_history(core_id, node_id)
@@ -1854,16 +1905,18 @@ class RemoteCoreRegistry:
         *,
         event_preview: bool = False,
         image: np.ndarray | None = None,
+        extension: str = ".jpg",
     ) -> Path:
+        if extension not in {".jpg", ".png"}:
+            raise ValueError("invalid preview history extension")
         base_image_id = self._preview_history_id(captured_at, data)
         image_id = f"{base_image_id}.event" if event_preview else base_image_id
         history_dir = self.preview_history_dir(core_id, node_id)
         history_dir.mkdir(parents=True, exist_ok=True)
-        path = history_dir / f"{image_id}.jpg"
-        if path.exists():
+        if any((history_dir / f"{image_id}{suffix}").exists() for suffix in (".jpg", ".png")):
             suffix = uuid.uuid4().hex[:6]
             image_id = f"{base_image_id}-{suffix}.event" if event_preview else f"{base_image_id}-{suffix}"
-            path = history_dir / f"{image_id}.jpg"
+        path = history_dir / f"{image_id}{extension}"
         thumbnail_path = history_dir / f"{image_id}.thumb.jpg"
         thumbnail_data = self._preview_thumbnail_bytes(
             data,
@@ -1908,15 +1961,15 @@ class RemoteCoreRegistry:
             event_cutoff=event_cutoff,
         )
         expired_ids: list[str] = []
+        history_dir = self.preview_history_dir(core_id, node_id)
         for image_id in expired_image_ids:
             try:
-                path = self.preview_history_path(core_id, node_id, image_id)
+                safe_id = self._validate_preview_history_id(image_id)
             except ValueError:
                 expired_ids.append(image_id)
                 continue
-            path.unlink(missing_ok=True)
-            path.with_name(f"{path.stem}.thumb.jpg").unlink(missing_ok=True)
-            path.with_name(f"{path.stem}.timeline.thumb.jpg").unlink(missing_ok=True)
+            for suffix in (".jpg", ".png", ".thumb.jpg", ".timeline.thumb.jpg"):
+                (history_dir / f"{safe_id}{suffix}").unlink(missing_ok=True)
             expired_ids.append(image_id)
         self.preview_history_store.delete(validate_core_id(core_id), int(node_id), expired_ids)
 
@@ -1926,11 +1979,13 @@ class RemoteCoreRegistry:
         for item in items:
             image_id = str(item.get("id") or "")
             try:
-                path = self.preview_history_path(core_id, node_id, image_id)
+                path = self.resolve_existing_preview_history_path(
+                    core_id, node_id, image_id, preferred_filename=item.get("filename"),
+                )
             except ValueError:
                 stale_ids.append(image_id)
                 continue
-            if path.exists() and path.is_file():
+            if path is not None:
                 kept.append(item)
             else:
                 stale_ids.append(image_id)
@@ -1996,14 +2051,16 @@ class RemoteCoreRegistry:
                 self._preview_history_rebuild_advance_to_next_node()
                 continue
             core_id, node_id, _ = self._preview_history_rebuild_nodes[self._preview_history_rebuild_node_index]
-            path = self._preview_history_rebuild_paths[self._preview_history_rebuild_file_index]
+            candidates = self._preview_history_rebuild_paths[self._preview_history_rebuild_file_index]
             self._preview_history_rebuild_file_index += 1
             last_cursor_core_id = core_id
             last_cursor_node_id = node_id
-            last_cursor_image_id = path.stem
-            row = self._preview_history_row_from_path(core_id, node_id, path, indexed_at=indexed_at)
-            if row is not None:
-                rows.append(row)
+            last_cursor_image_id = candidates[0].stem
+            for path in candidates:
+                row = self._preview_history_row_from_path(core_id, node_id, path, indexed_at=indexed_at)
+                if row is not None:
+                    rows.append(row)
+                    break
         self.preview_history_store.bulk_upsert(rows, rebuild_generation=rebuild_generation)
         self._preview_history_rebuild_advance_to_next_node()
         if not self._preview_history_rebuild_has_pending_work():
@@ -2042,20 +2099,15 @@ class RemoteCoreRegistry:
         rebuild_generation: int,
     ) -> list[tuple[str, int, str, str]]:
         stale_rows: list[tuple[str, int, str, str]] = []
-        for core_id, node_id, image_id, indexed_at in (
+        for core_id, node_id, image_id, indexed_at, filename in (
             self.preview_history_store.preview_history_rebuild_rows(rebuild_generation)
         ):
             try:
-                path = self.preview_history_path(core_id, node_id, image_id)
-            except (TypeError, ValueError):
-                stale_rows.append((core_id, node_id, image_id, indexed_at))
-                continue
-            try:
-                file_stat = path.lstat()
-            except FileNotFoundError:
-                stale_rows.append((core_id, node_id, image_id, indexed_at))
-                continue
-            if not S_ISREG(file_stat.st_mode) or file_stat.st_size <= 0:
+                path = self.resolve_existing_preview_history_path(core_id, node_id, image_id, preferred_filename=filename)
+                file_stat = path.lstat() if path is not None else None
+            except (TypeError, ValueError, FileNotFoundError):
+                file_stat = None
+            if file_stat is None or not S_ISREG(file_stat.st_mode) or file_stat.st_size <= 0:
                 stale_rows.append((core_id, node_id, image_id, indexed_at))
         return stale_rows
 
@@ -2076,14 +2128,17 @@ class RemoteCoreRegistry:
 
     def _preview_history_image_paths(self, core_id: str, node_id: int) -> list[Path]:
         history_dir = self.preview_history_dir(core_id, node_id)
-        if not history_dir.exists() or not history_dir.is_dir():
-            return []
-        paths = [
-            path
-            for path in history_dir.glob("*.jpg")
-            if path.is_file() and not path.name.endswith(".thumb.jpg")
-        ]
-        return sorted(paths, key=lambda path: (self._preview_history_captured_at(path), path.name))
+        return sorted(self._preview_history_large_paths(history_dir), key=lambda path: (self._preview_history_captured_at(path), path.name))
+
+    @staticmethod
+    def _preview_history_large_paths(history_dir: Path) -> Iterator[Path]:
+        if history_dir.is_dir():
+            for path in history_dir.iterdir():
+                if (
+                    path.suffix in {".jpg", ".png"} and not path.stem.endswith(".thumb")
+                    and not path.is_symlink() and path.is_file()
+                ):
+                    yield path
 
     @staticmethod
     def _preview_history_id(captured_at: datetime, data: bytes) -> str:
@@ -2205,18 +2260,17 @@ class RemoteCoreRegistry:
         self._preview_history_rebuild_paths = []
         self._preview_history_rebuild_file_index = 0
 
-    def _preview_history_rebuild_paths_for_node(self, history_dir: Path, *, after_image_id: str | None) -> list[Path]:
-        if not history_dir.exists() or not history_dir.is_dir():
-            return []
-        paths = [
-            path
-            for path in history_dir.iterdir()
-            if path.is_file()
-            and path.name.endswith(".jpg")
-            and not path.name.endswith(".thumb.jpg")
-            and (after_image_id is None or path.stem > after_image_id)
+    def _preview_history_rebuild_paths_for_node(
+        self, history_dir: Path, *, after_image_id: str | None,
+    ) -> list[list[Path]]:
+        groups: dict[str, list[Path]] = {}
+        for path in self._preview_history_large_paths(history_dir):
+            if after_image_id is None or path.stem > after_image_id:
+                groups.setdefault(path.stem, []).append(path)
+        return [
+            sorted(groups[image_id], key=lambda path: path.suffix != self._preview_history_extensions(image_id)[0])
+            for image_id in sorted(groups)
         ]
-        return sorted(paths, key=lambda path: path.stem)
 
     def _preview_history_row_from_path(
         self,

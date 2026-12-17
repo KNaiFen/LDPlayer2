@@ -1444,6 +1444,68 @@ class PreviewHistoryTests(unittest.TestCase):
         self.assertIsInstance(item["captured_at_ms"], int)
         self.assertGreater(item["size"], 0)
 
+    def test_mixed_preview_history_downloads_untouched_event_png_and_jpeg_derivatives(self) -> None:
+        core = api.config.cores[0]
+        node = next(item for item in api.config.nodes if item.core_id == core.id)
+        base = f"/cores/{core.id}/nodes/{node.node_id}/preview"
+        pixels = np.random.default_rng(7).integers(0, 256, (180, 320, 3), dtype=np.uint8)
+        png = cv2.imencode(".png", pixels, [cv2.IMWRITE_PNG_COMPRESSION, 0])[1].tobytes()
+        history_dir = api.core_registry.preview_history_dir(core.id, node.node_id)
+        configured = replace(api.config, console=replace(api.config.console, preview_large_max_edge=160))
+        with patch.object(api.core_registry, "config", configured), TestClient(api.app) as client:
+            for body, content_type, event in (
+                (preview_jpeg(50), "image/jpeg", False),
+                (preview_jpeg(75), "image/jpeg", True),
+                (png, "image/png", True),
+            ):
+                headers = {"X-Core-Token": core.token, "Content-Type": content_type}
+                if event:
+                    headers["X-Preview-Kind"] = "event"
+                response = client.post(base, content=body, headers=headers)
+                self.assertEqual(response.status_code, 200, response.text)
+            auth = auth_headers(client)
+            listing = client.get(f"{base}/history", headers=auth)
+            self.assertEqual(listing.status_code, 200, listing.text)
+            items = listing.json()["items"]
+            self.assertEqual(len(items), 3)
+            self.assertEqual({(item["event_preview"], Path(item["filename"]).suffix) for item in items}, {
+                (False, ".jpg"), (True, ".jpg"), (True, ".png"),
+            })
+            for item in items:
+                url = f"{base}/history/{item['id']}"
+                response = client.get(url, headers=auth)
+                self.assertEqual(response.status_code, 200, response.text)
+                extension = Path(item["filename"]).suffix
+                self.assertEqual(response.headers["content-type"], "image/png" if extension == ".png" else "image/jpeg")
+                self.assertEqual(response.headers["cache-control"], "public, max-age=31536000, immutable")
+                if extension == ".png":
+                    self.assertTrue(item["filename"].endswith(".event.png"))
+                    self.assertEqual(response.content, png)
+                    self.assertEqual((history_dir / item["filename"]).read_bytes(), png)
+                    np.testing.assert_array_equal(cv2.imdecode(np.frombuffer(response.content, np.uint8), cv2.IMREAD_COLOR), pixels)
+                    thumbnail = client.get(f"{url}/thumbnail", headers=auth)
+                    self.assertEqual(thumbnail.status_code, 200, thumbnail.text)
+                    self.assertEqual(thumbnail.headers["content-type"], "image/jpeg")
+                    self.assertTrue(thumbnail.content.startswith(b"\xff\xd8\xff"))
+                elif item["event_preview"]:
+                    # A same-ID PNG rejected by index rebuild must not shadow its indexed JPEG.
+                    sibling = history_dir / f"{item['id']}.png"
+                    sibling.write_bytes(b"broken png")
+                    again = client.get(url, headers=auth)
+                    self.assertEqual(again.headers["content-type"], "image/jpeg")
+                    self.assertEqual(again.content, response.content)
+            latest = client.get(f"{base}/latest", headers=auth)
+            self.assertEqual(latest.status_code, 200, latest.text)
+            self.assertEqual(latest.headers["content-type"], "image/jpeg")
+            self.assertEqual(cv2.imdecode(np.frombuffer(latest.content, np.uint8), cv2.IMREAD_COLOR).shape[:2], (90, 160))
+            oversized = png[:16] + (4097).to_bytes(4, "big") + png[20:]
+            for malformed in (oversized, png[:32]):
+                response = client.post(base, content=malformed, headers={
+                    "X-Core-Token": core.token, "Content-Type": "image/png", "X-Preview-Kind": "event",
+                })
+                self.assertEqual(response.status_code, 422, response.text)
+            self.assertEqual(api.core_registry.preview_history_store.count(), 3)
+
     def test_thumbnail_preserves_orientation_and_does_not_upscale(self) -> None:
         cases = [
             ("landscape", preview_jpeg(40, width=284, height=160), (80, 142)),
@@ -1978,6 +2040,25 @@ class PreviewHistoryTests(unittest.TestCase):
         self.assertEqual(len(items), 1)
         self.assertTrue(items[0]["event_preview"])
         self.assertEqual(items[0]["captured_at"], recent_time.isoformat())
+
+    def test_expired_event_png_prunes_both_big_formats_and_thumbnail_variants(self) -> None:
+        registry = api.core_registry
+        core = api.config.cores[0]
+        node = next(item for item in api.config.nodes if item.core_id == core.id)
+        history_dir = registry.preview_history_dir(core.id, node.node_id)
+        captured_at = datetime.now() - timedelta(days=api.config.console.preview_event_retention_days + 1)
+        png = preview_png(30)
+        path = registry._save_preview_history(core.id, node.node_id, png, captured_at, event_preview=True, extension=".png")
+        image_id = path.stem
+        for suffix in (".jpg", ".timeline.thumb.jpg"):
+            (history_dir / f"{image_id}{suffix}").write_bytes(preview_jpeg(30))
+        self.assertEqual(registry.preview_history_store.count(), 1)
+        self.assertEqual(len(list(history_dir.iterdir())), 4)
+
+        self.assertEqual(registry.list_preview_history(core.id, node.node_id), [])
+
+        self.assertEqual(registry.preview_history_store.count(), 0)
+        self.assertEqual(list(history_dir.iterdir()), [])
 
 
 if __name__ == "__main__":

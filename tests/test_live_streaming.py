@@ -12,7 +12,7 @@ from threading import Event
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import cv2
 from fastapi import FastAPI
@@ -38,6 +38,7 @@ from ldplayer2_core.live_capture import (
     AdbH264StreamCapturer,
     AdbRawCaptureError,
     AdbRawScreencapCapturer,
+    AdbServerCoordinator,
     compute_h264_dimensions,
     decode_raw_screencap_view,
 )
@@ -188,6 +189,8 @@ class AdbH264CaptureTests(unittest.IsolatedAsyncioTestCase):
                     command = await service()
                     if command == "exec:wm size":
                         writer.write(b"OKAYPhysical size: 1280x720\r\nOverride size: 960x540\r\n")
+                    elif command == "exec:/system/bin/screencap":
+                        writer.write(b"OKAY" + raw_frame())
                     else:
                         await recording(reader, writer)
                         completed.set()
@@ -248,6 +251,73 @@ class AdbH264CaptureTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(AdbH264CaptureError, "first H.264 IDR"):
                 await asyncio.wait_for(anext(capture.stream_segment(1, 480, 270, 800_000, first_frame_timeout=0.12)), 0.5)
             await asyncio.wait_for(completed.wait(), 0.5)
+
+    async def test_shared_adb_cold_start_retries_both_capturers_and_recovers_after_cancellation(self):
+        async def recording(_, writer):
+            writer.write(b"OKAY" + annex_b(SPS_480, PPS, IDR))
+
+        for cancel_raw in (False, True):
+            with self.subTest(cancel_raw=cancel_raw):
+                online = False
+                waiting, both_refused, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+                refused = 0
+                real_open = asyncio.open_connection
+
+                async def connect(host, port):
+                    nonlocal refused
+                    if not online:
+                        refused += 1
+                        if refused == 2:
+                            both_refused.set()
+                        raise ConnectionRefusedError("ADB is offline")
+                    return await real_open(host, port)
+
+                async def first_wait():
+                    nonlocal online
+                    waiting.set()
+                    await release.wait()
+                    if not first.killed:
+                        online = True
+                    return first.returncode
+
+                def kill_first():
+                    first.killed, first.returncode = True, -1
+                    release.set()
+
+                async def second_wait():
+                    nonlocal online
+                    online = True
+                    return 0
+
+                first = SimpleNamespace(killed=False, returncode=0, wait=AsyncMock(side_effect=first_wait), kill=kill_first)
+                second = SimpleNamespace(returncode=0, wait=AsyncMock(side_effect=second_wait))
+                spawn = AsyncMock(side_effect=[first, second])
+                async with self.adb(recording) as (server_capture, _, _):
+                    coordinator = AdbServerCoordinator()
+                    options = dict(port=server_capture.port, adb_executable="fake-adb", server_coordinator=coordinator)
+                    raw, h264 = AdbRawScreencapCapturer(**options), AdbH264StreamCapturer(**options)
+                    with (
+                        patch("ldplayer2_core.live_capture.asyncio.open_connection", side_effect=connect),
+                        patch("ldplayer2_core.live_capture.asyncio.create_subprocess_exec", spawn),
+                    ):
+                        async with asyncio.timeout(3):
+                            async with aclosing(h264.stream_segment(1, 480, 270, 800_000)) as stream:
+                                raw_task = asyncio.create_task(raw.capture_raw(1))
+                                await waiting.wait()
+                                h264_task = asyncio.create_task(anext(stream))
+                                await both_refused.wait()
+                                self.assertEqual(spawn.await_count, 1)
+                                if cancel_raw:
+                                    raw_task.cancel()
+                                    with self.assertRaises(asyncio.CancelledError):
+                                        await raw_task
+                                else:
+                                    release.set()
+                                    self.assertEqual(await raw_task, raw_frame())
+                                self.assertEqual(await h264_task, replace(IDR_AU, nals=(IDR,)))
+                self.assertEqual(spawn.await_count, 2 if cancel_raw else 1)
+                self.assertEqual(first.killed, cancel_raw)
+                self.assertEqual(first.wait.await_count, 2 if cancel_raw else 1)
 
 
 class AdbScreencapTests(unittest.IsolatedAsyncioTestCase):
@@ -441,7 +511,7 @@ class AdbScreencapTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(spawn.await_args.kwargs["stdout"], asyncio.subprocess.DEVNULL)
         self.assertEqual(spawn.await_args.kwargs["stderr"], asyncio.subprocess.DEVNULL)
 
-        # Within the 10s throttle window, a repeated ConnectionRefusedError fails without respawning adb.
+        # A recent success permits a retry without respawning adb.
         with (
             patch("ldplayer2_core.live_capture.asyncio.open_connection", side_effect=ConnectionRefusedError("still down")),
             patch("ldplayer2_core.live_capture.asyncio.create_subprocess_exec", spawn),
@@ -450,8 +520,43 @@ class AdbScreencapTests(unittest.IsolatedAsyncioTestCase):
                 await capturer.capture_raw(1)
         self.assertEqual(spawn.await_count, 1)
 
+    async def test_adb_start_timeout_reaps_process_and_cools_down_until_reset(self):
+        capturer = AdbRawScreencapCapturer(adb_executable="fake-adb")
+        timed_out = SimpleNamespace(wait=AsyncMock(side_effect=[TimeoutError(), -1]), kill=Mock())
+        started = SimpleNamespace(returncode=0, wait=AsyncMock(return_value=0))
+        with patch("ldplayer2_core.live_capture.asyncio.create_subprocess_exec", side_effect=[timed_out, started]) as spawn:
+            self.assertFalse(await capturer._ensure_adb_server())
+            timed_out.kill.assert_called_once()
+            self.assertEqual(timed_out.wait.await_count, 2)
+            self.assertFalse(await capturer._ensure_adb_server())
+            spawn.assert_awaited_once()
+            capturer.clear_serial_cache(reset_server_cooldown=True)
+            self.assertTrue(await capturer._ensure_adb_server())
+            self.assertEqual(spawn.await_count, 2)
+
 
 class CoreLiveStreamingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_node_lifecycle_and_adb_restart_clear_both_serial_caches(self):
+        agent = CoreAgent(agent_config())
+        raw, h264 = agent.raw_live_capturer, agent.h264_live_capturer
+        coordinator = raw._server_coordinator
+        self.assertIs(coordinator, h264._server_coordinator)
+        agent.commands = SimpleNamespace(**{
+            name: AsyncMock() for name in ("launch", "quit", "reboot", "quitall", "adb_restart")
+        })
+        for command in ("launch", "quit", "reboot", "quitall", "adb_restart"):
+            with self.subTest(command=command):
+                coordinator._last_start_server_attempt = 10.0
+                coordinator._last_start_server_succeeded_at = 11.0
+                for capturer in (raw, h264):
+                    capturer._serial_cache.update({1: "old-serial", 2: "other-serial"})
+                await agent._handle_command(command, {"node_id": 1})
+                expected = {} if command in {"quitall", "adb_restart"} else {2: "other-serial"}
+                self.assertEqual(raw._serial_cache, expected)
+                self.assertEqual(h264._serial_cache, expected)
+                self.assertEqual(coordinator._last_start_server_attempt, None if command == "adb_restart" else 10.0)
+                self.assertEqual(coordinator._last_start_server_succeeded_at, None if command == "adb_restart" else 11.0)
+
     @staticmethod
     def payload(session_id="session"):
         return dict(session_id=session_id, node_id=1, max_edge=480, quality=65, compression_mode="core", max_fps=8.0)

@@ -1179,3 +1179,108 @@ test("live preview logic resolves clarity presets, websocket URLs, and stream te
   const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]).buffer;
   assert.strictEqual(parseLiveBinaryFrame(jpegBytes).format, "jpeg");
 });
+
+test("fMP4 box timestamp parsing and keyframe-safe MSE buffer trimming", () => {
+  const {
+    DEFAULT_FMP4_TIMESCALE,
+    parseFmp4DecodeTimeSeconds,
+    parseFmp4Timescale,
+    selectSafeKeyframeTrimEnd,
+  } = loadTsModule("features/nodes/livePreviewLogic.ts");
+
+  function mp4Box(type, ...parts) {
+    const total = 8 + parts.reduce((sum, part) => sum + part.byteLength, 0);
+    const out = new Uint8Array(total);
+    const view = new DataView(out.buffer);
+    view.setUint32(0, total, false);
+    for (let i = 0; i < 4; i += 1) out[4 + i] = type.charCodeAt(i);
+    let offset = 8;
+    for (const part of parts) {
+      out.set(part, offset);
+      offset += part.byteLength;
+    }
+    return out;
+  }
+
+  // Version 0 mdhd (timescale = 90000)
+  const mdhdPayloadV0 = new Uint8Array(24);
+  new DataView(mdhdPayloadV0.buffer).setUint32(12, 90_000, false);
+  const initV0 = mp4Box("moov", mp4Box("trak", mp4Box("mdia", mp4Box("mdhd", mdhdPayloadV0))));
+  assert.strictEqual(parseFmp4Timescale(initV0), 90_000);
+
+  // Version 1 mdhd (timescale = 48000)
+  const mdhdPayloadV1 = new Uint8Array(32);
+  mdhdPayloadV1[0] = 1;
+  new DataView(mdhdPayloadV1.buffer).setUint32(20, 48_000, false);
+  const initV1 = mp4Box("moov", mp4Box("trak", mp4Box("mdia", mp4Box("mdhd", mdhdPayloadV1))));
+  assert.strictEqual(parseFmp4Timescale(initV1), 48_000);
+
+  // Malformed init falls back to default timescale
+  assert.strictEqual(parseFmp4Timescale(new Uint8Array([0, 0, 0, 4])), DEFAULT_FMP4_TIMESCALE);
+
+  // Version 1 64-bit tfdt matching Fmp4Muxer (base_media_decode_time = 720000 => 8.0s @ 90kHz)
+  const tfdtPayloadV1 = new Uint8Array(12);
+  tfdtPayloadV1[0] = 1;
+  new DataView(tfdtPayloadV1.buffer).setUint32(4, 0, false);
+  new DataView(tfdtPayloadV1.buffer).setUint32(8, 720_000, false);
+  const moofV1 = mp4Box("moof", mp4Box("traf", mp4Box("tfdt", tfdtPayloadV1)));
+  assert.strictEqual(parseFmp4DecodeTimeSeconds(moofV1, 90_000), 8.0);
+
+  // Version 0 32-bit tfdt
+  const tfdtPayloadV0 = new Uint8Array(8);
+  new DataView(tfdtPayloadV0.buffer).setUint32(4, 45_000, false);
+  const moofV0 = mp4Box("moof", mp4Box("traf", mp4Box("tfdt", tfdtPayloadV0)));
+  assert.strictEqual(parseFmp4DecodeTimeSeconds(moofV0, 90_000), 0.5);
+
+  assert.strictEqual(parseFmp4DecodeTimeSeconds(new Uint8Array([0, 0, 0, 8, 0, 0, 0, 0])), null);
+
+  // Single-IDR stream must NEVER trim inside the active GOP, even long past 7s
+  assert.strictEqual(
+    selectSafeKeyframeTrimEnd({
+      earliest: 0,
+      currentTime: 120,
+      keyframeTimes: [0],
+      keepBehindSeconds: 2,
+      minTriggerSeconds: 5,
+    }),
+    null,
+  );
+
+  // Second IDR at 8s is not safe to trim until currentTime >= 10s (keepBehind = 2s)
+  assert.strictEqual(
+    selectSafeKeyframeTrimEnd({
+      earliest: 0,
+      currentTime: 9.5,
+      keyframeTimes: [0, 8.0],
+      keepBehindSeconds: 2,
+      minTriggerSeconds: 5,
+    }),
+    null,
+  );
+
+  // Once currentTime >= 10s, trim strictly before the 8.0s keyframe
+  assert.deepStrictEqual(
+    selectSafeKeyframeTrimEnd({
+      earliest: 0,
+      currentTime: 10.5,
+      keyframeTimes: [0, 8.0],
+      keepBehindSeconds: 2,
+      minTriggerSeconds: 5,
+      safetyEpsilonSeconds: 0.01,
+    }),
+    { trimEnd: 7.99, nextStartKeyframe: 8.0 },
+  );
+
+  // Multiple completed GOPs select the newest safe keyframe boundary
+  assert.deepStrictEqual(
+    selectSafeKeyframeTrimEnd({
+      earliest: 0,
+      currentTime: 20.0,
+      keyframeTimes: [0, 8.0, 16.0, 24.0],
+      keepBehindSeconds: 2,
+      minTriggerSeconds: 5,
+      safetyEpsilonSeconds: 0.01,
+    }),
+    { trimEnd: 15.99, nextStartKeyframe: 16.0 },
+  );
+});

@@ -62,9 +62,137 @@ export function resolveLiveWebSocketUrl(
 }
 
 export const DEFAULT_H264_PROBE_MIME = 'video/mp4; codecs="avc1.42E01E"';
+export const DEFAULT_FMP4_TIMESCALE = 90_000;
 export const LDMP_KIND_INIT = 1;
 export const LDMP_KIND_KEYFRAME = 2;
 export const LDMP_KIND_DELTA = 3;
+
+const UINT32_MODULO = 4_294_967_296;
+
+function findMp4Box(
+  bytes: Uint8Array,
+  start: number,
+  end: number,
+  targetType: string,
+): { contentStart: number; boxEnd: number } | null {
+  const limit = Math.min(end, bytes.byteLength);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let offset = Math.max(0, start);
+  while (offset + 8 <= limit) {
+    let size = view.getUint32(offset, false);
+    let headerSize = 8;
+    if (size === 1) {
+      if (offset + 16 > limit) return null;
+      const hi = view.getUint32(offset + 8, false);
+      const lo = view.getUint32(offset + 12, false);
+      size = hi * UINT32_MODULO + lo;
+      headerSize = 16;
+    } else if (size === 0) {
+      size = limit - offset;
+    }
+    if (!Number.isSafeInteger(size) || size < headerSize || offset + size > limit) {
+      return null;
+    }
+    const boxEnd = offset + size;
+    if (
+      bytes[offset + 4] === targetType.charCodeAt(0)
+      && bytes[offset + 5] === targetType.charCodeAt(1)
+      && bytes[offset + 6] === targetType.charCodeAt(2)
+      && bytes[offset + 7] === targetType.charCodeAt(3)
+    ) {
+      return { contentStart: offset + headerSize, boxEnd };
+    }
+    offset = boxEnd;
+  }
+  return null;
+}
+
+export function parseFmp4Timescale(initSegment: Uint8Array): number {
+  const moov = findMp4Box(initSegment, 0, initSegment.byteLength, "moov");
+  if (!moov) return DEFAULT_FMP4_TIMESCALE;
+  const trak = findMp4Box(initSegment, moov.contentStart, moov.boxEnd, "trak");
+  if (!trak) return DEFAULT_FMP4_TIMESCALE;
+  const mdia = findMp4Box(initSegment, trak.contentStart, trak.boxEnd, "mdia");
+  if (!mdia) return DEFAULT_FMP4_TIMESCALE;
+  const mdhd = findMp4Box(initSegment, mdia.contentStart, mdia.boxEnd, "mdhd");
+  if (!mdhd || mdhd.contentStart + 4 > mdhd.boxEnd) return DEFAULT_FMP4_TIMESCALE;
+
+  const view = new DataView(initSegment.buffer, initSegment.byteOffset, initSegment.byteLength);
+  const version = initSegment[mdhd.contentStart];
+  const timescaleOffset = version === 1 ? mdhd.contentStart + 20 : version === 0 ? mdhd.contentStart + 12 : -1;
+  if (timescaleOffset < 0 || timescaleOffset + 4 > mdhd.boxEnd) {
+    return DEFAULT_FMP4_TIMESCALE;
+  }
+  const timescale = view.getUint32(timescaleOffset, false);
+  return timescale > 0 ? timescale : DEFAULT_FMP4_TIMESCALE;
+}
+
+export function parseFmp4DecodeTimeSeconds(
+  mediaSegment: Uint8Array,
+  timescale = DEFAULT_FMP4_TIMESCALE,
+): number | null {
+  if (!Number.isFinite(timescale) || timescale <= 0) return null;
+  const moof = findMp4Box(mediaSegment, 0, mediaSegment.byteLength, "moof");
+  if (!moof) return null;
+  const traf = findMp4Box(mediaSegment, moof.contentStart, moof.boxEnd, "traf");
+  if (!traf) return null;
+  const tfdt = findMp4Box(mediaSegment, traf.contentStart, traf.boxEnd, "tfdt");
+  if (!tfdt || tfdt.contentStart + 4 > tfdt.boxEnd) return null;
+
+  const view = new DataView(mediaSegment.buffer, mediaSegment.byteOffset, mediaSegment.byteLength);
+  const version = mediaSegment[tfdt.contentStart];
+  let decodeTime: number;
+  if (version === 0) {
+    if (tfdt.contentStart + 8 > tfdt.boxEnd) return null;
+    decodeTime = view.getUint32(tfdt.contentStart + 4, false);
+  } else if (version === 1) {
+    if (tfdt.contentStart + 12 > tfdt.boxEnd) return null;
+    const hi = view.getUint32(tfdt.contentStart + 4, false);
+    const lo = view.getUint32(tfdt.contentStart + 8, false);
+    decodeTime = hi * UINT32_MODULO + lo;
+  } else {
+    return null;
+  }
+  const seconds = decodeTime / timescale;
+  return Number.isFinite(seconds) && seconds >= 0 ? seconds : null;
+}
+
+export function selectSafeKeyframeTrimEnd(params: {
+  earliest: number;
+  currentTime: number;
+  keyframeTimes: readonly number[];
+  keepBehindSeconds: number;
+  minTriggerSeconds: number;
+  safetyEpsilonSeconds?: number;
+}): { trimEnd: number; nextStartKeyframe: number } | null {
+  const {
+    earliest,
+    currentTime,
+    keyframeTimes,
+    keepBehindSeconds,
+    minTriggerSeconds,
+    safetyEpsilonSeconds = 0.01,
+  } = params;
+  if (!Number.isFinite(earliest) || !Number.isFinite(currentTime)) return null;
+  const safeCutoff = currentTime - keepBehindSeconds;
+  let candidate: number | null = null;
+  for (const kfTime of keyframeTimes) {
+    if (
+      Number.isFinite(kfTime)
+      && kfTime <= safeCutoff
+      && kfTime - earliest >= minTriggerSeconds
+      && kfTime - safetyEpsilonSeconds > earliest + 0.05
+      && (candidate === null || kfTime > candidate)
+    ) {
+      candidate = kfTime;
+    }
+  }
+  if (candidate === null) return null;
+  return {
+    trimEnd: candidate - safetyEpsilonSeconds,
+    nextStartKeyframe: candidate,
+  };
+}
 
 export type ParsedLiveBinaryFrame =
   | {

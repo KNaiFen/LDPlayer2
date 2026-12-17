@@ -420,6 +420,7 @@ export type LivePreviewStatus = {
   refresh_interval_ms: number;
   lease_expires_at: string;
   transport?: "ws" | "poll" | string;
+  input_supported?: boolean;
   codec?: "h264" | "jpeg" | string;
   codec_mime?: string | null;
   capture_mode?: "raw" | "fallback_png" | "h264" | string | null;

@@ -44,6 +44,7 @@ from ldplayer2_core.image_hash import read_screenshot_image
 from ldplayer2_core.live_capture import (
     AdbH264CaptureError,
     AdbH264StreamCapturer,
+    AdbRawCaptureError,
     AdbRawScreencapCapturer,
     AdbServerCoordinator,
     compute_h264_dimensions,
@@ -52,7 +53,9 @@ from ldplayer2_core.live_capture import (
     encode_bgr_frame,
     h264_target_bitrate,
     is_frame_static,
+    normalized_to_pixel,
     raw_view_to_bgr,
+    resolve_live_input_dimensions,
     resize_image_to_max_edge,
 )
 from ldplayer2_core.safe_command_api import LDPlayerCommandAPI
@@ -80,6 +83,7 @@ SKIPPED_TEST_COMMANDS = {
     "delete_number_temp_files",
 }
 LIVE_STATS_INTERVAL_SECONDS = 5.0
+LIVE_INPUT_TEXT_MAX_BYTES = 4096
 CORE_AGENT_LOGGER_NAME = "ldplayer2.core_agent"
 SENSITIVE_LOG_KEY_PARTS = ("token", "password", "secret", "authorization", "x-core-token")
 UNVALIDATED_SCREENSHOT_LOG_KEYS = {"screenshot_name", "previous_screenshot_name"}
@@ -686,33 +690,72 @@ class CoreAgent:
                 if not isinstance(hello, dict) or hello.get("type") != "live.hello.ok":
                     raise ValueError("backend did not accept live.hello")
 
+                send_lock = asyncio.Lock()
+                inputs: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=2)
+                display_state: dict[str, tuple[int, int] | None] = {"display": None, "frame": None}
+
+                async def send(data: str | bytes) -> None:
+                    async with send_lock:
+                        await websocket.send(data)
+
+                async def send_ack(ack: dict[str, Any]) -> None:
+                    try:
+                        async with asyncio.timeout(1.0):
+                            await send(json.dumps(ack, ensure_ascii=False))
+                    except Exception as error:
+                        self.logger.warning("live input ack failed node_id=%s: %s", node_id, error)
+
                 async def receive_until_closed() -> None:
-                    async for _ in websocket:
-                        pass
+                    async for message in websocket:
+                        if not isinstance(message, str) or len(message) > LIVE_INPUT_TEXT_MAX_BYTES:
+                            continue
+                        try:
+                            if len(message.encode("utf-8")) > LIVE_INPUT_TEXT_MAX_BYTES:
+                                continue
+                            payload = json.loads(message)
+                        except (ValueError, RecursionError):
+                            continue
+                        if not isinstance(payload, dict) or payload.get("type") != "live.input":
+                            continue
+                        try:
+                            inputs.put_nowait(payload)
+                        except asyncio.QueueFull:
+                            await send_ack(self._live_input_ack(payload, ok=False, error="操作队列繁忙，请稍候"))
+
+                async def process_inputs() -> None:
+                    while True:
+                        payload = await inputs.get()
+                        try:
+                            ack = await self._execute_live_input(node_id, payload, display_state)
+                        except Exception as error:
+                            self.logger.warning("live input failed node_id=%s: %s", node_id, error)
+                            ack = self._live_input_ack(payload, ok=False, error=str(error)[:256])
+                        await send_ack(ack)
 
                 async def send_frames() -> None:
                     if codec == "h264":
                         capturer = self._active_h264_capturer()
                         if capturer is not None:
-                            if await self._send_live_h264_frames(websocket, capturer, node_id, max_edge):
+                            if await self._send_live_h264_frames(send, capturer, node_id, max_edge, display_state):
                                 return
                         else:
                             self.logger.warning("live H.264 unavailable node_id=%s, switching to JPEG", node_id)
                     await self._send_live_frames(
-                        websocket, node_id, max_edge, quality, compression_mode, fps, session_id=session_id,
+                        send, node_id, max_edge, quality, compression_mode, fps, display_state, session_id=session_id,
                         force_codec_meta="jpeg" if codec == "h264" else None,
                     )
 
                 recv_task = asyncio.create_task(receive_until_closed())
                 frame_task = asyncio.create_task(send_frames())
+                input_task = asyncio.create_task(process_inputs())
                 try:
                     done, _ = await asyncio.wait((recv_task, frame_task), return_when=asyncio.FIRST_COMPLETED)
                     for task in done:
                         task.result()
                 finally:
-                    recv_task.cancel()
-                    frame_task.cancel()
-                    await asyncio.gather(recv_task, frame_task, return_exceptions=True)
+                    for task in (recv_task, input_task, frame_task):
+                        task.cancel()
+                    await asyncio.gather(recv_task, input_task, frame_task, return_exceptions=True)
         except ConnectionClosedOK:
             pass
         except (OSError, TimeoutError, ValueError, WebSocketException) as error:
@@ -721,6 +764,53 @@ class CoreAgent:
             if self._live_stream_task is asyncio.current_task():
                 self._live_stream_task = None
                 self._live_stream_session_id = None
+
+    @staticmethod
+    def _live_input_ack(payload: dict[str, Any], **result: Any) -> dict[str, Any]:
+        return {
+            "type": "live.input.ack", "action": payload.get("action"), "viewer_gen": payload.get("viewer_gen"),
+            **({"id": payload["id"]} if "id" in payload else {}), **result,
+        }
+
+    async def _execute_live_input(
+        self, node_id: int, payload: dict[str, Any], display_state: dict[str, tuple[int, int] | None],
+    ) -> dict[str, Any]:
+        action = payload.get("action")
+        if action not in ("tap", "swipe", "key"):
+            return self._live_input_ack(payload, ok=False, error="invalid input payload")
+        if self.test_mode:
+            return self._live_input_ack(payload, ok=False, error="当前连接不支持实时操控")
+        capturer = self._active_h264_capturer() or self._active_raw_capturer()
+        method = getattr(capturer, {"tap": "input_tap", "swipe": "input_swipe", "key": "input_keyevent"}[action], None)
+        if not callable(method):
+            return self._live_input_ack(payload, ok=False, error="当前连接不支持实时操控")
+        try:
+            if action == "key":
+                key = payload["key"]
+                await method(node_id, key)
+                return self._live_input_ack(payload, ok=True, key=key)
+
+            if display_state["display"] is None:
+                probe = getattr(capturer, "probe_display_size", None)
+                if callable(probe):
+                    probed = await probe(node_id)
+                    # A full-resolution JPEG frame may have supplied dimensions during the probe.
+                    if display_state["display"] is None:
+                        display_state["display"] = probed
+            dimensions = resolve_live_input_dimensions(display_state["display"], display_state["frame"])
+            if dimensions is None:
+                return self._live_input_ack(payload, ok=False, error="无法确认模拟器分辨率")
+            if action == "tap":
+                x, y = normalized_to_pixel(payload["x"], payload["y"], *dimensions)
+                await method(node_id, x, y)
+            else:
+                x1, y1 = normalized_to_pixel(payload["x1"], payload["y1"], *dimensions)
+                x, y = normalized_to_pixel(payload["x2"], payload["y2"], *dimensions)
+                await method(node_id, x1, y1, x, y, payload.get("duration_ms", 200))
+            return self._live_input_ack(payload, ok=True, x=x, y=y)
+        except (AdbRawCaptureError, OSError, ValueError, KeyError, TypeError) as error:
+            self.logger.warning("live input failed node_id=%s: %s", node_id, error)
+            return self._live_input_ack(payload, ok=False, error=str(error)[:256])
 
     def _active_raw_capturer(self) -> Any | None:
         if self._raw_live_commands is not None and self.commands is not self._raw_live_commands:
@@ -744,11 +834,15 @@ class CoreAgent:
         return self.h264_live_capturer
 
     async def _send_live_h264_frames(
-        self, websocket: Any, capturer: AdbH264StreamCapturer, node_id: int, max_edge: int,
+        self, send: Callable[[str | bytes], Awaitable[None]], capturer: AdbH264StreamCapturer, node_id: int,
+        max_edge: int, display_state: dict[str, tuple[int, int] | None],
     ) -> bool:
         """Return False only when JPEG should take over before the first media packet."""
         keyframe_event = self._live_stream_keyframe_event
-        width, height = compute_h264_dimensions(*await capturer.query_display_size(node_id), max_edge)
+        probed = await capturer.probe_display_size(node_id)
+        if probed is not None:
+            display_state["display"] = probed
+        width, height = compute_h264_dimensions(*(probed or (1280, 720)), max_edge)
         bitrate = h264_target_bitrate(max_edge)
         muxer = Fmp4Muxer()
         sent_media = False
@@ -769,7 +863,7 @@ class CoreAgent:
                         if au is None:
                             if not segment_sent:
                                 continue
-                            await websocket.send(json.dumps({
+                            await send(json.dumps({
                                 "type": "live.heartbeat", "capture_mode": "h264",
                                 "width": display_width, "height": display_height, "skipped_static": True,
                             }))
@@ -780,19 +874,20 @@ class CoreAgent:
                                 continue
                             if (init := muxer.update_init(au.sps, au.pps)) is not None:
                                 generation, mime, display_width, display_height, init_bytes = init
-                                await websocket.send(json.dumps({
+                                display_state["frame"] = (display_width, display_height)
+                                await send(json.dumps({
                                     "type": "live.meta", "capture_mode": "h264", "codec": "h264",
                                     "codec_mime": mime, "width": display_width, "height": display_height,
                                 }))
                                 init_packet = pack_ldmp_packet(LDMP_INIT, generation, 0, init_bytes)
-                                await websocket.send(init_packet)
+                                await send(init_packet)
                             media = muxer.mux_access_unit(au)
                             packet = pack_ldmp_packet(
                                 LDMP_KEYFRAME if au.is_keyframe else LDMP_DELTA,
                                 muxer.init_gen, muxer.sequence_number, media,
                             )
                             sending = perf_counter()
-                            await websocket.send(packet)
+                            await send(packet)
                             stat_send_ms += (perf_counter() - sending) * 1000.0
                             stat_frames += 1
                             stat_bytes += len(packet)
@@ -802,7 +897,7 @@ class CoreAgent:
                         now = perf_counter()
                         elapsed = now - stats_started
                         if elapsed >= LIVE_STATS_INTERVAL_SECONDS and elapsed > 0:
-                            await websocket.send(json.dumps({
+                            await send(json.dumps({
                                 "type": "live.stats", "capture_ms": 0.0, "encode_ms": 0.0,
                                 "send_ms": round(stat_send_ms / stat_frames, 1) if stat_frames else 0.0,
                                 "captured": stat_frames, "sent": stat_frames, "skipped_static": 0,
@@ -821,11 +916,12 @@ class CoreAgent:
                 failures += 1
                 if failures >= 2:
                     self.logger.warning("live H.264 failed to resume node_id=%s: %s", node_id, error)
-                    await websocket.send(json.dumps({"type": "live.error", "error": str(error)[:512]}))
+                    await send(json.dumps({"type": "live.error", "error": str(error)[:512]}))
                     return True
 
     async def _send_live_frames(
-        self, websocket: Any, node_id: int, max_edge: int, quality: int, compression_mode: str, fps: float,
+        self, send: Callable[[str | bytes], Awaitable[None]], node_id: int, max_edge: int, quality: int,
+        compression_mode: str, fps: float, display_state: dict[str, tuple[int, int] | None],
         *, session_id: str | None = None, force_codec_meta: str | None = None,
     ) -> None:
         capturer = self._active_raw_capturer()
@@ -885,7 +981,7 @@ class CoreAgent:
                 if static_since is None:
                     static_since = frame_tick
                 if perf_counter() - last_sent_at >= 2.0:
-                    await websocket.send(json.dumps({
+                    await send(json.dumps({
                         "type": "live.heartbeat", "capture_mode": frame_capture_mode,
                         "width": width, "height": height, "skipped_static": True,
                     }))
@@ -898,11 +994,11 @@ class CoreAgent:
                     meta = {"type": "live.meta", "capture_mode": frame_capture_mode}
                     if force_codec_meta is not None:
                         meta["codec"] = force_codec_meta
-                    await websocket.send(json.dumps(meta))
+                    await send(json.dumps(meta))
                     reported_capture_mode = frame_capture_mode
                 t_send0 = perf_counter()
                 assert data is not None
-                await websocket.send(data)
+                await send(data)
                 send_ms = (perf_counter() - t_send0) * 1000.0
                 previous_thumb, previous_size = thumb, source_size
                 last_sent_at = perf_counter()
@@ -923,7 +1019,7 @@ class CoreAgent:
                     "skipped_static": stat_skipped,
                     "avg_kb": round((stat_bytes / stat_sent) / 1024.0, 1) if stat_sent else 0.0,
                 }
-                await websocket.send(json.dumps(payload_stats))
+                await send(json.dumps(payload_stats))
                 self.logger.info(
                     "live stats node_id=%s mode=%s capture_ms=%.1f encode_ms=%.1f send_ms=%.1f sent=%s/%s skipped=%s avg_kb=%.1f",
                     node_id, frame_capture_mode, payload_stats["capture_ms"], payload_stats["encode_ms"],
@@ -968,6 +1064,8 @@ class CoreAgent:
                         view = await self._capture_live_fallback(node_id, session_id=session_id)
                         pixel_format = None
                         order = "bgr"
+                    raw_h, raw_w = view.shape[:2]
+                    display_state["display"] = display_state["frame"] = (raw_w, raw_h)
                     capture_ms = (perf_counter() - t_cap0) * 1000.0
                     if in_flight is not None:
                         await in_flight
@@ -986,7 +1084,7 @@ class CoreAgent:
                         in_flight = None
                     failures += 1
                     static_since = None
-                    await websocket.send(json.dumps({"type": "live.error", "error": str(error)[:512]}, ensure_ascii=False))
+                    await send(json.dumps({"type": "live.error", "error": str(error)[:512]}, ensure_ascii=False))
                     if failures >= 5:
                         return
                 if static_since is not None and perf_counter() - static_since >= 1.5:
@@ -1413,6 +1511,7 @@ class CoreAgent:
             "preview_upload": "http",
             "local_detection": True,
             "live_stream": "ws",
+            "live_input": True,
             "live_stream_codecs": ["h264", "jpeg"] if (
                 self.raw_live_capturer is not None and self._active_h264_capturer() is not None
             ) else ["jpeg"],

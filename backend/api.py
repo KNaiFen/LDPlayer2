@@ -60,7 +60,7 @@ from ldplayer2_core.config_recovery import ConfigLoadResult, load_json_config
 from ldplayer2_core.h264_fmp4 import LDMP_INIT, LDMP_KEYFRAME, parse_ldmp_packet
 from ldplayer2_core.identity import node_key, validate_core_id
 from ldplayer2_core.config_backups import ConfigBackupStore
-from ldplayer2_core.live_capture import validate_png_ihdr_dimensions
+from ldplayer2_core.live_capture import LIVE_INPUT_KEYCODES, validate_png_ihdr_dimensions
 from ldplayer2_core.logger import log
 from ldplayer2_core.operational_events import OperationalEventStore
 from ldplayer2_core.remote_commands import (
@@ -170,6 +170,7 @@ LIVE_PREVIEW_WATCHDOG_SECONDS = 0.25
 LIVE_PREVIEW_COMMAND_TIMEOUT_SECONDS = 20
 LIVE_STREAM_CONNECT_TIMEOUT_SECONDS = 10
 LIVE_STREAM_TEXT_MAX_BYTES = 4096
+LIVE_INPUT_MAX_PER_SECOND = 12
 LIVE_FMP4_MAX_CHUNKS = 120
 LIVE_FMP4_MAX_BYTES = 4 * 1024 * 1024
 LIVE_KEYFRAME_COOLDOWN_SECONDS = 3.0
@@ -359,8 +360,8 @@ def _live_session_status(session: dict[str, Any] | None = None) -> dict[str, Any
     current = session if session is not None else live_session
     if current is None:
         return None
-    if "frame_timestamps" in current:
-        _update_live_fps(current)
+    cutoff = time.monotonic() - 2.0
+    fps = sum(timestamp > cutoff for timestamp in current.get("frame_timestamps", ())) / 2.0
     return {
         "session_id": str(current["session_id"]),
         "core_id": str(current["core_id"]),
@@ -373,12 +374,13 @@ def _live_session_status(session: dict[str, Any] | None = None) -> dict[str, Any
         "refresh_interval_ms": int(LIVE_PREVIEW_REFRESH_SECONDS * 1000),
         "lease_expires_at": _iso_or_none(current.get("lease_expires_at")),
         "transport": current.get("stream_mode", "poll"),
+        "input_supported": bool(current.get("input_supported", False)),
         "codec": current.get("codec", "jpeg"),
         "codec_mime": current.get("codec_mime"),
         "capture_mode": current.get("capture_mode"),
         "width": current.get("frame_width"),
         "height": current.get("frame_height"),
-        "fps": round(current.get("fps", 0.0), 1),
+        "fps": fps,
         "stream_url": f"/viewer/live/{current['session_id']}/ws",
         "stream_stats": current.get("stream_stats"),
     }
@@ -2958,6 +2960,7 @@ async def _stop_live_session(
             current["last_error"] = reason
         stopped_status = _live_session_status(current)
         current["frame_data"] = None
+        current["core_ws_ready"] = False
         preview_task, lease_task = live_preview_task, live_lease_task
         core_ws = current.get("core_ws")
         viewer_task = current.get("viewer_ws_task")
@@ -3726,6 +3729,7 @@ async def start_live_preview(
         connection = core_registry.connections.get(core_id)
         capabilities = connection.capabilities if connection is not None else {}
         stream_mode = "ws" if not capabilities.get("test_mode") and capabilities.get("live_stream") == "ws" else "poll"
+        input_supported = stream_mode == "ws" and bool(capabilities.get("live_input"))
         codecs = capabilities.get("live_stream_codecs")
         codec = "h264" if (
             stream_mode == "ws" and payload.preferred_codec == "h264" and isinstance(codecs, list) and "h264" in codecs
@@ -3749,6 +3753,7 @@ async def start_live_preview(
             "max_edge": max_edge,
             "quality": quality,
             "stream_mode": stream_mode,
+            "input_supported": input_supported,
             "codec": codec,
             "codec_mime": None,
             "fmp4_init": None,
@@ -3762,9 +3767,14 @@ async def start_live_preview(
             "last_activity_at": None,
             "core_ws_connected": False,
             "core_ws": None,
+            "core_ws_ready": False,
+            "core_ws_send_lock": asyncio.Lock(),
             "viewer_ws": None,
             "viewer_ws_token": None,
             "viewer_ws_task": None,
+            "viewer_ws_gen": 0,
+            "viewer_input_acks": deque(maxlen=32),
+            "input_rate_timestamps": deque(),
             "frame_event": asyncio.Event(),
             "capture_mode": None,
             "frame_width": None,
@@ -3883,6 +3893,57 @@ async def _live_ws_hello(websocket: WebSocket) -> dict[str, Any]:
             return _live_ws_json(await websocket.receive()) or {}
     except (TimeoutError, WebSocketDisconnect):
         return {}
+
+
+def _live_input_identity(payload: dict[str, Any]) -> dict[str, Any]:
+    identity = {}
+    if type(input_id := payload.get("id")) is int and 1 <= input_id <= 2_147_483_647:
+        identity["id"] = input_id
+    if (action := payload.get("action")) in ("tap", "swipe", "key"):
+        identity["action"] = action
+    return identity
+
+
+def _sanitize_live_input(payload: dict[str, Any], identity: dict[str, Any]) -> dict[str, Any] | None:
+    if (action := identity.get("action")) is None or ("id" in payload and "id" not in identity):
+        return None
+    if action == "key":
+        key = payload.get("key")
+        return {**identity, "key": key} if isinstance(key, str) and key in LIVE_INPUT_KEYCODES else None
+
+    fields = ("x", "y") if action == "tap" else ("x1", "y1", "x2", "y2")
+    coordinates = {field: payload.get(field) for field in fields}
+    # Both comparisons reject NaN and infinity without converting oversized integers to float.
+    if not all(type(value) in (int, float) and 0.0 <= value <= 1.0 for value in coordinates.values()):
+        return None
+    if action == "swipe":
+        duration = payload.get("duration_ms", 200)
+        if type(duration) is not int or not 50 <= duration <= 2000:
+            return None
+        coordinates["duration_ms"] = duration
+    return {**identity, **coordinates}
+
+
+def _sanitize_live_input_ack(payload: dict[str, Any]) -> dict[str, Any] | None:
+    identity = _live_input_identity(payload)
+    if (action := identity.get("action")) is None or type(ok := payload.get("ok")) is not bool:
+        return None
+    ack = {**identity, "ok": ok}
+    if ok and action == "key":
+        if isinstance(key := payload.get("key"), str) and key in LIVE_INPUT_KEYCODES:
+            ack["key"] = key
+    elif ok:
+        for field in ("x", "y"):
+            if type(value := payload.get(field)) is int and 0 <= value <= 4096:
+                ack[field] = value
+    elif isinstance(error := payload.get("error"), str):
+        ack["error"] = error[:256]
+    return ack
+
+
+def _queue_live_input_ack(session: dict[str, Any], viewer_gen: int, ack: dict[str, Any]) -> None:
+    session["viewer_input_acks"].append((viewer_gen, {"type": "input.ack", **ack}))
+    session["frame_event"].set()
 
 
 def _live_jpeg_dimensions(data: bytes) -> tuple[int, int] | None:
@@ -4050,8 +4111,12 @@ async def core_live_stream(websocket: WebSocket, core_id: str, node_id: int) -> 
 
     disconnected = False
     try:
-        async with asyncio.timeout(1.0):
-            await websocket.send_json({"type": "live.hello.ok"})
+        async with session["core_ws_send_lock"]:
+            async with asyncio.timeout(1.0):
+                await websocket.send_json({"type": "live.hello.ok"})
+        async with live_session_lock:
+            if live_session is session and session["core_ws"] is websocket:
+                session["core_ws_ready"] = True
         while True:
             message = await websocket.receive()
             if message["type"] == "websocket.disconnect":
@@ -4112,6 +4177,15 @@ async def core_live_stream(websocket: WebSocket, core_id: str, node_id: int) -> 
                         if stats is not None:
                             session["stream_stats"] = stats
                             session["frame_event"].set()
+                    elif payload.get("type") == "live.input.ack":
+                        viewer_gen = payload.get("viewer_gen")
+                        if (
+                            session["input_supported"] and session["viewer_ws"] is not None
+                            and session["viewer_ws_token"] in active_auth_tokens
+                            and type(viewer_gen) is int and viewer_gen == session["viewer_ws_gen"]
+                            and (ack := _sanitize_live_input_ack(payload)) is not None
+                        ):
+                            _queue_live_input_ack(session, viewer_gen, ack)
                     elif payload.get("type") == "live.error" and isinstance(error := payload.get("error"), str):
                         session["last_error"] = error
                         session["frame_event"].set()
@@ -4123,6 +4197,7 @@ async def core_live_stream(websocket: WebSocket, core_id: str, node_id: int) -> 
             if owns_stream:
                 session["core_ws"] = None
                 session["core_ws_connected"] = False
+                session["core_ws_ready"] = False
         if owns_stream:
             reason = "core_offline" if _live_stop_condition_still_applies("core_offline", session) else "core_stream_closed"
             await _stop_live_session(session_id, reason)
@@ -4143,6 +4218,7 @@ async def _request_live_keyframe(session: dict[str, Any]) -> None:
 
 async def _send_live_viewer(websocket: WebSocket, session: dict[str, Any], token: str) -> None:
     event = session["frame_event"]
+    viewer_gen = session["viewer_ws_gen"]
     last_status = None
     frame_version = 0
     sent_init_gen = 0
@@ -4152,7 +4228,8 @@ async def _send_live_viewer(websocket: WebSocket, session: dict[str, Any], token
     def still_current() -> bool:
         return (
             live_session is session and _live_session_is_active()
-            and session["viewer_ws"] is websocket and token in active_auth_tokens
+            and session["viewer_ws"] is websocket and session["viewer_ws_gen"] == viewer_gen
+            and token in active_auth_tokens
         )
 
     try:
@@ -4176,6 +4253,17 @@ async def _send_live_viewer(websocket: WebSocket, session: dict[str, Any], token
                 async with asyncio.timeout(2.0):
                     await websocket.send_json({"type": "status", "payload": status})
                 last_status = status
+            if not still_current() or session.get("codec", "jpeg") != codec:
+                continue
+
+            acks = tuple(session["viewer_input_acks"])
+            session["viewer_input_acks"].clear()
+            for generation, ack in acks:
+                if not still_current():
+                    break
+                if generation == viewer_gen:
+                    async with asyncio.timeout(2.0):
+                        await websocket.send_json(ack)
             if not still_current() or session.get("codec", "jpeg") != codec:
                 continue
 
@@ -4257,17 +4345,66 @@ async def _receive_live_viewer(websocket: WebSocket, session: dict[str, Any], to
         if message["type"] == "websocket.disconnect":
             return False
         payload = _live_ws_json(message)
+        kind = payload.get("type") if payload is not None else None
         async with live_session_lock:
             if (
                 live_session is not session or session["viewer_ws"] is not websocket
                 or token not in active_auth_tokens or not _live_session_is_active()
             ):
                 return False
-            if payload is not None and payload.get("type") == "ping":
+            if kind == "ping":
                 session["lease_expires_at"] = datetime.now() + timedelta(seconds=LIVE_PREVIEW_LEASE_SECONDS)
                 session["frame_event"].set()
-            elif payload is not None and payload.get("type") == "stop":
+            if kind == "stop":
                 return True
+            if kind != "input":
+                continue
+
+            viewer_gen = session["viewer_ws_gen"]
+            identity = _live_input_identity(payload)
+            command = _sanitize_live_input(payload, identity)
+            core_ws = session["core_ws"]
+            send_lock = session["core_ws_send_lock"]
+            if command is None:
+                error = "invalid input payload"
+            else:
+                timestamps = session["input_rate_timestamps"]
+                now = time.monotonic()
+                while timestamps and timestamps[0] <= now - 1.0:
+                    timestamps.popleft()
+                if len(timestamps) >= LIVE_INPUT_MAX_PER_SECOND:
+                    error = "操作过于频繁"
+                else:
+                    timestamps.append(now)
+                    if not session["input_supported"]:
+                        error = "当前连接不支持实时操控"
+                    elif core_ws is None or not session["core_ws_ready"] or not _live_core_ws_is_current(session, core_ws):
+                        error = "发送操控指令失败"
+                    else:
+                        error = None
+            if error is not None:
+                _queue_live_input_ack(session, viewer_gen, {**identity, "ok": False, "error": error})
+                continue
+
+        try:
+            async with send_lock:
+                if (
+                    live_session is not session or session["viewer_ws"] is not websocket
+                    or session["viewer_ws_gen"] != viewer_gen or token not in active_auth_tokens
+                ):
+                    return False
+                if session["core_ws_ready"] and _live_core_ws_is_current(session, core_ws):
+                    async with asyncio.timeout(1.0):
+                        await core_ws.send_json({"type": "live.input", "viewer_gen": viewer_gen, **command})
+                    continue
+        except (TimeoutError, OSError, RuntimeError, WebSocketDisconnect) as error:
+            log.warning(f"live input forwarding failed for {session['node_key']}: {error}")
+        async with live_session_lock:
+            if (
+                live_session is session and session["viewer_ws"] is websocket and session["viewer_ws_gen"] == viewer_gen
+                and token in active_auth_tokens and _live_session_is_active()
+            ):
+                _queue_live_input_ack(session, viewer_gen, {**identity, "ok": False, "error": "发送操控指令失败"})
 
 
 @router.websocket("/viewer/live/{session_id}/ws")
@@ -4288,6 +4425,8 @@ async def viewer_live_stream(websocket: WebSocket, session_id: str) -> None:
             session = current
             session["viewer_ws"] = websocket
             session["viewer_ws_token"] = token
+            session["viewer_ws_gen"] += 1
+            session["viewer_input_acks"].clear()
             session["frame_event"].set()  # Wake the previous sender so it can close its own socket.
             sender = asyncio.create_task(_send_live_viewer(websocket, session, token))
             session["viewer_ws_task"] = sender
@@ -4312,6 +4451,7 @@ async def viewer_live_stream(websocket: WebSocket, session_id: str) -> None:
                     session["viewer_ws"] = None
                     session["viewer_ws_token"] = None
                     session["viewer_ws_task"] = None
+                    session["viewer_input_acks"].clear()
 
 
 @router.post("/auth/login")

@@ -1,6 +1,6 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Radio, RefreshCw, X } from "lucide-react";
+import { ArrowLeft, Hand, Home, Radio, RefreshCw, X } from "lucide-react";
 import {
   fetchLivePreviewFrameBlob,
   getAuthToken,
@@ -13,14 +13,19 @@ import {
 import type { LivePreviewStatus, NodeInfo } from "../../types";
 import { formatDateTime } from "../../utils";
 import {
+  classifyLivePointerGesture,
   formatLiveStreamPipelineStats,
   formatLiveStreamTelemetry,
   getLiveQualityPreset,
   LIVE_QUALITY_PRESETS,
+  LIVE_SWIPE_MIN_DISTANCE_PX,
   loadLiveQualityPreset,
+  mapClientPointToLiveMedia,
   parseLiveBinaryFrame,
   saveLiveQualityPreset,
   supportsH264Mse,
+  type LiveInputAck,
+  type LiveInputCommand,
   type LiveQualityPresetId,
 } from "./livePreviewLogic";
 import { LiveMsePlayer } from "./liveMsePlayer";
@@ -63,11 +68,84 @@ export function LivePreviewLightbox({
   const [activeCodec, setActiveCodec] = useState<"h264" | "jpeg">("jpeg");
   const [sessionError, setSessionError] = useState("");
   const [frameError, setFrameError] = useState("");
+  const [interactiveIntent, setInteractiveIntent] = useState(false);
+  const [inputFeedback, setInputFeedback] = useState<{ coords: string | null; error: string }>({
+    coords: null,
+    error: "",
+  });
+  const [ripples, setRipples] = useState<Array<{ id: number; x: number; y: number }>>([]);
+  const [dragTrail, setDragTrail] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const activeWsRef = useRef<WebSocket | null>(null);
+  const stopChainRef = useRef<Promise<void>>(Promise.resolve());
+  const inputSeqRef = useRef(0);
+  const rippleSeqRef = useRef(0);
+  const rippleTimersRef = useRef<Set<number>>(new Set());
+  const inputErrorTimerRef = useRef<number | null>(null);
+  const activePointerRef = useRef<{
+    pointerId: number;
+    startClientX: number;
+    startClientY: number;
+    startX: number;
+    startY: number;
+    startStageX: number;
+    startStageY: number;
+    startedAt: number;
+    moved: boolean;
+  } | null>(null);
   const coreId = node.core_id ?? "default";
   const nodeId = node.node_id ?? node.index;
   const activePreset = getLiveQualityPreset(qualityPresetId);
+
+  const clearTransientGesture = useCallback(() => {
+    activePointerRef.current = null;
+    setDragTrail(null);
+  }, []);
+
+  const clearAllRipples = useCallback(() => {
+    for (const timer of rippleTimersRef.current) {
+      window.clearTimeout(timer);
+    }
+    rippleTimersRef.current.clear();
+    setRipples([]);
+  }, []);
+
+  const showInputError = useCallback((message: string) => {
+    if (inputErrorTimerRef.current !== null) {
+      window.clearTimeout(inputErrorTimerRef.current);
+      inputErrorTimerRef.current = null;
+    }
+    setInputFeedback((prev) => ({ ...prev, error: message }));
+    inputErrorTimerRef.current = window.setTimeout(() => {
+      inputErrorTimerRef.current = null;
+      setInputFeedback((prev) => (prev.error === message ? { ...prev, error: "" } : prev));
+    }, 3500);
+  }, []);
+
+  const spawnRipple = useCallback((x: number, y: number) => {
+    const id = ++rippleSeqRef.current;
+    setRipples((prev) => [...prev.slice(-5), { id, x, y }]);
+    const timer = window.setTimeout(() => {
+      rippleTimersRef.current.delete(timer);
+      setRipples((prev) => prev.filter((item) => item.id !== id));
+    }, 340);
+    rippleTimersRef.current.add(timer);
+  }, []);
+
+  useEffect(() => () => {
+    clearAllRipples();
+    if (inputErrorTimerRef.current !== null) {
+      window.clearTimeout(inputErrorTimerRef.current);
+      inputErrorTimerRef.current = null;
+    }
+  }, [clearAllRipples]);
+
+  useEffect(() => {
+    // Cancel any in-flight pointer gesture if media codec or dimensions change.
+    clearTransientGesture();
+  }, [activeCodec, clearTransientGesture, frameDims?.height, frameDims?.width]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -111,6 +189,10 @@ export function LivePreviewLightbox({
     setActiveCodec("jpeg");
     setSessionError("");
     setFrameError("");
+    setInputFeedback({ coords: null, error: "" });
+    clearTransientGesture();
+    clearAllRipples();
+    activeWsRef.current = null;
     onActiveChange(true);
 
     function clearTimers() {
@@ -186,6 +268,9 @@ export function LivePreviewLightbox({
     function closeSocket(sendStop: boolean) {
       const current = ws;
       ws = null;
+      if (activeWsRef.current === current) {
+        activeWsRef.current = null;
+      }
       if (!current) return;
       if (sendStop && current.readyState === WebSocket.OPEN) {
         try {
@@ -216,9 +301,12 @@ export function LivePreviewLightbox({
       const endingSessionId = sessionId;
       sessionId = null;
       if (sendStop && endingSessionId) {
-        void stopLivePreview(endingSessionId).catch(() => undefined);
+        const stopPromise = stopLivePreview(endingSessionId).catch(() => undefined).then(() => undefined);
+        stopChainRef.current = stopChainRef.current.then(() => stopPromise);
       }
       if (nextStatus) setStatus(nextStatus);
+      setInteractiveIntent(false);
+      clearTransientGesture();
       setPhase("ended");
       setSessionError(message);
       onActiveChange(false);
@@ -339,6 +427,10 @@ export function LivePreviewLightbox({
         releaseSession(nextStatus, nextStatus.last_error || "直播会话已结束", { sendStop: false });
         return;
       }
+      if (nextStatus.input_supported === false) {
+        setInteractiveIntent(false);
+        clearTransientGesture();
+      }
       setPhase("active");
       setSessionError(nextStatus.last_error ?? "");
       if (fetchFrame) {
@@ -368,6 +460,8 @@ export function LivePreviewLightbox({
       setFrameDims(null);
       setFrameError("");
       setSessionError("");
+      setInteractiveIntent(false);
+      clearTransientGesture();
       setPhase("starting");
 
       if (endingSessionId) {
@@ -437,6 +531,8 @@ export function LivePreviewLightbox({
         handshakeTimer = null;
       }
       closeSocket(false);
+      setInteractiveIntent(false);
+      clearTransientGesture();
       setTransportMode("poll");
       void pollStatus();
       if (pollTimer === null) {
@@ -494,6 +590,7 @@ export function LivePreviewLightbox({
           startHttpFallback();
           return;
         }
+        activeWsRef.current = socket;
         wsPingTimer = window.setInterval(() => {
           if (ws !== socket || socket.readyState !== WebSocket.OPEN) return;
           try {
@@ -531,9 +628,27 @@ export function LivePreviewLightbox({
               type?: string;
               payload?: LivePreviewStatus;
               reason?: string;
-            };
+            } & Partial<LiveInputAck>;
             if (message.type === "status" && message.payload) {
               applyStatus(message.payload, { fetchFrame: false });
+            } else if (message.type === "input.ack") {
+              if (message.ok) {
+                if (inputErrorTimerRef.current !== null) {
+                  window.clearTimeout(inputErrorTimerRef.current);
+                  inputErrorTimerRef.current = null;
+                }
+                const nextCoords = typeof message.x === "number" && typeof message.y === "number"
+                  ? `${message.x}, ${message.y}`
+                  : message.action === "key"
+                    ? (message.key === "back" ? "返回" : message.key === "home" ? "主页" : null)
+                    : null;
+                setInputFeedback((prev) => ({
+                  coords: nextCoords ?? prev.coords,
+                  error: "",
+                }));
+              } else {
+                showInputError(typeof message.error === "string" && message.error ? message.error : "操控指令执行失败");
+              }
             } else if (message.type === "ended") {
               wsEndedByServer = true;
               const reasonText = (message.reason && ENDED_REASON_LABELS[message.reason])
@@ -555,6 +670,9 @@ export function LivePreviewLightbox({
       socket.onclose = (event) => {
         if (cancelled || ws !== socket || wsEndedByServer || downgradingToJpeg) return;
         ws = null;
+        if (activeWsRef.current === socket) {
+          activeWsRef.current = null;
+        }
         if (event.code === 1008) {
           releaseSession(latestStatus, event.reason || "直播认证失效或会话已结束", { sendStop: false });
           return;
@@ -565,6 +683,9 @@ export function LivePreviewLightbox({
 
     async function openSession() {
       try {
+        // Wait for any previous clarity-switch teardown to release the global live lease first.
+        await stopChainRef.current;
+        if (cancelled) return;
         const preferredCodec = supportsH264Mse() ? "h264" : undefined;
         const nextStatus = await startLivePreview(
           { core_id: coreId, node_id: nodeId, index: node.index },
@@ -589,6 +710,8 @@ export function LivePreviewLightbox({
         }
       } catch (error) {
         if (cancelled) return;
+        setInteractiveIntent(false);
+        clearTransientGesture();
         setPhase("error");
         setSessionError(readableError(error, "直播启动失败"));
         onActiveChange(false);
@@ -604,16 +727,173 @@ export function LivePreviewLightbox({
       pollingController.abort();
       const endingSessionId = sessionId;
       sessionId = null;
-      if (endingSessionId) void stopLivePreview(endingSessionId).catch(() => undefined);
+      if (endingSessionId) {
+        const stopPromise = stopLivePreview(endingSessionId).catch(() => undefined).then(() => undefined);
+        stopChainRef.current = stopChainRef.current.then(() => stopPromise);
+      }
+      clearTransientGesture();
+      clearAllRipples();
       onActiveChange(false);
     };
-  }, [activePreset.max_edge, activePreset.quality, attempt, coreId, node.index, nodeId, onActiveChange]);
+  }, [
+    activePreset.max_edge,
+    activePreset.quality,
+    attempt,
+    clearAllRipples,
+    clearTransientGesture,
+    coreId,
+    node.index,
+    nodeId,
+    onActiveChange,
+    showInputError,
+  ]);
 
   function handlePresetChange(nextId: LiveQualityPresetId) {
     if (nextId === qualityPresetId) return;
+    clearTransientGesture();
     saveLiveQualityPreset(nextId);
     setQualityPresetId(nextId);
   }
+
+  const inputSupported = transportMode === "ws" && status?.input_supported === true;
+  const canToggleInteractive = interactiveIntent || (phase === "active" && hasFrame && inputSupported);
+  const canInteract = interactiveIntent && phase === "active" && hasFrame && inputSupported;
+
+  const sendLiveInput = useCallback((command: LiveInputCommand) => {
+    const socket = activeWsRef.current;
+    if (!canInteract || !socket || socket.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    const nextId = (inputSeqRef.current % 2_147_483_647) + 1;
+    inputSeqRef.current = nextId;
+    try {
+      socket.send(JSON.stringify({ type: "input", id: nextId, ...command }));
+    } catch {
+      showInputError("发送操控指令失败");
+    }
+  }, [canInteract, showInputError]);
+
+  const mapPointerEvent = useCallback((event: React.PointerEvent<HTMLDivElement>, clampToBounds: boolean) => {
+    const stageEl = stageRef.current;
+    const mediaEl = activeCodec === "h264" ? videoRef.current : canvasRef.current;
+    if (!stageEl || !mediaEl) return null;
+    const intrinsicWidth = activeCodec === "h264"
+      ? (videoRef.current?.videoWidth || frameDims?.width || status?.width || 0)
+      : (canvasRef.current?.width || frameDims?.width || status?.width || 0);
+    const intrinsicHeight = activeCodec === "h264"
+      ? (videoRef.current?.videoHeight || frameDims?.height || status?.height || 0)
+      : (canvasRef.current?.height || frameDims?.height || status?.height || 0);
+    return mapClientPointToLiveMedia({
+      clientX: event.clientX,
+      clientY: event.clientY,
+      mediaRect: mediaEl.getBoundingClientRect(),
+      stageRect: stageEl.getBoundingClientRect(),
+      intrinsicWidth,
+      intrinsicHeight,
+      clampToBounds,
+    });
+  }, [activeCodec, frameDims?.height, frameDims?.width, status?.height, status?.width]);
+
+  function handleStagePointerDown(event: React.PointerEvent<HTMLDivElement>) {
+    if (!canInteract || !event.isPrimary) return;
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    if (activePointerRef.current !== null) return;
+    const mapped = mapPointerEvent(event, false);
+    if (!mapped) return;
+    event.preventDefault();
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore pointer capture failures on synthetic or unsupported targets.
+    }
+    activePointerRef.current = {
+      pointerId: event.pointerId,
+      startClientX: event.clientX,
+      startClientY: event.clientY,
+      startX: mapped.x,
+      startY: mapped.y,
+      startStageX: mapped.stageX,
+      startStageY: mapped.stageY,
+      startedAt: performance.now(),
+      moved: false,
+    };
+  }
+
+  function handleStagePointerMove(event: React.PointerEvent<HTMLDivElement>) {
+    const active = activePointerRef.current;
+    if (!active || active.pointerId !== event.pointerId) return;
+    const mapped = mapPointerEvent(event, true);
+    if (!mapped) return;
+    const distance = Math.hypot(event.clientX - active.startClientX, event.clientY - active.startClientY);
+    if (active.moved || distance >= LIVE_SWIPE_MIN_DISTANCE_PX) {
+      active.moved = true;
+      setDragTrail({
+        x1: active.startStageX,
+        y1: active.startStageY,
+        x2: mapped.stageX,
+        y2: mapped.stageY,
+      });
+    }
+  }
+
+  function handleStagePointerUp(event: React.PointerEvent<HTMLDivElement>) {
+    const active = activePointerRef.current;
+    if (!active || active.pointerId !== event.pointerId) return;
+    activePointerRef.current = null;
+    setDragTrail(null);
+    try {
+      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+    } catch {
+      // Ignore capture release failures.
+    }
+    if (!canInteract) return;
+    const mapped = mapPointerEvent(event, true);
+    const endX = mapped ? mapped.x : active.startX;
+    const endY = mapped ? mapped.y : active.startY;
+    const endStageX = mapped ? mapped.stageX : active.startStageX;
+    const endStageY = mapped ? mapped.stageY : active.startStageY;
+    const command = classifyLivePointerGesture({
+      startClientX: active.startClientX,
+      startClientY: active.startClientY,
+      endClientX: event.clientX,
+      endClientY: event.clientY,
+      startX: active.startX,
+      startY: active.startY,
+      endX,
+      endY,
+      elapsedMs: performance.now() - active.startedAt,
+    });
+    spawnRipple(endStageX, endStageY);
+    sendLiveInput(command);
+  }
+
+  function handleStagePointerCancel(event: React.PointerEvent<HTMLDivElement>) {
+    const active = activePointerRef.current;
+    if (!active || active.pointerId !== event.pointerId) return;
+    clearTransientGesture();
+  }
+
+  function handleToggleInteractive() {
+    if (!canToggleInteractive) return;
+    setInteractiveIntent((prev) => {
+      const next = !prev;
+      clearTransientGesture();
+      if (!next) {
+        setInputFeedback({ coords: null, error: "" });
+      }
+      return next;
+    });
+  }
+
+  const interactiveToggleTitle = interactiveIntent
+    ? "退出实时操控"
+    : !inputSupported
+      ? "当前连接不支持实时操控"
+      : !hasFrame
+        ? "等待画面就绪"
+        : "开启实时操控";
 
   const emptyMessage = phase === "starting"
     ? "正在建立直播..."
@@ -655,6 +935,17 @@ export function LivePreviewLightbox({
             <span>{nodeIdentity(node)}</span>
           </div>
           <div className="live-preview-header-actions">
+            <button
+              type="button"
+              className={`live-control-toggle ${interactiveIntent ? "active" : ""}`.trim()}
+              aria-pressed={interactiveIntent}
+              disabled={!canToggleInteractive}
+              title={interactiveToggleTitle}
+              onClick={handleToggleInteractive}
+            >
+              <Hand size={14} aria-hidden="true" />
+              <span>操控</span>
+            </button>
             <div className="live-quality-switch" role="group" aria-label="直播清晰度">
               {LIVE_QUALITY_PRESETS.map((preset) => (
                 <button
@@ -673,13 +964,22 @@ export function LivePreviewLightbox({
             </button>
           </div>
         </div>
-        <div className="history-lightbox-stage">
+        <div
+          ref={stageRef}
+          className={`history-lightbox-stage live-preview-stage ${canInteract ? "is-interactive" : ""}`.trim()}
+          onPointerDown={handleStagePointerDown}
+          onPointerMove={handleStagePointerMove}
+          onPointerUp={handleStagePointerUp}
+          onPointerCancel={handleStagePointerCancel}
+          onLostPointerCapture={handleStagePointerCancel}
+        >
           <video
             ref={videoRef}
             className={`live-preview-video ${activeCodec === "h264" && hasFrame ? "" : "is-hidden"}`.trim()}
             autoPlay
             muted
             playsInline
+            draggable={false}
             aria-label={`节点 ${node.index} H.264 直播画面`}
           />
           <canvas
@@ -687,12 +987,69 @@ export function LivePreviewLightbox({
             className={`live-preview-canvas ${activeCodec !== "h264" && hasFrame ? "" : "is-hidden"}`.trim()}
             aria-label={`节点 ${node.index} 直播画面`}
           />
+          {(dragTrail || ripples.length > 0) && (
+            <div className="live-input-overlay" aria-hidden="true">
+              {dragTrail && (
+                <svg className="live-input-trail">
+                  <line
+                    x1={dragTrail.x1}
+                    y1={dragTrail.y1}
+                    x2={dragTrail.x2}
+                    y2={dragTrail.y2}
+                  />
+                  <circle cx={dragTrail.x1} cy={dragTrail.y1} r={4} className="live-input-trail-start" />
+                  <circle cx={dragTrail.x2} cy={dragTrail.y2} r={6} className="live-input-trail-end" />
+                </svg>
+              )}
+              {ripples.map((ripple) => (
+                <span
+                  key={ripple.id}
+                  className="live-input-ripple"
+                  style={{ left: `${ripple.x}px`, top: `${ripple.y}px` }}
+                />
+              ))}
+            </div>
+          )}
           {!hasFrame && (
             <div className={`history-lightbox-empty ${phase === "error" || phase === "ended" ? "error" : ""}`}>
               {emptyMessage}
             </div>
           )}
         </div>
+        {interactiveIntent && (
+          <div className="live-control-bar" role="toolbar" aria-label="模拟器快捷操控">
+            <div className="live-control-status">
+              <span className={`live-control-dot ${canInteract ? "ready" : "waiting"}`} aria-hidden="true" />
+              <span className="live-control-label">{canInteract ? "操控中" : "等待画面"}</span>
+              {inputFeedback.coords && (
+                <span className="live-control-coords mono tabular-nums">{inputFeedback.coords}</span>
+              )}
+              {inputFeedback.error && (
+                <span className="live-control-error">{inputFeedback.error}</span>
+              )}
+            </div>
+            <div className="live-control-keys">
+              <button
+                type="button"
+                className="live-control-key"
+                disabled={!canInteract}
+                onClick={() => sendLiveInput({ action: "key", key: "back" })}
+              >
+                <ArrowLeft size={13} aria-hidden="true" />
+                <span>返回</span>
+              </button>
+              <button
+                type="button"
+                className="live-control-key"
+                disabled={!canInteract}
+                onClick={() => sendLiveInput({ action: "key", key: "home" })}
+              >
+                <Home size={13} aria-hidden="true" />
+                <span>主页</span>
+              </button>
+            </div>
+          </div>
+        )}
         <div className="live-preview-footer" aria-live="polite">
           <span className={`live-preview-state ${phase}`}>
             <Radio size={15} aria-hidden="true" />

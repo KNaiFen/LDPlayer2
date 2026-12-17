@@ -16,6 +16,26 @@ import numpy as np
 from ldplayer2_core.h264_fmp4 import AccessUnit, AnnexBStreamParser
 
 
+LIVE_INPUT_KEYCODES = {"back": 4, "home": 3}
+
+
+def resolve_live_input_dimensions(
+    display_size: tuple[int, int] | None, frame_size: tuple[int, int] | None = None,
+) -> tuple[int, int] | None:
+    if display_size is None or min(display_size) <= 0:
+        return None
+    width, height = display_size
+    if frame_size is not None:
+        fw, fh = frame_size
+        if min(fw, fh) > 0 and fw != fh and width != height and (fw > fh) != (width > height):
+            return height, width
+    return display_size
+
+
+def normalized_to_pixel(nx: float, ny: float, width: int, height: int) -> tuple[int, int]:
+    return round(min(max(nx, 0.0), 1.0) * (width - 1)), round(min(max(ny, 0.0), 1.0) * (height - 1))
+
+
 def decode_raw_screencap_view(raw: bytes) -> tuple[np.ndarray, int, int, int]:
     if len(raw) < 16:
         raise ValueError("raw screencap header is truncated")
@@ -318,22 +338,32 @@ class AdbRawScreencapCapturer:
                 self._serial_cache.pop(node_id, None)
 
 
-class AdbH264StreamCapturer(AdbRawScreencapCapturer):
     async def _open_device_service(
-        self, node_id: int, service: str,
+        self, node_id: int, service: str, *, retry_on_refused: bool = False,
     ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-        serial = self._serial_cache.get(node_id) or await self._find_serial(node_id)
-        reader, writer = await asyncio.open_connection(self.host, self.port)
-        self._configure_socket(writer)
-        try:
-            await self._request(reader, writer, f"host:transport:{serial}")
-            await self._request(reader, writer, service)
-        except (asyncio.CancelledError, AdbRawCaptureError, OSError, EOFError, ValueError):
-            writer.close()
-            raise
-        return reader, writer
+        while True:
+            writer = None
+            submitted = False
+            try:
+                serial = self._serial_cache.get(node_id) or await self._find_serial(node_id)
+                reader, writer = await asyncio.open_connection(self.host, self.port)
+                self._configure_socket(writer)
+                await self._request(reader, writer, f"host:transport:{serial}")
+                # From the first write onward, a failed reply cannot tell us whether input ran.
+                submitted = True
+                await self._request(reader, writer, service)
+                return reader, writer
+            except (asyncio.CancelledError, AdbRawCaptureError, OSError, EOFError, ValueError) as error:
+                if writer is not None:
+                    writer.close()
+                if submitted or not retry_on_refused or not isinstance(error, ConnectionRefusedError):
+                    raise
+                self.clear_serial_cache(node_id)
+                if not await self._ensure_adb_server():
+                    raise
+                retry_on_refused = False
 
-    async def query_display_size(self, node_id: int) -> tuple[int, int]:
+    async def probe_display_size(self, node_id: int) -> tuple[int, int] | None:
         try:
             async with asyncio.timeout(2.0):
                 reader, writer = await self._open_device_service(node_id, "exec:wm size")
@@ -344,12 +374,60 @@ class AdbH264StreamCapturer(AdbRawScreencapCapturer):
             sizes = dict((kind, (int(w), int(h))) for kind, w, h in re.findall(
                 rb"^(Physical|Override) size:\s*(\d{1,4})x(\d{1,4})\s*$", response, re.MULTILINE,
             ) if 1 <= int(w) <= 4096 and 1 <= int(h) <= 4096)
-            if size := sizes.get(b"Override", sizes.get(b"Physical")):
-                return size
+            size = sizes.get(b"Override", sizes.get(b"Physical"))
         except (AdbRawCaptureError, OSError, EOFError, ValueError):
-            self._serial_cache.pop(node_id, None)
-        return 1280, 720
+            size = None
+        if size is None:
+            self.clear_serial_cache(node_id)
+        return size
 
+    async def query_display_size(self, node_id: int) -> tuple[int, int]:
+        return await self.probe_display_size(node_id) or (1280, 720)
+
+    async def _run_input(self, node_id: int, arguments: str, timeout: float) -> None:
+        success = False
+        try:
+            async with asyncio.timeout(timeout):
+                reader, writer = await self._open_device_service(
+                    node_id, f"exec:input {arguments} >/dev/null 2>&1 && printf OK", retry_on_refused=True,
+                )
+                try:
+                    response = await reader.read()
+                finally:
+                    writer.close()
+            if response.strip() != b"OK":
+                raise AdbRawCaptureError("ADB input did not report success")
+            success = True
+        except TimeoutError as error:
+            raise AdbRawCaptureError("ADB input timed out") from error
+        except (OSError, EOFError, ValueError) as error:
+            raise AdbRawCaptureError(f"ADB input failed: {error}") from error
+        finally:
+            if not success:
+                self.clear_serial_cache(node_id)
+
+    @staticmethod
+    def _validate_input_coordinates(*coordinates: int) -> None:
+        if not all(type(value) is int and 0 <= value <= 4096 for value in coordinates):
+            raise ValueError("invalid ADB input coordinates")
+
+    async def input_tap(self, node_id: int, x: int, y: int) -> None:
+        self._validate_input_coordinates(x, y)
+        await self._run_input(node_id, f"tap {x} {y}", 5.0)
+
+    async def input_swipe(self, node_id: int, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 200) -> None:
+        self._validate_input_coordinates(x1, y1, x2, y2)
+        if type(duration_ms) is not int or not 50 <= duration_ms <= 2000:
+            raise ValueError("invalid ADB swipe duration")
+        await self._run_input(node_id, f"swipe {x1} {y1} {x2} {y2} {duration_ms}", max(5.0, duration_ms / 1000.0 + 3.5))
+
+    async def input_keyevent(self, node_id: int, key: str) -> None:
+        if not isinstance(key, str) or key not in LIVE_INPUT_KEYCODES:
+            raise ValueError("unsupported ADB input key")
+        await self._run_input(node_id, f"keyevent {LIVE_INPUT_KEYCODES[key]}", 5.0)
+
+
+class AdbH264StreamCapturer(AdbRawScreencapCapturer):
     async def stream_segment(
         self, node_id: int, width: int, height: int, bitrate: int, *,
         time_limit: int = 180, first_frame_timeout: float = 4.5, idle_flush_seconds: float = 0.08,

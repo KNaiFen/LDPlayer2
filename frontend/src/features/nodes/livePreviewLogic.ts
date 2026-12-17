@@ -331,3 +331,129 @@ export function formatLiveStreamPipelineStats(
   }
   return parts.join(" · ");
 }
+
+export const LIVE_SWIPE_MIN_DISTANCE_PX = 8;
+export const LIVE_LONG_PRESS_MS = 450;
+
+export type LiveInputKey = "back" | "home";
+
+export type LiveInputCommand =
+  | { action: "tap"; x: number; y: number }
+  | { action: "swipe"; x1: number; y1: number; x2: number; y2: number; duration_ms: number }
+  | { action: "key"; key: LiveInputKey };
+
+export type LiveInputAck = {
+  id?: number;
+  action?: "tap" | "swipe" | "key" | string;
+  ok: boolean;
+  x?: number;
+  y?: number;
+  key?: LiveInputKey | string;
+  error?: string;
+};
+
+export type MappedLiveMediaPoint = {
+  x: number;
+  y: number;
+  stageX: number;
+  stageY: number;
+};
+
+function roundNormalizedCoord(value: number): number {
+  const clamped = Math.max(0, Math.min(1, value));
+  return Math.round(clamped * 10_000) / 10_000;
+}
+
+export function mapClientPointToLiveMedia(params: {
+  clientX: number;
+  clientY: number;
+  mediaRect: { left: number; top: number; width: number; height: number };
+  stageRect: { left: number; top: number };
+  intrinsicWidth: number;
+  intrinsicHeight: number;
+  clampToBounds?: boolean;
+}): MappedLiveMediaPoint | null {
+  const {
+    clientX,
+    clientY,
+    mediaRect,
+    stageRect,
+    intrinsicWidth,
+    intrinsicHeight,
+    clampToBounds = false,
+  } = params;
+  if (
+    !Number.isFinite(clientX)
+    || !Number.isFinite(clientY)
+    || mediaRect.width <= 0
+    || mediaRect.height <= 0
+    || intrinsicWidth <= 0
+    || intrinsicHeight <= 0
+  ) {
+    return null;
+  }
+  const scale = Math.min(mediaRect.width / intrinsicWidth, mediaRect.height / intrinsicHeight);
+  const renderedW = intrinsicWidth * scale;
+  const renderedH = intrinsicHeight * scale;
+  if (renderedW <= 0 || renderedH <= 0) return null;
+
+  const offsetX = (mediaRect.width - renderedW) / 2;
+  const offsetY = (mediaRect.height - renderedH) / 2;
+  const rawX = clientX - mediaRect.left - offsetX;
+  const rawY = clientY - mediaRect.top - offsetY;
+  if (!clampToBounds && (rawX < 0 || rawX > renderedW || rawY < 0 || rawY > renderedH)) {
+    return null;
+  }
+  const clampedX = Math.max(0, Math.min(renderedW, rawX));
+  const clampedY = Math.max(0, Math.min(renderedH, rawY));
+  return {
+    x: roundNormalizedCoord(clampedX / renderedW),
+    y: roundNormalizedCoord(clampedY / renderedH),
+    stageX: mediaRect.left - stageRect.left + offsetX + clampedX,
+    stageY: mediaRect.top - stageRect.top + offsetY + clampedY,
+  };
+}
+
+export function classifyLivePointerGesture(params: {
+  startClientX: number;
+  startClientY: number;
+  endClientX: number;
+  endClientY: number;
+  startX: number;
+  startY: number;
+  endX: number;
+  endY: number;
+  elapsedMs: number;
+}): LiveInputCommand {
+  const distance = Math.hypot(params.endClientX - params.startClientX, params.endClientY - params.startClientY);
+  const elapsed = Number.isFinite(params.elapsedMs) ? Math.round(params.elapsedMs) : 0;
+  if (distance >= LIVE_SWIPE_MIN_DISTANCE_PX) {
+    const duration_ms = Math.max(80, Math.min(1500, elapsed));
+    return {
+      action: "swipe",
+      x1: roundNormalizedCoord(params.startX),
+      y1: roundNormalizedCoord(params.startY),
+      x2: roundNormalizedCoord(params.endX),
+      y2: roundNormalizedCoord(params.endY),
+      duration_ms,
+    };
+  }
+  if (elapsed >= LIVE_LONG_PRESS_MS) {
+    const duration_ms = Math.max(LIVE_LONG_PRESS_MS, Math.min(2000, elapsed));
+    const x = roundNormalizedCoord(params.startX);
+    const y = roundNormalizedCoord(params.startY);
+    return {
+      action: "swipe",
+      x1: x,
+      y1: y,
+      x2: x,
+      y2: y,
+      duration_ms,
+    };
+  }
+  return {
+    action: "tap",
+    x: roundNormalizedCoord(params.endX),
+    y: roundNormalizedCoord(params.endY),
+  };
+}

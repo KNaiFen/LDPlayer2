@@ -1284,3 +1284,124 @@ test("fMP4 box timestamp parsing and keyframe-safe MSE buffer trimming", () => {
     { trimEnd: 15.99, nextStartKeyframe: 16.0 },
   );
 });
+
+test("live interactive coordinate mapping rejects letterbox bars and classifies tap, long-press, and swipe", () => {
+  const {
+    classifyLivePointerGesture,
+    mapClientPointToLiveMedia,
+  } = loadTsModule("features/nodes/livePreviewLogic.ts");
+
+  // Stage 1000x500 with 16:9 media (960x540) inside -> rendered box is 888.888... x 500 centered horizontally (offsetX ~55.56)
+  const mediaRect = { left: 100, top: 50, width: 1000, height: 500 };
+  const stageRect = { left: 100, top: 50 };
+
+  // Clicking in the left black pillarbox bar returns null when not clamping
+  assert.strictEqual(
+    mapClientPointToLiveMedia({
+      clientX: 120,
+      clientY: 300,
+      mediaRect,
+      stageRect,
+      intrinsicWidth: 960,
+      intrinsicHeight: 540,
+      clampToBounds: false,
+    }),
+    null,
+  );
+
+  // Dragging into the left black bar with clampToBounds=true clamps cleanly to x=0
+  const clamped = mapClientPointToLiveMedia({
+    clientX: 120,
+    clientY: 300,
+    mediaRect,
+    stageRect,
+    intrinsicWidth: 960,
+    intrinsicHeight: 540,
+    clampToBounds: true,
+  });
+  assert.ok(clamped);
+  assert.strictEqual(clamped.x, 0);
+  assert.strictEqual(clamped.y, 0.5);
+
+  // Exact center click maps to (0.5, 0.5)
+  const center = mapClientPointToLiveMedia({
+    clientX: 600,
+    clientY: 300,
+    mediaRect,
+    stageRect,
+    intrinsicWidth: 960,
+    intrinsicHeight: 540,
+  });
+  assert.deepStrictEqual(center, { x: 0.5, y: 0.5, stageX: 500, stageY: 250 });
+
+  // Letterboxed vertically (4:3 media in 16:9 box? No, 16:9 media in 400x400 square stage -> offsetY = 87.5)
+  const squareRect = { left: 0, top: 0, width: 400, height: 400 };
+  assert.strictEqual(
+    mapClientPointToLiveMedia({
+      clientX: 200,
+      clientY: 40,
+      mediaRect: squareRect,
+      stageRect: squareRect,
+      intrinsicWidth: 1280,
+      intrinsicHeight: 720,
+    }),
+    null,
+  );
+  const topEdge = mapClientPointToLiveMedia({
+    clientX: 400,
+    clientY: 312.5,
+    mediaRect: squareRect,
+    stageRect: squareRect,
+    intrinsicWidth: 1280,
+    intrinsicHeight: 720,
+  });
+  assert.deepStrictEqual(topEdge, { x: 1, y: 1, stageX: 400, stageY: 312.5 });
+
+  // Short click (<8px, <450ms) -> tap
+  assert.deepStrictEqual(
+    classifyLivePointerGesture({
+      startClientX: 200,
+      startClientY: 200,
+      endClientX: 203,
+      endClientY: 204,
+      startX: 0.25,
+      startY: 0.5,
+      endX: 0.255,
+      endY: 0.505,
+      elapsedMs: 120,
+    }),
+    { action: "tap", x: 0.255, y: 0.505 },
+  );
+
+  // Stationary hold (>=450ms) -> long-press swipe with clamped duration
+  assert.deepStrictEqual(
+    classifyLivePointerGesture({
+      startClientX: 200,
+      startClientY: 200,
+      endClientX: 202,
+      endClientY: 201,
+      startX: 0.4,
+      startY: 0.6,
+      endX: 0.402,
+      endY: 0.601,
+      elapsedMs: 720,
+    }),
+    { action: "swipe", x1: 0.4, y1: 0.6, x2: 0.4, y2: 0.6, duration_ms: 720 },
+  );
+
+  // Drag (>=8px) -> swipe with duration clamped to [80, 1500]
+  assert.deepStrictEqual(
+    classifyLivePointerGesture({
+      startClientX: 100,
+      startClientY: 300,
+      endClientX: 100,
+      endClientY: 120,
+      startX: 0.5,
+      startY: 0.8,
+      endX: 0.5,
+      endY: 0.2,
+      elapsedMs: 30,
+    }),
+    { action: "swipe", x1: 0.5, y1: 0.8, x2: 0.5, y2: 0.2, duration_ms: 80 },
+  );
+});

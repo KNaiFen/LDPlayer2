@@ -1,5 +1,7 @@
 import { HttpStatusError, isHttpStatusError } from "../../api";
 import type {
+  NodeInfo,
+  NodeProxyInfo,
   ProxyBindingConflict,
   ProxyBindingJob,
   ProxyBindingRoutesResponse,
@@ -17,6 +19,11 @@ import type {
   ProxyWindowKey,
 } from "../../types";
 import { formatDateTime, formatDuration } from "../../utils";
+import {
+  formatNodeProxyBadge,
+  isNodeProxyUnavailableOrOffline,
+  nodeProxyHealthLabel,
+} from "../nodes/logic";
 import { maskIpsInText } from "../shared/privacy";
 import { extractErrorMessage } from "../settings/logic";
 import { DDNS_SOURCE_ID_PATTERN, isValidDdnsSourceId } from "../settings/proxyLogic";
@@ -914,4 +921,140 @@ export function formatLineMetricName(
   if (line.is_unknown) return "未确认/未绑定";
   const raw = line.egress_name || line.active_egress_id || "未命名线路";
   return maskIpsInText(raw, privacyMode);
+}
+
+export const PROXY_NODES_COLLAPSED_LIMIT = 12;
+
+export type ProxyNodeStatusFilter = "all" | "issue" | "pending_sync" | "unbound";
+
+export type FilterProxyCoreNodesOptions = {
+  statusFilter?: ProxyNodeStatusFilter;
+  egressFilter?: string;
+  query?: string;
+};
+
+export function filterNodesByCore(nodes: readonly NodeInfo[], coreId: string): NodeInfo[] {
+  return nodes
+    .filter((node) => (node.core_id ?? "default") === coreId)
+    .sort((left, right) => (left.node_id ?? left.index) - (right.node_id ?? right.index));
+}
+
+export function collectProxyNodeEgressOptions(coreNodes: readonly NodeInfo[]): string[] {
+  const names = new Set<string>();
+  for (const node of coreNodes) {
+    const proxy = node.proxy;
+    if (!proxy) continue;
+    const pinned = (proxy.pinned_egress_name || proxy.pinned_egress_id || "").trim();
+    const primary = (proxy.primary_egress_name || proxy.primary_egress_id || "").trim();
+    const active = (proxy.active_egress_name || proxy.active_egress_id || "").trim();
+    if (pinned) names.add(pinned);
+    if (primary) names.add(primary);
+    if (active) names.add(active);
+  }
+  return Array.from(names).sort((left, right) => left.localeCompare(right, "zh-CN"));
+}
+
+export function isProxyNodeIssue(node: NodeInfo): boolean {
+  const proxy = node.proxy;
+  if (!proxy) return false;
+  return proxy.is_fallback || isNodeProxyUnavailableOrOffline(proxy);
+}
+
+export function isProxyNodePendingSync(node: NodeInfo): boolean {
+  const proxy = node.proxy;
+  if (!proxy) return false;
+  return proxy.sync_state !== "synced";
+}
+
+export function nodeMatchesProxyCoreFilters(
+  node: NodeInfo,
+  options: FilterProxyCoreNodesOptions = {},
+): boolean {
+  const statusFilter = options.statusFilter ?? "all";
+  const egressFilter = (options.egressFilter ?? "all").trim();
+  const query = (options.query ?? "").trim().toLowerCase();
+
+  if (statusFilter === "issue" && !isProxyNodeIssue(node)) return false;
+  if (statusFilter === "pending_sync" && !isProxyNodePendingSync(node)) return false;
+  if (statusFilter === "unbound" && node.proxy != null) return false;
+
+  if (egressFilter && egressFilter !== "all") {
+    const proxy = node.proxy;
+    if (!proxy) return false;
+    const pinned = (proxy.pinned_egress_name || proxy.pinned_egress_id || "").trim();
+    const primary = (proxy.primary_egress_name || proxy.primary_egress_id || "").trim();
+    const active = (proxy.active_egress_name || proxy.active_egress_id || "").trim();
+    if (pinned !== egressFilter && primary !== egressFilter && active !== egressFilter) {
+      return false;
+    }
+  }
+
+  if (!query) return true;
+  const proxy = node.proxy;
+  if (/^:\d+$/.test(query)) {
+    const portPart = query.slice(1);
+    return proxy != null && String(proxy.port).includes(portPart);
+  }
+  const nodeIdText = String(node.node_id ?? node.index);
+  const proxyMatched = proxy != null && (
+    String(proxy.port).includes(query)
+    || (proxy.pinned_egress_name ?? "").toLowerCase().includes(query)
+    || (proxy.pinned_egress_id ?? "").toLowerCase().includes(query)
+    || (proxy.primary_egress_name ?? "").toLowerCase().includes(query)
+    || (proxy.primary_egress_id ?? "").toLowerCase().includes(query)
+    || (proxy.active_egress_name ?? "").toLowerCase().includes(query)
+    || (proxy.active_egress_id ?? "").toLowerCase().includes(query)
+  );
+  return nodeIdText.includes(query)
+    || `#${nodeIdText}`.includes(query)
+    || node.name.toLowerCase().includes(query)
+    || (node.node_key ?? "").toLowerCase().includes(query)
+    || proxyMatched;
+}
+
+export function filterProxyCoreNodes(
+  nodes: readonly NodeInfo[],
+  coreId: string,
+  options: FilterProxyCoreNodesOptions = {},
+): NodeInfo[] {
+  return filterNodesByCore(nodes, coreId).filter((node) => nodeMatchesProxyCoreFilters(node, options));
+}
+
+export function formatProxyNodePinnedLabel(
+  proxy: NodeProxyInfo,
+  privacyMode: boolean,
+): { text: string; slotId: string | null; isPinned: boolean } {
+  if (!proxy.pinned_slot_id) {
+    return { text: "未固定", slotId: null, isPinned: false };
+  }
+  const raw = proxy.pinned_egress_name || proxy.pinned_egress_id || proxy.pinned_slot_id;
+  return {
+    text: maskIpsInText(raw, privacyMode),
+    slotId: proxy.pinned_slot_id,
+    isPinned: true,
+  };
+}
+
+export function formatProxyNodeActiveRoute(
+  proxy: NodeProxyInfo,
+  privacyMode: boolean,
+): {
+  text: string;
+  title: string;
+  tone: "normal" | "warn" | "error" | "muted";
+  squareTone: ProxyStatusTone;
+  healthLabel: string;
+} {
+  const badge = formatNodeProxyBadge(proxy, privacyMode);
+  const portPrefix = `:${proxy.port} · `;
+  const text = badge.label.startsWith(portPrefix)
+    ? badge.label.slice(portPrefix.length)
+    : badge.label;
+  return {
+    text,
+    title: badge.title,
+    tone: badge.tone,
+    squareTone: badge.squareTone,
+    healthLabel: nodeProxyHealthLabel(proxy),
+  };
 }

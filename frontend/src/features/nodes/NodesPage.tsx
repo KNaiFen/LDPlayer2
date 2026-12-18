@@ -1,12 +1,24 @@
-import React, { useMemo } from "react";
-import { Search, Settings } from "lucide-react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { Check, ChevronDown, Search, Settings, X } from "lucide-react";
 import type { NodeInfo, NodePreviewHealth, PreviewHealthResponse } from "../../types";
 import { maskIpsInText } from "../shared/privacy";
 import { isActiveNode, nodeIdentity } from "./utils";
 import { NodeCard } from "./NodeCard";
-import { nodeSortGroup, type NodeProxyFilterValue, type NodeSortMode } from "./logic";
+import {
+  formatNodeProxyFilterLabel,
+  nodeSortGroup,
+  type NodeProxyFilterValue,
+  type NodeSortMode,
+} from "./logic";
 
 export type { NodeProxyFilterValue, NodeSortMode } from "./logic";
+
+const PROXY_STATUS_FILTER_OPTIONS: ReadonlyArray<{ value: NodeProxyFilterValue; label: string }> = [
+  { value: "all", label: "全部代理" },
+  { value: "fallback", label: "仅回退中" },
+  { value: "unavailable", label: "代理不可用或离线" },
+  { value: "unbound", label: "未绑定代理" },
+];
 
 export function NodesPage({
   nodes,
@@ -41,6 +53,36 @@ export function NodesPage({
   onOpenNode: (node: NodeInfo) => void;
   onBatch: () => void;
 }) {
+  const [proxyMenuOpen, setProxyMenuOpen] = useState(false);
+  const searchWrapRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!hasProxyNodes && proxyMenuOpen) {
+      setProxyMenuOpen(false);
+    }
+  }, [hasProxyNodes, proxyMenuOpen]);
+
+  useEffect(() => {
+    if (!proxyMenuOpen) return undefined;
+    function handlePointerDown(event: PointerEvent) {
+      if (searchWrapRef.current && event.target instanceof Node && !searchWrapRef.current.contains(event.target)) {
+        setProxyMenuOpen(false);
+      }
+    }
+    function handleFocusIn(event: FocusEvent) {
+      if (searchWrapRef.current && event.target instanceof Node && !searchWrapRef.current.contains(event.target)) {
+        setProxyMenuOpen(false);
+      }
+    }
+    document.addEventListener("pointerdown", handlePointerDown);
+    document.addEventListener("focusin", handleFocusIn);
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDown);
+      document.removeEventListener("focusin", handleFocusIn);
+    };
+  }, [proxyMenuOpen]);
+
   const previewHealthByNode = useMemo(
     () => new Map<string, NodePreviewHealth>(previewHealth?.nodes.map((item) => [item.node_key, item])),
     [previewHealth?.nodes],
@@ -56,8 +98,15 @@ export function NodesPage({
   const runningCount = orderedNodes.filter((node) => node.status === true || isActiveNode(node)).length;
   const abnormalCount = orderedNodes.filter((node) => node.attention_level === "critical" || node.attention_level === "warning").length;
   const hasQuery = query.trim().length > 0;
-  const hasFilter = hasQuery || (hasProxyNodes && proxyFilter !== "all");
+  const hasActiveProxyFilter = hasProxyNodes && proxyFilter !== "all";
+  const hasFilter = hasQuery || hasActiveProxyFilter;
   const summaryTitle = orderedNodes.length === 0 && hasFilter ? "0 个匹配" : `${orderedNodes.length} 个节点`;
+  const activeFilterLabel = hasActiveProxyFilter ? formatNodeProxyFilterLabel(proxyFilter, privacyMode) : "";
+
+  function selectProxyFilter(nextFilter: NodeProxyFilterValue) {
+    onProxyFilterChange(nextFilter);
+    setProxyMenuOpen(false);
+  }
 
   return (
     <div className="nodes-page">
@@ -89,33 +138,122 @@ export function NodesPage({
               运行优先
             </button>
           </div>
-          {hasProxyNodes && (
-            <select
-              className="nodes-proxy-filter"
-              aria-label="按代理出口筛选"
-              value={proxyFilter}
-              onChange={(event) => onProxyFilterChange(event.target.value as NodeProxyFilterValue)}
+          <div
+            ref={searchWrapRef}
+            className={`nodes-search-wrap ${hasProxyNodes ? "has-proxy" : ""} ${proxyMenuOpen ? "is-open" : ""}`.trim()}
+            onKeyDown={(event) => {
+              if (event.key === "Escape" && proxyMenuOpen) {
+                event.stopPropagation();
+                setProxyMenuOpen(false);
+              }
+            }}
+          >
+            <div
+              className={`search-box ${hasActiveProxyFilter ? "has-active-filter" : ""}`.trim()}
+              onClick={() => {
+                searchInputRef.current?.focus();
+                if (hasProxyNodes) setProxyMenuOpen(true);
+              }}
             >
-              <option value="all">全部代理</option>
-              <option value="fallback">仅回退中</option>
-              <option value="unavailable">代理不可用或离线</option>
-              <option value="unbound">未绑定代理</option>
-              {proxyEgressOptions.map((name) => (
-                <option key={name} value={`egress:${name}`}>
-                  {maskIpsInText(name, privacyMode)}
-                </option>
-              ))}
-            </select>
-          )}
-          <label className="search-box">
-            <Search size={15} aria-hidden="true" />
-            <input
-              aria-label="搜索节点"
-              placeholder={hasProxyNodes ? "搜索节点、计划或代理端口/出口" : "搜索节点编号、名称或运行计划"}
-              value={query}
-              onChange={(event) => onQuery(event.target.value)}
-            />
-          </label>
+              <Search size={15} aria-hidden="true" />
+              {hasActiveProxyFilter && (
+                <span className="nodes-proxy-chip" title={activeFilterLabel}>
+                  <span className="nodes-proxy-chip-label mono">{activeFilterLabel}</span>
+                  <button
+                    type="button"
+                    className="nodes-proxy-chip-clear"
+                    aria-label="清除代理筛选"
+                    title="清除代理筛选"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      setProxyMenuOpen(false);
+                      onProxyFilterChange("all");
+                    }}
+                  >
+                    <X size={12} aria-hidden="true" />
+                  </button>
+                </span>
+              )}
+              <input
+                ref={searchInputRef}
+                aria-label="搜索节点"
+                placeholder={hasProxyNodes ? "搜索节点或点击按代理筛选" : "搜索节点编号、名称或运行计划"}
+                value={query}
+                onFocus={() => {
+                  if (hasProxyNodes) setProxyMenuOpen(true);
+                }}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  if (hasProxyNodes) setProxyMenuOpen(true);
+                }}
+                onChange={(event) => onQuery(event.target.value)}
+              />
+              {hasProxyNodes && (
+                <button
+                  type="button"
+                  className={`nodes-proxy-trigger ${proxyMenuOpen ? "is-open" : ""}`.trim()}
+                  aria-label="按代理筛选"
+                  title="按代理筛选"
+                  aria-expanded={proxyMenuOpen}
+                  aria-haspopup="listbox"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    setProxyMenuOpen((open) => !open);
+                  }}
+                >
+                  <ChevronDown size={14} aria-hidden="true" />
+                </button>
+              )}
+            </div>
+            {hasProxyNodes && proxyMenuOpen && (
+              <div className="nodes-proxy-menu" role="listbox" aria-label="按代理筛选">
+                <div className="nodes-proxy-menu-group">
+                  {PROXY_STATUS_FILTER_OPTIONS.map((option) => {
+                    const selected = proxyFilter === option.value;
+                    return (
+                      <button
+                        key={option.value}
+                        type="button"
+                        role="option"
+                        aria-selected={selected}
+                        className={`nodes-proxy-option ${selected ? "is-selected" : ""}`.trim()}
+                        onClick={() => selectProxyFilter(option.value)}
+                      >
+                        <span className="nodes-proxy-option-dot" aria-hidden="true" />
+                        <span className="nodes-proxy-option-text">{option.label}</span>
+                        {selected && <Check size={13} className="nodes-proxy-option-check" aria-hidden="true" />}
+                      </button>
+                    );
+                  })}
+                </div>
+                {proxyEgressOptions.length > 0 && (
+                  <div className="nodes-proxy-menu-group has-divider">
+                    <div className="nodes-proxy-menu-heading mono">出口线路</div>
+                    {proxyEgressOptions.map((name) => {
+                      const value: NodeProxyFilterValue = `egress:${name}`;
+                      const selected = proxyFilter === value;
+                      const maskedName = maskIpsInText(name, privacyMode);
+                      return (
+                        <button
+                          key={name}
+                          type="button"
+                          role="option"
+                          aria-selected={selected}
+                          title={maskedName}
+                          className={`nodes-proxy-option ${selected ? "is-selected" : ""}`.trim()}
+                          onClick={() => selectProxyFilter(value)}
+                        >
+                          <span className="nodes-proxy-option-dot" aria-hidden="true" />
+                          <span className="nodes-proxy-option-text mono">{maskedName}</span>
+                          {selected && <Check size={13} className="nodes-proxy-option-check" aria-hidden="true" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
           <button className="secondary-button nodes-batch-button" type="button" onClick={onBatch}>
             <Settings size={14} aria-hidden="true" /> 批量额外限制
           </button>

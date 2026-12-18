@@ -11,7 +11,7 @@ import {
 } from "../../utils";
 import { previewHealthText, previewHealthTone, stalePreviewAgeText } from "../shared/previewHealth";
 import { maskIpsInText } from "../shared/privacy";
-import { formatNodeProxyBadge, formatPlan } from "./logic";
+import { formatNodeProxyBadge, formatNodeProxyIssueSuffix, formatPlan } from "./logic";
 import { isActiveNode } from "./utils";
 
 export function NodeCard({
@@ -53,6 +53,7 @@ export function NodeCard({
   const nodeId = node.node_id ?? node.index;
   const cardPreviewIntervalMs = Math.max(1, Math.floor(cardPreviewIntervalSeconds)) * 1000;
   const proxyBadge = node.proxy ? formatNodeProxyBadge(node.proxy, privacyMode) : null;
+  const proxyIssue = formatNodeProxyIssueSuffix(node.proxy, privacyMode);
 
   const commitImageUrl = useCallback((nextUrl: string, source: "persistent" | "card") => {
     const previousUrl = imageUrlRef.current;
@@ -338,17 +339,19 @@ export function NodeCard({
           <strong className={privacyMode ? "privacy-node-name" : ""}>{node.name || `节点 ${node.index}`}</strong>
           <em>{node.plan_name ?? "未分配计划"}</em>
         </div>
-        <span className={`node-state-text ${activeNode ? "active" : "idle"}`}>{stateText(node.state)}</span>
+        <span className={`node-state-text ${activeNode ? "active" : "idle"}`}>
+          {stateText(node.state)}
+          {proxyIssue && (
+            <span className={`node-proxy-issue-suffix is-${proxyIssue.tone}`} title={proxyIssue.title}>
+              {" · "}
+              {proxyIssue.label}
+            </span>
+          )}
+        </span>
         <p className={node.attention_level === "critical" ? "is-critical" : node.attention_level === "warning" ? "is-warning" : ""}>
           {primaryReason}
         </p>
         <span className="node-plan-badge mono" title={planLabel}>{compactPlanLabel}</span>
-        {proxyBadge && (
-          <div className={`node-proxy-line mono tabular-nums is-${proxyBadge.tone}`} title={proxyBadge.title}>
-            <span className={`sq ${proxyBadge.squareTone}`} aria-hidden="true" />
-            <span>{proxyBadge.label}</span>
-          </div>
-        )}
       </div>
     </article>
   );

@@ -231,6 +231,18 @@ export function nodeMatchesProxyFilter(node: NodeInfo, filter: NodeProxyFilterVa
   return activeName === target || primaryName === target;
 }
 
+export function formatNodeProxyFilterLabel(filter: NodeProxyFilterValue, privacyMode: boolean): string {
+  if (filter === "all") return "全部代理";
+  if (filter === "fallback") return "仅回退中";
+  if (filter === "unavailable") return "不可用/离线";
+  if (filter === "unbound") return "未绑定";
+  if (filter.startsWith("egress:")) {
+    const egressName = filter.slice("egress:".length);
+    return egressName ? maskIpsInText(egressName, privacyMode) : "全部代理";
+  }
+  return "全部代理";
+}
+
 export function nodeMatchesSearchQuery(node: NodeInfo, query: string): boolean {
   const text = query.trim();
   if (!text) return true;
@@ -383,6 +395,39 @@ export function formatNodeProxyBadge(
     title: maskIpsInText(titleParts.join(" · "), privacyMode),
     tone,
     squareTone,
+  };
+}
+
+export function formatNodeProxyIssueSuffix(
+  proxy: NodeProxyInfo | null | undefined,
+  privacyMode = false,
+): { label: string; title: string; tone: "warn" | "error" } | null {
+  if (!proxy || !proxy.gateway_enabled || proxy.gateway_state === "disabled") {
+    return null;
+  }
+  let label = "";
+  let tone: "warn" | "error" | null = null;
+  if (proxy.gateway_state === "offline" || proxy.health_state === "offline") {
+    label = "代理离线";
+    tone = "error";
+  } else if (proxy.gateway_state === "error") {
+    label = "代理异常";
+    tone = "error";
+  } else if (proxy.health_state === "unavailable" || proxy.unavailable_reason) {
+    label = "无可用代理";
+    tone = "error";
+  } else if (proxy.is_fallback) {
+    label = proxy.health_state === "unhealthy" ? "代理回退异常" : "代理回退";
+    tone = proxy.health_state === "unhealthy" ? "error" : "warn";
+  } else if (proxy.health_state === "unhealthy") {
+    label = "代理异常";
+    tone = "warn";
+  }
+  if (!tone) return null;
+  return {
+    label,
+    title: formatNodeProxyBadge(proxy, privacyMode).title,
+    tone,
   };
 }
 

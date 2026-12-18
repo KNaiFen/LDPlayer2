@@ -320,6 +320,7 @@ export function ConsoleApp({
                 syncKey={lastSyncedAt?.getTime() ?? 0}
                 requestedCore={requestedProxyCore}
                 nodes={nodes}
+                onOpenNode={openNodeModal}
                 onNodesChanged={() => void refresh({ force: true })}
                 onOpenProxySettings={() => openSettingsTab("proxy")}
               />

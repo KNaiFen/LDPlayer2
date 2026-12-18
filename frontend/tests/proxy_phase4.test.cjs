@@ -304,3 +304,223 @@ test("binding job status, progress, line metrics sorting, and structured error f
   assert.ok(appliedNotice.includes("已热切换生效"));
   assert.ok(appliedNotice.includes("已有 TCP 连接沿用原线路"));
 });
+
+test("formatNodeProxyFilterLabel handles status filters, egress names, and privacy masking", () => {
+  const { formatNodeProxyFilterLabel } = loadTsModule("features/nodes/logic.ts");
+
+  assert.equal(formatNodeProxyFilterLabel("all", false), "全部代理");
+  assert.equal(formatNodeProxyFilterLabel("fallback", false), "仅回退中");
+  assert.equal(formatNodeProxyFilterLabel("unavailable", false), "不可用/离线");
+  assert.equal(formatNodeProxyFilterLabel("unbound", false), "未绑定");
+  assert.equal(formatNodeProxyFilterLabel("egress:Direct_1", false), "Direct_1");
+  assert.equal(formatNodeProxyFilterLabel("egress:HK-2 (203.0.113.5)", false), "HK-2 (203.0.113.5)");
+  assert.equal(formatNodeProxyFilterLabel("egress:HK-2 (203.0.113.5)", true), "HK-2 (•••.•••.•••.•••)");
+  assert.equal(formatNodeProxyFilterLabel("egress:", false), "全部代理");
+});
+
+test("formatNodeProxyIssueSuffix stays hidden when healthy and surfaces concise suffix on proxy issues", () => {
+  const { formatNodeProxyIssueSuffix } = loadTsModule("features/nodes/logic.ts");
+  const base = {
+    port: 38001,
+    gateway_enabled: true,
+    gateway_state: "running",
+    status_stale: false,
+    primary_slot_id: "slot1",
+    primary_egress_id: "hk1",
+    primary_egress_name: "HK-1 (203.0.113.5)",
+    active_egress_id: "hk1",
+    active_egress_name: "HK-1 (203.0.113.5)",
+    active_egress_type: "socks5",
+    is_fallback: false,
+    unavailable_reason: null,
+    health_state: "healthy",
+    last_ok: true,
+    last_latency_ms: 42,
+  };
+
+  assert.equal(formatNodeProxyIssueSuffix(null, false), null);
+  assert.equal(formatNodeProxyIssueSuffix(base, false), null);
+  assert.equal(formatNodeProxyIssueSuffix({ ...base, active_egress_type: "direct", health_state: "direct" }, false), null);
+  assert.equal(formatNodeProxyIssueSuffix({ ...base, gateway_enabled: false, gateway_state: "disabled" }, false), null);
+
+  const fallback = formatNodeProxyIssueSuffix({ ...base, is_fallback: true }, true);
+  assert.equal(fallback.label, "代理回退");
+  assert.equal(fallback.tone, "warn");
+  assert.ok(!fallback.title.includes("203.0.113.5"));
+
+  const unhealthy = formatNodeProxyIssueSuffix({ ...base, health_state: "unhealthy", last_ok: false }, false);
+  assert.equal(unhealthy.label, "代理异常");
+  assert.equal(unhealthy.tone, "warn");
+
+  const unavailable = formatNodeProxyIssueSuffix({ ...base, health_state: "unavailable", unavailable_reason: "no_available_egress", active_egress_id: null }, false);
+  assert.equal(unavailable.label, "无可用代理");
+  assert.equal(unavailable.tone, "error");
+
+  const offline = formatNodeProxyIssueSuffix({ ...base, gateway_state: "offline", health_state: "offline" }, false);
+  assert.equal(offline.label, "代理离线");
+  assert.equal(offline.tone, "error");
+});
+
+test("proxy page core node list filters by core, status, egress route, and search query", () => {
+  const {
+    collectProxyNodeEgressOptions,
+    filterNodesByCore,
+    filterProxyCoreNodes,
+    formatProxyNodeActiveRoute,
+    formatProxyNodePinnedLabel,
+  } = loadTsModule("features/proxy/logic.ts");
+
+  const makeNode = (coreId, nodeId, name, proxy) => ({
+    core_id: coreId,
+    node_id: nodeId,
+    node_key: `${coreId}:${nodeId}`,
+    index: nodeId,
+    name,
+    health: "idle",
+    proxy,
+  });
+
+  const nodes = [
+    makeNode("core_a", 12, "十二号节点", {
+      port: 38012,
+      gateway_enabled: true,
+      gateway_state: "running",
+      status_stale: false,
+      primary_slot_id: "slot1",
+      primary_egress_id: "hk1",
+      primary_egress_name: "HK-1 (198.51.100.1)",
+      active_egress_id: "hk1",
+      active_egress_name: "HK-1 (198.51.100.1)",
+      active_egress_type: "socks5",
+      is_fallback: false,
+      unavailable_reason: null,
+      health_state: "healthy",
+      last_ok: true,
+      last_latency_ms: 35,
+      sync_state: "synced",
+      pinned_slot_id: "slot1",
+      pinned_egress_id: "hk1",
+      pinned_egress_name: "HK-1 (198.51.100.1)",
+    }),
+    makeNode("core_a", 2, "二号回退节点", {
+      port: 38002,
+      gateway_enabled: true,
+      gateway_state: "running",
+      status_stale: false,
+      primary_slot_id: "slot1",
+      primary_egress_id: "hk1",
+      primary_egress_name: "HK-1 (198.51.100.1)",
+      active_egress_id: "direct_1",
+      active_egress_name: "Direct_1",
+      active_egress_type: "direct",
+      is_fallback: true,
+      unavailable_reason: null,
+      health_state: "direct",
+      last_ok: true,
+      last_latency_ms: null,
+      sync_state: "needs_sync",
+      pinned_slot_id: "slot1",
+      pinned_egress_id: "hk1",
+      pinned_egress_name: "HK-1 (198.51.100.1)",
+    }),
+    makeNode("core_a", 5, "五号离线节点", {
+      port: 38005,
+      gateway_enabled: true,
+      gateway_state: "offline",
+      status_stale: true,
+      primary_slot_id: "slot2",
+      primary_egress_id: "jp1",
+      primary_egress_name: "JP-1",
+      active_egress_id: null,
+      active_egress_name: null,
+      active_egress_type: null,
+      is_fallback: false,
+      unavailable_reason: null,
+      health_state: "offline",
+      last_ok: null,
+      last_latency_ms: null,
+      sync_state: "unsynced",
+      pinned_slot_id: null,
+      pinned_egress_id: null,
+      pinned_egress_name: null,
+    }),
+    makeNode("core_a", 9, "九号未绑定", null),
+    makeNode("core_b", 1, "B核节点", {
+      port: 39001,
+      gateway_enabled: true,
+      gateway_state: "running",
+      status_stale: false,
+      primary_slot_id: "slot_b",
+      primary_egress_id: "us1",
+      primary_egress_name: "US-1",
+      active_egress_id: "us1",
+      active_egress_name: "US-1",
+      active_egress_type: "socks5",
+      is_fallback: false,
+      unavailable_reason: null,
+      health_state: "healthy",
+      last_ok: true,
+      last_latency_ms: 120,
+      sync_state: "synced",
+      pinned_slot_id: "slot_b",
+      pinned_egress_id: "us1",
+      pinned_egress_name: "US-1",
+    }),
+  ];
+
+  // Core scoping + ascending node_id sort
+  const coreANodes = filterNodesByCore(nodes, "core_a");
+  assert.deepStrictEqual(coreANodes.map((n) => n.node_id), [2, 5, 9, 12]);
+  assert.deepStrictEqual(filterNodesByCore(nodes, "core_b").map((n) => n.node_id), [1]);
+
+  // Egress options only include core_a routes
+  const coreAEgresses = collectProxyNodeEgressOptions(coreANodes);
+  assert.deepStrictEqual(
+    coreAEgresses,
+    ["Direct_1", "HK-1 (198.51.100.1)", "JP-1"].sort((a, b) => a.localeCompare(b, "zh-CN")),
+  );
+
+  // Status filtering
+  assert.deepStrictEqual(filterProxyCoreNodes(nodes, "core_a", { statusFilter: "all" }).map((n) => n.node_id), [2, 5, 9, 12]);
+  assert.deepStrictEqual(filterProxyCoreNodes(nodes, "core_a", { statusFilter: "issue" }).map((n) => n.node_id), [2, 5]);
+  assert.deepStrictEqual(filterProxyCoreNodes(nodes, "core_a", { statusFilter: "pending_sync" }).map((n) => n.node_id), [2, 5]);
+  assert.deepStrictEqual(filterProxyCoreNodes(nodes, "core_a", { statusFilter: "unbound" }).map((n) => n.node_id), [9]);
+
+  // Route filtering (matches pinned, primary, or active)
+  assert.deepStrictEqual(filterProxyCoreNodes(nodes, "core_a", { egressFilter: "HK-1 (198.51.100.1)" }).map((n) => n.node_id), [2, 12]);
+  assert.deepStrictEqual(filterProxyCoreNodes(nodes, "core_a", { egressFilter: "Direct_1" }).map((n) => n.node_id), [2]);
+  assert.deepStrictEqual(filterProxyCoreNodes(nodes, "core_a", { egressFilter: "US-1" }), []);
+
+  // Keyword filtering (node id, #id, name, port, :port)
+  assert.deepStrictEqual(filterProxyCoreNodes(nodes, "core_a", { query: "#5" }).map((n) => n.node_id), [5]);
+  assert.deepStrictEqual(filterProxyCoreNodes(nodes, "core_a", { query: "38012" }).map((n) => n.node_id), [12]);
+  assert.deepStrictEqual(filterProxyCoreNodes(nodes, "core_a", { query: ":38002" }).map((n) => n.node_id), [2]);
+  assert.deepStrictEqual(filterProxyCoreNodes(nodes, "core_a", { query: "未绑定" }).map((n) => n.node_id), [9]);
+
+  // Combined filtering
+  assert.deepStrictEqual(
+    filterProxyCoreNodes(nodes, "core_a", { statusFilter: "issue", egressFilter: "Direct_1", query: "38002" }).map((n) => n.node_id),
+    [2],
+  );
+
+  // Formatting & privacy masking
+  assert.deepStrictEqual(formatProxyNodePinnedLabel(coreANodes[3].proxy, true), {
+    text: "HK-1 (•••.•••.•••.•••)",
+    slotId: "slot1",
+    isPinned: true,
+  });
+  assert.deepStrictEqual(formatProxyNodePinnedLabel(coreANodes[1].proxy, false), {
+    text: "未固定",
+    slotId: null,
+    isPinned: false,
+  });
+  const activeHealthy = formatProxyNodeActiveRoute(coreANodes[3].proxy, true);
+  assert.equal(activeHealthy.text, "HK-1 (•••.•••.•••.•••) · 35ms");
+  assert.equal(activeHealthy.tone, "normal");
+  assert.equal(activeHealthy.squareTone, "green");
+
+  const activeFallback = formatProxyNodeActiveRoute(coreANodes[0].proxy, false);
+  assert.equal(activeFallback.text, "回退→直连");
+  assert.equal(activeFallback.tone, "warn");
+  assert.equal(activeFallback.squareTone, "yellow");
+});

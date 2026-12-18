@@ -79,6 +79,7 @@ import {
 import { BindingSyncModal, RouteAllocationModal } from "./ProxyBindingModals";
 import { ProxyBindingsSection } from "./ProxyBindingsSection";
 import { ProxyLineMetricsSection } from "./ProxyLineMetricsSection";
+import { ProxyNodesSection } from "./ProxyNodesSection";
 import {
   DisableEgressModal,
   ExportReceiverConfirmModal,
@@ -97,6 +98,7 @@ export function ProxyPage({
   syncKey,
   requestedCore,
   nodes = [],
+  onOpenNode,
   onNodesChanged,
   onOpenProxySettings,
 }: {
@@ -104,6 +106,7 @@ export function ProxyPage({
   syncKey: number;
   requestedCore?: { coreId: string; nonce: number } | null;
   nodes?: NodeInfo[];
+  onOpenNode?: (node: NodeInfo) => void;
   onNodesChanged?: () => void;
   onOpenProxySettings: () => void;
 }) {
@@ -1261,6 +1264,13 @@ export function ProxyPage({
               </div>
             )}
           </section>
+
+          <ProxyNodesSection
+            coreId={matchedDetail.core_id}
+            nodes={nodes}
+            privacyMode={privacyMode}
+            onOpenNode={onOpenNode}
+          />
 
           <section className="proxy-section" aria-label="DDNS 与 VPS Receiver 状态">
             <div className="proxy-section-header">

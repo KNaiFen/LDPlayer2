@@ -104,6 +104,30 @@ class BindingPlanTests(unittest.TestCase):
             with self.subTest(host=host), self.assertRaises(ValueError):
                 parse_ss_client_host(host)
 
+    def test_direct_slot_is_included_in_default_rotation_and_can_be_excluded(self):
+        config = binding_config(12, ports=12)
+        raw = proxy_config("default")
+        core_raw = raw["cores"]["default"]
+        core_raw.update(ss_client_host="simulator-gateway.local", allocation_strategy="explicit_only")
+        core_raw["shadowsocks"]["listen_port_end"] = 8399
+        for i in range(3, 6):
+            raw["egresses"].append({"id": f"exit{i}", "host": "192.0.2.1", "port": 1080})
+        core_raw["direct_egresses"] = [{"id": "direct1", "name": "Direct_1", "local_host": "0.0.0.0"}]
+        core_raw["slots"] = [
+            {"slot_id": "slot_direct", "egress_type": "direct", "egress_id": "direct1"},
+            *[{"slot_id": f"slot{i}", "egress_type": "socks5", "egress_id": entry["id"]}
+              for i, entry in enumerate(raw["egresses"], 1)],
+        ]
+        with_direct = replace(config, proxy=parse_proxy_settings(raw, {"default"}))
+        default_plan = plan_bindings(with_direct, "default", BindingRequest(), {})
+        by_slot = {entry["slot_id"]: entry["after_node_ids"] for entry in default_plan["slot_distribution"]}
+        self.assertEqual(by_slot["slot_direct"], [1, 7])
+        self.assertEqual([len(by_slot[key]) for key in by_slot], [2, 2, 2, 2, 2, 2])
+        socks_only = plan_bindings(with_direct, "default", BindingRequest(include_direct=False), {})
+        by_slot_socks = {entry["slot_id"]: entry["after_node_ids"] for entry in socks_only["slot_distribution"]}
+        self.assertEqual(by_slot_socks["slot_direct"], [])
+        self.assertEqual(sum(len(v) for v in by_slot_socks.values()), 12)
+
 
 class OperationRecordsTests(unittest.TestCase):
     def setUp(self):
@@ -181,6 +205,8 @@ class CoreProvisionTests(unittest.IsolatedAsyncioTestCase):
         self.calls = []
         self.running = False
         self.quit_fails = False
+        self.quit_ignores = 0
+        self.kill_stops_running = False
         self.readback_fails = False
         self.rollback_readback_fails = False
         self.list2_output = None
@@ -233,6 +259,9 @@ class CoreProvisionTests(unittest.IsolatedAsyncioTestCase):
         self.calls.append(("quit", node_id))
         if self.quit_fails:
             raise CommandExecutionError("simulated quit failure")
+        if self.quit_ignores > 0:
+            self.quit_ignores -= 1
+            return
         self.running = False
 
     async def exec(self, argv, **kwargs):
@@ -240,6 +269,10 @@ class CoreProvisionTests(unittest.IsolatedAsyncioTestCase):
         self.calls.append(args)
         self.assertNotIn(SS_PASSWORD, repr(args))
         self.assertFalse(kwargs["log_output"])
+        if args[0] == "taskkill":
+            if self.kill_stops_running:
+                self.running = False
+            return ""
         if args[1:] == ("list2",):
             return self.list2_output if self.list2_output is not None else (
                 "1,Test Phone,0,0,0,432,433\n" if self.running else "1,Test Phone,0,0,0,-1,-1\n"
@@ -347,6 +380,46 @@ class CoreProvisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.script.read_bytes(), _SCRIPT)
         self.assertFalse(self.provision.records.recovery_path.exists())
         self.assertEqual(await self.provision.recover(), {"ok": True, "recovered": False})
+
+    async def test_quit_retries_and_falls_back_to_image_filtered_taskkill(self):
+        self.seed()
+        self.provision.quit_timeout_seconds = 1.0
+        self.provision.quit_retry_interval_seconds = 0.03
+        self.provision.quit_force_kill_after_seconds = 0.08
+        self.provision.quit_poll_interval_seconds = 0.01
+        self.provision.quit_settle_seconds = 0.01
+        self.provision._allow_force_kill = True
+
+        # 1) First quit ignored -> second quit retry closes instance without taskkill
+        self.quit_ignores = 1
+        result = await self.provision.provision(self.payload)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["database_verified"])
+        self.assertGreaterEqual(self.calls.count(("quit", 1)), 2)
+        self.assertFalse(any(call[0] == "taskkill" for call in self.calls if isinstance(call, tuple)))
+
+        # 2) Repeated quits ignored -> falls back to image-filtered taskkill on exact PIDs
+        self.calls.clear()
+        self.quit_ignores = 99
+        self.kill_stops_running = True
+        result = await self.provision.provision(self.payload)
+        self.assertTrue(result["ok"], result)
+        kills = [call for call in self.calls if isinstance(call, tuple) and call[0] == "taskkill"]
+        self.assertIn(("taskkill", "/F", "/PID", "432", "/FI", "IMAGENAME eq dnplayer.exe"), kills)
+        self.assertIn(("taskkill", "/F", "/PID", "433", "/FI", "IMAGENAME eq LdVBoxHeadless.exe"), kills)
+        self.assertFalse(self.running)
+
+        # 3) If exit still times out after verified DB write, database_verified is preserved with diagnostics
+        self.calls.clear()
+        self.quit_ignores = 99
+        self.kill_stops_running = False
+        self.provision.quit_timeout_seconds = 0.12
+        result = await self.provision.provision(self.payload)
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["recovery_required"])
+        self.assertTrue(result["database_verified"])
+        self.assertIn("dnplayer_pid=432", result["error"])
+        self.assertIn("vbox_pid=433", result["error"])
 
     async def test_preflight_and_startup_recover_a_crash_manifest(self):
         self.list2_output = ""
@@ -539,6 +612,20 @@ class BindingMaintenanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.tc.maintenance_active)
         resume.assert_awaited_once()
 
+    async def test_database_verified_survives_cleanup_timeout_recovery(self):
+        self.reply = {
+            "ok": False, "recovery_required": True, "database_verified": True,
+            "error": "instance exit confirmation: TimeoutError (android_started=False, dnplayer_pid=432, vbox_pid=433)",
+        }
+        params = BindingRequest(node_ids=[1])
+        plan = self.service._plan("default", params)
+        await self.service.sync("default", BindingCommit(**params.model_dump(), plan_revision=plan["plan_revision"]))
+        await self.service.worker
+        saved = BindingState(self.state.path)
+        self.assertEqual(saved.job["state"], "recovery_required")
+        self.assertIn("default:1", saved.verified)
+        self.assertEqual(saved.verified["default:1"]["port"], 8388)
+
     async def test_revision_conflict_and_starting_refuse_before_config_is_written(self):
         request = self.body()
         tc = self.tc
@@ -580,7 +667,7 @@ class BindingMaintenanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan["preserved_orphan_ports"], {"91": 8388})
         commit = BindingCommit(**params.model_dump(), plan_revision=plan["plan_revision"])
         with self.assertRaises(HTTPException) as error:
-            await self.service.sync("default", commit.model_copy(update={"include_direct": True}))
+            await self.service.sync("default", commit.model_copy(update={"include_direct": False}))
         self.assertEqual((error.exception.status_code, error.exception.detail), (409, "binding plan revision changed"))
         self.preflight_rows.clear()
         with self.assertRaises(HTTPException) as error:

@@ -32,7 +32,7 @@ class BindingRequest(BaseModel):
     mode: Literal["ports_and_routes", "ports_only", "routes_only"] = "ports_and_routes"
     ss_client_host: str | None = None
     switch_to_explicit_only: bool = False
-    include_direct: bool = False
+    include_direct: bool = True
     rebalance_node_ids: list[PositiveInt] = Field(default_factory=list)
     route_overrides: dict[PositiveInt, str] = Field(default_factory=dict)
     node_ids: list[PositiveInt] | None = None
@@ -546,7 +546,7 @@ class ProxyBindingService:
                 }, timeout=180)
                 item = {"node_id": node_id, "port": port, "ok": result["ok"], "error": result.get("error")}
                 results = [*job["results"], item]
-                if result["ok"]:
+                if result["ok"] or result.get("database_verified"):
                     verified = {**self.state.verified, key: {
                         "port": port, "target_fingerprint": target_fingerprint(core_id, node_id, core, core.ss_client_host, port),
                         "verified_at": datetime.now().isoformat(),

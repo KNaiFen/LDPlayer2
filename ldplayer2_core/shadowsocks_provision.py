@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import closing
 from hashlib import sha256
+import os
 import re
 from pathlib import Path
 import sqlite3
@@ -12,6 +13,7 @@ import tempfile
 
 from .cpu_affinity import LDPlayerProcessRecord, parse_ldplayer_list2
 from .live_capture import AdbServerCoordinator
+from .logger import log
 from .operation_records import OperationRecords, RecordError
 from .proxy_config import parse_ss_client_host
 from .utils import async_run_exec, CommandExecutionError
@@ -103,6 +105,12 @@ def _verify_profile(path: Path, profile_id: int, host: str, port: int, method: s
 
 
 class ShadowsocksProvision:
+    quit_timeout_seconds: float = 35.0
+    quit_retry_interval_seconds: float = 5.0
+    quit_force_kill_after_seconds: float = 15.0
+    quit_poll_interval_seconds: float = 0.5
+    quit_settle_seconds: float = 1.0
+
     def __init__(self, commands, bridge, *, records_dir: Path | None = None,
                  coordinator: AdbServerCoordinator | None = None, run=async_run_exec) -> None:
         self.commands = commands
@@ -112,6 +120,7 @@ class ShadowsocksProvision:
         )
         self._coordinator = coordinator or AdbServerCoordinator()
         self._run = run
+        self._allow_force_kill = os.name == "nt"
 
     async def _list2(self) -> dict[int, LDPlayerProcessRecord]:
         output = await self._run([self.commands.paths.ldconsole, "list2"], timeout=5, encoding="gbk", log_output=False)
@@ -155,14 +164,66 @@ class ShadowsocksProvision:
             },
         }
 
+    async def _force_kill_instance(self, node_id: int, record: LDPlayerProcessRecord) -> None:
+        if not self._allow_force_kill:
+            return
+        targets: list[tuple[int, str]] = []
+        if record.dnplayer_pid is not None:
+            targets.append((record.dnplayer_pid, "dnplayer.exe"))
+        if record.vbox_pid is not None:
+            targets.append((record.vbox_pid, "LdVBoxHeadless.exe"))
+            targets.append((record.vbox_pid, "Ld9BoxHeadless.exe"))
+        if not targets:
+            return
+        log.warning(
+            f"maintenance quit fallback taskkill core={self.bridge.core_id} node={node_id} "
+            f"dnplayer_pid={record.dnplayer_pid} vbox_pid={record.vbox_pid}"
+        )
+        for pid, image in targets:
+            try:
+                await self._run(
+                    ["taskkill", "/F", "/PID", str(pid), "/FI", f"IMAGENAME eq {image}"],
+                    timeout=5, log_output=False,
+                )
+            except (CommandExecutionError, OSError):
+                pass
+
     async def _quit(self, manifest: dict, *, recovering: bool) -> None:
         node_id = manifest["node_id"]
-        if not recovering or _running((await self._list2()).get(node_id)):
-            await self.commands.quit(node_id)
-        async with asyncio.timeout(15):
-            while _running((await self._list2()).get(node_id)):
-                await asyncio.sleep(0.5)
-            await asyncio.sleep(1)
+        record = (await self._list2()).get(node_id)
+        if recovering and not _running(record):
+            return
+        await self.commands.quit(node_id)
+        loop = asyncio.get_running_loop()
+        started_at = loop.time()
+        last_quit_at = started_at
+        last_kill_at: float | None = None
+        last_record = record
+        try:
+            async with asyncio.timeout(self.quit_timeout_seconds):
+                while _running(last_record := (await self._list2()).get(node_id)):
+                    now = loop.time()
+                    elapsed = now - started_at
+                    if elapsed >= self.quit_force_kill_after_seconds and (
+                        last_kill_at is None or now - last_kill_at >= self.quit_retry_interval_seconds
+                    ):
+                        last_kill_at = now
+                        await self._force_kill_instance(node_id, last_record)
+                    elif now - last_quit_at >= self.quit_retry_interval_seconds:
+                        last_quit_at = now
+                        try:
+                            await self.commands.quit(node_id)
+                        except CommandExecutionError:
+                            pass
+                    await asyncio.sleep(self.quit_poll_interval_seconds)
+                await asyncio.sleep(self.quit_settle_seconds)
+        except TimeoutError:
+            detail = (
+                f"android_started={last_record.android_started}, dnplayer_pid={last_record.dnplayer_pid}, "
+                f"vbox_pid={last_record.vbox_pid}" if last_record is not None else "record=None"
+            )
+            log.warning(f"maintenance quit timed out core={self.bridge.core_id} node={node_id} {detail}")
+            raise ProvisionError(f"TimeoutError ({detail})") from None
 
     async def _cleanup(self, *, recovering: bool) -> list[str]:
         try:
@@ -176,7 +237,8 @@ class ShadowsocksProvision:
             if manifest["launched_by_maintenance"]:
                 await self._quit(manifest, recovering=recovering)
         except Exception as error:
-            errors.append(f"instance exit confirmation: {type(error).__name__}")
+            detail = str(error) if isinstance(error, ProvisionError) else type(error).__name__
+            errors.append(f"instance exit confirmation: {detail}")
         try:
             self.records.restore(manifest)
         except (OSError, RecordError) as error:
@@ -332,6 +394,7 @@ class ShadowsocksProvision:
             return {"ok": False, "recovery_required": False, "error": f"{stage}: {detail}"}
 
         errors = []
+        configured = False
         replacement_failed = False
         rollback_failed = False
         stage = "protect boot scripts"
@@ -347,6 +410,7 @@ class ShadowsocksProvision:
             serial = await self._wait_boot(node_id, boot_timeout)
             stage = "configure Shadowsocks database"
             await self._configure(serial, host, port, ss.method, ss.password)
+            configured = True
         except Exception as error:
             replacement_failed = isinstance(error, DatabaseReplacementError)
             rollback_failed = isinstance(error, DatabaseRollbackError)
@@ -361,6 +425,7 @@ class ShadowsocksProvision:
                 raise
         return {
             "ok": not (errors or cleanup_errors), "recovery_required": rollback_failed or bool(cleanup_errors),
+            **({"database_verified": True} if configured else {}),
             **({"database_replacement_failed": True} if replacement_failed else {}),
             **({"error": "; ".join(errors + cleanup_errors)} if errors or cleanup_errors else {}),
         }

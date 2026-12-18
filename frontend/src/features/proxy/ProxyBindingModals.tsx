@@ -86,6 +86,7 @@ export function BindingSyncModal({
   const [ssHost, setSsHost] = useState(initialSsClientHost);
   const [editingSsHost, setEditingSsHost] = useState(false);
   const [assignRoutes, setAssignRoutes] = useState(true);
+  const [includeDirect, setIncludeDirect] = useState(true);
   const [switchToExplicitOnly, setSwitchToExplicitOnly] = useState(initialStrategy !== "explicit_only");
   const [routeOverrides, setRouteOverrides] = useState<Record<string, string>>({});
   const [preflight, setPreflight] = useState<ProxyBindingPreflightResponse | null>(null);
@@ -113,7 +114,11 @@ export function BindingSyncModal({
   const prevSsHostRef = useRef(ssHost);
 
   const selectableSlots = useMemo(
-    () => filterSelectableSlotsForRoutes(slots, true),
+    () => filterSelectableSlotsForRoutes(slots, includeDirect),
+    [includeDirect, slots],
+  );
+  const hasDirectSlot = useMemo(
+    () => slots.some((slot) => slot.enabled && slot.egress_type === "direct"),
     [slots],
   );
 
@@ -163,6 +168,7 @@ export function BindingSyncModal({
     const hostValidationError = candidateHost ? validateSsClientHost(candidateHost) : null;
     const effectiveHost = hostValidationError ? undefined : candidateHost;
     const effectiveSwitchToExplicitOnly = assignRoutes ? switchToExplicitOnly : false;
+    const effectiveIncludeDirect = assignRoutes ? includeDirect : true;
     const effectiveRouteOverrides = assignRoutes ? routeOverrides : {};
 
     try {
@@ -172,6 +178,7 @@ export function BindingSyncModal({
           mode: assignRoutes ? "ports_and_routes" : "ports_only",
           ss_client_host: effectiveHost,
           switch_to_explicit_only: effectiveSwitchToExplicitOnly,
+          include_direct: effectiveIncludeDirect,
           route_overrides: effectiveRouteOverrides,
         },
         controller.signal,
@@ -188,7 +195,7 @@ export function BindingSyncModal({
         setLoadingPreview(false);
       }
     }
-  }, [assignRoutes, coreId, privacyMode, routeOverrides, switchToExplicitOnly]);
+  }, [assignRoutes, coreId, includeDirect, privacyMode, routeOverrides, switchToExplicitOnly]);
 
   useEffect(() => {
     if (viewMode !== "plan") return undefined;
@@ -278,6 +285,7 @@ export function BindingSyncModal({
   async function handleConfirmStart() {
     if (!preview || actionBusy || loadingPreview || ssHostValidation) return;
     const effectiveSwitchToExplicitOnly = assignRoutes ? switchToExplicitOnly : false;
+    const effectiveIncludeDirect = assignRoutes ? includeDirect : true;
     const effectiveRouteOverrides = assignRoutes ? routeOverrides : {};
     try {
       setActionBusy("sync");
@@ -286,6 +294,7 @@ export function BindingSyncModal({
         mode: assignRoutes ? "ports_and_routes" : "ports_only",
         ss_client_host: ssHost.trim(),
         switch_to_explicit_only: effectiveSwitchToExplicitOnly,
+        include_direct: effectiveIncludeDirect,
         route_overrides: effectiveRouteOverrides,
         plan_revision: preview.plan_revision,
       });
@@ -693,6 +702,28 @@ export function BindingSyncModal({
                   />
                   同时分配固定线路
                 </label>
+                {hasDirectSlot && (
+                  <label className="inline-check">
+                    <input
+                      type="checkbox"
+                      checked={assignRoutes && includeDirect}
+                      disabled={Boolean(actionBusy) || !assignRoutes}
+                      onChange={(event) => {
+                        const checked = event.target.checked;
+                        setIncludeDirect(checked);
+                        if (!checked) {
+                          const directIds = new Set(
+                            slots.filter((slot) => slot.egress_type === "direct").map((slot) => slot.slot_id),
+                          );
+                          setRouteOverrides((current) => Object.fromEntries(
+                            Object.entries(current).filter(([, slotId]) => !directIds.has(slotId)),
+                          ));
+                        }
+                      }}
+                    />
+                    包含直连槽位
+                  </label>
+                )}
                 <label className="inline-check">
                   <input
                     type="checkbox"
@@ -1021,7 +1052,7 @@ export function RouteAllocationModal({
   onApplied: (result: ProxyBindingRoutesResponse) => Promise<void> | void;
   onClose: () => void;
 }) {
-  const [includeDirect, setIncludeDirect] = useState(false);
+  const [includeDirect, setIncludeDirect] = useState(true);
   const [switchToExplicitOnly, setSwitchToExplicitOnly] = useState(initialStrategy !== "explicit_only");
   const [rebalanceNodeIds, setRebalanceNodeIds] = useState<number[]>([]);
   const [routeOverrides, setRouteOverrides] = useState<Record<string, string>>({});

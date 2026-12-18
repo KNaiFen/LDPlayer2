@@ -524,3 +524,588 @@ test("proxy page core node list filters by core, status, egress route, and searc
   assert.equal(activeFallback.tone, "warn");
   assert.equal(activeFallback.squareTone, "yellow");
 });
+
+test("PROXY_MONITOR_TARGET_PRESETS provides reachable mainland China targets without unreachable legacy entries", () => {
+  const { PROXY_MONITOR_TARGET_PRESETS } = loadTsModule("features/settings/proxyLogic.ts");
+  assert.ok(Array.isArray(PROXY_MONITOR_TARGET_PRESETS));
+  assert.equal(PROXY_MONITOR_TARGET_PRESETS.length, 5);
+  assert.ok(PROXY_MONITOR_TARGET_PRESETS.some((item) => item.host === "223.5.5.5" && item.port === 443));
+  assert.ok(PROXY_MONITOR_TARGET_PRESETS.some((item) => item.host === "1.12.12.12" && item.port === 443));
+  assert.ok(PROXY_MONITOR_TARGET_PRESETS.some((item) => item.host === "connectivitycheck.platform.hicloud.com" && item.port === 443));
+  assert.ok(PROXY_MONITOR_TARGET_PRESETS.some((item) => item.host === "connect.rom.miui.com" && item.port === 443));
+  assert.ok(PROXY_MONITOR_TARGET_PRESETS.some((item) => item.host === "www.baidu.com" && item.port === 443));
+  assert.equal(
+    PROXY_MONITOR_TARGET_PRESETS.some((item) => ["1.1.1.1", "8.8.8.8"].includes(item.host) || /google|gstatic/i.test(item.host)),
+    false,
+  );
+});
+
+test("resolveEgressHealthMeta, formatProxyEgressHealthKpi, and formatEgressTrafficSummary cover all states and fallbacks", () => {
+  const logic = loadTsModule("features/proxy/logic.ts");
+
+  // KPI summary uses monitored_total when present and falls back to total for legacy snapshots.
+  assert.deepStrictEqual(
+    logic.formatProxyEgressHealthKpi({
+      total: 6,
+      monitored_total: 5,
+      healthy: 5,
+      degraded: 0,
+      unhealthy: 0,
+      unknown: 0,
+      unmonitored: 1,
+      disabled: 0,
+    }),
+    {
+      primaryValue: "5 / 5",
+      subText: "退化 0 · 异常 0 · 禁用 0 · 未监测 1",
+      tone: "normal",
+    },
+  );
+  assert.deepStrictEqual(
+    logic.formatProxyEgressHealthKpi({
+      total: 4,
+      healthy: 2,
+      unhealthy: 1,
+      unknown: 1,
+      disabled: 0,
+    }),
+    {
+      primaryValue: "2 / 4",
+      subText: "退化 0 · 异常 1 · 禁用 0 · 未监测 0 · 未知 1",
+      tone: "alert",
+    },
+  );
+
+  // resolveEgressHealthMeta covers all 6 stable states + unknown sub-states + legacy fallback.
+  assert.deepStrictEqual(
+    logic.resolveEgressHealthMeta({ egress_type: "socks5", health_state: "healthy", last_ok: true }),
+    { state: "healthy", tone: "green", label: "健康", reasonText: null },
+  );
+  assert.deepStrictEqual(
+    logic.resolveEgressHealthMeta({
+      egress_type: "socks5",
+      health_state: "degraded",
+      health_reason: "consecutive_tcp_failures",
+      consecutive_failures: 2,
+    }),
+    { state: "degraded", tone: "yellow", label: "退化", reasonText: "连续 2 次 TCP 失败" },
+  );
+  assert.deepStrictEqual(
+    logic.resolveEgressHealthMeta({
+      egress_type: "socks5",
+      health_state: "degraded",
+      health_reason: "udp_probe_failing",
+      last_udp_ok: false,
+    }),
+    { state: "degraded", tone: "yellow", label: "退化", reasonText: "UDP 探测异常" },
+  );
+  assert.deepStrictEqual(
+    logic.resolveEgressHealthMeta({
+      egress_type: "socks5",
+      health_state: "unhealthy",
+      health_reason: "consecutive_tcp_failures",
+      consecutive_failures: 3,
+      last_ok: false,
+    }),
+    { state: "unhealthy", tone: "red", label: "异常", reasonText: "连续 3 次 TCP 失败" },
+  );
+  assert.deepStrictEqual(
+    logic.resolveEgressHealthMeta({ egress_type: "direct", health_state: "unmonitored", monitored: false }),
+    { state: "unmonitored", tone: "gray", label: "未监测", reasonText: null },
+  );
+  assert.deepStrictEqual(
+    logic.resolveEgressHealthMeta({ egress_type: "socks5", health_state: "unknown", sample_stale: true, health_reason: "sample_stale" }),
+    { state: "unknown", tone: "gray", label: "样本过期", reasonText: null },
+  );
+  assert.deepStrictEqual(
+    logic.resolveEgressHealthMeta({ egress_type: "socks5", health_state: "unknown", sample_stale: false, health_reason: "probe_config_incomplete" }),
+    { state: "unknown", tone: "gray", label: "配置缺失", reasonText: null },
+  );
+  assert.deepStrictEqual(
+    logic.resolveEgressHealthMeta({ egress_type: "socks5", health_state: "unknown", sample_stale: false, health_reason: "no_samples" }),
+    { state: "unknown", tone: "gray", label: "待探测", reasonText: null },
+  );
+  assert.deepStrictEqual(
+    logic.resolveEgressHealthMeta({ egress_type: "socks5", health_state: "healthy", disabled: true, manual_disabled: true }),
+    { state: "disabled", tone: "gray", label: "已禁用", reasonText: null },
+  );
+
+  // Legacy snapshots without health_state fall back cleanly via last_ok / egress_type.
+  assert.equal(logic.resolveEgressHealthMeta({ egress_type: "socks5", last_ok: true }).state, "healthy");
+  assert.equal(logic.resolveEgressHealthMeta({ egress_type: "socks5", last_ok: false }).state, "unhealthy");
+  assert.equal(logic.resolveEgressHealthMeta({ egress_type: "direct", last_ok: null }).state, "unmonitored");
+  assert.equal(logic.resolveEgressHealthMeta({ egress_type: "socks5", last_ok: null }).state, "unknown");
+
+  // formatEgressTrafficSummary covers empty, < 5 samples avg fallback, >= 5 samples P95, and > 5% fail warning.
+  const emptyTraffic = logic.formatEgressTrafficSummary({
+    window_seconds: 600,
+    tcp_connect_ok: 0,
+    tcp_connect_timeout: 0,
+    tcp_connect_error: 0,
+    tcp_connect_total: 0,
+    tcp_connect_fail_rate: null,
+    tcp_connect_avg_ms: null,
+    tcp_connect_p50_ms: null,
+    tcp_connect_p95_ms: null,
+  });
+  assert.equal(emptyTraffic.hasTraffic, false);
+  assert.equal(emptyTraffic.latencyLabel, "暂无流量");
+
+  assert.equal(logic.formatEgressTrafficSummary(null).latencyLabel, "暂无流量");
+
+  const smallTraffic = logic.formatEgressTrafficSummary({
+    window_seconds: 600,
+    tcp_connect_ok: 4,
+    tcp_connect_timeout: 0,
+    tcp_connect_error: 0,
+    tcp_connect_total: 4,
+    tcp_connect_fail_rate: 0,
+    tcp_connect_avg_ms: 21.4,
+    tcp_connect_p50_ms: 20.1,
+    tcp_connect_p95_ms: null,
+  });
+  assert.equal(smallTraffic.hasTraffic, true);
+  assert.equal(smallTraffic.latencyLabel, "均 21ms");
+  assert.equal(smallTraffic.failRateLabel, "失败率 0%");
+  assert.equal(smallTraffic.countLabel, "4 次");
+  assert.equal(smallTraffic.isHighFailure, false);
+
+  const busyTraffic = logic.formatEgressTrafficSummary({
+    window_seconds: 600,
+    tcp_connect_ok: 18,
+    tcp_connect_timeout: 1,
+    tcp_connect_error: 1,
+    tcp_connect_total: 20,
+    tcp_connect_fail_rate: 10,
+    tcp_connect_avg_ms: 34.2,
+    tcp_connect_p50_ms: 29.0,
+    tcp_connect_p95_ms: 78.6,
+  });
+  assert.equal(busyTraffic.hasTraffic, true);
+  assert.equal(busyTraffic.latencyLabel, "P95 79ms");
+  assert.equal(busyTraffic.failRateLabel, "失败率 10%");
+  assert.equal(busyTraffic.countLabel, "20 次");
+  assert.equal(busyTraffic.isHighFailure, true);
+});
+
+test("node proxy badge, issue suffix, detail health, and filter support degraded, sample_stale, and monitored direct", () => {
+  const nodesLogic = loadTsModule("features/nodes/logic.ts");
+  const proxyLogic = loadTsModule("features/proxy/logic.ts");
+  const base = {
+    port: 38001,
+    gateway_enabled: true,
+    gateway_state: "running",
+    status_stale: false,
+    primary_slot_id: "slot1",
+    primary_egress_id: "hk1",
+    primary_egress_name: "HK-1",
+    active_egress_id: "hk1",
+    active_egress_name: "HK-1",
+    active_egress_type: "socks5",
+    is_fallback: false,
+    unavailable_reason: null,
+    health_state: "healthy",
+    health_reason: null,
+    sample_stale: false,
+    last_ok: true,
+    last_latency_ms: 32,
+    last_tcp_rtt_ms: 32,
+    last_udp_ok: null,
+    last_udp_rtt_ms: null,
+  };
+
+  // Degraded SOCKS5 node
+  const degradedProxy = {
+    ...base,
+    health_state: "degraded",
+    health_reason: "udp_probe_failing",
+    last_tcp_rtt_ms: 28,
+    last_udp_ok: false,
+    last_udp_rtt_ms: null,
+  };
+  const degradedBadge = nodesLogic.formatNodeProxyBadge(degradedProxy, false);
+  assert.equal(degradedBadge.label, ":38001 · HK-1 · 28ms 退化");
+  assert.equal(degradedBadge.tone, "warn");
+  assert.equal(degradedBadge.squareTone, "yellow");
+  assert.ok(degradedBadge.title.includes("UDP 探测异常"));
+
+  const degradedSuffix = nodesLogic.formatNodeProxyIssueSuffix(degradedProxy, false);
+  assert.equal(degradedSuffix.label, "代理退化");
+  assert.equal(degradedSuffix.tone, "warn");
+
+  const degradedDetail = nodesLogic.formatNodeProxyDetailHealth(degradedProxy, false);
+  assert.equal(degradedDetail.isIssue, true);
+  assert.ok(degradedDetail.text.includes("退化"));
+  assert.ok(degradedDetail.text.includes("UDP 探测异常"));
+  assert.ok(degradedDetail.text.includes("TCP 28 ms"));
+  assert.ok(degradedDetail.text.includes("UDP 失败"));
+
+  assert.equal(nodesLogic.nodeMatchesProxyFilter({ core_id: "Core_1", node_id: 1, index: 1, name: "n1", proxy: degradedProxy }, "unavailable"), true);
+  assert.equal(proxyLogic.isProxyNodeIssue({ core_id: "Core_1", node_id: 1, index: 1, name: "n1", proxy: degradedProxy }), true);
+
+  // Stale unknown node
+  const staleProxy = {
+    ...base,
+    health_state: "unknown",
+    health_reason: "sample_stale",
+    sample_stale: true,
+    last_ok: null,
+    last_latency_ms: null,
+    last_tcp_rtt_ms: null,
+  };
+  assert.equal(nodesLogic.nodeProxyHealthLabel(staleProxy), "探测过期");
+  const staleBadge = nodesLogic.formatNodeProxyBadge(staleProxy, false);
+  assert.equal(staleBadge.label, ":38001 · HK-1 · 探测过期");
+  assert.equal(staleBadge.tone, "muted");
+  assert.equal(staleBadge.squareTone, "gray");
+
+  // Monitored direct egress states (healthy / degraded / unhealthy) vs unmonitored direct
+  const directBase = {
+    ...base,
+    primary_slot_id: "slot_d",
+    primary_egress_id: "direct_1",
+    primary_egress_name: "Direct_1",
+    active_egress_id: "direct_1",
+    active_egress_name: "Direct_1",
+    active_egress_type: "direct",
+  };
+  const directHealthy = nodesLogic.formatNodeProxyBadge({
+    ...directBase,
+    health_state: "healthy",
+    last_latency_ms: 16,
+    last_tcp_rtt_ms: 16,
+  }, false);
+  assert.equal(directHealthy.label, ":38001 · 直连 · 16ms");
+  assert.equal(directHealthy.tone, "normal");
+  assert.equal(directHealthy.squareTone, "green");
+  assert.equal(nodesLogic.formatNodeProxyIssueSuffix({ ...directBase, health_state: "healthy", last_latency_ms: 16 }, false), null);
+
+  const directDegraded = {
+    ...directBase,
+    health_state: "degraded",
+    health_reason: "consecutive_tcp_failures",
+    last_latency_ms: null,
+    last_tcp_rtt_ms: null,
+  };
+  const directDegradedBadge = nodesLogic.formatNodeProxyBadge(directDegraded, false);
+  assert.equal(directDegradedBadge.label, ":38001 · 直连 · 退化");
+  assert.equal(directDegradedBadge.tone, "warn");
+  assert.equal(directDegradedBadge.squareTone, "yellow");
+  assert.equal(nodesLogic.formatNodeProxyIssueSuffix(directDegraded, false).label, "直连退化");
+
+  const directUnhealthy = {
+    ...directBase,
+    health_state: "unhealthy",
+    health_reason: "consecutive_tcp_failures",
+    last_ok: false,
+    last_latency_ms: null,
+    last_tcp_rtt_ms: null,
+  };
+  const directUnhealthyBadge = nodesLogic.formatNodeProxyBadge(directUnhealthy, false);
+  assert.equal(directUnhealthyBadge.label, ":38001 · 直连 · 异常");
+  assert.equal(directUnhealthyBadge.tone, "warn");
+  assert.equal(directUnhealthyBadge.squareTone, "orange");
+  assert.equal(nodesLogic.formatNodeProxyIssueSuffix(directUnhealthy, false).label, "直连异常");
+});
+
+test("isProbeRoundCompleted handles matching instance_id, gateway restart instance change, and legacy null fields", () => {
+  const { isProbeRoundCompleted } = loadTsModule("features/proxy/logic.ts");
+
+  assert.equal(isProbeRoundCompleted({ instance_id: "inst-1", monitor_probe_round: 4 }, 5, "inst-1"), false);
+  assert.equal(isProbeRoundCompleted({ instance_id: "inst-1", monitor_probe_round: 5 }, 5, "inst-1"), true);
+  assert.equal(isProbeRoundCompleted({ instance_id: "inst-1", monitor_probe_round: 6 }, 5, "inst-1"), true);
+
+  // Gateway restarted with a new instance_id -> old target round must not be marked completed.
+  assert.equal(isProbeRoundCompleted({ instance_id: "inst-2", monitor_probe_round: 5 }, 5, "inst-1"), false);
+  assert.equal(isProbeRoundCompleted({ instance_id: null, monitor_probe_round: 5 }, 5, "inst-1"), false);
+
+  // Legacy gateway returning null / missing monitor_probe_round -> returns false.
+  assert.equal(isProbeRoundCompleted({ instance_id: "inst-1", monitor_probe_round: null }, 1, "inst-1"), false);
+  assert.equal(isProbeRoundCompleted({ instance_id: "inst-1" }, 1, "inst-1"), false);
+  assert.equal(isProbeRoundCompleted(null, 1, "inst-1"), false);
+});
+
+test("validateMonitorTargetHost and validateProxySettings enforce backend target_host rules", () => {
+  const {
+    createDefaultCoreProxyConfig,
+    normalizeProxySettings,
+    validateMonitorTargetHost,
+    validateProxySettings,
+  } = loadTsModule("features/settings/proxyLogic.ts");
+
+  for (const validHost of [
+    "223.5.5.5",
+    " 1.12.12.12 ",
+    "127.0.0.1",
+    "::1",
+    "2001:db8::1",
+    "::ffff:127.0.0.1",
+    "localhost",
+    "localhost.",
+    "www.baidu.com",
+    "www.baidu.com.",
+    "sub-1.example.com",
+  ]) {
+    assert.equal(validateMonitorTargetHost(validHost), null, `expected valid target_host: ${validHost}`);
+  }
+
+  for (const invalidHost of [
+    "",
+    "   ",
+    "https://www.baidu.com/",
+    "http://223.5.5.5",
+    "www.baidu.com/path",
+    "223.5.5.5:443",
+    "[::1]:443",
+    "[::1]",
+    "www.baidu.com:443",
+    "0.0.0.0",
+    "::",
+    "0:0:0:0:0:0:0:0",
+    "::ffff:0.0.0.0",
+    "::ffff:0:0",
+    "fe80::1%eth0",
+    "999.999.999.999",
+    "1.2.3",
+    "12345",
+    "223.5.5.5.",
+    "www.baidu.com..",
+    ".baidu.com",
+    "-bad.example.com",
+    "bad host.com",
+    "bad_host.example.com",
+  ]) {
+    assert.notEqual(validateMonitorTargetHost(invalidHost), null, `expected invalid target_host: ${invalidHost}`);
+  }
+
+  const core = createDefaultCoreProxyConfig("Core_1");
+  const validSettings = normalizeProxySettings({
+    schema_version: 1,
+    egresses: [],
+    receivers: [],
+    cores: {
+      Core_1: {
+        ...core,
+        monitor: { ...core.monitor, target_host: "www.baidu.com." },
+      },
+    },
+  });
+  assert.deepStrictEqual(validateProxySettings(validSettings, [{ id: "Core_1", name: "C1" }]), []);
+
+  validSettings.cores.Core_1.monitor.target_host = "https://www.baidu.com/";
+  const urlErrors = validateProxySettings(validSettings, [{ id: "Core_1", name: "C1" }]);
+  assert.ok(urlErrors.some((item) => item.includes("核心 Core_1") && item.includes("探测目标主机")));
+
+  validSettings.cores.Core_1.monitor.target_host = "223.5.5.5:443";
+  const portErrors = validateProxySettings(validSettings, [{ id: "Core_1", name: "C1" }]);
+  assert.ok(portErrors.some((item) => item.includes("核心 Core_1") && item.includes("探测目标主机")));
+});
+
+test("Phase A fixes: recovering_from_failures, sample_stale suffix, dual/single TCP failure detail, probe instance guard, ok_samples null, traffic title, and dashboard monitored total", () => {
+  const nodesLogic = loadTsModule("features/nodes/logic.ts");
+  const proxyLogic = loadTsModule("features/proxy/logic.ts");
+  const dashboardLogic = loadTsModule("features/dashboard/logic.ts");
+
+  assert.equal(nodesLogic.formatProxyHealthReason("recovering_from_failures"), "恢复确认中");
+  assert.deepStrictEqual(
+    proxyLogic.resolveEgressHealthMeta({
+      egress_type: "socks5",
+      health_state: "unhealthy",
+      health_reason: "recovering_from_failures",
+      consecutive_failures: 0,
+      last_ok: true,
+    }),
+    { state: "unhealthy", tone: "red", label: "异常", reasonText: "恢复确认中" },
+  );
+
+  const baseProxy = {
+    port: 38001,
+    gateway_enabled: true,
+    gateway_state: "running",
+    status_stale: false,
+    primary_slot_id: "slot1",
+    primary_egress_id: "hk1",
+    primary_egress_name: "HK-1",
+    active_egress_id: "hk1",
+    active_egress_name: "HK-1",
+    active_egress_type: "socks5",
+    is_fallback: false,
+    unavailable_reason: null,
+    health_state: "healthy",
+    health_reason: null,
+    sample_stale: false,
+    last_ok: true,
+    last_tcp_ok: true,
+    last_latency_ms: 25,
+    last_tcp_rtt_ms: 25,
+    last_udp_ok: null,
+    last_udp_rtt_ms: null,
+  };
+
+  // sample_stale issue suffix for socks5 and direct
+  const staleSocksSuffix = nodesLogic.formatNodeProxyIssueSuffix({
+    ...baseProxy,
+    health_state: "unknown",
+    health_reason: "sample_stale",
+    sample_stale: true,
+    last_ok: null,
+    last_tcp_ok: null,
+    last_latency_ms: null,
+    last_tcp_rtt_ms: null,
+  }, false);
+  assert.equal(staleSocksSuffix.label, "探测过期");
+  assert.equal(staleSocksSuffix.tone, "warn");
+
+  const staleDirectSuffix = nodesLogic.formatNodeProxyIssueSuffix({
+    ...baseProxy,
+    active_egress_type: "direct",
+    health_state: "unknown",
+    health_reason: "sample_stale",
+    sample_stale: true,
+    last_ok: null,
+    last_tcp_ok: null,
+    last_latency_ms: null,
+    last_tcp_rtt_ms: null,
+  }, false);
+  assert.equal(staleDirectSuffix.label, "直连过期");
+  assert.equal(staleDirectSuffix.tone, "warn");
+
+  assert.equal(nodesLogic.formatNodeProxyIssueSuffix({
+    ...baseProxy,
+    health_state: "unknown",
+    sample_stale: false,
+  }, false), null);
+
+  // formatNodeProxyDetailHealth: dual TCP+UDP failure, single TCP failure (with & without UDP), and recovering_from_failures
+  const dualFailDetail = nodesLogic.formatNodeProxyDetailHealth({
+    ...baseProxy,
+    health_state: "unhealthy",
+    health_reason: "consecutive_tcp_failures",
+    last_ok: false,
+    last_tcp_ok: false,
+    last_tcp_rtt_ms: null,
+    last_latency_ms: null,
+    last_udp_ok: false,
+    last_udp_rtt_ms: null,
+  }, false);
+  assert.equal(dualFailDetail.isIssue, true);
+  assert.ok(dualFailDetail.text.includes("TCP 失败"), dualFailDetail.text);
+  assert.ok(dualFailDetail.text.includes("UDP 失败"), dualFailDetail.text);
+
+  const singleTcpFailNoUdp = nodesLogic.formatNodeProxyDetailHealth({
+    ...baseProxy,
+    health_state: "unhealthy",
+    health_reason: "consecutive_tcp_failures",
+    last_ok: false,
+    last_tcp_ok: false,
+    last_tcp_rtt_ms: null,
+    last_latency_ms: null,
+  }, false);
+  assert.equal(singleTcpFailNoUdp.isIssue, true);
+  assert.ok(singleTcpFailNoUdp.text.includes("TCP 失败"), singleTcpFailNoUdp.text);
+
+  const singleTcpFailWithUdpOk = nodesLogic.formatNodeProxyDetailHealth({
+    ...baseProxy,
+    health_state: "unhealthy",
+    health_reason: "consecutive_tcp_failures",
+    last_ok: false,
+    last_tcp_ok: false,
+    last_tcp_rtt_ms: null,
+    last_latency_ms: 42,
+    last_udp_ok: true,
+    last_udp_rtt_ms: 42,
+  }, false);
+  assert.ok(singleTcpFailWithUdpOk.text.includes("TCP 失败"), singleTcpFailWithUdpOk.text);
+  assert.ok(singleTcpFailWithUdpOk.text.includes("UDP 42 ms"), singleTcpFailWithUdpOk.text);
+
+  const recoveringDetail = nodesLogic.formatNodeProxyDetailHealth({
+    ...baseProxy,
+    health_state: "unhealthy",
+    health_reason: "recovering_from_failures",
+    last_ok: true,
+    last_tcp_ok: true,
+    last_tcp_rtt_ms: 25,
+  }, false);
+  assert.equal(recoveringDetail.isIssue, true);
+  assert.ok(recoveringDetail.text.includes("恢复确认中"), recoveringDetail.text);
+  assert.ok(recoveringDetail.text.includes("TCP 25 ms"), recoveringDetail.text);
+
+  // evaluateProbeRoundStatus, resolveProbeExpectedInstanceId, and strict expectedInstanceId check in isProbeRoundCompleted
+  assert.equal(proxyLogic.resolveProbeExpectedInstanceId("inst-resp", "inst-rt"), "inst-resp");
+  assert.equal(proxyLogic.resolveProbeExpectedInstanceId(null, "inst-rt"), "inst-rt");
+  assert.equal(proxyLogic.resolveProbeExpectedInstanceId("", null), null);
+
+  assert.equal(proxyLogic.evaluateProbeRoundStatus({ instance_id: "inst-1", monitor_probe_round: 5 }, 5, "inst-1"), "completed");
+  assert.equal(proxyLogic.evaluateProbeRoundStatus({ instance_id: "inst-1", monitor_probe_round: 4 }, 5, "inst-1"), "pending");
+  assert.equal(proxyLogic.evaluateProbeRoundStatus({ instance_id: "inst-2", monitor_probe_round: 1 }, 5, "inst-1"), "restarted");
+  assert.equal(proxyLogic.evaluateProbeRoundStatus({ instance_id: "inst-1", monitor_probe_round: 5 }, 5, null), "pending");
+  assert.equal(proxyLogic.isProbeRoundCompleted({ instance_id: "inst-1", monitor_probe_round: 5 }, 5, null), false);
+  assert.equal(proxyLogic.isProbeRoundCompleted({ instance_id: "inst-1", monitor_probe_round: 5 }, 5, ""), false);
+
+  // Legacy ok_samples: null handling & traffic tooltip wording
+  assert.equal(proxyLogic.formatProxyWindowSampleCount({ samples: 10, ok_samples: null }), "n=10");
+  assert.equal(proxyLogic.formatProxyWindowSampleCount({ samples: 10, ok_samples: undefined }), "n=10");
+  assert.equal(proxyLogic.formatProxyWindowSampleCount({ samples: 10, ok_samples: 0 }), "0/10");
+  assert.equal(proxyLogic.formatProxyWindowSampleCount({ samples: 10, ok_samples: 10 }), "10/10");
+  assert.equal(proxyLogic.formatProxyWindowSampleCount({ samples: 0, ok_samples: 0 }), "0 样本");
+
+  assert.ok(proxyLogic.formatEgressTrafficSummary(null).title.includes("近 10m 经该出口的端到端真实 TCP 建连（含代理握手"));
+  assert.ok(
+    proxyLogic.formatEgressTrafficSummary({
+      window_seconds: 600,
+      tcp_connect_ok: 3,
+      tcp_connect_timeout: 0,
+      tcp_connect_error: 0,
+      tcp_connect_total: 3,
+      tcp_connect_fail_rate: 0,
+      tcp_connect_avg_ms: 19,
+      tcp_connect_p50_ms: 19,
+      tcp_connect_p95_ms: null,
+    }).title.includes("近 10m 经该出口的端到端真实 TCP 建连（含代理握手"),
+  );
+
+  // Dashboard proxy summary denominator & degraded square tone
+  assert.equal(
+    dashboardLogic.resolveProxySummaryMonitoredTotal({
+      egress_total: 6,
+      egress_monitored_total: 5,
+      egress_unmonitored: 1,
+    }),
+    5,
+  );
+  assert.equal(
+    dashboardLogic.resolveProxySummaryMonitoredTotal({
+      egress_total: 6,
+      egress_unmonitored: 1,
+    }),
+    5,
+  );
+  assert.equal(
+    dashboardLogic.resolveProxySummaryMonitoredTotal({
+      egress_total: 1,
+      egress_monitored_total: 0,
+      egress_unmonitored: 1,
+    }),
+    0,
+  );
+
+  const dashSummaryBase = {
+    configured_cores: 1,
+    enabled_cores: 1,
+    running_cores: 1,
+    offline_or_error_cores: 0,
+    restart_required_cores: 0,
+    active_connections: 0,
+    egress_total: 6,
+    egress_monitored_total: 5,
+    egress_healthy: 4,
+    egress_degraded: 1,
+    egress_unhealthy: 0,
+    egress_unmonitored: 1,
+    egress_disabled: 0,
+    ddns_error_cores: 0,
+  };
+  assert.equal(dashboardLogic.resolveProxySummarySquareTone(dashSummaryBase), "yellow");
+  assert.equal(dashboardLogic.resolveProxySummarySquareTone({ ...dashSummaryBase, egress_degraded: 0, egress_healthy: 5 }), "green");
+  assert.equal(dashboardLogic.resolveProxySummarySquareTone({ ...dashSummaryBase, offline_or_error_cores: 1 }), "red");
+});

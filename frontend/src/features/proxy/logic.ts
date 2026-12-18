@@ -7,8 +7,12 @@ import type {
   ProxyBindingRoutesResponse,
   ProxyCoreDetailResponse,
   ProxyCoreOverview,
+  ProxyCoreRuntimeInfo,
   ProxyDisableEgressPayload,
+  ProxyEgressHealthState,
+  ProxyEgressHealthSummary,
   ProxyEgressStatus,
+  ProxyEgressTrafficStats,
   ProxyLineMetricItem,
   ProxyReceiverBoundCore,
   ProxyReceiverConfig,
@@ -17,10 +21,12 @@ import type {
   ProxyRevokeSourceResponse,
   ProxySlotBindingConfig,
   ProxyWindowKey,
+  ProxyWindowMetrics,
 } from "../../types";
 import { formatDateTime, formatDuration } from "../../utils";
 import {
   formatNodeProxyBadge,
+  formatProxyHealthReason,
   isNodeProxyUnavailableOrOffline,
   nodeProxyHealthLabel,
 } from "../nodes/logic";
@@ -199,6 +205,234 @@ export function maskProxyEndpoint(endpoint: string | null | undefined, privacyMo
   } catch {
     return "•••";
   }
+}
+
+const EGRESS_ERROR_STAGE_LABELS: Record<string, string> = {
+  config_missing: "配置缺失",
+  connect: "建连阶段",
+  socks5_auth: "SOCKS5 认证",
+  timeout: "TCP 超时",
+  tcp_probe: "TCP 校验",
+  udp_associate: "UDP 协商",
+  udp_probe: "UDP 校验",
+  udp_timeout: "UDP 超时",
+};
+
+export function formatProxyErrorStage(stage: string | null | undefined): string | null {
+  const trimmed = typeof stage === "string" ? stage.trim() : "";
+  if (!trimmed) return null;
+  return EGRESS_ERROR_STAGE_LABELS[trimmed] ?? trimmed;
+}
+
+export function formatProxyEgressHealthKpi(health: ProxyEgressHealthSummary): {
+  primaryValue: string;
+  subText: string;
+  tone: "normal" | "warn" | "alert";
+} {
+  const denominator = health.monitored_total ?? health.total;
+  const degraded = health.degraded ?? 0;
+  const unmonitored = health.unmonitored ?? 0;
+  const parts = [
+    `退化 ${degraded}`,
+    `异常 ${health.unhealthy}`,
+    `禁用 ${health.disabled}`,
+    `未监测 ${unmonitored}`,
+  ];
+  if (health.unknown > 0) {
+    parts.push(`未知 ${health.unknown}`);
+  }
+  const tone = health.unhealthy > 0 ? "alert" : degraded > 0 ? "warn" : "normal";
+  return {
+    primaryValue: `${health.healthy} / ${denominator}`,
+    subText: parts.join(" · "),
+    tone,
+  };
+}
+
+export type EgressHealthMeta = {
+  state: ProxyEgressHealthState;
+  tone: ProxyStatusTone;
+  label: string;
+  reasonText: string | null;
+};
+
+export function resolveEgressHealthMeta(
+  egress: Pick<
+    ProxyEgressStatus,
+    | "egress_type"
+    | "monitored"
+    | "health_state"
+    | "health_reason"
+    | "sample_stale"
+    | "consecutive_failures"
+    | "last_ok"
+    | "last_udp_ok"
+    | "disabled"
+    | "manual_disabled"
+    | "auto_disabled"
+  >,
+  privacyMode = false,
+): EgressHealthMeta {
+  if (egress.disabled || egress.manual_disabled || egress.auto_disabled || egress.health_state === "disabled") {
+    return {
+      state: "disabled",
+      tone: "gray",
+      label: "已禁用",
+      reasonText: null,
+    };
+  }
+
+  let state: ProxyEgressHealthState;
+  if (
+    egress.health_state === "healthy"
+    || egress.health_state === "degraded"
+    || egress.health_state === "unhealthy"
+    || egress.health_state === "unknown"
+    || egress.health_state === "unmonitored"
+  ) {
+    state = egress.health_state;
+  } else if (egress.last_ok === true) {
+    state = "healthy";
+  } else if (egress.last_ok === false) {
+    state = "unhealthy";
+  } else if (egress.egress_type === "direct" && egress.monitored !== true) {
+    state = "unmonitored";
+  } else {
+    state = "unknown";
+  }
+
+  if (state === "healthy") {
+    return { state, tone: "green", label: "健康", reasonText: null };
+  }
+  if (state === "degraded") {
+    const consecutiveFailures = egress.consecutive_failures
+      ?? (egress.health_reason === "consecutive_tcp_failures" ? 2 : null);
+    const reasonText = formatProxyHealthReason(egress.health_reason, {
+      consecutiveFailures,
+      privacyMode,
+    }) ?? (egress.last_udp_ok === false ? "UDP 探测异常" : "状态波动");
+    return { state, tone: "yellow", label: "退化", reasonText };
+  }
+  if (state === "unhealthy") {
+    const reasonText = formatProxyHealthReason(egress.health_reason, {
+      consecutiveFailures: egress.consecutive_failures,
+      privacyMode,
+    });
+    return { state, tone: "red", label: "异常", reasonText };
+  }
+  if (state === "unmonitored") {
+    return { state, tone: "gray", label: "未监测", reasonText: null };
+  }
+  if (egress.sample_stale || egress.health_reason === "sample_stale") {
+    return { state: "unknown", tone: "gray", label: "样本过期", reasonText: null };
+  }
+  if (egress.health_reason === "probe_config_incomplete") {
+    return { state: "unknown", tone: "gray", label: "配置缺失", reasonText: null };
+  }
+  return { state: "unknown", tone: "gray", label: "待探测", reasonText: null };
+}
+
+export type EgressTrafficSummary = {
+  hasTraffic: boolean;
+  latencyLabel: string;
+  failRateLabel: string;
+  countLabel: string;
+  isHighFailure: boolean;
+  title: string;
+};
+
+export function formatProxyWindowSampleCount(
+  stat: Pick<ProxyWindowMetrics, "samples" | "ok_samples"> | null | undefined,
+): string {
+  if (!stat || stat.samples <= 0) {
+    return "0 样本";
+  }
+  return stat.ok_samples != null ? `${stat.ok_samples}/${stat.samples}` : `n=${stat.samples}`;
+}
+
+export function formatEgressTrafficSummary(
+  traffic: ProxyEgressTrafficStats | null | undefined,
+): EgressTrafficSummary {
+  if (!traffic || !Number.isFinite(traffic.tcp_connect_total) || traffic.tcp_connect_total <= 0) {
+    return {
+      hasTraffic: false,
+      latencyLabel: "暂无流量",
+      failRateLabel: "",
+      countLabel: "",
+      isHighFailure: false,
+      title: "近 10m 经该出口的端到端真实 TCP 建连（含代理握手，与主动出站测速分开）：暂无流量",
+    };
+  }
+  const hasP95 =
+    traffic.tcp_connect_ok >= 5
+    && traffic.tcp_connect_p95_ms !== null
+    && Number.isFinite(traffic.tcp_connect_p95_ms);
+  const latencyLabel = hasP95
+    ? `P95 ${formatProxyLatency(traffic.tcp_connect_p95_ms, true)}`
+    : traffic.tcp_connect_avg_ms !== null && Number.isFinite(traffic.tcp_connect_avg_ms)
+      ? `均 ${formatProxyLatency(traffic.tcp_connect_avg_ms, true)}`
+      : "延迟 —";
+  const failRate = traffic.tcp_connect_fail_rate;
+  const failRateLabel = `失败率 ${formatProxyRate(failRate)}`;
+  const isHighFailure = failRate !== null && Number.isFinite(failRate) && failRate > 5;
+  const countLabel = `${traffic.tcp_connect_total} 次`;
+  const detailParts = [
+    `近 10m 经该出口的端到端真实 TCP 建连（含代理握手，与主动出站测速分开）共 ${traffic.tcp_connect_total} 次（成功 ${traffic.tcp_connect_ok} / 超时 ${traffic.tcp_connect_timeout} / 失败 ${traffic.tcp_connect_error}）`,
+  ];
+  if (traffic.tcp_connect_p50_ms !== null && Number.isFinite(traffic.tcp_connect_p50_ms)) {
+    detailParts.push(`P50 ${formatProxyLatency(traffic.tcp_connect_p50_ms, true)}`);
+  }
+  if (traffic.tcp_connect_p95_ms !== null && Number.isFinite(traffic.tcp_connect_p95_ms)) {
+    detailParts.push(`P95 ${formatProxyLatency(traffic.tcp_connect_p95_ms, true)}`);
+  }
+  return {
+    hasTraffic: true,
+    latencyLabel,
+    failRateLabel,
+    countLabel,
+    isHighFailure,
+    title: detailParts.join(" · "),
+  };
+}
+
+export type ProbeRoundStatus = "completed" | "restarted" | "pending";
+
+export function resolveProbeExpectedInstanceId(
+  responseInstanceId: string | null | undefined,
+  runtimeInstanceId: string | null | undefined,
+): string | null {
+  return normalizeRestartToken(responseInstanceId) ?? normalizeRestartToken(runtimeInstanceId);
+}
+
+export function evaluateProbeRoundStatus(
+  runtime: Pick<ProxyCoreRuntimeInfo, "instance_id" | "monitor_probe_round"> | null | undefined,
+  targetRound: number,
+  expectedInstanceId: string | null | undefined,
+): ProbeRoundStatus {
+  const expectedId = normalizeRestartToken(expectedInstanceId);
+  if (!runtime || expectedId === null || typeof targetRound !== "number" || !Number.isFinite(targetRound)) {
+    return "pending";
+  }
+  const currentId = normalizeRestartToken(runtime.instance_id);
+  if (currentId !== null && currentId !== expectedId) {
+    return "restarted";
+  }
+  if (currentId !== expectedId) {
+    return "pending";
+  }
+  const round = runtime.monitor_probe_round;
+  if (typeof round === "number" && Number.isFinite(round) && round >= targetRound) {
+    return "completed";
+  }
+  return "pending";
+}
+
+export function isProbeRoundCompleted(
+  runtime: Pick<ProxyCoreRuntimeInfo, "instance_id" | "monitor_probe_round"> | null | undefined,
+  targetRound: number,
+  expectedInstanceId: string | null | undefined,
+): boolean {
+  return evaluateProbeRoundStatus(runtime, targetRound, expectedInstanceId) === "completed";
 }
 
 export function canPerformProxyWriteActions(

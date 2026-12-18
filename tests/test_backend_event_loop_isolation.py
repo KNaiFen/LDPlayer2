@@ -201,8 +201,8 @@ class EndpointLimiterTests(unittest.IsolatedAsyncioTestCase):
 class ReadSnapshotCacheTests(unittest.TestCase):
     EMPTY_PROXY_SUMMARY = dict.fromkeys((
         "configured_cores", "enabled_cores", "running_cores", "offline_or_error_cores",
-        "restart_required_cores", "active_connections", "egress_total", "egress_healthy",
-        "egress_unhealthy", "egress_disabled", "ddns_error_cores",
+        "restart_required_cores", "active_connections", "egress_total", "egress_monitored_total", "egress_healthy",
+        "egress_unhealthy", "egress_disabled", "egress_degraded", "egress_unmonitored", "ddns_error_cores",
     ), 0)
 
     def setUp(self) -> None:

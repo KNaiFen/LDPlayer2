@@ -43,15 +43,20 @@ import {
   collectRuntimeIssues,
   createRestartModalSnapshot,
   createRevokeSourceSnapshot,
+  evaluateProbeRoundStatus,
   extractProxyErrorMessage,
   formatBindingErrorMessage,
   formatEgressAddress,
+  formatEgressTrafficSummary,
   formatProxyClockFromUnix,
   formatProxyDurationLeft,
+  formatProxyEgressHealthKpi,
+  formatProxyErrorStage,
   formatProxyIsoTime,
   formatProxyLatency,
   formatProxyRate,
   formatProxyUnixTime,
+  formatProxyWindowSampleCount,
   formatReceiverWanAddress,
   formatRestartFieldLabel,
   formatRevokeErrorMessage,
@@ -69,6 +74,8 @@ import {
   proxyDdnsStateMeta,
   proxyGatewayStateMeta,
   proxySnapshotGatewayLabel,
+  resolveEgressHealthMeta,
+  resolveProbeExpectedInstanceId,
   resolveReceiverRows,
   sortedSourceEntries,
   validateRevokeSourceId,
@@ -121,6 +128,7 @@ export function ProxyPage({
   const [actionError, setActionError] = useState("");
   const [actionNotice, setActionNotice] = useState("");
   const [busyAction, setBusyAction] = useState<"" | "probe" | "ddns" | "restart" | "disable" | "release" | "export" | "revoke" | "binding_recover" | "binding_cancel">("");
+  const [probeWaiting, setProbeWaiting] = useState(false);
   const [restartSnapshot, setRestartSnapshot] = useState<ProxyRestartModalSnapshot | null>(null);
   const [disableTarget, setDisableTarget] = useState<EgressActionModalTarget | null>(null);
   const [releaseTarget, setReleaseTarget] = useState<EgressActionModalTarget | null>(null);
@@ -139,6 +147,8 @@ export function ProxyPage({
   const actionRequestIdRef = useRef(0);
   const bindingPollRequestIdRef = useRef(0);
   const followUpTimerRef = useRef<number | null>(null);
+  const probePollTimerRef = useRef<number | null>(null);
+  const probePollSessionRef = useRef(0);
   const revokeInFlightRef = useRef(false);
   const mountedRef = useRef(true);
   const hasLoadedRef = useRef(false);
@@ -150,6 +160,15 @@ export function ProxyPage({
       window.clearTimeout(followUpTimerRef.current);
       followUpTimerRef.current = null;
     }
+  }, []);
+
+  const clearProbePolling = useCallback(() => {
+    probePollSessionRef.current += 1;
+    if (probePollTimerRef.current !== null) {
+      window.clearTimeout(probePollTimerRef.current);
+      probePollTimerRef.current = null;
+    }
+    setProbeWaiting(false);
   }, []);
 
   const closeAllModals = useCallback(() => {
@@ -169,8 +188,9 @@ export function ProxyPage({
     return () => {
       mountedRef.current = false;
       clearFollowUpTimer();
+      clearProbePolling();
     };
-  }, [clearFollowUpTimer]);
+  }, [clearFollowUpTimer, clearProbePolling]);
 
   const loadProxyState = useCallback(async (preferredCoreId?: string, options: { silent?: boolean } = {}) => {
     const requestId = ++loadRequestIdRef.current;
@@ -187,6 +207,7 @@ export function ProxyPage({
       if (nextCoreId !== prevCoreId) {
         if (prevCoreId) {
           clearFollowUpTimer();
+          clearProbePolling();
           closeAllModals();
           actionRequestIdRef.current += 1;
           bindingPollRequestIdRef.current += 1;
@@ -244,6 +265,7 @@ export function ProxyPage({
     }
     if (preferredCoreId && preferredCoreId !== selectedCoreIdRef.current) {
       clearFollowUpTimer();
+      clearProbePolling();
       closeAllModals();
       actionRequestIdRef.current += 1;
       bindingPollRequestIdRef.current += 1;
@@ -258,7 +280,7 @@ export function ProxyPage({
       setActionNotice("");
     }
     void loadProxyState(preferredCoreId, { silent: hasLoadedRef.current && !preferredCoreId });
-  }, [clearFollowUpTimer, closeAllModals, loadProxyState, requestedCore?.coreId, requestedCore?.nonce, syncKey]);
+  }, [clearFollowUpTimer, clearProbePolling, closeAllModals, loadProxyState, requestedCore?.coreId, requestedCore?.nonce, syncKey]);
 
   function scheduleFollowUpRefresh(coreId: string) {
     clearFollowUpTimer();
@@ -272,6 +294,7 @@ export function ProxyPage({
   function selectCore(coreId: string) {
     if (coreId === selectedCoreId) return;
     clearFollowUpTimer();
+    clearProbePolling();
     closeAllModals();
     actionRequestIdRef.current += 1;
     bindingPollRequestIdRef.current += 1;
@@ -384,16 +407,92 @@ export function ProxyPage({
   }
 
   async function runProbe() {
-    if (!matchedDetail || busyAction) return;
+    if (!matchedDetail || busyAction || probeWaiting) return;
     const targetCoreId = matchedDetail.core_id;
+    const fallbackInstanceId = matchedDetail.runtime?.instance_id ?? null;
     const actionId = ++actionRequestIdRef.current;
+    clearProbePolling();
     try {
       setBusyAction("probe");
       setActionError("");
       setActionNotice("");
-      await triggerProxyProbe(targetCoreId);
+      const res = await triggerProxyProbe(targetCoreId);
       if (!mountedRef.current || selectedCoreIdRef.current !== targetCoreId) return;
-      setActionNotice("已下发即时出口探测指令，正在更新探测结果。");
+
+      if (res.reason === "no_monitored_egresses" && (res.probe_round === null || res.probe_round === undefined)) {
+        setActionNotice("当前 Core 暂无已启用监控的出口，未触发探测");
+        await loadProxyState(targetCoreId, { silent: true });
+        return;
+      }
+
+      if (typeof res.probe_round === "number") {
+        const expectedInstanceId = resolveProbeExpectedInstanceId(res.instance_id, fallbackInstanceId);
+        if (!expectedInstanceId) {
+          setActionNotice("已提交立即探测，当前无法校验网关实例，请稍后关注状态刷新");
+          await loadProxyState(targetCoreId, { silent: true });
+          return;
+        }
+        const targetRound = res.probe_round;
+        const pollSession = ++probePollSessionRef.current;
+        setProbeWaiting(true);
+        setActionNotice("已受理立即探测，正在等待本轮探测结果...");
+
+        const deadline = Date.now() + 15000;
+        const pollRound = async () => {
+          if (
+            !mountedRef.current
+            || selectedCoreIdRef.current !== targetCoreId
+            || probePollSessionRef.current !== pollSession
+          ) {
+            return;
+          }
+          try {
+            const latestDetail = await fetchProxyCoreDetail(targetCoreId);
+            if (
+              !mountedRef.current
+              || selectedCoreIdRef.current !== targetCoreId
+              || probePollSessionRef.current !== pollSession
+            ) {
+              return;
+            }
+            const roundStatus = evaluateProbeRoundStatus(latestDetail.runtime, targetRound, expectedInstanceId);
+            if (roundStatus === "completed" || roundStatus === "restarted") {
+              setDetail(latestDetail);
+              setProbeWaiting(false);
+              probePollTimerRef.current = null;
+              setActionNotice(
+                roundStatus === "restarted"
+                  ? "探测期间代理网关已重启，已刷新最新状态"
+                  : "探测完成，结果已更新",
+              );
+              void loadProxyState(targetCoreId, { silent: true });
+              return;
+            }
+          } catch {
+            // Ignore transient poll errors until deadline.
+          }
+          if (
+            !mountedRef.current
+            || selectedCoreIdRef.current !== targetCoreId
+            || probePollSessionRef.current !== pollSession
+          ) {
+            return;
+          }
+          if (Date.now() >= deadline) {
+            setProbeWaiting(false);
+            probePollTimerRef.current = null;
+            setActionNotice("探测请求仍在后台处理，尚未确认本轮完成，稍后自动刷新");
+            void loadProxyState(targetCoreId, { silent: true });
+            return;
+          }
+          probePollTimerRef.current = window.setTimeout(() => void pollRound(), 1500);
+        };
+
+        probePollTimerRef.current = window.setTimeout(() => void pollRound(), 1500);
+        return;
+      }
+
+      setActionNotice("已触发立即探测");
       await loadProxyState(targetCoreId, { silent: true });
       if (mountedRef.current && selectedCoreIdRef.current === targetCoreId) {
         scheduleFollowUpRefresh(targetCoreId);
@@ -992,12 +1091,12 @@ export function ProxyPage({
               <button
                 className="secondary-button"
                 type="button"
-                disabled={Boolean(probeDisabledReason) || Boolean(busyAction)}
+                disabled={Boolean(probeDisabledReason) || Boolean(busyAction) || probeWaiting}
                 title={probeDisabledReason || "立即触发一次全出口探测"}
                 onClick={() => void runProbe()}
               >
-                <RefreshCw size={14} className={busyAction === "probe" ? "spin" : ""} aria-hidden="true" />
-                {busyAction === "probe" ? "探测中..." : "立即探测"}
+                <RefreshCw size={14} className={busyAction === "probe" || probeWaiting ? "spin" : ""} aria-hidden="true" />
+                {busyAction === "probe" || probeWaiting ? "探测中..." : "立即探测"}
               </button>
               <button
                 className="secondary-button"
@@ -1050,15 +1149,24 @@ export function ProxyPage({
               </span>
             </div>
 
-            <div className="proxy-kpi-cell">
-              <span className="proxy-kpi-label mono">绑定出口健康</span>
-              <strong className={`proxy-kpi-value mono tabular-nums ${matchedDetail.egress_health.unhealthy > 0 ? "is-alert" : ""}`.trim()}>
-                {matchedDetail.egress_health.healthy} / {matchedDetail.egress_health.total}
-              </strong>
-              <span className="proxy-kpi-sub mono tabular-nums">
-                异常 {matchedDetail.egress_health.unhealthy} · 禁用 {matchedDetail.egress_health.disabled} · 未知 {matchedDetail.egress_health.unknown}
-              </span>
-            </div>
+            {(() => {
+              const healthKpi = formatProxyEgressHealthKpi(matchedDetail.egress_health);
+              return (
+                <div className="proxy-kpi-cell">
+                  <span className="proxy-kpi-label mono">绑定出口健康</span>
+                  <strong
+                    className={`proxy-kpi-value mono tabular-nums ${
+                      healthKpi.tone === "alert" ? "is-alert" : healthKpi.tone === "warn" ? "is-warn" : ""
+                    }`.trim()}
+                  >
+                    {healthKpi.primaryValue}
+                  </strong>
+                  <span className="proxy-kpi-sub mono tabular-nums">
+                    {healthKpi.subText}
+                  </span>
+                </div>
+              );
+            })()}
 
             <div className="proxy-kpi-cell">
               <span className="proxy-kpi-label mono">公网 IP 与 DDNS</span>
@@ -1107,7 +1215,7 @@ export function ProxyPage({
                 <span className="mono tabular-nums">{matchedDetail.egresses.length} 个出口</span>
               </div>
               <span className="proxy-section-note mono">
-                指标口径：健康率 / 探测失败率（按 10m · 1h · 24h · 7d 窗口统计）
+                10m P50 · 1h P95 · 24h/7d 均延迟（TCP 口径），含近 10m 真实建连统计
                 {detailLoading ? " · 刷新中" : ""}
               </span>
             </div>
@@ -1123,18 +1231,37 @@ export function ProxyPage({
                   <span>目标地址</span>
                   <span>承载端口</span>
                   <span>最近探测</span>
-                  <span>健康率 / 探测失败率 (10m · 1h · 24h · 7d)</span>
+                  <span>窗口统计 (10m · 1h · 24h · 7d)</span>
+                  <span>近 10m 真实建连</span>
                   <span>禁用状态</span>
                   <span>操作</span>
                 </div>
                 {matchedDetail.egresses.map((egress) => {
                   const isDisabled = egress.disabled || egress.manual_disabled || egress.auto_disabled;
-                  const probeTone = egress.last_ok === true ? "green" : egress.last_ok === false ? "red" : "gray";
-                  const probeText = egress.last_ok === true ? "可用" : egress.last_ok === false ? "失败" : "未探测";
+                  const healthMeta = resolveEgressHealthMeta(egress, privacyMode);
+                  const trafficSummary = formatEgressTrafficSummary(egress.traffic);
+                  const maskedLastError = egress.last_error ? maskIpsInText(egress.last_error, privacyMode) : "";
+                  const errorStageLabel = formatProxyErrorStage(egress.last_error_stage);
+                  const errorTooltip = [errorStageLabel, maskedLastError].filter(Boolean).join(" · ");
+                  const hasUdpProbe = egress.last_udp_ok != null || egress.last_udp_rtt_ms != null;
+                  const tcpRtt = egress.last_tcp_rtt_ms ?? egress.last_latency_ms;
+                  const tcpFailed = egress.last_tcp_ok === false;
+                  const hasProbeTelemetry =
+                    egress.last_probe_at != null
+                    || tcpRtt != null
+                    || egress.last_tcp_ok != null
+                    || hasUdpProbe;
+                  const rowStateClass = isDisabled || healthMeta.state === "disabled"
+                    ? "is-disabled"
+                    : healthMeta.state === "unhealthy"
+                      ? "is-unhealthy"
+                      : healthMeta.state === "degraded"
+                        ? "is-degraded"
+                        : "";
                   return (
                     <article
                       key={egress.egress_id}
-                      className={`proxy-egress-row ${isDisabled ? "is-disabled" : egress.last_ok === false ? "is-unhealthy" : ""}`.trim()}
+                      className={`proxy-egress-row ${rowStateClass}`.trim()}
                     >
                       <div className="proxy-egress-cell proxy-egress-identity">
                         <div className="proxy-egress-name-line">
@@ -1158,38 +1285,111 @@ export function ProxyPage({
                         <strong className="mono tabular-nums">{egress.active_port_count}</strong>
                       </div>
 
-                      <div className="proxy-egress-cell proxy-egress-probe">
+                      <div className="proxy-egress-cell proxy-egress-probe" title={errorTooltip || undefined}>
                         <span className="proxy-mobile-label">最近探测</span>
                         <div className="proxy-probe-line">
-                          <span className={`sq ${probeTone}`} aria-hidden="true" />
-                          <span>{probeText}</span>
-                          <span className="mono tabular-nums">{formatProxyLatency(egress.last_latency_ms)}</span>
+                          <span className={`sq ${healthMeta.tone}`} aria-hidden="true" />
+                          <span>{healthMeta.label}</span>
                         </div>
-                        <span className="proxy-egress-sub mono tabular-nums">
-                          {formatProxyClockFromUnix(egress.last_probe_at)}
-                        </span>
+                        {healthMeta.reasonText && (
+                          <span className={`proxy-probe-reason is-${healthMeta.tone}`}>
+                            {healthMeta.reasonText}
+                          </span>
+                        )}
+                        {hasProbeTelemetry ? (
+                          <div className="proxy-probe-metrics mono tabular-nums">
+                            {tcpFailed ? (
+                              <span className="proxy-probe-metric is-fail">TCP 失败</span>
+                            ) : tcpRtt != null ? (
+                              <span className="proxy-probe-metric">TCP {formatProxyLatency(tcpRtt, true)}</span>
+                            ) : egress.last_tcp_ok === true ? (
+                              <span className="proxy-probe-metric">TCP 正常</span>
+                            ) : null}
+                            {hasUdpProbe && (
+                              egress.last_udp_ok === false ? (
+                                <span className={`proxy-probe-metric ${tcpFailed ? "is-fail" : "is-warn"}`}>
+                                  UDP 失败
+                                </span>
+                              ) : egress.last_udp_rtt_ms != null ? (
+                                <span className="proxy-probe-metric">UDP {formatProxyLatency(egress.last_udp_rtt_ms, true)}</span>
+                              ) : (
+                                <span className="proxy-probe-metric">UDP 正常</span>
+                              )
+                            )}
+                          </div>
+                        ) : (
+                          <span className="proxy-egress-sub mono">
+                            {healthMeta.state === "unmonitored"
+                              ? "未开启探测"
+                              : healthMeta.label === "配置缺失"
+                                ? "请补全配置"
+                                : "暂无样本"}
+                          </span>
+                        )}
+                        {egress.last_probe_at != null && (
+                          <span className="proxy-egress-sub mono tabular-nums">
+                            {formatProxyClockFromUnix(egress.last_probe_at)}
+                          </span>
+                        )}
                       </div>
 
                       <div className="proxy-egress-cell proxy-egress-windows">
-                        <span className="proxy-mobile-label">窗口健康率 / 探测失败率</span>
+                        <span className="proxy-mobile-label">窗口统计 (10m · 1h · 24h · 7d)</span>
                         <div className="proxy-window-grid">
                           {PROXY_WINDOW_KEYS.map((winKey) => {
                             const stat = egress.windows?.[winKey];
                             const hasSamples = Boolean(stat && stat.samples > 0);
                             const lowHealth = hasSamples && stat.health_rate !== null && stat.health_rate < 80;
+                            const countText = formatProxyWindowSampleCount(stat);
+                            const latencyText = !hasSamples
+                              ? "—"
+                              : winKey === "10m" && stat.p50_latency_ms != null
+                                ? `P50 ${formatProxyLatency(stat.p50_latency_ms, true)}`
+                                : winKey === "1h" && stat.p95_latency_ms != null
+                                  ? `P95 ${formatProxyLatency(stat.p95_latency_ms, true)}`
+                                  : stat.avg_latency_ms != null
+                                    ? `均 ${formatProxyLatency(stat.avg_latency_ms, true)}`
+                                    : "—";
+                            const hasUdpStats = hasSamples && (stat.udp_health_rate != null || stat.udp_avg_latency_ms != null);
                             return (
                               <div key={winKey} className={`proxy-window-cell ${lowHealth ? "is-warn" : ""}`.trim()}>
-                                <span className="proxy-window-key mono">{winKey}</span>
+                                <div className="proxy-window-top mono tabular-nums">
+                                  <span className="proxy-window-key">{winKey}</span>
+                                  <span className="proxy-window-count">{countText}</span>
+                                </div>
                                 <strong className="mono tabular-nums">
-                                  {hasSamples ? `${formatProxyRate(stat.health_rate)} / ${formatProxyRate(stat.failure_rate)}` : "—"}
+                                  {hasSamples ? formatProxyRate(stat.health_rate) : "—"}
                                 </strong>
                                 <em className="mono tabular-nums">
-                                  {hasSamples ? `${formatProxyLatency(stat.avg_latency_ms, true)} · n=${stat.samples}` : "0 样本"}
+                                  {hasSamples ? latencyText : "暂无样本"}
                                 </em>
+                                {hasUdpStats && (
+                                  <span className="proxy-window-udp mono tabular-nums">
+                                    UDP {formatProxyRate(stat.udp_health_rate)}
+                                    {stat.udp_avg_latency_ms != null ? ` · ${formatProxyLatency(stat.udp_avg_latency_ms, true)}` : ""}
+                                  </span>
+                                )}
                               </div>
                             );
                           })}
                         </div>
+                      </div>
+
+                      <div className="proxy-egress-cell proxy-egress-traffic" title={trafficSummary.title}>
+                        <span className="proxy-mobile-label">近 10m 真实建连</span>
+                        {trafficSummary.hasTraffic ? (
+                          <>
+                            <div className="proxy-traffic-top mono tabular-nums">
+                              <strong>{trafficSummary.latencyLabel}</strong>
+                              <span className="proxy-traffic-count">{trafficSummary.countLabel}</span>
+                            </div>
+                            <span className={`proxy-traffic-fail mono tabular-nums ${trafficSummary.isHighFailure ? "is-warn" : ""}`.trim()}>
+                              {trafficSummary.failRateLabel}
+                            </span>
+                          </>
+                        ) : (
+                          <span className="proxy-state-normal mono">{trafficSummary.latencyLabel}</span>
+                        )}
                       </div>
 
                       <div className="proxy-egress-cell proxy-egress-disable-state">
@@ -1253,9 +1453,9 @@ export function ProxyPage({
                         )}
                       </div>
 
-                      {egress.last_error && (
-                        <div className="proxy-egress-error mono">
-                          最近探测异常：{maskIpsInText(egress.last_error, privacyMode)}
+                      {maskedLastError && (
+                        <div className={`proxy-egress-error mono ${healthMeta.state === "unhealthy" ? "" : "is-warn"}`.trim()}>
+                          最近探测异常{errorStageLabel ? `（${errorStageLabel}）` : ""}：{maskedLastError}
                         </div>
                       )}
                     </article>

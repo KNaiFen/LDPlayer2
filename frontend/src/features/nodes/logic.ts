@@ -187,6 +187,7 @@ export function isNodeProxyUnavailableOrOffline(proxy: NodeProxyInfo): boolean {
     proxy.health_state === "offline"
     || proxy.health_state === "unavailable"
     || proxy.health_state === "unhealthy"
+    || proxy.health_state === "degraded"
     || proxy.health_state === "disabled"
     || proxy.gateway_state === "offline"
     || proxy.gateway_state === "error"
@@ -285,6 +286,42 @@ function formatCompactProxyLatency(ms: number | null | undefined): string {
   return `${formatted}ms`;
 }
 
+function formatDetailProxyLatency(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || !Number.isFinite(ms)) return "";
+  const formatted = ms < 10 ? ms.toFixed(1) : String(Math.round(ms));
+  return `${formatted} ms`;
+}
+
+export function formatProxyHealthReason(
+  reason: string | null | undefined,
+  options: { consecutiveFailures?: number | null; privacyMode?: boolean } = {},
+): string | null {
+  const trimmed = typeof reason === "string" ? reason.trim() : "";
+  if (!trimmed) return null;
+  if (trimmed === "consecutive_tcp_failures") {
+    const count = options.consecutiveFailures;
+    return typeof count === "number" && Number.isFinite(count) && count > 0
+      ? `连续 ${count} 次 TCP 失败`
+      : "连续 TCP 失败";
+  }
+  if (trimmed === "recovering_from_failures") {
+    return "恢复确认中";
+  }
+  if (trimmed === "udp_probe_failing") {
+    return "UDP 探测异常";
+  }
+  if (trimmed === "sample_stale") {
+    return "探测样本已过期";
+  }
+  if (trimmed === "probe_config_incomplete") {
+    return "探针配置不完整";
+  }
+  if (trimmed === "no_samples") {
+    return "暂无探测样本";
+  }
+  return maskIpsInText(trimmed, Boolean(options.privacyMode));
+}
+
 export function nodeProxyHealthLabel(proxy: NodeProxyInfo): string {
   if (!proxy.gateway_enabled || proxy.gateway_state === "disabled") return "网关已停用";
   if (proxy.gateway_state === "offline" || proxy.health_state === "offline") return "网关离线";
@@ -293,6 +330,8 @@ export function nodeProxyHealthLabel(proxy: NodeProxyInfo): string {
   switch (proxy.health_state) {
     case "healthy":
       return "健康";
+    case "degraded":
+      return "退化";
     case "unhealthy":
       return "探测异常";
     case "disabled":
@@ -301,6 +340,10 @@ export function nodeProxyHealthLabel(proxy: NodeProxyInfo): string {
       return "无可用出口";
     case "direct":
       return "本机直连";
+    case "unknown":
+      if (proxy.sample_stale) return "探测过期";
+      if (proxy.health_reason === "probe_config_incomplete") return "配置缺失";
+      return "待同步";
     default:
       return "待同步";
   }
@@ -318,7 +361,8 @@ export function formatNodeProxyBadge(
   const portText = `:${proxy.port}`;
   const activeName = maskIpsInText(proxy.active_egress_name || proxy.active_egress_id || "", privacyMode);
   const primaryName = maskIpsInText(proxy.primary_egress_name || proxy.primary_egress_id || "", privacyMode);
-  const latencyText = proxy.active_egress_type === "direct" ? "" : formatCompactProxyLatency(proxy.last_latency_ms);
+  const effectiveLatencyMs = proxy.last_tcp_rtt_ms ?? proxy.last_latency_ms;
+  const latencyText = proxy.health_state === "direct" ? "" : formatCompactProxyLatency(effectiveLatencyMs);
   const parts = [portText];
   let tone: "normal" | "warn" | "error" | "muted" = "normal";
   let squareTone: "green" | "yellow" | "orange" | "red" | "gray" = "green";
@@ -354,6 +398,10 @@ export function formatNodeProxyBadge(
       parts.push(latencyText || "异常");
       tone = "error";
       squareTone = "orange";
+    } else if (proxy.health_state === "degraded") {
+      parts.push(latencyText ? `${latencyText} 退化` : "退化");
+      tone = "warn";
+      squareTone = "yellow";
     } else {
       if (latencyText) parts.push(latencyText);
       tone = "warn";
@@ -361,8 +409,31 @@ export function formatNodeProxyBadge(
     }
   } else if (proxy.active_egress_type === "direct" || proxy.health_state === "direct") {
     parts.push("直连");
-    tone = "normal";
-    squareTone = "green";
+    if (proxy.health_state === "direct") {
+      tone = "normal";
+      squareTone = "green";
+    } else if (proxy.health_state === "healthy") {
+      if (latencyText) parts.push(latencyText);
+      tone = "normal";
+      squareTone = "green";
+    } else if (proxy.health_state === "degraded") {
+      parts.push(latencyText ? `${latencyText} 退化` : "退化");
+      tone = "warn";
+      squareTone = "yellow";
+    } else if (proxy.health_state === "unhealthy") {
+      parts.push(latencyText ? `${latencyText} 异常` : "异常");
+      tone = "warn";
+      squareTone = "orange";
+    } else {
+      parts.push(proxy.sample_stale ? "探测过期" : proxy.health_reason === "probe_config_incomplete" ? "配置缺失" : "待探测");
+      tone = "muted";
+      squareTone = "gray";
+    }
+  } else if (proxy.health_state === "degraded") {
+    parts.push(activeName || primaryName || "SOCKS5");
+    parts.push(latencyText ? `${latencyText} 退化` : "退化");
+    tone = "warn";
+    squareTone = "yellow";
   } else if (proxy.health_state === "unhealthy") {
     parts.push(activeName || primaryName || "SOCKS5");
     parts.push(latencyText ? `${latencyText} 异常` : "异常");
@@ -370,7 +441,13 @@ export function formatNodeProxyBadge(
     squareTone = "orange";
   } else if (proxy.health_state === "unknown") {
     parts.push(activeName || primaryName || "待同步");
-    if (latencyText) parts.push(latencyText);
+    if (proxy.sample_stale) {
+      parts.push("探测过期");
+    } else if (proxy.health_reason === "probe_config_incomplete") {
+      parts.push("配置缺失");
+    } else if (latencyText) {
+      parts.push(latencyText);
+    }
     tone = "muted";
     squareTone = "gray";
   } else {
@@ -386,9 +463,22 @@ export function formatNodeProxyBadge(
     `当前 ${proxy.active_egress_type === "direct" ? (activeName ? `直连 (${activeName})` : "直连") : (activeName || "无")}`,
     `状态 ${nodeProxyHealthLabel(proxy)}`,
   ];
+  const reasonText = proxy.health_reason === "recovering_from_failures"
+    ? "恢复确认中（首次 TCP 已成功，待第 2 次确认退出异常）"
+    : formatProxyHealthReason(proxy.health_reason, { privacyMode });
+  if (reasonText && !(proxy.health_state === "unknown" && (proxy.sample_stale || proxy.health_reason === "probe_config_incomplete"))) {
+    titleParts.push(reasonText);
+  }
   if (proxy.is_fallback) titleParts.push("回退中");
   if (proxy.status_stale) titleParts.push("快照陈旧");
   if (latencyText) titleParts.push(`延迟 ${latencyText}`);
+  if (proxy.last_udp_ok != null || proxy.last_udp_rtt_ms != null) {
+    titleParts.push(
+      proxy.last_udp_ok === false
+        ? "UDP 异常"
+        : `UDP ${formatCompactProxyLatency(proxy.last_udp_rtt_ms) || "正常"}`,
+    );
+  }
 
   return {
     label: parts.join(" · "),
@@ -417,10 +507,20 @@ export function formatNodeProxyIssueSuffix(
     label = "无可用代理";
     tone = "error";
   } else if (proxy.is_fallback) {
-    label = proxy.health_state === "unhealthy" ? "代理回退异常" : "代理回退";
+    label = proxy.health_state === "unhealthy"
+      ? "代理回退异常"
+      : proxy.health_state === "degraded"
+        ? "代理回退退化"
+        : "代理回退";
     tone = proxy.health_state === "unhealthy" ? "error" : "warn";
   } else if (proxy.health_state === "unhealthy") {
-    label = "代理异常";
+    label = proxy.active_egress_type === "direct" ? "直连异常" : "代理异常";
+    tone = "warn";
+  } else if (proxy.health_state === "degraded") {
+    label = proxy.active_egress_type === "direct" ? "直连退化" : "代理退化";
+    tone = "warn";
+  } else if (proxy.health_state === "unknown" && proxy.sample_stale) {
+    label = proxy.active_egress_type === "direct" ? "直连过期" : "探测过期";
     tone = "warn";
   }
   if (!tone) return null;
@@ -428,6 +528,70 @@ export function formatNodeProxyIssueSuffix(
     label,
     title: formatNodeProxyBadge(proxy, privacyMode).title,
     tone,
+  };
+}
+
+export function formatNodeProxyDetailHealth(
+  proxy: NodeProxyInfo,
+  privacyMode = false,
+): { text: string; isIssue: boolean } {
+  const statusLabel = nodeProxyHealthLabel(proxy);
+  const parts: string[] = [statusLabel];
+  const reasonText = formatProxyHealthReason(proxy.health_reason, { privacyMode });
+  if (
+    reasonText
+    && !(proxy.health_state === "unknown" && (proxy.sample_stale || proxy.health_reason === "probe_config_incomplete"))
+    && !(proxy.health_state === "unknown" && proxy.health_reason === "no_samples")
+  ) {
+    parts.push(reasonText);
+  }
+  if (
+    proxy.gateway_enabled
+    && proxy.gateway_state === "running"
+    && proxy.health_state !== "direct"
+    && proxy.health_state !== "disabled"
+    && proxy.health_state !== "unavailable"
+  ) {
+    const hasUdp = proxy.last_udp_ok != null || proxy.last_udp_rtt_ms != null;
+    const tcpMs = proxy.last_tcp_rtt_ms ?? proxy.last_latency_ms;
+    if (hasUdp) {
+      if (proxy.last_tcp_ok === false) {
+        parts.push("TCP 失败");
+      } else if (proxy.last_tcp_rtt_ms != null) {
+        parts.push(`TCP ${formatDetailProxyLatency(proxy.last_tcp_rtt_ms)}`);
+      } else if (proxy.last_tcp_ok == null && proxy.last_ok === false && proxy.last_udp_ok !== false) {
+        parts.push("TCP 失败");
+      }
+      if (proxy.last_udp_ok === false) {
+        parts.push("UDP 失败");
+      } else if (proxy.last_udp_rtt_ms != null) {
+        parts.push(`UDP ${formatDetailProxyLatency(proxy.last_udp_rtt_ms)}`);
+      } else if (proxy.last_udp_ok === true) {
+        parts.push("UDP 正常");
+      }
+    } else if (proxy.last_tcp_ok === false || (tcpMs == null && proxy.last_ok === false)) {
+      parts.push("TCP 失败");
+    } else if (tcpMs != null) {
+      parts.push(`TCP ${formatDetailProxyLatency(tcpMs)}`);
+    }
+  }
+  if (proxy.sample_stale && proxy.health_state !== "unknown") {
+    parts.push("样本过期");
+  }
+  if (proxy.status_stale) {
+    parts.push("快照陈旧");
+  }
+  const isIssue = proxy.health_state === "offline"
+    || proxy.health_state === "unavailable"
+    || proxy.health_state === "unhealthy"
+    || proxy.health_state === "degraded"
+    || proxy.gateway_state === "error"
+    || proxy.gateway_state === "offline"
+    || proxy.is_fallback
+    || Boolean(proxy.sample_stale);
+  return {
+    text: parts.filter(Boolean).join(" · "),
+    isIssue,
   };
 }
 

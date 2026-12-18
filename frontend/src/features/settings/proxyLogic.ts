@@ -37,6 +37,20 @@ export const PROXY_PROBE_MODES = [
   { value: "receiver_tcp_udp", label: "Receiver TCP+UDP 校验 (receiver_tcp_udp)" },
 ] as const;
 
+export type ProxyMonitorTargetPreset = {
+  label: string;
+  host: string;
+  port: number;
+};
+
+export const PROXY_MONITOR_TARGET_PRESETS: readonly ProxyMonitorTargetPreset[] = [
+  { label: "阿里 DNS (纯 IP)", host: "223.5.5.5", port: 443 },
+  { label: "腾讯 DNS (纯 IP)", host: "1.12.12.12", port: 443 },
+  { label: "华为连通检测", host: "connectivitycheck.platform.hicloud.com", port: 443 },
+  { label: "小米连通检测", host: "connect.rom.miui.com", port: 443 },
+  { label: "百度", host: "www.baidu.com", port: 443 },
+];
+
 export const PROXY_RECEIVER_PROTOCOL_OPTIONS = [
   { value: 1, label: "v1（单宽带兼容）" },
   { value: 2, label: "v2（多宽带共享）" },
@@ -404,6 +418,51 @@ function isDisallowedIpv4Bytes(bytes: number[]): boolean {
 
 const HOSTNAME_LABEL_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
 
+function getIpv4MappedBytes(ipv6: number[]): number[] | null {
+  const isIpv4Mapped = ipv6.slice(0, 5).every((part) => part === 0) && ipv6[5] === 0xffff;
+  return isIpv4Mapped ? [ipv6[6] >> 8, ipv6[6] & 0xff, ipv6[7] >> 8, ipv6[7] & 0xff] : null;
+}
+
+export function validateMonitorTargetHost(value: string): string | null {
+  const host = value.trim();
+  if (!host) {
+    return "探测目标主机不能为空";
+  }
+  if (/[\s\u0000-\u001f]/.test(host) || host.includes("%")) {
+    return "探测目标主机必须是合法域名或 IP（请勿包含协议、路径、端口或空白）";
+  }
+
+  const ipv4 = parseIpv4Bytes(host);
+  if (ipv4) {
+    if (ipv4.every((byte) => byte === 0)) {
+      return "探测目标主机不能使用 0.0.0.0 等未指定地址";
+    }
+    return null;
+  }
+
+  if (host.includes(":")) {
+    const ipv6 = parseIpv6Hextets(host);
+    if (!ipv6) {
+      return "探测目标主机必须是合法域名或 IP（请勿包含协议、路径或端口）";
+    }
+    const allZero = ipv6.every((part) => part === 0);
+    const mappedBytes = getIpv4MappedBytes(ipv6);
+    if (allZero || (mappedBytes && mappedBytes.every((byte) => byte === 0))) {
+      return "探测目标主机不能使用 :: 等未指定地址";
+    }
+    return null;
+  }
+
+  const name = host.endsWith(".") ? host.slice(0, -1) : host;
+  if (!name || name.length > 253 || /^[0-9.]+$/.test(name)) {
+    return "探测目标主机必须是合法域名或 IP（请勿包含协议、路径或端口）";
+  }
+  if (!name.split(".").every((label) => HOSTNAME_LABEL_RE.test(label))) {
+    return "探测目标主机必须是合法域名或 IP（请勿包含协议、路径或端口）";
+  }
+  return null;
+}
+
 export function validateSsClientHost(value: string, options: { required?: boolean } = {}): string | null {
   const host = value.trim();
   if (!host) {
@@ -428,10 +487,7 @@ export function validateSsClientHost(value: string, options: { required?: boolea
     }
     const allZero = ipv6.every((part) => part === 0);
     const isLoopback = ipv6.slice(0, 7).every((part) => part === 0) && ipv6[7] === 1;
-    const isIpv4Mapped = ipv6.slice(0, 5).every((part) => part === 0) && ipv6[5] === 0xffff;
-    const mappedBytes = isIpv4Mapped
-      ? [ipv6[6] >> 8, ipv6[6] & 0xff, ipv6[7] >> 8, ipv6[7] & 0xff]
-      : null;
+    const mappedBytes = getIpv4MappedBytes(ipv6);
     if (allZero || isLoopback || (mappedBytes && isDisallowedIpv4Bytes(mappedBytes))) {
       return "模拟器连接地址不能使用 ::、::1 或映射回环/通配地址";
     }
@@ -719,7 +775,8 @@ export function validateProxySettings(
     if (!isPositiveFinite(monitor.interval_seconds)) errors.push(`核心 ${coreId} 监控间隔必须大于 0`);
     if (!isPositiveFinite(monitor.timeout_seconds)) errors.push(`核心 ${coreId} 监控超时必须大于 0`);
     if (!SUPPORTED_PROBE_MODES.has(monitor.probe_mode)) errors.push(`核心 ${coreId} 探测模式不支持：${monitor.probe_mode}`);
-    if (!(monitor.target_host ?? "").trim()) errors.push(`核心 ${coreId} 探测目标主机不能为空`);
+    const monitorTargetHostError = validateMonitorTargetHost(monitor.target_host ?? "");
+    if (monitorTargetHostError) errors.push(`核心 ${coreId} ${monitorTargetHostError}`);
     if (!isValidPort(monitor.target_port)) errors.push(`核心 ${coreId} 探测目标端口必须是 1-65535 的整数`);
     if (
       !Number.isFinite(monitor.auto_disable_health_threshold)

@@ -5,6 +5,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import math
 import re
+import time
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException
@@ -19,6 +20,7 @@ from ldplayer2_core.proxy_config import (
 from ldplayer2_core.remote_commands import RemoteCoreError, RemoteCoreRegistry
 from ss2socks5.config import DDNS_SOURCE_ID_RE, ReceiverEndpointConfig
 from ss2socks5.ddns_sender import ddns_auth_headers, ddns_endpoint, ddns_v2_request_body, parse_ddns_v2_response
+from ss2socks5.runtime_stats import summarize_tcp_traffic
 
 
 class RestartRequest(BaseModel):
@@ -45,11 +47,18 @@ class RevokeSourceRequest(BaseModel):
 
 
 _WINDOWS = ("10m", "1h", "24h", "7d")
+_EMPTY_WINDOW = {
+    "samples": 0, "ok_samples": 0, "health_rate": None, "failure_rate": None, "avg_latency_ms": None,
+    "p50_latency_ms": None, "p95_latency_ms": None, "tcp_health_rate": None,
+    "udp_health_rate": None, "udp_avg_latency_ms": None,
+}
 _RUNTIME_FIELDS = (
     "instance_id", "pid", "started_at", "active_config_version", "desired_config_version",
     "restart_required_fields", "last_error", "last_apply_error", "control_error", "config_error",
     "monitor_degraded", "monitor_error", "stats", "routing_summary",
+    "monitor_probe_round", "monitor_last_completed_at",
 )
+_EGRESS_HEALTH_STATES = ("healthy", "degraded", "unhealthy", "unknown", "unmonitored", "disabled")
 _GATEWAY_STATES = ("starting", "disabled", "running", "offline", "error")
 _GATEWAY_ERROR_FIELDS = ("last_apply_error", "config_error")
 _ROUTE_ID = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
@@ -106,6 +115,45 @@ def bound_egress_names(config: AppConfig, core: CoreProxyConfig) -> dict[str, st
     return {item.id: item.name for item in (*config.proxy.egresses, *core.direct_egresses) if item.id in bound}
 
 
+def _egress_monitored(egress: dict, core: CoreProxyConfig | None) -> bool:
+    if type(monitored := egress.get("monitored")) is bool:
+        return monitored
+    return bool(core and core.enabled and core.monitor.enabled and any(
+        slot.egress_id == egress.get("egress_id") and slot.enabled and slot.monitor_enabled
+        and (slot.egress_type == "socks5" or core.monitor.probe_mode == "tcp_connect")
+        for slot in core.slots
+    ))
+
+
+def resolve_egress_health_state(
+    egress: dict, core: CoreProxyConfig | None, *, now: float | None = None,
+) -> tuple[str, bool]:
+    if any(egress.get(key) is True for key in ("disabled", "manual_disabled", "auto_disabled")):
+        return "disabled", False
+    state = egress.get("health_state")
+    if state not in _EGRESS_HEALTH_STATES:
+        is_direct = egress.get("egress_type") == "direct" or (core is not None and any(
+            entry.id == egress.get("egress_id") for entry in core.direct_egresses
+        ))
+        if egress.get("last_ok") is True:
+            state = "healthy"
+        elif egress.get("last_ok") is False:
+            state = "unhealthy"
+        elif is_direct and not _egress_monitored(egress, core):
+            state = "unmonitored"
+        else:
+            state = "unknown"
+    last_probe_at = egress.get("last_probe_at")
+    stale_after = core.monitor.stale_after if core else 90.0
+    if (
+        state in ("healthy", "degraded", "unhealthy")
+        and type(last_probe_at) in (int, float)
+        and (time.time() if now is None else now) - last_probe_at > stale_after
+    ):
+        return "unknown", True
+    return state, state == "unknown" and egress.get("sample_stale") is True
+
+
 def build_node_proxy_info(
     config: AppConfig, registry: RemoteCoreRegistry, core_id: str, node_id: int,
     verified: dict | None = None, expected_version: str | None = None,
@@ -125,7 +173,11 @@ def build_node_proxy_info(
     if active_id is None or active_type not in ("direct", "socks5"):
         active_type = None
     egress = proxy_egress_statuses(status).get(active_id, {})
+    health, sample_stale = resolve_egress_health_state(
+        {**egress, "egress_id": active_id, "egress_type": active_type}, core,
+    )
     last_ok = egress.get("last_ok")
+    last_tcp_ok = egress.get("last_tcp_ok")
     latency = egress.get("last_latency_ms")
     names = {item.id: item.name for item in (*config.proxy.egresses, *core.direct_egresses)}
     pinned_id = core.slot_overrides.get(str(port))
@@ -147,16 +199,8 @@ def build_node_proxy_info(
         health = "unknown"
     elif active_id is None:
         health = "unavailable"
-    elif egress.get("disabled") is True:
-        health = "disabled"
-    elif active_type == "direct":
-        health = "direct"
-    elif active_type == "socks5" and last_ok is True:
-        health = "healthy"
-    elif active_type == "socks5" and last_ok is False:
-        health = "unhealthy"
-    else:
-        health = "unknown"
+    elif health == "unmonitored":
+        health = "direct" if active_type == "direct" else "unknown"
     return {
         "port": port, "gateway_enabled": core.enabled, "gateway_state": state, "status_stale": stale,
         **ids,
@@ -166,8 +210,12 @@ def build_node_proxy_info(
         "is_fallback": active_id is not None and route.get("is_fallback") is True,
         "unavailable_reason": "no_available_egress" if route.get("unavailable_reason") == "no_available_egress" else None,
         "health_state": health,
+        "health_reason": "sample_stale" if sample_stale else egress.get("health_reason"),
+        "sample_stale": sample_stale,
         "last_ok": last_ok if type(last_ok) is bool else None,
+        "last_tcp_ok": last_tcp_ok if type(last_tcp_ok) is bool else None,
         "last_latency_ms": latency if type(latency) in (int, float) else None,
+        **{key: egress.get(key) for key in ("last_tcp_rtt_ms", "last_udp_ok", "last_udp_rtt_ms")},
         **node_binding_state(verified or {}, core, core_id, node_id, port),
         "pinned_slot_id": pinned_id, "pinned_egress_id": pinned.egress_id if pinned else None,
         "pinned_egress_name": names.get(pinned.egress_id) if pinned else None,
@@ -193,8 +241,8 @@ def attach_nodes_proxy_info(
 def build_dashboard_proxy_summary(config: AppConfig, registry: RemoteCoreRegistry) -> dict:
     summary = dict.fromkeys((
         "configured_cores", "enabled_cores", "running_cores", "offline_or_error_cores",
-        "restart_required_cores", "active_connections", "egress_total", "egress_healthy",
-        "egress_unhealthy", "egress_disabled", "ddns_error_cores",
+        "restart_required_cores", "active_connections", "egress_total", "egress_monitored_total", "egress_healthy",
+        "egress_unhealthy", "egress_disabled", "egress_degraded", "egress_unmonitored", "ddns_error_cores",
     ), 0)
     summary["configured_cores"] = len(config.proxy.cores)
     for core_id, core in config.proxy.cores.items():
@@ -216,12 +264,10 @@ def build_dashboard_proxy_summary(config: AppConfig, registry: RemoteCoreRegistr
                 summary["active_connections"] += count
         for egress in proxy_egress_statuses(status).values():
             summary["egress_total"] += 1
-            if egress.get("disabled"):
-                summary["egress_disabled"] += 1
-            elif egress.get("last_ok") is True:
-                summary["egress_healthy"] += 1
-            elif egress.get("last_ok") is False:
-                summary["egress_unhealthy"] += 1
+            health, _ = resolve_egress_health_state(egress, core)
+            summary["egress_monitored_total"] += health != "disabled" and _egress_monitored(egress, core)
+            if health != "unknown":
+                summary[f"egress_{health}"] += 1
     return summary
 
 
@@ -232,7 +278,7 @@ class _ProxyBaseline:
     gateway_failed: bool = False
     monitor_degraded: bool | None = None
     ddns_state: str | None = None
-    egresses: dict[str, dict[str, bool]] = field(default_factory=dict)
+    egresses: dict[str, dict[str, bool | str]] = field(default_factory=dict)
 
 
 class ProxyStatusObserver:
@@ -336,9 +382,9 @@ class ProxyStatusObserver:
                         else:
                             emit(recovered, **payload)
                     known[key] = value
-            if type(last_ok := egress.get("last_ok")) is bool:
-                wake |= known.get("last_ok") is True and not last_ok
-                known["last_ok"] = last_ok
+            health, _ = resolve_egress_health_state(egress, core)
+            wake |= health == "unhealthy" and known.get("health_state") != "unhealthy"
+            known["health_state"] = health
         if wake:
             self._request_evaluate("proxy_status")
 
@@ -347,7 +393,13 @@ def _summary(core_id: str, name: str, config: AppConfig, snapshot: tuple[dict, b
     status, online, support, stale = snapshot
     core = config.proxy.cores.get(core_id)
     stats = status.get("stats", {})
-    egresses = status.get("egresses", [])
+    egresses = proxy_egress_statuses(status)
+    health_counts = dict.fromkeys(_EGRESS_HEALTH_STATES, 0)
+    monitored_total = 0
+    for egress in egresses.values():
+        health, _ = resolve_egress_health_state(egress, core)
+        health_counts[health] += 1
+        monitored_total += health != "disabled" and _egress_monitored(egress, core)
     ddns = status.get("ddns", {})
     tcp, udp = stats.get("tcp_active", 0), stats.get("udp_sessions_active", 0)
     pending = bool(status.get("code_update_pending"))
@@ -357,13 +409,7 @@ def _summary(core_id: str, name: str, config: AppConfig, snapshot: tuple[dict, b
         "gateway_state": status.get("state", "offline" if core else "not_configured"),
         "status_stale": stale, "last_seen_at": status.get("last_seen_at"),
         "tcp_active": tcp, "udp_sessions_active": udp, "active_connections": tcp + udp,
-        "egress_health": {
-            "total": len(egresses),
-            "healthy": sum(item.get("last_ok") is True and not item.get("disabled") for item in egresses),
-            "unhealthy": sum(item.get("last_ok") is False and not item.get("disabled") for item in egresses),
-            "unknown": sum(item.get("last_ok") is None and not item.get("disabled") for item in egresses),
-            "disabled": sum(bool(item.get("disabled")) for item in egresses),
-        },
+        "egress_health": {"total": len(egresses), "monitored_total": monitored_total, **health_counts},
         "restart_required": bool(status.get("restart_required")) or pending,
         "code_update_pending": pending,
         "ddns": {
@@ -507,28 +553,45 @@ def make_proxy_router(
         egresses = []
         if settings:
             pools = {entry["id"]: entry for entry in public["egresses"] + settings["direct_egresses"]}
-            by_id = {entry["egress_id"]: entry for entry in status.get("egresses", [])}
+            by_id = proxy_egress_statuses(status)
             active_ports = status.get("routing_summary", {}).get("active_ports_by_egress", {})
+            traffic = _object(_object(status.get("stats")).get("egress_traffic"))
+            empty_traffic = summarize_tcp_traffic()
+            core_settings = config.proxy.cores[core_id]
             slots_by_egress = {}
             for slot in settings["slots"]:
                 slots_by_egress.setdefault(slot["egress_id"], []).append(slot)
             for egress_id, slots in slots_by_egress.items():
-                entry, runtime = pools[egress_id], by_id.get(egress_id, {})
+                entry = pools[egress_id]
+                runtime = {**by_id.get(egress_id, {}), "egress_id": egress_id, "egress_type": slots[0]["egress_type"]}
+                health, sample_stale = resolve_egress_health_state(runtime, core_settings)
+                outbound = _object(traffic.get(egress_id))
                 receiver_id = entry.get("receiver_id")
                 if receiver_id:
                     receivers.add(receiver_id)
+                runtime_windows = _object(runtime.get("windows"))
+                windows = {}
+                for name in _WINDOWS:
+                    raw_window = _object(runtime_windows.get(name))
+                    window = {**_EMPTY_WINDOW, **raw_window}
+                    if "ok_samples" not in raw_window and type(samples := window["samples"]) is int and samples > 0:
+                        window["ok_samples"] = None
+                    windows[name] = window
                 egresses.append({
                     **{key: value for key, value in entry.items() if key != "username"},
                     "egress_id": egress_id, "egress_type": slots[0]["egress_type"],
                     "primary_slot_ids": [slot["slot_id"] for slot in slots],
                     "active_port_count": active_ports.get(egress_id, 0),
-                    "windows": {
-                        name: runtime.get("windows", {}).get(name, {
-                            "samples": 0, "health_rate": None, "failure_rate": None, "avg_latency_ms": None,
-                        }) for name in _WINDOWS
-                    },
+                    "windows": windows,
+                    "traffic": {key: outbound.get(key, default) for key, default in empty_traffic.items()},
+                    "monitored": _egress_monitored(runtime, core_settings),
+                    "health_state": health,
+                    "health_reason": "sample_stale" if sample_stale else runtime.get("health_reason"),
+                    "sample_stale": sample_stale,
+                    "consecutive_failures": runtime.get("consecutive_failures", 0),
                     **{key: runtime.get(key) for key in (
                         "last_ok", "last_latency_ms", "last_probe_at", "last_error",
+                        "probe_profile", "last_tcp_ok", "last_tcp_rtt_ms", "last_udp_ok", "last_udp_rtt_ms", "last_error_stage",
                         "manual_disabled_until", "manual_reason", "auto_disabled_until", "auto_reason",
                     )},
                     **{key: bool(runtime.get(key)) for key in ("disabled", "manual_disabled", "auto_disabled")},
@@ -574,7 +637,13 @@ def make_proxy_router(
         if not result.get("ok"):
             code = 503 if result.get("error_code") == "gateway_unavailable" else 409
             raise HTTPException(code, result.get("error", "gateway rejected the operation"))
-        return {"ok": True, "accepted": result["accepted"], "op_id": result.get("op_id")}
+        response = {"ok": True, "accepted": result["accepted"], "op_id": result.get("op_id")}
+        if command == "proxy_probe_now":
+            response["probe_round"] = result.get("probe_round")
+            response["instance_id"] = result.get("instance_id")
+            if "reason" in result:
+                response["reason"] = result["reason"]
+        return response
 
     @router.post("/cores/{core_id}/probe")
     async def probe(core_id: str) -> dict:

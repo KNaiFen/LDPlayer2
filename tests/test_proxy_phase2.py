@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 from datetime import datetime, timedelta
+import time
 from unittest import TestCase
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -99,7 +100,7 @@ class ProxyPhase2Tests(TestCase):
             self.report(remote_conn, {
                 "state": "running", "port_routes": {"8388": {**ROUTE, "active_egress_id": "exitB", "is_fallback": True}},
                 "egresses": [{
-                    "egress_id": "exitB", "last_ok": True, "last_latency_ms": 12.5,
+                    "egress_id": "exitB", "last_ok": True, "last_tcp_ok": True, "last_latency_ms": 12.5,
                     "username": SOCKS_USERNAME, "password": SOCKS_PASSWORD,
                 }],
             })
@@ -110,18 +111,22 @@ class ProxyPhase2Tests(TestCase):
                 **ROUTE, "port": 8388, "gateway_enabled": True, "gateway_state": "running", "status_stale": False,
                 "primary_egress_name": "exitA", "active_egress_id": "exitB", "active_egress_name": "exitB", "is_fallback": True,
                 "health_state": "healthy", "last_ok": True, "last_latency_ms": 12.5,
+                "health_reason": None, "sample_stale": False,
+                "last_tcp_ok": True, "last_tcp_rtt_ms": None, "last_udp_ok": None, "last_udp_rtt_ms": None,
                 "sync_state": "unsynced", "verified_at": None, "pinned_slot_id": None, "pinned_egress_id": None,
                 "pinned_egress_name": None, "allocation_strategy": "fixed_slot_with_fallback", "gateway_applied": False,
             })
             read_nodes.assert_called_once()
             self.assertTrue(all("proxy" not in item for item in cache._entries["nodes"][1]))
 
-            for egress, expected in (({"last_ok": False}, "unhealthy"), ({"disabled": True}, "disabled")):
+            for egress, expected in (({"last_ok": False, "last_tcp_ok": 1}, "unhealthy"), ({"disabled": True}, "disabled")):
                 self.report(remote_conn, {
                     "state": "running", "port_routes": {"8388": ROUTE},
                     "egresses": [{"egress_id": "exitA", **egress}],
                 })
-                self.assertEqual(self.snapshot(remote_path)["proxy"]["health_state"], expected)
+                current = self.snapshot(remote_path)["proxy"]
+                self.assertEqual(current["health_state"], expected)
+                self.assertIsNone(current["last_tcp_ok"])
             self.report(remote_conn, {"state": "running", "port_routes": {"8388": {
                 **ROUTE, "active_egress_id": None, "active_egress_type": None, "unavailable_reason": "no_available_egress",
             }}})
@@ -164,6 +169,7 @@ class ProxyPhase2Tests(TestCase):
                 "configured_cores": 3, "enabled_cores": 2, "running_cores": 1, "offline_or_error_cores": 1,
                 "active_connections": 9, "restart_required_cores": 2, "ddns_error_cores": 1,
                 "egress_total": 3, "egress_healthy": 1, "egress_unhealthy": 1, "egress_disabled": 1,
+                "egress_degraded": 0, "egress_unmonitored": 0, "egress_monitored_total": 0,
             })
             asyncio.run(api.core_registry.unregister(self.core_id, active))
             expected = {
@@ -175,6 +181,72 @@ class ProxyPhase2Tests(TestCase):
             self.connect(self.core_id)
             self.assertEqual(self.snapshot("/dashboard/status")["proxy_summary"], expected)
             read_dashboard.assert_called_once()
+
+    def test_health_and_traffic_fields_are_consistent_across_live_consumers(self):
+        node = next(item for item in load_raw_config()["nodes"] if item["core_id"] == self.core_id)
+        node_id = node["node_id"]
+        proxy = proxy_config(self.core_id)
+        core = proxy["cores"][self.core_id]
+        proxy["egresses"].extend({"id": egress_id, "host": "127.0.0.1", "port": port}
+                                 for egress_id, port in (("exitC", 1082), ("exitD", 1083)))
+        core.update(
+            node_ports={str(node_id): 8388}, monitor={"enabled": True, "interval_seconds": 10},
+            direct_egresses=[{"id": "local"}, {"id": "idle"}],
+        )
+        core["slots"].extend([
+            {"slot_id": "localSlot", "egress_type": "direct", "egress_id": "local", "monitor_enabled": True},
+            {"slot_id": "idleSlot", "egress_type": "direct", "egress_id": "idle"},
+        ])
+        core["slots"].extend({"slot_id": egress_id, "egress_type": "socks5", "egress_id": egress_id,
+                              "monitor_enabled": True} for egress_id in ("exitB", "exitC", "exitD"))
+        self.put_config({"proxy": proxy})
+        conn = self.connect(self.core_id)
+        self.assertTrue(api.config.proxy.cores[self.core_id].slots[1].monitor_enabled)
+        now = time.time()
+        snapshot = {
+            "state": "running", "monitor_probe_round": 8, "monitor_last_completed_at": now,
+            "port_routes": {"8388": {**ROUTE, "active_egress_id": "local", "active_egress_type": "direct"}},
+            "stats": {"egress_traffic": {"local": {"tcp_connect_ok": 2, "tcp_connect_total": 2}}},
+            "egresses": [
+                {"egress_id": "exitA", "health_state": "healthy", "last_ok": True, "last_probe_at": now - 180},
+                *({"egress_id": egress_id} for egress_id in ("exitB", "exitC", "exitD")),
+                {"egress_id": "idle", "health_state": "unmonitored", "monitored": False},
+                {"egress_id": "local", "health_state": "degraded", "monitored": True,
+                 "health_reason": "consecutive_tcp_failures", "last_ok": False, "last_tcp_ok": False,
+                 "consecutive_failures": 2, "last_probe_at": now,
+                 "windows": {"10m": {"samples": 3, "ok_samples": 1}, "1h": {"samples": 4}, "24h": {"samples": 0}}},
+            ],
+        }
+        self.report(conn, snapshot)
+        detail = self.snapshot(f"/proxy/cores/{self.core_id}")
+        by_id = {item["egress_id"]: item for item in detail["egresses"]}
+        self.assertEqual(by_id["local"]["traffic"]["tcp_connect_ok"], 2)
+        self.assertEqual(by_id["idle"]["traffic"]["tcp_connect_total"], 0)
+        self.assertIsNone(by_id["idle"]["traffic"]["tcp_connect_fail_rate"])
+        self.assertEqual({name: window["ok_samples"] for name, window in by_id["local"]["windows"].items()},
+                         {"10m": 1, "1h": None, "24h": 0, "7d": 0})
+        self.assertEqual((by_id["exitA"]["health_state"], by_id["exitA"]["sample_stale"]), ("unknown", True))
+        self.assertEqual(detail["runtime"]["monitor_probe_round"], 8)
+        self.assertEqual(detail["runtime"]["monitor_last_completed_at"], now)
+        counts = {
+            "total": 6, "monitored_total": 5, "degraded": 1, "unknown": 4, "unmonitored": 1,
+            "healthy": 0, "unhealthy": 0, "disabled": 0,
+        }
+        self.assertEqual(detail["egress_health"], counts)
+        overview = next(row for row in self.snapshot("/proxy/overview")["cores"] if row["core_id"] == self.core_id)
+        self.assertEqual(overview["egress_health"], counts)
+        dashboard = self.snapshot("/dashboard/status")["proxy_summary"]
+        self.assertEqual((dashboard["egress_degraded"], dashboard["egress_unmonitored"]), (1, 1))
+        self.assertEqual((dashboard["egress_total"], dashboard["egress_monitored_total"]), (6, 5))
+        path = f"/cores/{self.core_id}/nodes/{node_id}"
+        node_proxy = self.snapshot(path)["proxy"]
+        self.assertEqual((node_proxy["health_state"], node_proxy["health_reason"]),
+                         ("degraded", "consecutive_tcp_failures"))
+        self.assertIs(node_proxy["last_tcp_ok"], False)
+        snapshot["egresses"][-1]["manual_disabled"] = True
+        self.report(conn, snapshot)
+        self.assertEqual(self.snapshot(path)["proxy"]["health_state"], "disabled")
+        self.assertEqual(self.snapshot("/dashboard/status")["proxy_summary"]["egress_monitored_total"], 4)
 
     def test_observer_deduplicates_events_preserves_omitted_fields_and_wakes_on_disconnect(self):
         core_id = self.core_id
@@ -208,6 +280,10 @@ class ProxyPhase2Tests(TestCase):
         self.assertEqual([row["action"] for row in events()], [
             "gateway_recovered", "monitor_recovered", "ddns_recovered", "egress_auto_recovered", "egress_manual_released",
         ])
+        for state in ("healthy", "degraded", "unknown"):
+            partial = {**normal["egresses"][0], "last_ok": False, "health_state": state}
+            self.report(conn, {**normal, "egresses": [partial]})
+            wake.assert_not_called()
         self.report(conn, {**normal, "egresses": [{**normal["egresses"][0], "last_ok": False}]})
         wake.assert_called_once_with("proxy_status")
         self.report(conn, failed)

@@ -1,4 +1,4 @@
-import type { DashboardBurstAlert, DashboardStatus } from "../../types";
+import type { DashboardBurstAlert, DashboardProxySummary, DashboardStatus } from "../../types";
 
 type TaskCenterStatusTone = "running" | "paused" | "stopped" | "busy";
 type WindowProgressItem = DashboardStatus["window_progress"][number];
@@ -106,4 +106,31 @@ export function formatBurstAlertSummary(alert: DashboardBurstAlert): {
     : "";
   const tooltip = `${headline}（${meta}，${alert.affected_nodes} 节点 / ${alert.event_count} 次）${nodesText}`;
   return { headline, meta, tooltip };
+}
+
+export function resolveProxySummaryMonitoredTotal(
+  proxySummary: Pick<DashboardProxySummary, "egress_total" | "egress_monitored_total" | "egress_unmonitored">,
+): number {
+  return proxySummary.egress_monitored_total
+    ?? Math.max(0, proxySummary.egress_total - (proxySummary.egress_unmonitored ?? 0));
+}
+
+export function resolveProxySummarySquareTone(
+  proxySummary: DashboardProxySummary | null | undefined,
+): "green" | "yellow" | "red" | "gray" {
+  if (!proxySummary || proxySummary.enabled_cores === 0) {
+    return "gray";
+  }
+  if (proxySummary.offline_or_error_cores > 0 || proxySummary.ddns_error_cores > 0) {
+    return "red";
+  }
+  if (
+    proxySummary.egress_unhealthy > 0
+    || (proxySummary.egress_degraded ?? 0) > 0
+    || proxySummary.restart_required_cores > 0
+    || proxySummary.egress_disabled > 0
+  ) {
+    return "yellow";
+  }
+  return proxySummary.running_cores > 0 ? "green" : "gray";
 }

@@ -83,4 +83,6 @@ class ProxyBridge:
             response = await send_gateway_control_request(self.data_dir, PROXY_COMMANDS[command], payload, timeout=4)
         except (OSError, TimeoutError, ValueError, TypeError, KeyError) as error:
             return {"ok": False, "error": f"gateway unavailable ({type(error).__name__})", "error_code": "gateway_unavailable"}
+        if command == "proxy_probe_now" and response.get("ok"):
+            response.setdefault("probe_round", None)
         return response

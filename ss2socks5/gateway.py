@@ -238,6 +238,8 @@ class ProxyGateway:
             },
             "egresses": self.monitor.egresses, "ddns": self.ddns.snapshot(),
             "monitor_degraded": self.monitor.error is not None, "monitor_error": self.monitor.error,
+            "monitor_probe_round": self.monitor.completed_probe_round,
+            "monitor_last_completed_at": self.monitor.last_probe_completed_at,
         }
 
     async def _dispatch(self, action: str, payload: dict) -> dict:
@@ -272,7 +274,9 @@ class ProxyGateway:
                 self.exit_code = RESTART_EXIT_CODE
                 return {"ok": True, "accepted": True}
             if action == "op.probe_now":
-                self.monitor.trigger_probe_now()
+                result = self.monitor.trigger_probe_now()
+                # Older Core callers treat accepted as an IPC acknowledgement, even with no target.
+                return {**result, "ok": True, "accepted": True, "op_id": uuid4().hex, "instance_id": self.instance_id}
             elif action == "op.ddns_sync_now":
                 self.ddns.trigger_sync_now()
             elif action in ("op.set_egress_disable", "op.release_egress_disable"):

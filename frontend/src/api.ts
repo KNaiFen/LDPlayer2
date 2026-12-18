@@ -26,6 +26,7 @@ import type {
   ProxyLineMetricsResponse,
   ProxyOperationResponse,
   ProxyOverviewResponse,
+  ProxyProbeResponse,
   ProxyReleaseEgressPayload,
   ProxyRestartPayload,
   ProxyRevokeSourceResponse,
@@ -795,8 +796,8 @@ export function fetchProxyLineMetrics(
   );
 }
 
-export function triggerProxyProbe(coreId: string): Promise<ProxyOperationResponse> {
-  return request<ProxyOperationResponse>(`/proxy/cores/${encodeURIComponent(coreId)}/probe`, {
+export function triggerProxyProbe(coreId: string): Promise<ProxyProbeResponse> {
+  return request<ProxyProbeResponse>(`/proxy/cores/${encodeURIComponent(coreId)}/probe`, {
     method: "POST",
   });
 }

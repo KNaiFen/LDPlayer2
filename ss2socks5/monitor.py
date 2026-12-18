@@ -3,32 +3,42 @@ from __future__ import annotations
 import asyncio
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from itertools import takewhile
 import json
 import logging
 from pathlib import Path
 import random
 import secrets
 import sqlite3
+from statistics import median
 import threading
 import time
 from typing import Literal
 
-from .config import GatewayRuntimeConfig, UpstreamSocks5Config
+from .config import (
+    DirectEgressConfig, EgressConfig, GatewayRuntimeConfig, ReceiverEndpointConfig,
+    UpstreamSocks5Config, endpoint_fingerprint,
+)
 from .ddns_receiver import (
     MONITOR_PROBE_RESPONSE_KIND, monitor_probe_body,
     monitor_udp_probe_request, verify_monitor_udp_probe_response,
 )
 from .ddns_sender import ddns_auth_headers
-from .shadowsocks import encode_target_address, parse_target_from_bytes
+from .runtime_stats import percentile
+from .server import direct_tcp_local_addr
+from .shadowsocks import ShadowsocksError, encode_target_address, parse_target_from_bytes
 from .socks5_client import (
-    connect_via_socks5, udp_associate_via_socks5, unwrap_socks5_udp_payload,
-    wrap_socks5_udp_payload,
+    Socks5AuthError, Socks5UpstreamError, connect_via_socks5_timed,
+    udp_associate_via_socks5_until, unwrap_socks5_udp_payload, wrap_socks5_udp_payload,
 )
 
 
 LOG = logging.getLogger(__name__)
 WINDOWS = {"10m": 600, "1h": 3600, "24h": 86400, "7d": 604800}
 DisableTarget = Literal["manual", "auto", "all"]
+PROBE_ERRORS = (OSError, asyncio.IncompleteReadError, Socks5UpstreamError, ValueError, ShadowsocksError)
+_SAMPLE_SCOPE = "core_id = ? AND egress_id = ? AND endpoint_fingerprint = ? AND probe_profile = ?"
+_HEALTH_PAGE_SIZE = 64
 
 
 @dataclass(frozen=True)
@@ -37,181 +47,158 @@ class ProbeSample:
     ok: bool
     latency_ms: float | None = None
     error: str | None = None
+    probe_profile: str = ""
+    tcp_ok: bool | None = None
+    tcp_rtt_ms: float | None = None
+    udp_ok: bool | None = None
+    udp_rtt_ms: float | None = None
+    error_stage: str | None = None
 
 
-async def probe_upstream(
-    config: GatewayRuntimeConfig,
-    upstream: UpstreamSocks5Config,
-) -> ProbeSample:
-    if config.monitor.probe_mode == "receiver_tcp":
-        return await probe_receiver(config, upstream, include_udp=False)
+@dataclass(frozen=True)
+class ProbeTarget:
+    host: str
+    port: int
+    profile: str
+    receiver: ReceiverEndpointConfig | None = None
+
+
+def _monitor_candidates(config: GatewayRuntimeConfig) -> dict[str, EgressConfig]:
+    if not config.enabled or not config.monitor.enabled:
+        return {}
+    pools = config.socks5_egresses
+    if config.monitor.probe_mode == "tcp_connect":
+        pools = pools | config.direct_egresses
+    return {
+        slot.egress_id: pools[slot.egress_id]
+        for slot in config.slots if slot.enabled and slot.monitor_enabled and slot.egress_id in pools
+    }
+
+
+def _probe_target(config: GatewayRuntimeConfig, egress: EgressConfig) -> ProbeTarget:
+    settings = config.monitor
+    mode = settings.probe_mode
+    if mode == "tcp_connect":
+        host, port = settings.target_host, settings.target_port
+        prefix = f"direct_tcp:{egress.local_host}" if isinstance(egress, DirectEgressConfig) else mode
+        return ProbeTarget(host, port, f"v1:{prefix}:{host}:{port}")
+    if isinstance(egress, DirectEgressConfig):
+        raise ValueError("direct egress requires tcp_connect monitoring")
+    receiver = config.receivers.get(egress.receiver_id)
+    if receiver is None:
+        raise ValueError("receiver monitor requires a receiver_id")
+    if not receiver.token:
+        raise ValueError("receiver token is required for monitor")
+    host = egress.monitor_probe_host or "127.0.0.1"
+    port = egress.monitor_probe_port or receiver.ddns_api_port_lan or egress.ddns_api_port_lan
+    if port is None:
+        raise ValueError("receiver monitor requires ddns_api_port_lan or monitor_probe_port")
+    return ProbeTarget(host, port, f"v1:{mode}:{host}:{port}:{receiver.monitor_probe_path}", receiver)
+
+
+@dataclass(frozen=True)
+class _ProbeResult:
+    rtt_ms: float | None = None
+    error: str | None = None
+    stage: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.error is None
+
+
+def _probe_error(stage: str, exc: Exception) -> _ProbeResult:
+    if isinstance(exc, Socks5AuthError):
+        stage = "socks5_auth"
+    elif isinstance(exc, TimeoutError):
+        stage = "udp_timeout" if stage == "udp_probe" else "timeout"
+    return _ProbeResult(error=f"{type(exc).__name__}: {exc}", stage=stage)
+
+
+async def probe_upstream(config: GatewayRuntimeConfig, upstream: EgressConfig) -> ProbeSample:
+    deadline = asyncio.get_running_loop().time() + config.monitor.timeout_seconds
+    timestamp = time.time()
+    try:
+        target = _probe_target(config, upstream)
+    except ValueError as exc:
+        return ProbeSample(timestamp, False, error=str(exc), error_stage="config_missing")
+    tcp_probe = _probe_tcp(upstream, target, deadline)
+    udp = None
     if config.monitor.probe_mode == "receiver_tcp_udp":
-        return await probe_receiver(config, upstream, include_udp=True)
-    return await probe_tcp_connect(
-        upstream,
-        config.monitor.target_host,
-        config.monitor.target_port,
-        config.monitor.timeout_seconds,
+        tcp, udp = await asyncio.gather(tcp_probe, _probe_udp(upstream, target, deadline))
+    else:
+        tcp = await tcp_probe
+    errors = [f"tcp: {tcp.error}"] if not tcp.ok else []
+    if udp is not None and not udp.ok:
+        errors.append(f"udp: {udp.error}")
+    return ProbeSample(
+        timestamp, tcp.ok and (udp is None or udp.ok),
+        tcp.rtt_ms if tcp.ok else udp.rtt_ms if udp else None,
+        "; ".join(errors) or None, target.profile,
+        tcp_ok=tcp.ok, tcp_rtt_ms=tcp.rtt_ms,
+        udp_ok=udp.ok if udp else None, udp_rtt_ms=udp.rtt_ms if udp else None,
+        error_stage=tcp.stage or (udp.stage if udp else None),
     )
 
 
-async def probe_tcp_connect(
-    upstream: UpstreamSocks5Config,
-    target_host: str,
-    target_port: int,
-    timeout_seconds: float,
-) -> ProbeSample:
-    started_at = time.perf_counter()
-    timestamp = time.time()
+async def _probe_tcp(egress: EgressConfig, target: ProbeTarget, deadline: float) -> _ProbeResult:
+    loop = asyncio.get_running_loop()
+    stage = "connect"
     writer = None
     try:
-        _reader, writer = await connect_via_socks5(
-            upstream,
-            target_host,
-            target_port,
-            timeout_seconds,
+        if isinstance(egress, DirectEgressConfig):
+            async with asyncio.timeout_at(deadline):
+                started_at = loop.time()
+                _reader, writer = await asyncio.open_connection(
+                    target.host, target.port, local_addr=direct_tcp_local_addr(egress.local_host),
+                )
+                return _ProbeResult((loop.time() - started_at) * 1000)
+        reader, writer, connect_ms = await connect_via_socks5_timed(
+            egress, target.host, target.port, deadline=deadline,
         )
-        latency_ms = (time.perf_counter() - started_at) * 1000
-        return ProbeSample(timestamp=timestamp, ok=True, latency_ms=latency_ms)
-    except Exception as exc:
-        return ProbeSample(
-            timestamp=timestamp,
-            ok=False,
-            latency_ms=None,
-            error=f"{type(exc).__name__}: {exc}",
-        )
-    finally:
-        if writer is not None:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except OSError:
-                pass
+        if target.receiver is None:
+            return _ProbeResult(connect_ms)
 
-
-async def probe_receiver(
-    config: GatewayRuntimeConfig,
-    upstream: UpstreamSocks5Config,
-    *,
-    include_udp: bool,
-) -> ProbeSample:
-    started_at = time.perf_counter()
-    timestamp = time.time()
-    nonce = secrets.token_urlsafe(24)
-    try:
-        target_host, target_port = receiver_probe_target(config, upstream)
-        probe_calls = [
-            probe_receiver_tcp(config, upstream, target_host, target_port, nonce)
-        ]
-        protocols = ["tcp"]
-        if include_udp:
-            probe_calls.append(
-                probe_receiver_udp(config, upstream, target_host, target_port, nonce)
-            )
-            protocols.append("udp")
-        results = await asyncio.gather(
-            *probe_calls,
-            return_exceptions=True,
-        )
-        errors = [
-            f"{protocol}: {type(result).__name__}: {result}"
-            for protocol, result in zip(protocols, results, strict=True)
-            if isinstance(result, Exception)
-        ]
-        if errors:
-            return ProbeSample(
-                timestamp=timestamp,
-                ok=False,
-                latency_ms=None,
-                error="; ".join(errors),
-            )
-        latency_ms = (time.perf_counter() - started_at) * 1000
-        return ProbeSample(timestamp=timestamp, ok=True, latency_ms=latency_ms)
-    except Exception as exc:
-        return ProbeSample(
-            timestamp=timestamp,
-            ok=False,
-            latency_ms=None,
-            error=f"{type(exc).__name__}: {exc}",
-        )
-
-
-def receiver_probe_target(
-    config: GatewayRuntimeConfig,
-    upstream: UpstreamSocks5Config,
-) -> tuple[str, int]:
-    host = upstream.monitor_probe_host or "127.0.0.1"
-    receiver = config.receivers[upstream.receiver_id]
-    port = upstream.monitor_probe_port or receiver.ddns_api_port_lan or upstream.ddns_api_port_lan
-    if port is None:
-        raise ValueError(
-            f"{upstream.name} receiver monitor requires "
-            "ddns_api_port_lan or monitor_probe_port"
-        )
-    return host, port
-
-
-async def probe_receiver_tcp(
-    config: GatewayRuntimeConfig,
-    upstream: UpstreamSocks5Config,
-    target_host: str,
-    target_port: int,
-    nonce: str,
-) -> None:
-    receiver = config.receivers[upstream.receiver_id]
-    if not receiver.token:
-        raise ValueError("receiver token is required for monitor")
-    writer = None
-    try:
-        reader, writer = await connect_via_socks5(
-            upstream,
-            target_host,
-            target_port,
-            config.monitor.timeout_seconds,
-        )
+        stage = "tcp_probe"
+        nonce = secrets.token_urlsafe(24)
         body = monitor_probe_body(nonce, protocol="tcp")
         headers = {
-            "Host": f"{target_host}:{target_port}",
+            "Host": f"{target.host}:{target.port}",
             "Content-Type": "application/json",
             "Content-Length": str(len(body)),
             "Connection": "close",
             "User-Agent": "ss2socks5-monitor",
-            **ddns_auth_headers(receiver, body),
+            **ddns_auth_headers(target.receiver, body),
         }
-        request_head = (
-            f"POST {receiver.monitor_probe_path} HTTP/1.1\r\n"
+        request = (
+            f"POST {target.receiver.monitor_probe_path} HTTP/1.1\r\n"
             + "\r\n".join(f"{name}: {value}" for name, value in headers.items())
             + "\r\n\r\n"
-        )
-        writer.write(request_head.encode("ascii") + body)
-        await asyncio.wait_for(writer.drain(), timeout=config.monitor.timeout_seconds)
-        response_body = await read_http_response_body(
-            reader,
-            config.monitor.timeout_seconds,
-        )
-        payload = json.loads(response_body.decode("utf-8"))
-        if not isinstance(payload, dict):
-            raise ValueError("monitor TCP response body must be an object")
-        if payload.get("kind") != MONITOR_PROBE_RESPONSE_KIND:
-            raise ValueError("monitor TCP response kind mismatch")
-        if payload.get("protocol") != "tcp":
-            raise ValueError("monitor TCP response protocol mismatch")
-        if payload.get("nonce") != nonce:
-            raise ValueError("monitor TCP response nonce mismatch")
-        if payload.get("ok") is not True:
-            raise ValueError("monitor TCP response is not ok")
+        ).encode("ascii") + body
+        async with asyncio.timeout_at(deadline):
+            started_at = loop.time()
+            writer.write(request)
+            await writer.drain()
+            payload = json.loads((await read_http_response_body(reader)).decode("utf-8"))
+            if not isinstance(payload, dict) or (
+                payload.get("kind") != MONITOR_PROBE_RESPONSE_KIND
+                or payload.get("protocol") != "tcp"
+                or payload.get("nonce") != nonce
+                or payload.get("ok") is not True
+            ):
+                raise ValueError("invalid monitor TCP response")
+            return _ProbeResult((loop.time() - started_at) * 1000)
+    except PROBE_ERRORS as exc:
+        return _probe_error(stage, exc)
     finally:
         if writer is not None:
             await close_writer(writer)
 
 
-async def read_http_response_body(
-    reader: asyncio.StreamReader,
-    timeout_seconds: float,
-) -> bytes:
+async def read_http_response_body(reader: asyncio.StreamReader) -> bytes:
     data = b""
     while b"\r\n\r\n" not in data:
-        chunk = await asyncio.wait_for(reader.read(4096), timeout=timeout_seconds)
+        chunk = await reader.read(4096)
         if not chunk:
             break
         data += chunk
@@ -238,62 +225,49 @@ async def read_http_response_body(
         return body
     content_length = int(content_length_text)
     if len(body) < content_length:
-        body += await asyncio.wait_for(
-            reader.readexactly(content_length - len(body)),
-            timeout=timeout_seconds,
-        )
+        body += await reader.readexactly(content_length - len(body))
     return body[:content_length]
 
 
 class UDPProbeClientProtocol(asyncio.DatagramProtocol):
     def __init__(self) -> None:
-        self.queue: asyncio.Queue[bytes] = asyncio.Queue()
+        self.queue: asyncio.Queue[bytes | OSError] = asyncio.Queue()
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
         self.queue.put_nowait(data)
 
-    def error_received(self, exc: Exception) -> None:
-        self.queue.put_nowait(exc)  # type: ignore[arg-type]
+    def error_received(self, exc: OSError) -> None:
+        self.queue.put_nowait(exc)
 
 
-async def probe_receiver_udp(
-    config: GatewayRuntimeConfig,
-    upstream: UpstreamSocks5Config,
-    target_host: str,
-    target_port: int,
-    nonce: str,
-) -> None:
-    receiver = config.receivers[upstream.receiver_id]
-    if not receiver.token:
-        raise ValueError("receiver token is required for monitor")
+async def _probe_udp(upstream: UpstreamSocks5Config, target: ProbeTarget, deadline: float) -> _ProbeResult:
+    loop = asyncio.get_running_loop()
+    stage = "udp_associate"
     association = None
-    transport: asyncio.DatagramTransport | None = None
+    transport = None
     try:
-        association = await udp_associate_via_socks5(
-            upstream,
-            config.monitor.timeout_seconds,
-        )
-        loop = asyncio.get_running_loop()
-        transport, protocol = await loop.create_datagram_endpoint(
-            UDPProbeClientProtocol,
-            remote_addr=(association.relay_host, association.relay_port),
-        )
-        request = encode_target_address(
-            target_host,
-            target_port,
-        ) + monitor_udp_probe_request(receiver, nonce)
-        transport.sendto(wrap_socks5_udp_payload(request))
-        response_packet = await asyncio.wait_for(
-            protocol.queue.get(),
-            timeout=config.monitor.timeout_seconds,
-        )
-        if isinstance(response_packet, Exception):
-            raise response_packet
-        plaintext = unwrap_socks5_udp_payload(response_packet)
-        _source_host, _source_port, payload_offset = parse_target_from_bytes(plaintext)
-        response_body = plaintext[payload_offset:]
-        if not verify_monitor_udp_probe_response(receiver, response_body, nonce):
-            raise ValueError("monitor UDP response authentication failed")
+        association = await udp_associate_via_socks5_until(upstream, deadline)
+        nonce = secrets.token_urlsafe(24)
+        async with asyncio.timeout_at(deadline):
+            transport, protocol = await loop.create_datagram_endpoint(
+                UDPProbeClientProtocol, remote_addr=(association.relay_host, association.relay_port),
+            )
+            request = wrap_socks5_udp_payload(
+                encode_target_address(target.host, target.port) + monitor_udp_probe_request(target.receiver, nonce)
+            )
+            stage = "udp_probe"
+            started_at = loop.time()
+            transport.sendto(request)
+            packet = await protocol.queue.get()
+            if isinstance(packet, OSError):
+                raise packet
+            plaintext = unwrap_socks5_udp_payload(packet)
+            _host, _port, offset = parse_target_from_bytes(plaintext)
+            if not verify_monitor_udp_probe_response(target.receiver, plaintext[offset:], nonce):
+                raise ValueError("monitor UDP response authentication failed")
+            return _ProbeResult((loop.time() - started_at) * 1000)
+    except PROBE_ERRORS as exc:
+        return _probe_error(stage, exc)
     finally:
         if transport is not None:
             transport.close()
@@ -304,10 +278,9 @@ async def probe_receiver_udp(
 async def close_writer(writer: asyncio.StreamWriter) -> None:
     writer.close()
     try:
-        await writer.wait_closed()
-    except OSError:
+        await asyncio.wait_for(writer.wait_closed(), 1.0)
+    except (OSError, TimeoutError):
         pass
-
 
 
 class SQLiteHealthStore:
@@ -342,6 +315,19 @@ class SQLiteHealthStore:
                         PRIMARY KEY (core_id, egress_id)
                     );
                 """)
+                db.execute("BEGIN IMMEDIATE")
+                columns = {column["name"] for column in db.execute("PRAGMA table_info(probe_samples)")}
+                for name, type_ in (
+                    ("probe_profile", "TEXT"), ("tcp_ok", "INTEGER"), ("tcp_rtt_ms", "REAL"),
+                    ("udp_ok", "INTEGER"), ("udp_rtt_ms", "REAL"), ("error_stage", "TEXT"),
+                ):
+                    if name not in columns:
+                        db.execute(f"ALTER TABLE probe_samples ADD COLUMN {name} {type_}")
+                db.execute("""
+                    CREATE INDEX IF NOT EXISTS probe_sample_profile
+                    ON probe_samples (core_id, egress_id, endpoint_fingerprint, probe_profile, timestamp)
+                """)
+                db.commit()
                 self._initialized = True
             yield db
 
@@ -353,9 +339,14 @@ class SQLiteHealthStore:
         with self._transaction() as db:
             db.executemany(
                 """INSERT INTO probe_samples
-                (timestamp, core_id, egress_id, endpoint_fingerprint, ok, latency_ms, error)
-                VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                [(s.timestamp, core_id, id_, fingerprint, s.ok, s.latency_ms, s.error) for id_, fingerprint, s in items],
+                (timestamp, core_id, egress_id, endpoint_fingerprint, ok, latency_ms, error,
+                 probe_profile, tcp_ok, tcp_rtt_ms, udp_ok, udp_rtt_ms, error_stage)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    (s.timestamp, core_id, id_, fingerprint, s.ok, s.latency_ms, s.error,
+                     s.probe_profile or None, s.tcp_ok, s.tcp_rtt_ms, s.udp_ok, s.udp_rtt_ms, s.error_stage)
+                    for id_, fingerprint, s in items if s.error_stage != "config_missing"
+                ],
             )
             retention = max(
                 *WINDOWS.values(),
@@ -411,7 +402,7 @@ class SQLiteHealthStore:
         disabled = set()
         summaries = []
         settings = config.monitor
-        monitored = {s.egress_id for s in config.slots if s.enabled and s.monitor_enabled}
+        candidates = _monitor_candidates(config)
         rows = {
             row["egress_id"]: row for row in db.execute(
                 "SELECT * FROM egress_disables WHERE core_id = ?", (config.core_id,),
@@ -421,92 +412,173 @@ class SQLiteHealthStore:
             state = dict(rows[id_]) if id_ in rows else {}
             manual_until = state.get("manual_disabled_until")
             manual = bool(state.get("manual_disabled")) and (manual_until is None or now < manual_until)
-            windows = {name: _window(None) for name in WINDOWS}
+            fingerprint = endpoint_fingerprint(egress)
+            windows = {name: _window() for name in WINDOWS}
             recent = None
+            profile = config_error = reason = None
+            health_state, stale, failures = "unmonitored", False, 0
+            if id_ in candidates:
+                try:
+                    profile = _probe_target(config, egress).profile
+                except ValueError as exc:
+                    config_error = str(exc)
+                    health_state, reason = "unknown", "probe_config_incomplete"
+            params = (config.core_id, id_, fingerprint, profile)
+            if profile is not None:
+                include_udp = settings.probe_mode == "receiver_tcp_udp"
+                windows = {
+                    name: self._stats(db, params, now - seconds, now, name, include_udp)
+                    for name, seconds in WINDOWS.items()
+                }
+                latest = db.execute(f"""
+                    SELECT *, coalesce(tcp_ok, ok) AS critical_ok
+                    FROM probe_samples WHERE {_SAMPLE_SCOPE} AND timestamp <= ?
+                    ORDER BY timestamp DESC, id DESC LIMIT ?
+                """, (*params, now, _HEALTH_PAGE_SIZE)).fetchall()
+                if latest:
+                    recent = latest[0]
+                    stale = now - recent["timestamp"] > settings.stale_after
+                    health_state, reason, failures = _stable_health(db, params, latest, include_udp)
+                    if stale:
+                        health_state, reason = "unknown", "sample_stale"
+                else:
+                    health_state, reason = "unknown", "no_samples"
+
             auto_until = auto_reason = auto_released = None
             auto = False
-            if isinstance(egress, UpstreamSocks5Config):
-                fingerprint = f"{egress.host}:{egress.port}"
-                params = (config.core_id, id_, fingerprint)
-                windows = {name: self._stats(db, params, now - seconds, now) for name, seconds in WINDOWS.items()}
-                recent = db.execute("""
-                    SELECT timestamp, ok, latency_ms, error FROM probe_samples
-                    WHERE core_id = ? AND egress_id = ? AND endpoint_fingerprint = ?
-                    ORDER BY timestamp DESC, id DESC LIMIT 1
-                """, params).fetchone()
-                if state.get("auto_endpoint_fingerprint") == fingerprint:
-                    auto_until = state.get("auto_disabled_until")
-                    auto_reason = state.get("auto_reason")
-                    auto_released = state.get("auto_released_at")
-                if settings.auto_disable_enabled:
-                    if auto_until is not None:
+            if isinstance(egress, UpstreamSocks5Config) and state.get("auto_endpoint_fingerprint") == fingerprint:
+                auto_until = state.get("auto_disabled_until")
+                auto_reason = state.get("auto_reason")
+                auto_released = state.get("auto_released_at")
+            if isinstance(egress, UpstreamSocks5Config) and settings.auto_disable_enabled:
+                if auto_until is not None:
+                    auto = True
+                    if profile is not None and now >= auto_until:
                         recovery_start = max(now - settings.auto_disable_recovery_window_seconds, state["auto_created_at"])
-                        healthy = self._stats(db, params, recovery_start, now)
-                        recovered = (
-                            now >= auto_until
-                            and healthy["samples"] >= settings.auto_disable_recovery_min_samples
-                            and healthy["health_rate"] >= settings.auto_disable_health_threshold
-                        )
-                        auto = not recovered
-                        if recovered and evaluate:
-                            auto_until = None
-                            auto_released = now
-                            auto_reason = "health recovered"
-                            db.execute("""
-                                UPDATE egress_disables SET auto_disabled_until = NULL,
-                                auto_released_at = ?, auto_reason = ? WHERE core_id = ? AND egress_id = ?
-                            """, (now, auto_reason, config.core_id, id_))
-                    elif evaluate and id_ in monitored and (
-                        auto_released is None or now - auto_released >= settings.auto_disable_window_seconds
-                    ):
-                        health = self._stats(db, params, now - settings.auto_disable_window_seconds, now)
-                        if (
-                            health["samples"] >= settings.auto_disable_min_samples
-                            and health["health_rate"] < settings.auto_disable_health_threshold
-                        ):
-                            auto = True
-                            auto_until = now + settings.auto_disable_duration_seconds
-                            auto_reason = f"health {health['health_rate']:.1f}% below {settings.auto_disable_health_threshold:.1f}%"
-                            db.execute("""
-                                INSERT INTO egress_disables
-                                (core_id, egress_id, auto_endpoint_fingerprint, auto_disabled_until, auto_reason, auto_created_at)
-                                VALUES (?, ?, ?, ?, ?, ?)
-                                ON CONFLICT(core_id, egress_id) DO UPDATE SET
-                                    auto_endpoint_fingerprint = excluded.auto_endpoint_fingerprint,
-                                    auto_disabled_until = excluded.auto_disabled_until,
-                                    auto_reason = excluded.auto_reason, auto_created_at = excluded.auto_created_at,
-                                    auto_released_at = NULL
-                            """, (*params, auto_until, auto_reason, now))
+                        count, rate = self._tcp_health(db, params, recovery_start, now)
+                        auto = count < settings.auto_disable_recovery_min_samples or rate < settings.auto_disable_health_threshold
+                    if not auto and evaluate:
+                        auto_until = None
+                        auto_reason = "health recovered"
+                        db.execute("""
+                            UPDATE egress_disables SET auto_disabled_until = NULL,
+                            auto_released_at = ?, auto_reason = ? WHERE core_id = ? AND egress_id = ?
+                        """, (now, auto_reason, config.core_id, id_))
+                elif evaluate and not manual and health_state == "unhealthy" and (
+                    auto_released is None or now - auto_released >= settings.auto_disable_window_seconds
+                ):
+                    count, rate = self._tcp_health(db, params, now - settings.auto_disable_window_seconds, now)
+                    if count >= settings.auto_disable_min_samples and rate < settings.auto_disable_health_threshold:
+                        auto = True
+                        auto_until = now + settings.auto_disable_duration_seconds
+                        auto_reason = f"health {rate:.1f}% below {settings.auto_disable_health_threshold:.1f}%"
+                        db.execute("""
+                            INSERT INTO egress_disables
+                            (core_id, egress_id, auto_endpoint_fingerprint, auto_disabled_until, auto_reason, auto_created_at)
+                            VALUES (?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(core_id, egress_id) DO UPDATE SET
+                                auto_endpoint_fingerprint = excluded.auto_endpoint_fingerprint,
+                                auto_disabled_until = excluded.auto_disabled_until,
+                                auto_reason = excluded.auto_reason, auto_created_at = excluded.auto_created_at,
+                                auto_released_at = NULL
+                        """, (config.core_id, id_, fingerprint, auto_until, auto_reason, now))
             if manual or auto:
                 disabled.add(id_)
+                health_state, reason, stale = "disabled", None, False
+            sample = dict(recent) if recent else {}
             summaries.append({
                 "egress_id": id_, "name": egress.name, "disabled": manual or auto,
                 "windows": windows,
-                "last_ok": bool(recent["ok"]) if recent else None,
-                "last_latency_ms": recent["latency_ms"] if recent else None,
-                "last_probe_at": recent["timestamp"] if recent else None,
-                "last_error": recent["error"] if recent else None,
+                "last_ok": _bool_or_none(sample.get("ok")),
+                "last_latency_ms": sample.get("latency_ms"),
+                "last_probe_at": sample.get("timestamp"),
+                "last_error": config_error or sample.get("error"),
                 "manual_disabled": manual, "manual_disabled_until": manual_until,
                 "manual_reason": state.get("manual_reason"),
                 "auto_disabled": auto, "auto_disabled_until": auto_until, "auto_reason": auto_reason,
+                "monitored": id_ in candidates, "probe_profile": profile,
+                "health_state": health_state, "health_reason": reason, "sample_stale": stale,
+                "last_tcp_ok": _bool_or_none(sample.get("tcp_ok")), "last_tcp_rtt_ms": sample.get("tcp_rtt_ms"),
+                "last_udp_ok": _bool_or_none(sample.get("udp_ok")), "last_udp_rtt_ms": sample.get("udp_rtt_ms"),
+                "last_error_stage": "config_missing" if config_error else sample.get("error_stage"),
+                "consecutive_failures": failures,
             })
         return disabled, summaries
 
-    def _stats(self, db, params, since, now) -> dict:
-        return _window(db.execute("""
-            SELECT count(*), sum(ok), avg(latency_ms) FROM probe_samples
-            WHERE core_id = ? AND egress_id = ? AND endpoint_fingerprint = ?
-                AND timestamp BETWEEN ? AND ?
-        """, (*params, since, now)).fetchone())
+    def _stats(self, db, params, since, now, window, include_udp) -> dict:
+        scope = f"WHERE {_SAMPLE_SCOPE} AND timestamp BETWEEN ? AND ?"
+        args = (*params, since, now)
+        count, success, latency, tcp_rate, udp_rate, udp_latency = db.execute(f"""
+            SELECT count(*), sum(ok), avg(tcp_rtt_ms), 100 * avg(tcp_ok), 100 * avg(udp_ok), avg(udp_rtt_ms)
+            FROM probe_samples {scope}
+        """, args).fetchone()
+        result = _window(
+            count, success or 0, latency, tcp_rate, udp_rate if include_udp else None,
+            udp_latency if include_udp else None,
+        )
+        if window in ("10m", "1h"):
+            condition = "AND tcp_ok = 1" if window == "1h" else ""
+            ordered = [
+                row[0] for row in db.execute(f"""
+                    SELECT tcp_rtt_ms FROM probe_samples {scope}
+                    AND tcp_rtt_ms IS NOT NULL {condition} ORDER BY tcp_rtt_ms
+                """, args)
+            ]
+            if window == "10m" and ordered:
+                result["p50_latency_ms"] = median(ordered)
+            elif window == "1h" and len(ordered) >= 5:
+                result["p95_latency_ms"] = percentile(ordered, 0.95)
+        return result
+
+    def _tcp_health(self, db, params, since, now) -> tuple[int, float]:
+        return db.execute(f"""
+            SELECT count(tcp_ok), coalesce(100 * avg(tcp_ok), 0) FROM probe_samples
+            WHERE {_SAMPLE_SCOPE} AND timestamp BETWEEN ? AND ?
+        """, (*params, since, now)).fetchone()
 
 
-def _window(row) -> dict:
-    samples, success, latency = row if row is not None else (0, None, None)
+def _bool_or_none(value) -> bool | None:
+    return bool(value) if value is not None else None
+
+
+def _stable_health(db, params, latest: list[sqlite3.Row], include_udp: bool) -> tuple[str, str | None, int]:
+    fail_streak = sum(1 for _ in takewhile(lambda sample: not sample["critical_ok"], latest))
+    udp_failing = include_udp and len(latest) >= 2 and all(sample["udp_ok"] == 0 for sample in latest[:2])
+    # The newest decisive TCP streak determines whether the egress is still unhealthy.
+    streak = 0
+    while latest:
+        for sample in latest:
+            if sample["critical_ok"]:
+                streak = max(streak, 0) + 1
+                if streak == 2:
+                    break
+            else:
+                streak = min(streak, 0) - 1
+                if streak == -3:
+                    reason = "consecutive_tcp_failures" if fail_streak else "recovering_from_failures"
+                    return "unhealthy", reason, fail_streak
+        if streak == 2 or len(latest) < _HEALTH_PAGE_SIZE:
+            break
+        oldest = latest[-1]
+        latest = db.execute(f"""
+            SELECT id, timestamp, coalesce(tcp_ok, ok) AS critical_ok
+            FROM probe_samples WHERE {_SAMPLE_SCOPE} AND (timestamp, id) < (?, ?)
+            ORDER BY timestamp DESC, id DESC LIMIT ?
+        """, (*params, oldest["timestamp"], oldest["id"], _HEALTH_PAGE_SIZE)).fetchall()
+    if fail_streak == 2:
+        return "degraded", "consecutive_tcp_failures", fail_streak
+    if udp_failing:
+        return "degraded", "udp_probe_failing", fail_streak
+    return "healthy", None, fail_streak
+
+
+def _window(samples=0, success=0, latency=None, tcp_rate=None, udp_rate=None, udp_latency=None) -> dict:
     health = 100 * success / samples if samples else None
     return {
-        "samples": samples, "health_rate": health,
+        "samples": samples, "ok_samples": success, "health_rate": health,
         "failure_rate": 100 - health if health is not None else None,
-        "avg_latency_ms": latency,
+        "avg_latency_ms": latency, "p50_latency_ms": None, "p95_latency_ms": None,
+        "tcp_health_rate": tcp_rate, "udp_health_rate": udp_rate, "udp_avg_latency_ms": udp_latency,
     }
 
 
@@ -522,6 +594,9 @@ class ProxyMonitorService:
         self._probe_event = asyncio.Event()
         self._task: asyncio.Task | None = None
         self._probing = False
+        self.probe_round = 0
+        self.completed_probe_round = 0
+        self.last_probe_completed_at: float | None = None
 
     async def configure(self, config: GatewayRuntimeConfig) -> None:
         if not config.enabled:
@@ -543,9 +618,13 @@ class ProxyMonitorService:
             self._task = None
         self._probe_event.clear()
 
-    def trigger_probe_now(self) -> None:
-        if self._task is not None and self.config.monitor.enabled and not self._probing:
+    def trigger_probe_now(self) -> dict:
+        if self._task is None or not self._probe_plan(self.config)[1]:
+            return {"accepted": False, "probe_round": None, "reason": "no_monitored_egresses"}
+        if not self._probing:
+            self.probe_round = self.completed_probe_round + 1
             self._probe_event.set()
+        return {"accepted": True, "probe_round": self.probe_round}
 
     async def set_manual_disable(self, egress_id: str, duration_seconds: float | None, reason: str) -> None:
         async with self._lock:
@@ -590,10 +669,13 @@ class ProxyMonitorService:
 
     @staticmethod
     def _probe_plan(config: GatewayRuntimeConfig) -> tuple:
-        targets = {
-            slot.egress_id: config.socks5_egresses[slot.egress_id]
-            for slot in config.slots if slot.enabled and slot.monitor_enabled and slot.egress_type == "socks5"
-        }
+        targets = {}
+        for id_, egress in _monitor_candidates(config).items():
+            try:
+                _probe_target(config, egress)
+            except ValueError:
+                continue  # The summary carries the configuration error.
+            targets[id_] = egress
         return config.monitor, targets, config.receivers
 
     async def _run(self) -> None:
@@ -602,16 +684,20 @@ class ProxyMonitorService:
             config = self.config
             settings, targets, receivers = self._probe_plan(config)
             if settings.enabled and targets:
+                current_round = self.probe_round = self.completed_probe_round + 1
                 self._probing = True
                 try:
                     results = await asyncio.gather(*(probe_upstream(config, upstream) for upstream in targets.values()))
                     items = [
-                        (upstream.id, f"{upstream.host}:{upstream.port}", sample)
+                        (upstream.id, endpoint_fingerprint(upstream), sample)
                         for upstream, sample in zip(targets.values(), results, strict=True)
                     ]
                     async with self._lock:
                         if (settings, targets, receivers) == self._probe_plan(self.config):
                             await self._refresh(samples=items)
+                            if self.error is None:
+                                self.completed_probe_round = current_round
+                                self.last_probe_completed_at = time.time()
                 finally:
                     self._probing = False
             else:

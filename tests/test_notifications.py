@@ -23,6 +23,7 @@ from ldplayer2_core.config import (
     screenshot_detection_to_raw,
 )
 from ldplayer2_core.operational_events import OperationalEventStore
+from ldplayer2_core.remote_commands import RemoteCoreRegistry
 from ldplayer2_core.task_center import TaskCenter
 from tests.helpers import FakeCommands, auth_headers, make_config
 
@@ -282,6 +283,49 @@ class FakeEmailAdapter:
 
 
 class NotificationRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_proxy_unhealthy_email_uses_stable_state_and_accepts_legacy_snapshots(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        raw = config_to_raw(make_config(str(root / "data" / "metrics.sqlite3")))
+        notifications = sample_notifications()
+        policy = {**notifications["policies"][0],
+                  "trigger": {"type": "proxy_anomaly", "conditions": ["egress_unhealthy"]}}
+        raw["notifications"] = {**notifications, "policies": [policy]}
+        raw["proxy"] = {
+            "egresses": [{"id": "exitA", "host": "127.0.0.1", "port": 1080}],
+            "cores": {"default": {
+                "enabled": True, "shadowsocks": {"password": "fixture-only"},
+                "slots": [{"slot_id": "slotA", "egress_type": "socks5", "egress_id": "exitA", "monitor_enabled": True}],
+                "monitor": {"enabled": True, "interval_seconds": 10},
+            }},
+        }
+        with patch.object(config_module, "PROJECT_ROOT", root):
+            config = parse_config(raw)
+        registry = RemoteCoreRegistry(config)
+        connection = await registry.register("default", AsyncMock(), {"proxy_gateway": True})
+        adapter = FakeEmailAdapter()
+        service = NotificationService(
+            config=config, task_center=TaskCenter(commands=FakeCommands(config), config=config),
+            operational_events=OperationalEventStore(root / "events.sqlite3"),
+            state_store=NotificationStateStore(root / "notifications.sqlite3"),
+            core_registry=registry, adapter_factory=lambda *_: adapter,
+        )
+        now = datetime(2026, 7, 5, 12)
+
+        async def evaluate(when, **egress):
+            await registry.handle_message(connection, {"type": "core.proxy.status", "payload": {
+                "state": "running", "egresses": [{"egress_id": "exitA", "last_ok": False, **egress}],
+            }})
+            return (await service.evaluate_once(now=when))[0]["status"]
+
+        for health in ("healthy", "degraded", "unknown"):
+            self.assertEqual(await evaluate(now, health_state=health, last_probe_at=now.timestamp()), "not_triggered")
+        self.assertEqual(await evaluate(now, health_state="unhealthy", last_probe_at=now.timestamp() - 120),
+                         "not_triggered")
+        self.assertFalse(adapter.messages)
+        self.assertEqual(await evaluate(now, health_state="unhealthy", last_probe_at=now.timestamp()), "sent")
+        self.assertEqual(await evaluate(now + timedelta(hours=24)), "sent")
+        self.assertEqual(len(adapter.messages), 2)
+
     async def test_rolling_node_reboots_counts_only_the_target_core_and_node(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir).resolve()

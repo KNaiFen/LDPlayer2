@@ -47,8 +47,8 @@ import {
   DETAIL_NODE_REFRESH_MS,
   DETECTION_EVENTS_PAGE_SIZE,
   EMPTY_NODE_EVENT_FEED,
+  formatNodeProxyDetailHealth,
   formatPlan,
-  nodeProxyHealthLabel,
   nodeRuntimeMetricGroupsForNode,
   NODE_ACTION_CONFIRMATION,
   NODE_EVENTS_PAGE_SIZE,
@@ -790,20 +790,7 @@ function NodeProxyDetailSection({
         : proxy.gateway_state !== "running"
           ? "未运行"
           : "未分配";
-  const latencyText = proxy.last_latency_ms !== null && proxy.last_latency_ms !== undefined && proxy.active_egress_type !== "direct"
-    ? (proxy.last_latency_ms < 10 ? `${proxy.last_latency_ms.toFixed(1)} ms` : `${Math.round(proxy.last_latency_ms)} ms`)
-    : "";
-  const healthParts = [
-    nodeProxyHealthLabel(proxy),
-    latencyText,
-    proxy.status_stale ? "快照陈旧" : "",
-  ].filter(Boolean);
-  const hasProxyIssue = proxy.health_state === "offline"
-    || proxy.health_state === "unavailable"
-    || proxy.health_state === "unhealthy"
-    || proxy.gateway_state === "error"
-    || proxy.gateway_state === "offline"
-    || proxy.is_fallback;
+  const detailHealth = formatNodeProxyDetailHealth(proxy, privacyMode);
 
   const syncMeta = nodeSyncStateMeta(proxy.sync_state);
   const syncValue = proxy.verified_at
@@ -861,8 +848,8 @@ function NodeProxyDetailSection({
         />
         <DetailKvRow
           label="健康与延迟"
-          value={healthParts.join(" · ")}
-          isError={hasProxyIssue}
+          value={detailHealth.text}
+          isError={detailHealth.isIssue}
         />
         <DetailKvRow
           label="客户端同步"

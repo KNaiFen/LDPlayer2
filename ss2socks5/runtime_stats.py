@@ -2,16 +2,46 @@ from __future__ import annotations
 
 from collections import Counter
 from collections import defaultdict
+from collections.abc import Collection
 import asyncio
 from copy import deepcopy
+from dataclasses import dataclass, field
 import json
 import logging
 import os
+from statistics import median
 import time
 from typing import Any
 
 
 LOG = logging.getLogger("ss2socks5.metrics")
+_TRAFFIC_BUCKET_SECONDS = 30
+_TRAFFIC_BUCKET_COUNT = 20
+
+
+@dataclass
+class _TrafficBucket:
+    ok: int = 0
+    timeout: int = 0
+    error: int = 0
+    latency_sum_ms: float = 0.0
+    samples: list[float] = field(default_factory=list)
+
+
+def summarize_tcp_traffic(buckets: Collection[_TrafficBucket] = ()) -> dict:
+    ok = sum(bucket.ok for bucket in buckets)
+    timeout = sum(bucket.timeout for bucket in buckets)
+    error = sum(bucket.error for bucket in buckets)
+    total = ok + timeout + error
+    ordered = sorted(sample for bucket in buckets for sample in bucket.samples)
+    return {
+        "window_seconds": _TRAFFIC_BUCKET_COUNT * _TRAFFIC_BUCKET_SECONDS,
+        "tcp_connect_ok": ok, "tcp_connect_timeout": timeout, "tcp_connect_error": error,
+        "tcp_connect_total": total, "tcp_connect_fail_rate": 100 * (timeout + error) / total if total else None,
+        "tcp_connect_avg_ms": sum(bucket.latency_sum_ms for bucket in buckets) / ok if ok else None,
+        "tcp_connect_p50_ms": median(ordered) if ordered else None,
+        "tcp_connect_p95_ms": percentile(ordered, 0.95) if ok >= 5 else None,
+    }
 
 
 class RuntimeStats:
@@ -38,6 +68,7 @@ class RuntimeStats:
         self._last_process_time = time.process_time()
         self._counters: Counter[str] = Counter()
         self._samples: dict[str, list[float]] = defaultdict(list)
+        self._egress_traffic: dict[str, dict[int, _TrafficBucket]] = defaultdict(dict)
         self._tcp_active = 0
         self._udp_sessions_active = 0
         self._last_snapshot: dict[str, Any] = {"counters": {}, "latency_ms": {}}
@@ -91,6 +122,8 @@ class RuntimeStats:
         *,
         egress_index: str | None = None,
     ) -> None:
+        if not self.enabled:
+            return
         self._counters[_metric_key(name, egress_index)] += amount
 
     def observe(
@@ -100,7 +133,39 @@ class RuntimeStats:
         *,
         egress_index: str | None = None,
     ) -> None:
+        if not self.enabled:
+            return
         self._samples[_metric_key(name, egress_index)].append(value)
+
+    def record_tcp_connect(self, egress_id: str, result: str, connect_ms: float | None = None) -> None:
+        if not self.enabled:
+            return
+        index = int(time.monotonic() // _TRAFFIC_BUCKET_SECONDS)
+        buckets = self._egress_traffic[egress_id]
+        self._prune_traffic(buckets, index)
+        bucket = buckets.get(index)
+        if bucket is None:
+            bucket = buckets[index] = _TrafficBucket()
+        if result == "ok":
+            bucket.ok += 1
+            bucket.latency_sum_ms += connect_ms
+            if len(bucket.samples) < 256:
+                bucket.samples.append(connect_ms)
+        elif result == "timeout":
+            bucket.timeout += 1
+        elif result == "error":
+            bucket.error += 1
+        else:
+            raise ValueError(f"unknown TCP connect result: {result}")
+
+    def reset_egress_traffic(self, egress_id: str) -> None:
+        self._egress_traffic.pop(egress_id, None)
+
+    @staticmethod
+    def _prune_traffic(buckets: dict[int, _TrafficBucket], index: int) -> None:
+        for expired in tuple(buckets):
+            if expired <= index - _TRAFFIC_BUCKET_COUNT:
+                del buckets[expired]
 
     def add_bytes(self, name: str, amount: int, *, egress_index: str | None = None) -> None:
         if amount > 0:
@@ -118,11 +183,22 @@ class RuntimeStats:
         LOG.warning("SLOW %s", _json(payload))
 
     def snapshot(self) -> dict[str, Any]:
+        now = time.monotonic()
+        index = int(now // _TRAFFIC_BUCKET_SECONDS)
+        traffic = {}
+        for egress_id in tuple(self._egress_traffic):
+            buckets = self._egress_traffic[egress_id]
+            self._prune_traffic(buckets, index)
+            if buckets:
+                traffic[egress_id] = summarize_tcp_traffic(buckets.values())
+            else:
+                self.reset_egress_traffic(egress_id)
         return {
             **deepcopy(self._last_snapshot),
-            "uptime_s": round(time.monotonic() - self._started_at, 3),
+            "uptime_s": round(now - self._started_at, 3),
             "tcp_active": self._tcp_active,
             "udp_sessions_active": self._udp_sessions_active,
+            "egress_traffic": traffic,
         }
 
     def report(self, *, loop_lag_ms: float, final: bool = False) -> None:
@@ -172,13 +248,13 @@ def _sample_summary(samples: dict[str, list[float]]) -> dict[str, dict[str, floa
         summary[key] = {
             "count": len(ordered),
             "avg": round(sum(ordered) / len(ordered), 3),
-            "p95": round(_percentile(ordered, 0.95), 3),
+            "p95": round(percentile(ordered, 0.95), 3),
             "max": round(ordered[-1], 3),
         }
     return summary
 
 
-def _percentile(ordered: list[float], fraction: float) -> float:
+def percentile(ordered: list[float], fraction: float) -> float:
     if len(ordered) == 1:
         return ordered[0]
     index = min(len(ordered) - 1, max(0, int(round((len(ordered) - 1) * fraction))))

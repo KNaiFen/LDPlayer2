@@ -29,9 +29,11 @@ import {
   findOrphanNodePorts,
   PROXY_ALLOCATION_STRATEGIES,
   PROXY_CIPHER_METHODS,
+  PROXY_MONITOR_TARGET_PRESETS,
   PROXY_PROBE_MODES,
   PROXY_RECEIVER_PROTOCOL_OPTIONS,
   resolvePortPrimaryAssignment,
+  validateMonitorTargetHost,
   validateSsClientHost,
 } from "./proxyLogic";
 import { TokenListField } from "./TokenListField";
@@ -656,6 +658,7 @@ function CoreProxyEditor({
   const [nodePortsOpen, setNodePortsOpen] = useState(() => Object.keys(config.node_ports ?? {}).length > 0);
   const removeDisabled = config.enabled || savedCoreEnabled;
   const ssClientHostError = validateSsClientHost(config.ss_client_host ?? "");
+  const monitorTargetHostError = validateMonitorTargetHost(config.monitor.target_host ?? "");
 
   const referencedDirectIds = useMemo(() => {
     const set = new Set<string>();
@@ -1016,7 +1019,6 @@ function CoreProxyEditor({
                           updateSlot(index, {
                             egress_type: nextType,
                             egress_id: firstId,
-                            monitor_enabled: nextType === "socks5" ? slot.monitor_enabled : false,
                             ddns_enabled: nextType === "socks5" ? slot.ddns_enabled : false,
                           });
                         }}
@@ -1059,7 +1061,6 @@ function CoreProxyEditor({
                       <input
                         type="checkbox"
                         checked={slot.monitor_enabled}
-                        disabled={!isSocks}
                         onChange={(event) => updateSlot(index, { monitor_enabled: event.target.checked })}
                       />
                       监控探测
@@ -1073,6 +1074,11 @@ function CoreProxyEditor({
                       />
                       DDNS 同步
                     </label>
+                    {!isSocks && (
+                      <span className="proxy-slot-direct-hint mono">
+                        仅 tcp_connect 模式生效，不触发自动禁用
+                      </span>
+                    )}
                   </div>
                   <button
                     className="icon-button danger"
@@ -1228,7 +1234,7 @@ function CoreProxyEditor({
       </SettingCard>
 
       <SettingCard title="出口健康监控与自动禁用">
-        <div className="settings-form-grid three">
+        <div className="settings-form-grid four">
           <label className="inline-check">
             <input
               type="checkbox"
@@ -1254,24 +1260,6 @@ function CoreProxyEditor({
               ))}
             </select>
           </label>
-          <TextField
-            label="探测目标主机"
-            value={config.monitor.target_host}
-            onChange={(value) => onChange({
-              ...config,
-              monitor: { ...config.monitor, target_host: value },
-            })}
-          />
-          <NumberField
-            label="探测目标端口"
-            value={config.monitor.target_port}
-            min={1}
-            max={65535}
-            onChange={(value) => onChange({
-              ...config,
-              monitor: { ...config.monitor, target_port: value },
-            })}
-          />
           <DecimalField
             label="探测间隔（秒）"
             value={config.monitor.interval_seconds}
@@ -1290,7 +1278,66 @@ function CoreProxyEditor({
               monitor: { ...config.monitor, timeout_seconds: value },
             })}
           />
-          <label className="inline-check">
+        </div>
+
+        <div className="proxy-monitor-target-group">
+          <div className="proxy-monitor-target-fields">
+            <TextField
+              label="探测目标主机"
+              value={config.monitor.target_host}
+              onChange={(value) => onChange({
+                ...config,
+                monitor: { ...config.monitor, target_host: value },
+              })}
+            />
+            <NumberField
+              label="探测目标端口"
+              value={config.monitor.target_port}
+              min={1}
+              max={65535}
+              onChange={(value) => onChange({
+                ...config,
+                monitor: { ...config.monitor, target_port: value },
+              })}
+            />
+          </div>
+          {monitorTargetHostError && (
+            <div className="proxy-setting-inline-error" role="alert">{monitorTargetHostError}</div>
+          )}
+          <div className="proxy-monitor-presets-row" role="group" aria-label="中国大陆常用测速目标预设">
+            <span className="proxy-monitor-presets-label mono">常用预设</span>
+            <div className="proxy-monitor-presets-list">
+              {PROXY_MONITOR_TARGET_PRESETS.map((preset) => {
+                const active =
+                  config.monitor.target_host.trim() === preset.host
+                  && config.monitor.target_port === preset.port;
+                return (
+                  <button
+                    key={`${preset.host}:${preset.port}`}
+                    type="button"
+                    className={`proxy-monitor-preset-btn ${active ? "active" : ""}`.trim()}
+                    aria-pressed={active}
+                    title={`${preset.host}:${preset.port}`}
+                    onClick={() => onChange({
+                      ...config,
+                      monitor: {
+                        ...config.monitor,
+                        target_host: preset.host,
+                        target_port: preset.port,
+                      },
+                    })}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+            <span className="proxy-monitor-presets-note mono">仅 tcp_connect 模式生效</span>
+          </div>
+        </div>
+
+        <div className="settings-form-grid three">
+          <label className="inline-check proxy-monitor-auto-toggle">
             <input
               type="checkbox"
               checked={config.monitor.auto_disable_enabled}

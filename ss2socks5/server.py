@@ -16,6 +16,7 @@ from .config import EgressConfig
 from .config import ProxyDefaults
 from .config import RequestFilterConfig
 from .config import UpstreamSocks5Config
+from .config import endpoint_fingerprint
 from .shadowsocks import ShadowsocksError
 from .shadowsocks import ShadowsocksStreamReader
 from .shadowsocks import ShadowsocksStreamWriter
@@ -94,6 +95,7 @@ class SS2Socks5Server:
             False,
         )
         self.stats = RuntimeStats()
+        self._traffic_epochs = {id_: object() for id_ in config.direct_egresses | config.socks5_egresses}
 
     async def start(self) -> None:
         ss = self.config.shadowsocks
@@ -158,6 +160,14 @@ class SS2Socks5Server:
         self, new_config: GatewayRuntimeConfig, new_snapshot: PortRouteSnapshot,
     ) -> None:
         changed_ports = diff_changed_ports(self.snapshot, new_snapshot)
+        before = self.config.direct_egresses | self.config.socks5_egresses
+        after = new_config.direct_egresses | new_config.socks5_egresses
+        for id_, egress in before.items():
+            if id_ not in after or endpoint_fingerprint(egress) != endpoint_fingerprint(after[id_]):
+                self.stats.reset_egress_traffic(id_)
+                del self._traffic_epochs[id_]
+        for id_ in after.keys() - self._traffic_epochs.keys():
+            self._traffic_epochs[id_] = object()
         self.config = new_config
         self.snapshot = new_snapshot
         if changed_ports:
@@ -194,6 +204,7 @@ class SS2Socks5Server:
             await wait_closed(writer)
             return
         egress_index = egress.id
+        traffic_epoch = self._traffic_epochs[egress_index]
         configure_tcp_writer(writer)
         ss_reader = ShadowsocksStreamReader(reader, ss.method, ss.password)
         ss_writer = ShadowsocksStreamWriter(writer, ss.method, ss.password)
@@ -252,13 +263,29 @@ class SS2Socks5Server:
                 )
                 return
             connect_started_at = loop.time()
-            upstream_reader, upstream_writer = await connect_via_egress(
-                egress,
-                target_host,
-                target_port,
-                defaults.connect_timeout_seconds,
-            )
-            connect_ms = (loop.time() - connect_started_at) * 1000
+            connect_result = connect_ms = None
+            try:
+                upstream_reader, upstream_writer = await connect_via_egress(
+                    egress, target_host, target_port, defaults.connect_timeout_seconds,
+                )
+            except TimeoutError:
+                connect_result = "timeout"
+                raise
+            except asyncio.IncompleteReadError as exc:
+                connect_result = "error"
+                raise Socks5UpstreamError("incomplete SOCKS5 upstream reply") from exc
+            except (OSError, Socks5UpstreamError):
+                connect_result = "error"
+                raise
+            else:
+                connect_result = "ok"
+                connect_ms = (loop.time() - connect_started_at) * 1000
+            finally:
+                if connect_result is not None and traffic_epoch is self._traffic_epochs.get(egress_index):
+                    if connect_result == "ok":
+                        self.stats.record_tcp_connect(egress_index, connect_result, connect_ms)
+                    else:
+                        self.stats.record_tcp_connect(egress_index, connect_result)
             self.stats.observe("tcp.connect_ms", connect_ms, egress_index=egress_index)
             self.stats.log_slow(
                 "tcp_connect",

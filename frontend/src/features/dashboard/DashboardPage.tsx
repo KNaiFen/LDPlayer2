@@ -16,7 +16,11 @@ import { OperationalEventsPanel } from "./OperationalEventsPanel";
 import { PreviewHealthPanel } from "./PreviewHealthPanel";
 import { RuntimeMetricsPanel } from "./RuntimeMetricsPanel";
 import { StuckPreviewPanel } from "./StuckPreviewPanel";
-import { taskCenterDisplayStatus } from "./logic";
+import {
+  resolveProxySummaryMonitoredTotal,
+  resolveProxySummarySquareTone,
+  taskCenterDisplayStatus,
+} from "./logic";
 
 const HEALTH_STEP_CELLS = 24;
 
@@ -184,15 +188,8 @@ export function DashboardPage({
     : "当前不在运行时间段";
   const proxySummary = dashboard?.proxy_summary;
   const showProxySummary = Boolean(proxySummary && proxySummary.configured_cores > 0);
-  const proxySummarySquareTone = !proxySummary || proxySummary.enabled_cores === 0
-    ? "gray"
-    : proxySummary.offline_or_error_cores > 0 || proxySummary.ddns_error_cores > 0
-      ? "red"
-      : proxySummary.egress_unhealthy > 0 || proxySummary.restart_required_cores > 0 || proxySummary.egress_disabled > 0
-        ? "yellow"
-        : proxySummary.running_cores > 0
-          ? "green"
-          : "gray";
+  const proxySummarySquareTone = resolveProxySummarySquareTone(proxySummary);
+  const monitoredEgressTotal = proxySummary ? resolveProxySummaryMonitoredTotal(proxySummary) : 0;
 
   return (
     <div className="dashboard-page">
@@ -298,7 +295,7 @@ export function DashboardPage({
               </span>
             )}
             <span className="proxy-summary-item">
-              出口 <strong>{proxySummary.egress_healthy}/{proxySummary.egress_total}</strong> 健康
+              出口 <strong>{proxySummary.egress_healthy}/{monitoredEgressTotal}</strong> 健康
             </span>
             {proxySummary.egress_unhealthy > 0 && (
               <span className="proxy-summary-item is-alert">

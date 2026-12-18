@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import closing
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import asdict, replace
 import json
 from pathlib import Path
 from secrets import token_urlsafe
@@ -27,9 +27,10 @@ from ldplayer2_core.remote_commands import RemoteCoreRegistry
 from ldplayer2_core.sqlite_helpers import flush_sqlite_background_writes
 from run_core_agent import CoreAgent
 from scripts.import_ss2socks5_config import _sqlite_ro_uri, migrate_history
-from ss2socks5.config import atomic_write_json, load_json_object, parse_gateway_config
+from ss2socks5.config import MonitorConfig, atomic_write_json, load_json_object, parse_gateway_config
 from ss2socks5.ddns_receiver import verify_ddns_request_auth
 from ss2socks5.gateway import ProxyGateway, send_gateway_control_request
+from ss2socks5.monitor import close_writer, probe_upstream
 from ss2socks5.shadowsocks import ShadowsocksStreamReader, ShadowsocksStreamWriter, encode_target_address
 from tests.helpers import auth_headers
 from tests.test_core_agent_test_mode import test_config as core_agent_fixture
@@ -67,6 +68,25 @@ def proxy_config(core_id: str) -> dict:
 
 
 class ProxySettingsIntegrationTests(unittest.TestCase):
+    def test_monitor_target_host_accepts_only_dns_names_and_usable_ip_addresses(self):
+        proxy = proxy_config("CoreA")
+        monitor = proxy["cores"]["CoreA"]["monitor"] = {"enabled": True, "auto_disable_enabled": True}
+        longest_name = ".".join(["a" * 63] * 3 + ["b" * 61])
+        for host in ("223.5.5.5", " 127.0.0.1 ", "2001:db8::2", "::1", "localhost",
+                     "connectivitycheck.platform.hicloud.com", "a-1.example.", longest_name + "."):
+            with self.subTest(host=host):
+                monitor["target_host"] = host
+                self.assertEqual(parse_proxy_settings(proxy, {"CoreA"}).cores["CoreA"].monitor.target_host, host.strip())
+        for host in ("https://www.baidu.com/", "example.org/path", "223.5.5.5:443", "[::1]:443",
+                     "0.0.0.0", "::", "::ffff:0.0.0.0", "fe80::1%5", "999.999.999.999",
+                     "not a host", "a\tb", "a_b", "-a.example", "a-.example", "a..b", "a..", ".",
+                     "a" * 64, longest_name + "b"):
+            with self.subTest(host=host), self.assertRaisesRegex(
+                ValueError, r"^monitor\.target_host must be a valid hostname or IP address$",
+            ):
+                monitor["target_host"] = host
+                parse_proxy_settings(proxy, {"CoreA"})
+
     def test_shared_v2_receiver_requires_distinct_enabled_sources(self):
         proxy = proxy_config("CoreA")
         proxy["cores"]["CoreA"].update(ddns={"enabled": True}, source_id="token")
@@ -418,8 +438,20 @@ class ProxySettingsIntegrationTests(unittest.TestCase):
                      {"egress_id": "exitA", "target": "all", "reason": ""}),
                 ):
                     response = client.post(prefix + path, json=body, headers=headers)
-                    self.assertEqual(response.json(), {"ok": True, "accepted": True, "op_id": "op"})
+                    expected = {"ok": True, "accepted": True, "op_id": "op"}
+                    if path == "/probe":
+                        expected.update(probe_round=None, instance_id=None)
+                    self.assertEqual(response.json(), expected)
                     remote.assert_awaited_with(core.id, command, payload, timeout=5)
+                for probe_response in (
+                    {"ok": True, "accepted": True, "op_id": "op", "probe_round": 6, "instance_id": "gateway-instance"},
+                    {"ok": True, "accepted": True, "op_id": "op", "probe_round": None,
+                     "reason": "no_monitored_egresses"},
+                ):
+                    remote.return_value = probe_response
+                    response = client.post(f"{prefix}/probe", headers=headers)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertEqual(response.json(), {"instance_id": None, **probe_response})
                 self.assertEqual(client.post(f"{prefix}/egresses/exitB/release", headers=headers).status_code, 404)
                 self.assertEqual(client.post(f"{prefix}/egresses/exitA/disable", json={"duration_seconds": 0}, headers=headers).status_code, 422)
             asyncio.run(api.core_registry.unregister(core.id, connection))
@@ -516,7 +548,8 @@ class ProxyWSIntegrationTests(unittest.IsolatedAsyncioTestCase):
             config = replace(gateway_config(free_port()), enabled=False)
             await bridge.save_desired({
                 "core_id": config.core_id, "source_id": config.source_id, "config_version": "first",
-                "shadowsocks": {"listen_port_start": config.shadowsocks.listen_port_start}, "enabled": False,
+                "shadowsocks": asdict(config.shadowsocks), "proxy_defaults": asdict(config.proxy_defaults),
+                "enabled": False,
             })
             self.assertEqual((await bridge.status())["state"], "offline")
             self.assertTrue((directory / "desired_config.json.last-good").exists())
@@ -535,20 +568,71 @@ class ProxyWSIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 updated = await bridge.status()
                 self.assertNotEqual(updated["instance_id"], first.instance_id)
                 self.assertEqual(updated["desired_config_version"], "second")
-                never_finishes = asyncio.Event()
-                async def synthetic_probe():
-                    await never_finishes.wait()
-                background = []
-                with patch.object(second.monitor, "trigger_probe_now",
-                                  side_effect=lambda: background.append(asyncio.create_task(synthetic_probe()))):
-                    try:
+                no_target = await agent._handle_command("proxy_probe_now", {})
+                self.assertIsInstance(no_target.pop("op_id"), str)
+                self.assertEqual(no_target, {
+                    "ok": True, "accepted": True, "probe_round": None, "instance_id": second.instance_id,
+                    "reason": "no_monitored_egresses",
+                })
+
+                received_peer = asyncio.Queue()
+
+                async def target(_reader, writer):
+                    received_peer.put_nowait(writer.get_extra_info("peername")[0])
+                    await close_writer(writer)
+
+                listener = await asyncio.start_server(target, HOST, 0)
+                async with listener:
+                    started, release = asyncio.Event(), asyncio.Event()
+
+                    async def gated_probe(*args):
+                        started.set()
+                        await release.wait()
+                        return await probe_upstream(*args)
+
+                    active = replace(
+                        config, enabled=True, config_version="third",
+                        direct_egresses={"direct": replace(config.direct_egresses["direct"], local_host=HOST)},
+                        slots=(replace(config.slots[0], monitor_enabled=True),),
+                        monitor=MonitorConfig(enabled=True, target_host=HOST,
+                                              target_port=listener.sockets[0].getsockname()[1]),
+                    )
+                    with patch("ss2socks5.monitor.probe_upstream", side_effect=gated_probe):
+                        atomic_write_json(directory / "desired_config.json", active)
+                        applied = await bridge.status()
+                        self.assertEqual(applied["state"], "running", applied)
+                        await asyncio.wait_for(started.wait(), 2)
                         result = await asyncio.wait_for(agent._handle_command("proxy_probe_now", {}), 1)
                         self.assertTrue(result["accepted"])
-                        self.assertFalse(background[0].done())
-                    finally:
-                        for task in background:
-                            task.cancel()
-                        await asyncio.gather(*background, return_exceptions=True)
+                        self.assertEqual(result["probe_round"], 1)
+                        self.assertEqual(result["instance_id"], second.instance_id)
+                        repeated = await agent._handle_command("proxy_probe_now", {})
+                        self.assertEqual(repeated["probe_round"], result["probe_round"])
+                        pending = await bridge.status()
+                        self.assertEqual(pending["monitor_probe_round"], 0)
+                        self.assertIsNone(pending["monitor_last_completed_at"])
+                        release.set()
+                        await until(lambda: second.monitor.completed_probe_round == result["probe_round"])
+                    self.assertEqual(await asyncio.wait_for(received_peer.get(), 2), HOST)
+                    completed = await bridge.status()
+                    self.assertEqual(completed["monitor_probe_round"], 1)
+                    self.assertIsInstance(completed["monitor_last_completed_at"], float)
+                    row = completed["egresses"][0]
+                    self.assertEqual((row["health_state"], row["last_tcp_ok"]), ("healthy", True))
+                    self.assertEqual(row["windows"]["10m"]["samples"], 1)
+                    self.assertIn(f"v1:direct_tcp:{HOST}:{HOST}:", row["probe_profile"])
+                    self.assertEqual((await agent._handle_command("proxy_probe_now", {}))["probe_round"], 2)
+                    await until(lambda: second.monitor.completed_probe_round == 2)
+
+                    receiver_mode = replace(active, config_version="fourth",
+                                            monitor=replace(active.monitor, probe_mode="receiver_tcp_udp"))
+                    atomic_write_json(directory / "desired_config.json", receiver_mode)
+                    inactive = await bridge.status()
+                    self.assertEqual(inactive["egresses"][0]["health_state"], "unmonitored")
+                    no_target = await agent._handle_command("proxy_probe_now", {})
+                    self.assertTrue(no_target["accepted"])
+                    self.assertIsNone(no_target["probe_round"])
+                    self.assertEqual(no_target["reason"], "no_monitored_egresses")
             finally:
                 await second.close()
             test_mode = CoreAgent(core, config_path=Path(temp) / "core_agent.json", test_mode=True)
@@ -619,6 +703,9 @@ class ProxyWSIntegrationTests(unittest.IsolatedAsyncioTestCase):
                             slow = await receive_result(websocket)
                             self.assertEqual(slow["request_id"], "slow")
                             self.assertTrue(slow["payload"]["accepted"])
+                            self.assertIsNone(slow["payload"]["probe_round"])
+                            self.assertEqual(slow["payload"]["instance_id"], gateway.instance_id)
+                            self.assertEqual(slow["payload"]["reason"], "no_monitored_egresses")
                             self.assertEqual(agent.last_command_status, fast_status)
                             await websocket.send(json.dumps(request("retry", "proxy_probe_now", "probe")))
                             self.assertEqual(await receive_result(websocket), {**slow, "request_id": "retry"})

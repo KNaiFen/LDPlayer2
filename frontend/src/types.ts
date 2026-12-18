@@ -414,19 +414,52 @@ export type SettingsConfigResponse = {
 
 export type ProxyWindowKey = "10m" | "1h" | "24h" | "7d";
 
-export type ProxyWindowStats = {
+export type ProxyWindowMetrics = {
   samples: number;
+  ok_samples?: number | null;
   health_rate: number | null;
   failure_rate: number | null;
   avg_latency_ms: number | null;
+  p50_latency_ms?: number | null;
+  p95_latency_ms?: number | null;
+  tcp_health_rate?: number | null;
+  udp_health_rate?: number | null;
+  udp_avg_latency_ms?: number | null;
 };
 
-export type ProxyEgressHealthCounts = {
+export type ProxyWindowStats = ProxyWindowMetrics;
+
+export type ProxyEgressHealthState =
+  | "healthy"
+  | "degraded"
+  | "unhealthy"
+  | "unknown"
+  | "unmonitored"
+  | "disabled";
+
+export type ProxyEgressHealthSummary = {
   total: number;
+  monitored_total?: number;
   healthy: number;
+  degraded?: number;
   unhealthy: number;
   unknown: number;
+  unmonitored?: number;
   disabled: number;
+};
+
+export type ProxyEgressHealthCounts = ProxyEgressHealthSummary;
+
+export type ProxyEgressTrafficStats = {
+  window_seconds: number;
+  tcp_connect_ok: number;
+  tcp_connect_timeout: number;
+  tcp_connect_error: number;
+  tcp_connect_total: number;
+  tcp_connect_fail_rate: number | null;
+  tcp_connect_avg_ms: number | null;
+  tcp_connect_p50_ms: number | null;
+  tcp_connect_p95_ms: number | null;
 };
 
 export type ProxyDdnsOverview = {
@@ -693,7 +726,7 @@ export type ProxyOverviewResponse = {
   receivers?: ProxyReceiverOverview[];
 };
 
-export type ProxyEgressStatus = {
+export type ProxyEgressDetail = {
   id?: string;
   name?: string;
   host?: string;
@@ -709,11 +742,23 @@ export type ProxyEgressStatus = {
   egress_type: "direct" | "socks5" | string;
   primary_slot_ids: string[];
   active_port_count: number;
-  windows: Record<ProxyWindowKey, ProxyWindowStats>;
+  windows: Record<ProxyWindowKey, ProxyWindowMetrics>;
+  traffic?: ProxyEgressTrafficStats;
+  monitored?: boolean;
+  health_state?: ProxyEgressHealthState;
+  health_reason?: string | null;
+  sample_stale?: boolean;
+  consecutive_failures?: number;
+  probe_profile?: string | null;
   last_ok: boolean | null;
   last_latency_ms: number | null;
   last_probe_at: number | null;
   last_error: string | null;
+  last_tcp_ok?: boolean | null;
+  last_tcp_rtt_ms?: number | null;
+  last_udp_ok?: boolean | null;
+  last_udp_rtt_ms?: number | null;
+  last_error_stage?: string | null;
   disabled: boolean;
   manual_disabled: boolean;
   manual_disabled_until: number | null;
@@ -722,6 +767,8 @@ export type ProxyEgressStatus = {
   auto_disabled_until: number | null;
   auto_reason: string | null;
 };
+
+export type ProxyEgressStatus = ProxyEgressDetail;
 
 export type ProxyDdnsReceiverStatus = {
   name: string;
@@ -749,6 +796,7 @@ export type ProxyRuntimeStats = {
   uptime_s: number;
   counters: Record<string, number>;
   latency_ms: Record<string, ProxyRuntimeLatencySummary>;
+  egress_traffic?: Record<string, ProxyEgressTrafficStats>;
   interval_s?: number;
   loop_lag_ms?: number;
   process_cpu_pct?: number;
@@ -762,7 +810,7 @@ export type ProxyRoutingSummary = {
   active_ports_by_egress: Record<string, number>;
 };
 
-export type ProxyRuntimeInfo = {
+export type ProxyCoreRuntimeInfo = {
   instance_id: string | null;
   pid: number | null;
   started_at: number | null;
@@ -775,9 +823,13 @@ export type ProxyRuntimeInfo = {
   config_error: string | null;
   monitor_degraded: boolean | null;
   monitor_error: string | null;
+  monitor_probe_round?: number | null;
+  monitor_last_completed_at?: number | null;
   stats: ProxyRuntimeStats | null;
   routing_summary: ProxyRoutingSummary | null;
 };
+
+export type ProxyRuntimeInfo = ProxyCoreRuntimeInfo;
 
 export type ProxyCoreDetailResponse = Omit<ProxyCoreOverview, "ddns"> & {
   config_summary: ProxyCoreConfig | null;
@@ -808,6 +860,12 @@ export type ProxyOperationResponse = {
   ok: boolean;
   accepted: boolean;
   op_id: string | null;
+};
+
+export type ProxyProbeResponse = ProxyOperationResponse & {
+  probe_round?: number | null;
+  instance_id?: string | null;
+  reason?: string | null;
 };
 
 export type DailyMetrics = {
@@ -894,6 +952,16 @@ export type CurrentPlan = {
   death_minutes: number | null;
 };
 
+export type NodeProxyHealthState =
+  | "healthy"
+  | "degraded"
+  | "unhealthy"
+  | "disabled"
+  | "unknown"
+  | "unavailable"
+  | "direct"
+  | "offline";
+
 export interface NodeProxyInfo {
   port: number;
   gateway_enabled: boolean;
@@ -907,9 +975,15 @@ export interface NodeProxyInfo {
   active_egress_type: "direct" | "socks5" | null;
   is_fallback: boolean;
   unavailable_reason: string | null;
-  health_state: "healthy" | "unhealthy" | "disabled" | "unknown" | "unavailable" | "direct" | "offline";
+  health_state: NodeProxyHealthState;
+  health_reason?: string | null;
+  sample_stale?: boolean;
   last_ok: boolean | null;
+  last_tcp_ok?: boolean | null;
   last_latency_ms: number | null;
+  last_tcp_rtt_ms?: number | null;
+  last_udp_ok?: boolean | null;
+  last_udp_rtt_ms?: number | null;
   sync_state?: ProxyBindingSyncState;
   verified_at?: string | null;
   pinned_slot_id?: string | null;
@@ -927,8 +1001,11 @@ export interface DashboardProxySummary {
   restart_required_cores: number;
   active_connections: number;
   egress_total: number;
+  egress_monitored_total?: number;
   egress_healthy: number;
+  egress_degraded?: number;
   egress_unhealthy: number;
+  egress_unmonitored?: number;
   egress_disabled: number;
   ddns_error_cores: number;
 }

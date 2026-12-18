@@ -18,6 +18,7 @@ from ldplayer2_core.sqlite_helpers import SQLiteAccess
 from ldplayer2_core.task_center import TaskCenter
 from backend.proxy_service import (
     bound_egress_names, gateway_has_error, live_proxy_status, proxy_ddns_state, proxy_egress_statuses,
+    resolve_egress_health_state,
 )
 
 
@@ -508,8 +509,8 @@ class NotificationService:
                 if "egress_auto_disabled" in conditions and egress.get("auto_disabled") is True:
                     matches.append(f"{egress_label}：出口被自动禁用")
                 if (
-                    "egress_unhealthy" in conditions and egress.get("last_ok") is False
-                    and not (egress.get("disabled") or egress.get("manual_disabled") or egress.get("auto_disabled"))
+                    "egress_unhealthy" in conditions
+                    and resolve_egress_health_state(egress, core_proxy, now=now.timestamp())[0] == "unhealthy"
                 ):
                     matches.append(f"{egress_label}：出口健康检查失败")
 

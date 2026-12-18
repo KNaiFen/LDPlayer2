@@ -69,6 +69,10 @@ class MonitorConfig:
     auto_disable_recovery_window_seconds: float = 5 * 60
     auto_disable_recovery_min_samples: int = 10
 
+    @property
+    def stale_after(self) -> float:
+        return max(3 * self.interval_seconds + self.timeout_seconds, 90.0)
+
 
 @dataclass(frozen=True)
 class ReceiverDDNSConfig:
@@ -248,6 +252,20 @@ def _parse_monitor(raw: dict[str, Any]) -> MonitorConfig:
         )
     if not target_host:
         raise ValueError("monitor.target_host is required")
+    host_error = "monitor.target_host must be a valid hostname or IP address"
+    try:
+        address = ipaddress.ip_address(target_host)
+    except ValueError:
+        name = target_host.removesuffix(".")
+        if (len(name) > 253 or re.fullmatch(r"[0-9.]+", name)
+                or not all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+                           for label in name.split("."))):
+            raise ValueError(host_error) from None
+    else:
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+            address = address.ipv4_mapped
+        if "%" in target_host or address.is_unspecified:
+            raise ValueError(host_error)
     if auto_disable_health_threshold < 0 or auto_disable_health_threshold > 100:
         raise ValueError("monitor.auto_disable_health_threshold must be between 0 and 100")
     if auto_disable_min_samples <= 0:
@@ -526,6 +544,12 @@ class DirectEgressConfig:
 
 
 EgressConfig = DirectEgressConfig | UpstreamSocks5Config
+
+
+def endpoint_fingerprint(egress: EgressConfig) -> str:
+    if isinstance(egress, DirectEgressConfig):
+        return f"direct:{egress.local_host}"
+    return f"{egress.host}:{egress.port}"
 
 
 @dataclass(frozen=True)

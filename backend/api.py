@@ -10,7 +10,6 @@ from dataclasses import asdict, dataclass
 from copy import deepcopy
 from datetime import date, datetime, timedelta
 import hashlib
-import heapq
 import ipaddress
 import inspect
 import json
@@ -21,7 +20,7 @@ import re
 from secrets import compare_digest, token_urlsafe
 from threading import Lock
 import time
-from typing import Any, AsyncIterator, Awaitable, Callable, Iterator, Literal, TypeVar
+from typing import Any, AsyncIterator, Awaitable, Callable, Literal, TypeVar
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -57,12 +56,15 @@ from ldplayer2_core.config import (
     write_raw_config,
 )
 from ldplayer2_core.config_recovery import ConfigLoadResult, load_json_config
-from ldplayer2_core.h264_fmp4 import LDMP_INIT, LDMP_KEYFRAME, parse_ldmp_packet
 from ldplayer2_core.identity import node_key, validate_core_id
 from ldplayer2_core.config_backups import ConfigBackupStore
 from ldplayer2_core.live_capture import LIVE_INPUT_KEYCODES, validate_png_ihdr_dimensions
 from ldplayer2_core.logger import log
 from ldplayer2_core.operational_events import OperationalEventStore
+from ldplayer2_core.proxy_config import (
+    ProxyReferenceConflict, merge_proxy_secrets, protect_proxy_deletions,
+    proxy_config_to_public_raw, proxy_config_to_raw, proxy_references,
+)
 from ldplayer2_core.remote_commands import (
     CoreConnection,
     CoreCredentialInvalidation,
@@ -72,9 +74,29 @@ from ldplayer2_core.remote_commands import (
 )
 from ldplayer2_core.screenshot_paths import resolve_screenshot_path, validate_screenshot_name
 from ldplayer2_core.sqlite_helpers import flush_sqlite_background_writes
-from ldplayer2_core.task_center import TaskCenterStoppingError
+from ldplayer2_core.task_center import MaintenanceConflict, TaskCenterStoppingError
+from backend import live_stream, timeline_queries
+from backend.live_stream import (
+    live_input_identity as _live_input_identity,
+    live_jpeg_dimensions as _live_jpeg_dimensions,
+    queue_live_input_ack as _queue_live_input_ack,
+    sanitize_live_stream_stats as _sanitize_live_stream_stats,
+)
 from backend.notifications import NotificationService
 from backend.process_lock import BackendProcessLock
+from backend.proxy_binding import BindingState, ProxyBindingService, make_binding_router
+from backend.proxy_service import (
+    ProxyStatusObserver,
+    attach_nodes_proxy_info,
+    build_dashboard_proxy_summary,
+    build_node_proxy_info,
+    make_proxy_router,
+)
+from backend.timeline_queries import (
+    _next_before_from_events,
+    _parse_iso_datetime,
+    _stuck_preview_encode_cursor,
+)
 
 
 router = APIRouter()
@@ -135,6 +157,7 @@ runtime_window_cleanup_task: asyncio.Task | None = None
 runtime_windows_reconcile_task: asyncio.Task | None = None
 runtime_windows_reconcile_requested = False
 core_connect_tasks: set[asyncio.Task[None]] = set()
+proxy_receiver_revocations: dict[str, dict] = {}
 preview_round_cursors: dict[str, int] = {}
 preview_worker_state: dict[str, Any] = {
     "last_round_started_at": None,
@@ -360,30 +383,9 @@ def _live_session_status(session: dict[str, Any] | None = None) -> dict[str, Any
     current = session if session is not None else live_session
     if current is None:
         return None
-    cutoff = time.monotonic() - 2.0
-    fps = sum(timestamp > cutoff for timestamp in current.get("frame_timestamps", ())) / 2.0
-    return {
-        "session_id": str(current["session_id"]),
-        "core_id": str(current["core_id"]),
-        "node_id": int(current["node_id"]),
-        "node_key": str(current["node_key"]),
-        "state": str(current.get("state") or "waiting"),
-        "frame_version": int(current.get("frame_version") or 0),
-        "last_frame_at": _iso_or_none(current.get("last_frame_at")),
-        "last_error": current.get("last_error"),
-        "refresh_interval_ms": int(LIVE_PREVIEW_REFRESH_SECONDS * 1000),
-        "lease_expires_at": _iso_or_none(current.get("lease_expires_at")),
-        "transport": current.get("stream_mode", "poll"),
-        "input_supported": bool(current.get("input_supported", False)),
-        "codec": current.get("codec", "jpeg"),
-        "codec_mime": current.get("codec_mime"),
-        "capture_mode": current.get("capture_mode"),
-        "width": current.get("frame_width"),
-        "height": current.get("frame_height"),
-        "fps": fps,
-        "stream_url": f"/viewer/live/{current['session_id']}/ws",
-        "stream_stats": current.get("stream_stats"),
-    }
+    return live_stream.build_live_session_status(
+        current, monotonic=time.monotonic, refresh_interval=LIVE_PREVIEW_REFRESH_SECONDS, iso_or_none=_iso_or_none,
+    )
 
 
 def _live_session_matches(session_id: str, *, core_id: str | None = None, node_id: int | None = None) -> bool:
@@ -433,8 +435,12 @@ def _register_preview_capture(
     return capture_id, future
 
 
-def _discard_preview_capture(capture_id: str, reason: str | None = None) -> None:
+def _discard_preview_capture(
+    capture_id: str, reason: str | None = None, *, expected: dict[str, Any] | None = None,
+) -> None:
     with preview_capture_lock:
+        if expected is not None and pending_preview_captures.get(capture_id) is not expected:
+            return
         capture = pending_preview_captures.pop(capture_id, None)
     if capture is None or not reason:
         return
@@ -475,6 +481,7 @@ async def _capture_transient_preview(
     deadline_monotonic: float | None = None,
     live_settings: tuple[str, int, int] | None = None,
 ) -> bytes:
+    task_center.require_no_maintenance(node_key=node_key(core_id, node_id))
     now = time.monotonic()
     timeout_seconds = LIVE_PREVIEW_COMMAND_TIMEOUT_SECONDS if kind == "live" else CARD_PREVIEW_COMMAND_TIMEOUT_SECONDS
     deadline = deadline_monotonic if deadline_monotonic is not None else now + timeout_seconds
@@ -538,13 +545,16 @@ def _remove_card_preview_task(node_key_value: str, task: asyncio.Task[bytes]) ->
             card_preview_tasks.pop(node_key_value, None)
 
 
-def _cancel_card_preview_tasks(*, core_id: str | None = None) -> None:
-    with card_preview_tasks_lock:
-        tasks = [
-            task
-            for node_key_value, task in card_preview_tasks.items()
-            if core_id is None or node_key_value.startswith(f"{core_id}:")
-        ]
+def _cancel_card_preview_tasks(
+    *, core_id: str | None = None, tasks: list[asyncio.Task[bytes]] | None = None,
+) -> None:
+    if tasks is None:
+        with card_preview_tasks_lock:
+            tasks = [
+                task
+                for node_key_value, task in card_preview_tasks.items()
+                if core_id is None or node_key_value.startswith(f"{core_id}:")
+            ]
     for task in tasks:
         if task.done():
             continue
@@ -791,6 +801,7 @@ def _requires_auth(path: str, method: str) -> bool:
         "/metrics",
         "/notifications",
         "/nodes",
+        "/proxy",
         "/scheduler",
         "/settings",
         "/task-center",
@@ -953,11 +964,31 @@ def _record_backend_config_load_result(result: ConfigLoadResult[AppConfig]) -> N
     )
 
 
+def _resolve_proxy_route(core_id: str, node_id: int) -> dict[str, str] | None:
+    info = build_node_proxy_info(config, core_registry, core_id, node_id)
+    if not info or not info["gateway_applied"]:
+        return None
+    active = info["active_egress_id"] if info["active_egress_type"] else None
+    return {
+        "primary_egress_id": info["primary_egress_id"] or "",
+        "primary_egress_name": info["primary_egress_name"] or "",
+        "active_egress_id": active or "",
+        "active_egress_name": info["active_egress_name"] if active else "",
+    }
+
+
+def _new_proxy_binding_service(state: BindingState) -> ProxyBindingService:
+    return ProxyBindingService(
+        state, lambda: config, lambda: core_registry, lambda: task_center,
+        config_apply_lock, _apply_proxy_binding_config, _broadcast_core_config_updates,
+    )
+
+
 def _initialize_backend_runtime() -> None:
     global _backend_runtime_initialized
     global backend_config_load_result, config, config_backups
     global core_registry, notification_service, operational_events
-    global remote_commands, task_center
+    global remote_commands, task_center, proxy_bindings
 
     if _backend_runtime_initialized:
         return
@@ -969,7 +1000,9 @@ def _initialize_backend_runtime() -> None:
         next_config = next_load_result.value
         next_core_registry = RemoteCoreRegistry(config=next_config)
         next_remote_commands = RemoteCommandAPI(next_core_registry)
-        next_task_center = TaskCenter(commands=next_remote_commands, config=next_config)
+        next_task_center = TaskCenter(
+            commands=next_remote_commands, config=next_config, proxy_route_resolver=_resolve_proxy_route,
+        )
         next_operational_events = OperationalEventStore(
             legacy_db_path=next_config.console.metrics_db,
             timeline_event_retention_days=next_config.console.timeline_event_retention_days,
@@ -978,8 +1011,14 @@ def _initialize_backend_runtime() -> None:
             config=next_config,
             task_center=next_task_center,
             operational_events=next_operational_events,
+            core_registry=next_core_registry,
+        )
+        next_core_registry.proxy_status_listener = ProxyStatusObserver(
+            _record_event, next_notification_service.request_evaluate,
         )
         next_config_backups = ConfigBackupStore(PROJECT_ROOT / "data" / "config_backups")
+        binding_state = BindingState(PROJECT_ROOT / "data" / "proxy_bindings_state.json")
+        binding_state.retain_nodes(next_config.node_keys)
 
         next_task_center.set_operational_event_recorder(_record_event)
         next_notification_service.update_context(
@@ -992,8 +1031,10 @@ def _initialize_backend_runtime() -> None:
         backend_config_load_result = next_load_result
         config = next_config
         core_registry = next_core_registry
+        proxy_receiver_revocations.clear()
         remote_commands = next_remote_commands
         task_center = next_task_center
+        proxy_bindings = _new_proxy_binding_service(binding_state)
         operational_events = next_operational_events
         notification_service = next_notification_service
         config_backups = next_config_backups
@@ -1020,462 +1061,30 @@ TIMELINE_EVENT_PAGE_LIMIT_MAX = 5000
 TIMELINE_EVENT_QUERY_CHUNK_SIZE = 256
 
 
-def _node_events_limit(limit: int) -> int:
-    return max(1, min(NODE_EVENT_LIMIT_MAX, int(limit)))
-
-
-def _stuck_preview_page_limit(limit: int) -> int:
-    return max(1, min(STUCK_PREVIEW_PAGE_LIMIT_MAX, int(limit)))
-
-
-def _stuck_preview_node_key_from_event(event: dict[str, Any]) -> str:
-    event_node_key = event.get("node_key")
-    if event_node_key:
-        return str(event_node_key)
-    return node_key(str(event.get("core_id") or ""), int(event.get("node_id") or 0))
-
-
-def _stuck_preview_node_ref(event: dict[str, Any]) -> tuple[str, int] | None:
-    core_id = str(event.get("core_id") or "")
-    if not core_id:
-        return None
-    try:
-        node_id = int(event.get("node_id") or 0)
-    except (TypeError, ValueError):
-        return None
-    if node_id <= 0:
-        return None
-    return core_id, node_id
-
-
-def _stuck_preview_event_id(event: dict[str, Any]) -> int:
-    return int(event.get("id") or 0)
-
-
-def _payload_str(payload: dict[str, Any], key: str) -> str | None:
-    value = payload.get(key)
-    if value is None or value == "":
-        return None
-    return str(value)
-
-
-def _payload_int(payload: dict[str, Any], key: str) -> int | None:
-    value = payload.get(key)
-    if value is None or value == "":
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _node_event_plan_summary(payload: dict[str, Any]) -> str:
-    plan = _payload_str(payload, "plan_name") or _payload_str(payload, "plan_id")
-    mode = _payload_str(payload, "mode_id")
-    cycle = _payload_int(payload, "cycle")
-    parts = [item for item in (plan, mode, f"第 {cycle} 轮" if cycle is not None else None) if item]
-    return " · ".join(parts)
-
-
-def _detection_timeline_kind(result: str) -> str | None:
-    if result in {"threshold_reboot", "reboot"}:
-        return "reboot"
-    if result == "quit_success":
-        return "stop_success"
-    return None
-
-
-def _detection_screenshot_payload(event: dict[str, Any]) -> dict[str, Any]:
-    details = event.get("details") if isinstance(event.get("details"), dict) else {}
-    preview_publish = details.get("preview_publish") if isinstance(details.get("preview_publish"), dict) else {}
-    captured_at = (
-        preview_publish.get("captured_at")
-        or details.get("captured_at")
-        or event.get("created_at")
+def _timeline_queries() -> timeline_queries.TimelineQueries:
+    return timeline_queries.TimelineQueries(
+        task_center=task_center,
+        operational_events=operational_events,
+        core_registry=core_registry,
+        node_event_limit_max=NODE_EVENT_LIMIT_MAX,
+        significant_detection_results=SIGNIFICANT_DETECTION_RESULTS,
+        significant_detection_skips=SIGNIFICANT_DETECTION_SKIPS,
+        stuck_detection_types=STUCK_PREVIEW_DETECTION_TYPES,
+        stuck_operational_types=STUCK_PREVIEW_OPERATIONAL_TYPES,
+        stuck_event_types=STUCK_PREVIEW_EVENT_TYPES,
+        nearby_detection_seconds=NEARBY_DETECTION_EVENT_SECONDS,
+        stuck_page_limit_max=STUCK_PREVIEW_PAGE_LIMIT_MAX,
+        stuck_source_order=STUCK_PREVIEW_SOURCE_ORDER,
+        timeline_event_kinds=TIMELINE_EVENT_KINDS,
+        timeline_source_order=TIMELINE_EVENT_SOURCE_ORDER,
+        timeline_cursor_version=TIMELINE_EVENT_CURSOR_VERSION,
+        timeline_page_limit_max=TIMELINE_EVENT_PAGE_LIMIT_MAX,
+        query_chunk_size=TIMELINE_EVENT_QUERY_CHUNK_SIZE,
     )
-    payload: dict[str, Any] = {
-        "screenshot_name": event.get("screenshot_name"),
-        "previous_screenshot_name": event.get("previous_screenshot_name"),
-        "screenshot_captured_at": captured_at,
-    }
-    if "uploaded" in preview_publish:
-        payload["preview_uploaded"] = bool(preview_publish.get("uploaded"))
-    if preview_publish.get("error"):
-        payload["preview_publish_error"] = preview_publish.get("error")
-    return {key: value for key, value in payload.items() if value is not None}
 
 
-def _detection_preview_target_times(event: dict[str, Any]) -> list[datetime]:
-    details = event.get("details") if isinstance(event.get("details"), dict) else {}
-    payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
-    preview_publish = details.get("preview_publish") if isinstance(details.get("preview_publish"), dict) else {}
-    values = [
-        preview_publish.get("captured_at"),
-        details.get("captured_at"),
-        payload.get("screenshot_captured_at"),
-        payload.get("image_captured_at"),
-        payload.get("captured_at"),
-        event.get("created_at"),
-    ]
-    times: list[datetime] = []
-    for value in values:
-        parsed = _parse_iso_datetime(value)
-        if parsed is not None and parsed not in times:
-            times.append(parsed)
-    return times
-
-
-def _nearest_preview_history_item(
-    candidates: list[dict[str, Any]],
-    target_times: list[datetime],
-) -> dict[str, Any] | None:
-    best_item: dict[str, Any] | None = None
-    best_delta: float | None = None
-    for target_time in target_times:
-        for item in candidates:
-            captured_at = _parse_iso_datetime(str(item.get("captured_at") or ""))
-            if captured_at is None:
-                continue
-            delta = abs((captured_at - target_time).total_seconds())
-            if delta > NEARBY_DETECTION_EVENT_SECONDS:
-                continue
-            if best_delta is None or delta < best_delta:
-                best_delta = delta
-                best_item = item
-    return best_item
-
-
-def _batch_event_preview_history_items(
-    keyed_events: list[tuple[tuple[str, int], dict[str, Any]]],
-) -> dict[tuple[str, int], dict[str, Any] | None]:
-    refs: set[tuple[str, int]] = set()
-    event_by_key: dict[tuple[str, int], dict[str, Any]] = {}
-    targets_by_key: dict[tuple[str, int], list[datetime]] = {}
-    all_targets: list[datetime] = []
-    for key, event in keyed_events:
-        event_by_key[key] = event
-        ref = _stuck_preview_node_ref(event)
-        target_times = _detection_preview_target_times(event)
-        if ref is None or not target_times:
-            continue
-        refs.add(ref)
-        targets_by_key[key] = target_times
-        all_targets.extend(target_times)
-    if not refs or not all_targets:
-        return {}
-    start_at = min(all_targets) - timedelta(seconds=NEARBY_DETECTION_EVENT_SECONDS)
-    end_at = max(all_targets) + timedelta(seconds=NEARBY_DETECTION_EVENT_SECONDS)
-    try:
-        grouped = core_registry.list_event_preview_history_for_nodes_between(refs, start_at, end_at)
-    except Exception:
-        return {}
-    results: dict[tuple[str, int], dict[str, Any] | None] = {}
-    for key, target_times in targets_by_key.items():
-        event = event_by_key[key]
-        ref = _stuck_preview_node_ref(event)
-        if ref is None:
-            continue
-        results[key] = _nearest_preview_history_item(grouped.get(ref, []), target_times)
-    return results
-
-
-def _embedded_detection_run_context(event: dict[str, Any]) -> dict[str, Any]:
-    details = event.get("details") if isinstance(event.get("details"), dict) else {}
-    run_context = details.get("run_context") if isinstance(details.get("run_context"), dict) else {}
-    return dict(run_context) if run_context else {}
-
-
-def _group_events_by_node_key(events: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
-    grouped: dict[str, list[dict[str, Any]]] = {}
-    for event in events:
-        grouped.setdefault(_stuck_preview_node_key_from_event(event), []).append(event)
-    return grouped
-
-
-def _select_nearby_run_context(event: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any]:
-    event_time = _parse_iso_datetime(str(event.get("created_at") or ""))
-    if event_time is None:
-        return {}
-    start_at = event_time - timedelta(seconds=60)
-    end_at = event_time + timedelta(seconds=NEARBY_DETECTION_EVENT_SECONDS)
-    for row in rows:
-        row_time = _parse_iso_datetime(str(row.get("created_at") or ""))
-        if row_time is None or row_time < start_at or row_time > end_at:
-            continue
-        payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
-        if payload.get("cycle") is not None or payload.get("plan_id") or payload.get("mode_id"):
-            return dict(payload)
-    return {}
-
-
-def _batch_detection_run_contexts(events: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
-    contexts: dict[int, dict[str, Any]] = {}
-    missing_events: list[dict[str, Any]] = []
-    for event in events:
-        event_id = _stuck_preview_event_id(event)
-        embedded = _embedded_detection_run_context(event)
-        if embedded:
-            contexts[event_id] = embedded
-        else:
-            missing_events.append(event)
-    if not missing_events:
-        return contexts
-    event_times = [
-        parsed
-        for parsed in (_parse_iso_datetime(str(event.get("created_at") or "")) for event in missing_events)
-        if parsed is not None
-    ]
-    node_keys = sorted({_stuck_preview_node_key_from_event(event) for event in missing_events if event.get("core_id") is not None})
-    if not event_times or not node_keys:
-        return contexts
-    query_limit = max(1, len(missing_events) * 20)
-    rows = operational_events.list(
-        category="node",
-        node_keys=node_keys,
-        start_at=min(event_times) - timedelta(seconds=60),
-        end_at=max(event_times) + timedelta(seconds=NEARBY_DETECTION_EVENT_SECONDS),
-        limit=query_limit,
-        max_limit=query_limit,
-    )
-    rows_by_node = _group_events_by_node_key(rows)
-    for event in missing_events:
-        contexts[_stuck_preview_event_id(event)] = _select_nearby_run_context(
-            event,
-            rows_by_node.get(_stuck_preview_node_key_from_event(event), []),
-        )
-    return contexts
-
-
-def _stuck_detection_label(result: str) -> str:
-    return {
-        "threshold_reboot": "警告阈值重启",
-        "reboot": "卡死重启",
-        "quit_success": "正常停止",
-    }.get(result, "卡死事件")
-
-
-def _stuck_operational_label(kind: str, fallback: str) -> str:
-    return {
-        "timeout_stop": "超时停止",
-        "stop_policy": "策略停止",
-    }.get(kind, fallback or "节点事件")
-
-
-def _stuck_preview_event_item(
-    event: dict[str, Any],
-    *,
-    run_context: dict[str, Any],
-    preview_item: dict[str, Any] | None,
-) -> dict[str, Any]:
-    return {
-        "id": f"detection:{event['id']}",
-        "created_at": event["created_at"],
-        "core_id": event["core_id"],
-        "node_id": int(event["node_id"]),
-        "node_key": event["node_key"],
-        "result": event["result"],
-        "event_type": STUCK_PREVIEW_DETECTION_TYPES.get(event["result"], "other"),
-        "label": _stuck_detection_label(str(event.get("result") or "")),
-        "matched_rule_id": event.get("matched_rule_id"),
-        "matched_action": event.get("matched_action"),
-        "screenshot_name": event.get("screenshot_name"),
-        "previous_screenshot_name": event.get("previous_screenshot_name"),
-        "image_id": preview_item.get("id") if preview_item else None,
-        "image_captured_at": preview_item.get("captured_at") if preview_item else None,
-        "image_captured_at_ms": preview_item.get("captured_at_ms") if preview_item else None,
-        "image_size": preview_item.get("size") if preview_item else None,
-        "execution_state": run_context.get("state"),
-        "current_action": run_context.get("current_action"),
-        "plan_id": run_context.get("plan_id"),
-        "plan_name": run_context.get("plan_name"),
-        "mode_id": run_context.get("mode_id"),
-        "mode_name": run_context.get("mode_name"),
-        "cycle": run_context.get("cycle"),
-        "priority": run_context.get("priority"),
-        "death_minutes": run_context.get("death_minutes"),
-    }
-
-
-def _stuck_preview_operational_item(
-    event: dict[str, Any],
-    detection_events_for_node: list[dict[str, Any]],
-    *,
-    preview_item: dict[str, Any] | None,
-) -> dict[str, Any] | None:
-    if event.get("core_id") is None or event.get("node_id") is None:
-        return None
-    normalized = _normalize_operational_node_event(event, detection_events_for_node)
-    payload = dict(normalized.get("payload") if isinstance(normalized.get("payload"), dict) else {})
-    kind = str(normalized.get("kind") or event.get("action") or "")
-    return {
-        "id": normalized["id"],
-        "created_at": normalized["created_at"],
-        "core_id": str(event["core_id"]),
-        "node_id": int(event["node_id"]),
-        "node_key": str(event.get("node_key") or node_key(str(event["core_id"]), int(event["node_id"]))),
-        "result": kind,
-        "event_type": STUCK_PREVIEW_OPERATIONAL_TYPES.get(event["action"], "other"),
-        "label": _stuck_operational_label(kind, str(normalized.get("label") or "")),
-        "matched_rule_id": None,
-        "matched_action": None,
-        "screenshot_name": payload.get("screenshot_name"),
-        "previous_screenshot_name": payload.get("previous_screenshot_name"),
-        "image_id": preview_item.get("id") if preview_item else None,
-        "image_captured_at": preview_item.get("captured_at") if preview_item else None,
-        "image_captured_at_ms": preview_item.get("captured_at_ms") if preview_item else None,
-        "image_size": preview_item.get("size") if preview_item else None,
-        "execution_state": payload.get("state"),
-        "current_action": payload.get("current_action"),
-        "plan_id": payload.get("plan_id"),
-        "plan_name": payload.get("plan_name"),
-        "mode_id": payload.get("mode_id"),
-        "mode_name": payload.get("mode_name"),
-        "cycle": payload.get("cycle"),
-        "priority": payload.get("priority"),
-        "death_minutes": payload.get("death_minutes"),
-    }
-
-
-def _parse_dashboard_day(value: str, field_name: str) -> date:
-    try:
-        return date.fromisoformat(value)
-    except ValueError as error:
-        raise HTTPException(status_code=422, detail=f"invalid {field_name}") from error
-
-
-def _stuck_preview_decode_cursor(cursor: str | None) -> dict[str, Any] | None:
-    if not cursor:
-        return None
-    try:
-        raw = cursor.encode("ascii")
-        raw += b"=" * (-len(raw) % 4)
-        payload = json.loads(base64.urlsafe_b64decode(raw).decode("utf-8"))
-        if not isinstance(payload, dict):
-            raise ValueError("cursor payload must be an object")
-        source = str(payload.get("source") or "")
-        if source not in STUCK_PREVIEW_SOURCE_ORDER:
-            raise ValueError("invalid cursor source")
-        created_at = str(payload.get("created_at") or "")
-        if _parse_iso_datetime(created_at) is None:
-            raise ValueError("invalid cursor created_at")
-        event_id = int(payload.get("id"))
-    except (binascii.Error, json.JSONDecodeError, UnicodeDecodeError, TypeError, ValueError) as error:
-        raise HTTPException(status_code=422, detail="invalid cursor") from error
-    return {"created_at": created_at, "source": source, "id": event_id}
-
-
-def _stuck_preview_encode_cursor(source: str, event: dict[str, Any]) -> str:
-    payload = {
-        "created_at": str(event.get("created_at") or ""),
-        "source": source,
-        "id": _stuck_preview_event_id(event),
-    }
-    data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    return base64.urlsafe_b64encode(data).decode("ascii")
-
-
-def _stuck_preview_cursor_filter(source: str, cursor: dict[str, Any] | None) -> dict[str, Any]:
-    if cursor is None:
-        return {}
-    source_rank = STUCK_PREVIEW_SOURCE_ORDER[source]
-    cursor_rank = STUCK_PREVIEW_SOURCE_ORDER[str(cursor["source"])]
-    if source_rank == cursor_rank:
-        return {"before": str(cursor["created_at"]), "before_id": int(cursor["id"])}
-    if source_rank < cursor_rank:
-        return {"before": str(cursor["created_at"]), "include_equal_created_at": True}
-    return {"before": str(cursor["created_at"])}
-
-
-def _stuck_preview_sort_key(source: str, event: dict[str, Any]) -> tuple[datetime, int, int]:
-    created_at = _parse_iso_datetime(str(event.get("created_at") or "")) or datetime.min
-    return created_at, STUCK_PREVIEW_SOURCE_ORDER[source], _stuck_preview_event_id(event)
-
-
-def _operational_detection_events_by_node(rows: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
-    if not rows:
-        return {}
-    event_times = [
-        parsed
-        for parsed in (_parse_iso_datetime(str(row.get("created_at") or "")) for row in rows)
-        if parsed is not None
-    ]
-    node_keys = sorted({_stuck_preview_node_key_from_event(row) for row in rows if row.get("core_id") is not None})
-    if not event_times or not node_keys:
-        return {}
-    query_limit = max(1, len(rows) * 20)
-    detection_rows = task_center.metrics.list_detection_events_between(
-        min(event_times) - timedelta(seconds=NEARBY_DETECTION_EVENT_SECONDS),
-        max(event_times) + timedelta(microseconds=1),
-        results=STUCK_PREVIEW_DETECTION_TYPES,
-        node_keys=node_keys,
-        limit=query_limit,
-    )
-    return _group_events_by_node_key(detection_rows)
-
-
-def _stuck_preview_grouped_nodes(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    grouped: dict[str, dict[str, Any]] = {}
-    for item in items:
-        node_key_value = str(item.get("node_key") or node_key(str(item.get("core_id") or ""), int(item.get("node_id") or 0)))
-        node_config = task_center.node_configs.get(node_key_value)
-        group = grouped.setdefault(
-            node_key_value,
-            {
-                "core_id": item["core_id"],
-                "node_id": item["node_id"],
-                "node_key": node_key_value,
-                "name": node_config.name if node_config else str(item["node_id"]),
-                "event_count": 0,
-                "preview_count": 0,
-                "events": [],
-            },
-        )
-        group["event_count"] += 1
-        if item.get("image_id"):
-            group["preview_count"] += 1
-        group["events"].append(item)
-    node_order = {key: index for index, key in enumerate(task_center.indexes)}
-    nodes = sorted(
-        grouped.values(),
-        key=lambda item: (
-            node_order.get(str(item["node_key"]), len(node_order)),
-            str(item["core_id"]),
-            int(item["node_id"]),
-        ),
-    )
-    for group in nodes:
-        group["events"].sort(key=lambda item: str(item["created_at"]), reverse=True)
-    return nodes
-
-
-def _stuck_preview_range_response_base(
-    start_date: date,
-    end_date: date,
-    *,
-    total_events: int,
-    preview_count: int,
-    node_count: int,
-    summary_only: bool,
-    nodes: list[dict[str, Any]],
-    limit: int,
-    cursor: str | None,
-    has_more: bool,
-    next_cursor: str | None,
-) -> dict[str, Any]:
-    return {
-        "day": start_date.isoformat(),
-        "start_day": start_date.isoformat(),
-        "end_day": end_date.isoformat(),
-        "total_events": total_events,
-        "preview_count": preview_count,
-        "node_count": node_count,
-        "summary_only": summary_only,
-        "limit": limit,
-        "cursor": cursor,
-        "has_more": has_more,
-        "next_cursor": next_cursor,
-        "nodes": nodes,
-    }
+def _event_decode_cursor(cursor: str | None) -> dict[str, Any] | None:
+    return timeline_queries.decode_event_cursor(cursor, source_order=STUCK_PREVIEW_SOURCE_ORDER)
 
 
 def _stuck_preview_dashboard_response(
@@ -1488,943 +1097,15 @@ def _stuck_preview_dashboard_response(
     event_types: str | None = None,
     node_key: str | None = None,
 ) -> dict[str, Any]:
-    if start_day or end_day:
-        start_day_text = start_day or day or date.today().isoformat()
-        end_day_text = end_day or start_day_text
-    else:
-        start_day_text = day or date.today().isoformat()
-        end_day_text = start_day_text
-    start_date = _parse_dashboard_day(start_day_text, "start_day")
-    end_date = _parse_dashboard_day(end_day_text, "end_day")
-    if start_date > end_date:
-        raise HTTPException(status_code=422, detail="start_day must be before end_day")
-    start_at = datetime.fromisoformat(start_date.isoformat())
-    end_at = datetime.combine(end_date, datetime.max.time())
-    page_limit = _stuck_preview_page_limit(limit)
-    decoded_cursor = _stuck_preview_decode_cursor(cursor)
-    requested_types = {part.strip() for part in event_types.split(",")} if event_types and event_types.strip() else set(STUCK_PREVIEW_EVENT_TYPES)
-    if requested_types.difference(STUCK_PREVIEW_EVENT_TYPES):
-        raise HTTPException(status_code=422, detail="invalid event_types")
-    configured_node_keys = list(task_center.nodes)
-    operational_range = {"category": "node", "start_at": start_at, "end_at": end_at}
-    if summary:
-        detection_total = task_center.metrics.count_detection_events_for_range(
-            start_date, end_date, results=STUCK_PREVIEW_DETECTION_TYPES,
-        )
-        operational_total = operational_events.count(
-            **operational_range, actions=STUCK_PREVIEW_OPERATIONAL_TYPES, node_keys=configured_node_keys,
-        ) if configured_node_keys else 0
-        summary_node_keys = {
-            _stuck_preview_node_key_from_event(ref)
-            for ref in task_center.metrics.list_detection_event_node_refs_for_range(
-                start_date,
-                end_date,
-                results=STUCK_PREVIEW_DETECTION_TYPES,
-            )
-        }
-        if configured_node_keys:
-            for ref in operational_events.list_node_refs(
-                **operational_range,
-                actions=STUCK_PREVIEW_OPERATIONAL_TYPES,
-                node_keys=configured_node_keys,
-            ):
-                ref_node_key = _stuck_preview_node_key_from_event(ref)
-                if ref_node_key in task_center.nodes:
-                    summary_node_keys.add(ref_node_key)
-        return _stuck_preview_range_response_base(
-            start_date,
-            end_date,
-            total_events=detection_total + operational_total,
-            preview_count=0,
-            node_count=len(summary_node_keys),
-            summary_only=True,
-            nodes=[],
-            limit=page_limit,
-            cursor=cursor,
-            has_more=False,
-            next_cursor=None,
-        )
-    results = [result for result, kind in STUCK_PREVIEW_DETECTION_TYPES.items() if kind in requested_types]
-    actions = [action for action, kind in STUCK_PREVIEW_OPERATIONAL_TYPES.items() if kind in requested_types]
-    detection_node_keys = [node_key] if node_key else None
-    operational_node_keys = [key for key in configured_node_keys if not node_key or key == node_key]
-    stats: dict[str, Any] = {}
-    if decoded_cursor is None:
-        detection_counts = task_center.metrics.count_detection_events_by_node_and_result(
-            start_date, end_date, results=STUCK_PREVIEW_DETECTION_TYPES,
-        )
-        operational_counts = operational_events.count_by_node_and_action(
-            **operational_range, actions=STUCK_PREVIEW_OPERATIONAL_TYPES, node_keys=configured_node_keys,
-        ) if configured_node_keys else []
-        node_counts: dict[str, int] = {}
-        event_type_counts = dict.fromkeys(STUCK_PREVIEW_EVENT_TYPES, 0)
-        for row, kind in (
-            [(row, STUCK_PREVIEW_DETECTION_TYPES[row["result"]]) for row in detection_counts]
-            + [(row, STUCK_PREVIEW_OPERATIONAL_TYPES[row["action"]]) for row in operational_counts]
-        ):
-            key = row["node_key"]
-            count = row["count"]
-            node_counts[key] = node_counts.get(key, 0) + count
-            if not node_key or key == node_key:
-                event_type_counts[kind] += count
-        node_order = {key: index for index, key in enumerate(task_center.indexes)}
-        stats["available_nodes"] = [
-            {
-                "node_key": key,
-                "name": task_center.node_configs[key].name if key in task_center.node_configs else key.rsplit(":", 1)[-1],
-                "event_count": node_counts[key],
-            }
-            for key in sorted(node_counts, key=lambda key: (node_order.get(key, len(node_order)), key))
-        ]
-        stats["event_type_counts"] = event_type_counts
-        total_events = sum(event_type_counts[kind] for kind in requested_types)
-    else:
-        total_events = task_center.metrics.count_detection_events_for_range(
-            start_date, end_date, results=results, node_keys=detection_node_keys,
-        ) if results else 0
-        if actions and operational_node_keys:
-            total_events += operational_events.count(
-                **operational_range, actions=actions, node_keys=operational_node_keys,
-            )
-    detection_events = task_center.metrics.list_detection_events_for_range(
-        start_date,
-        end_date,
-        results=results,
-        node_keys=detection_node_keys,
-        limit=page_limit + 1,
-        **_stuck_preview_cursor_filter("detection", decoded_cursor),
-    ) if results else []
-    operational_rows: list[dict[str, Any]] = []
-    if actions and operational_node_keys:
-        operational_rows = operational_events.list(
-            **operational_range,
-            actions=actions,
-            node_keys=operational_node_keys,
-            limit=page_limit + 1,
-            max_limit=page_limit + 1,
-            **_stuck_preview_cursor_filter("operational", decoded_cursor),
-        )
-    candidates = [
-        ("detection", event)
-        for event in detection_events
-    ] + [
-        ("operational", event)
-        for event in operational_rows
-    ]
-    candidates.sort(key=lambda item: _stuck_preview_sort_key(item[0], item[1]), reverse=True)
-    page_candidates = candidates[:page_limit]
-    has_more = len(candidates) > page_limit
-    next_cursor = _stuck_preview_encode_cursor(page_candidates[-1][0], page_candidates[-1][1]) if has_more and page_candidates else None
-    page_detection_events = [event for source, event in page_candidates if source == "detection"]
-    page_operational_rows = [event for source, event in page_candidates if source == "operational"]
-    detection_contexts = _batch_detection_run_contexts(page_detection_events)
-    operational_detection_events = _operational_detection_events_by_node(page_operational_rows)
-    preview_sources: list[tuple[tuple[str, int], dict[str, Any]]] = []
-    for event in page_detection_events:
-        preview_sources.append((("detection", _stuck_preview_event_id(event)), event))
-    for event in page_operational_rows:
-        event_node_key = _stuck_preview_node_key_from_event(event)
-        normalized = _normalize_operational_node_event(event, operational_detection_events.get(event_node_key, []))
-        payload = dict(normalized.get("payload") if isinstance(normalized.get("payload"), dict) else {})
-        preview_sources.append((("operational", _stuck_preview_event_id(event)), {**event, "payload": payload}))
-    preview_items = _batch_event_preview_history_items(preview_sources)
-    items: list[dict[str, Any]] = []
-    for source, event in page_candidates:
-        key = (source, _stuck_preview_event_id(event))
-        if source == "detection":
-            items.append(
-                _stuck_preview_event_item(
-                    event,
-                    run_context=detection_contexts.get(_stuck_preview_event_id(event), {}),
-                    preview_item=preview_items.get(key),
-                )
-            )
-            continue
-        event_node_key = _stuck_preview_node_key_from_event(event)
-        item = _stuck_preview_operational_item(
-            event,
-            operational_detection_events.get(event_node_key, []),
-            preview_item=preview_items.get(key),
-        )
-        if item is not None:
-            items.append(item)
-    nodes = _stuck_preview_grouped_nodes(items)
-    response = _stuck_preview_range_response_base(
-        start_date,
-        end_date,
-        total_events=total_events,
-        preview_count=sum(group["preview_count"] for group in nodes),
-        node_count=len(nodes),
-        summary_only=False,
-        nodes=nodes,
-        limit=page_limit,
-        cursor=cursor,
-        has_more=has_more,
-        next_cursor=next_cursor,
+    return _timeline_queries().stuck_preview_dashboard_response(
+        day, start_day, end_day, summary, limit, cursor, event_types, node_key,
     )
-    return {**response, **stats}
 
 
-def _nearby_detection_screenshot_payload(
-    created_at: str,
-    timeline_kind: str | None,
-    detection_events_for_node: list[dict[str, Any]],
+def _node_events_response(
+    core_id: str, node_id: int, limit: int, before: datetime | None, cursor: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    if not timeline_kind:
-        return {}
-    event_time = _parse_iso_datetime(created_at)
-    if event_time is None:
-        return {}
-    for event in detection_events_for_node:
-        if _detection_timeline_kind(str(event.get("result") or "")) != timeline_kind:
-            continue
-        other_time = _parse_iso_datetime(str(event.get("created_at") or ""))
-        if other_time is None:
-            continue
-        delta = (event_time - other_time).total_seconds()
-        if 0 <= delta <= NEARBY_DETECTION_EVENT_SECONDS:
-            return _detection_screenshot_payload(event)
-    return {}
-
-
-def _normalize_operational_node_event(
-    event: dict[str, Any],
-    detection_events_for_node: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    action = str(event.get("action") or "")
-    payload = dict(event.get("payload") if isinstance(event.get("payload"), dict) else {})
-    source = _payload_str(payload, "source") or ("scheduler" if action.startswith("scheduler_") else "manual")
-    severity = str(event.get("severity") or "info")
-    kind = action
-    label = action
-    timeline_kind: str | None = None
-
-    if action in {"launch", "scheduler_launch", "scheduler_relaunch"}:
-        kind = "launch"
-        label = "启动"
-        timeline_kind = "launch"
-    elif action in {"quit", "scheduler_stop_success"}:
-        kind = "stop_success"
-        label = "停止"
-        timeline_kind = "stop_success"
-    elif action in {"scheduler_timeout_stop"}:
-        kind = "timeout_stop"
-        label = "超时"
-        timeline_kind = "timeout_stop"
-    elif action in {"scheduler_policy_stop", "scheduler_patch_stop", "scheduler_unexpected_running_quit"}:
-        kind = "stop_policy"
-        label = "停止"
-        timeline_kind = "timeout_stop"
-    elif action in {"reboot", "scheduler_reboot"}:
-        kind = "reboot"
-        label = "重启"
-        timeline_kind = "reboot"
-    elif action in {"scheduler_click"}:
-        kind = "click"
-        label = "点击"
-    elif action in {"scheduler_active_task", "scheduler_active_task_succeeded"}:
-        kind = "active_task"
-        label = "主动任务"
-    elif action in {"scheduler_active_task_failed"}:
-        kind = "active_task_failed"
-        label = "主动任务失败"
-        severity = "warning"
-    elif action.endswith("_failed"):
-        kind = "error"
-        label = "失败"
-        severity = "warning"
-
-    summary = _node_event_plan_summary(payload)
-    message = str(event.get("message") or "")
-    if summary and summary not in message:
-        message = f"{message} · {summary}"
-    screenshot_payload = _nearby_detection_screenshot_payload(
-        str(event.get("created_at") or ""),
-        timeline_kind,
-        detection_events_for_node or [],
-    )
-    if screenshot_payload:
-        payload.update(screenshot_payload)
-    return {
-        "id": f"operational:{event['id']}",
-        "created_at": event["created_at"],
-        "source": source,
-        "kind": kind,
-        "severity": severity,
-        "label": label,
-        "message": message,
-        "timeline_kind": timeline_kind,
-        "payload": payload,
-    }
-
-
-def _is_significant_detection_event(event: dict[str, Any]) -> bool:
-    result = str(event.get("result") or "")
-    skipped_reason = event.get("skipped_reason")
-    if result in SIGNIFICANT_DETECTION_RESULTS:
-        return True
-    if skipped_reason in SIGNIFICANT_DETECTION_SKIPS:
-        return True
-    details = event.get("details") if isinstance(event.get("details"), dict) else {}
-    status = str(details.get("inspection_status") or "")
-    return "error" in status.lower()
-
-
-def _normalize_detection_node_event(event: dict[str, Any], operational_events_for_node: list[dict[str, Any]]) -> dict[str, Any]:
-    result = str(event.get("result") or "")
-    matched_rule_id = event.get("matched_rule_id")
-    matched_action = event.get("matched_action")
-    payload = {
-        "source": "detection",
-        "result": result,
-        "matched_rule_id": matched_rule_id,
-        "matched_action": matched_action,
-        "screenshot_name": event.get("screenshot_name"),
-        "previous_screenshot_name": event.get("previous_screenshot_name"),
-        "warning_before": event.get("warning_before"),
-        "warning_after": event.get("warning_after"),
-        "need_quit": event.get("need_quit"),
-        "need_reboot": event.get("need_reboot"),
-        "need_click": event.get("need_click"),
-        "skipped_reason": event.get("skipped_reason"),
-    }
-    payload.update(_detection_screenshot_payload(event))
-    kind = {
-        "threshold_reboot": "detection_reboot",
-        "reboot": "detection_reboot",
-        "quit_success": "detection_quit_success",
-        "warned": "detection_warned",
-        "click": "detection_click",
-        "skipped": "detection_error",
-    }.get(result, f"detection_{result}")
-    label = {
-        "warned": "警告",
-        "threshold_reboot": "重启",
-        "reboot": "重启",
-        "quit_success": "停止",
-        "click": "点击",
-        "skipped": "检测失败",
-    }.get(result, "检测")
-    severity = "warning" if result in {"warned", "threshold_reboot", "reboot", "skipped"} else "info"
-    timeline_kind = _detection_timeline_kind(result)
-    if timeline_kind and _has_nearby_operational_timeline_event(event["created_at"], timeline_kind, operational_events_for_node):
-        timeline_kind = None
-    rule_text = f"规则 {matched_rule_id}" if matched_rule_id else "未命中具体规则"
-    action_text = f"动作 {matched_action}" if matched_action else "无动作"
-    message = f"卡死检测：{label} · {rule_text} · {action_text}"
-    if event.get("skipped_reason"):
-        message = f"卡死检测：{label} · {event['skipped_reason']}"
-    return {
-        "id": f"detection:{event['id']}",
-        "created_at": event["created_at"],
-        "source": "detection",
-        "kind": kind,
-        "severity": severity,
-        "label": label,
-        "message": message,
-        "timeline_kind": timeline_kind,
-        "payload": payload,
-    }
-
-
-def _has_nearby_operational_timeline_event(created_at: str, timeline_kind: str, operational_events_for_node: list[dict[str, Any]]) -> bool:
-    event_time = _parse_iso_datetime(created_at)
-    if event_time is None:
-        return False
-    for event in operational_events_for_node:
-        normalized = _normalize_operational_node_event(event)
-        if normalized.get("timeline_kind") != timeline_kind:
-            continue
-        other_time = _parse_iso_datetime(str(event.get("created_at") or ""))
-        if other_time is None:
-            continue
-        delta = (other_time - event_time).total_seconds()
-        if 0 <= delta <= NEARBY_DETECTION_EVENT_SECONDS:
-            return True
-    return False
-
-
-def _event_created_at_values(events: list[dict[str, Any]]) -> list[str]:
-    return [str(event.get("created_at") or "") for event in events if event.get("created_at")]
-
-
-def _next_before_from_events(events: list[dict[str, Any]]) -> str | None:
-    values = _event_created_at_values(events)
-    return min(values) if values else None
-
-
-def _node_events_response(core_id: str, node_id: int, limit: int, before: datetime | None = None) -> dict[str, Any]:
-    bounded_limit = _node_events_limit(limit)
-    probe_limit = bounded_limit + 1
-    key = node_key(core_id, node_id)
-    operational_probe = operational_events.list(
-        core_id=core_id,
-        node_id=node_id,
-        limit=probe_limit,
-        before=before,
-        max_limit=probe_limit,
-    )
-    detection_probe = task_center.metrics.list_detection_events(key, limit=probe_limit, before=before)
-    operational = operational_probe[:bounded_limit]
-    detection = detection_probe[:bounded_limit]
-    events = [_normalize_operational_node_event(event, detection) for event in operational]
-    events.extend(
-        _normalize_detection_node_event(event, operational)
-        for event in detection
-        if _is_significant_detection_event(event)
-    )
-    events.sort(key=lambda item: str(item["created_at"]), reverse=True)
-    page_events = events[:bounded_limit]
-    raw_has_more = len(operational_probe) > bounded_limit or len(detection_probe) > bounded_limit
-    next_before = _next_before_from_events(page_events) or _next_before_from_events(operational + detection)
-    return {
-        "core_id": core_id,
-        "node_id": int(node_id),
-        "node_key": key,
-        "limit": bounded_limit,
-        "before": before.isoformat() if before else None,
-        "has_more": raw_has_more or len(events) > bounded_limit,
-        "next_before": next_before,
-        "events": page_events,
-    }
-
-
-def _timeline_event_storage_ref(event: dict[str, Any]) -> tuple[str, int]:
-    source, separator, event_id = str(event.get("id") or "").partition(":")
-    if separator != ":" or source not in TIMELINE_EVENT_SOURCE_ORDER:
-        raise ValueError("invalid normalized timeline event id")
-    return source, int(event_id)
-
-
-def _timeline_event_sort_key(event: dict[str, Any]) -> tuple[datetime, int, int]:
-    created_at = _parse_iso_datetime(str(event.get("created_at") or ""))
-    if created_at is None:
-        raise ValueError("invalid normalized timeline event time")
-    source, event_id = _timeline_event_storage_ref(event)
-    return created_at, TIMELINE_EVENT_SOURCE_ORDER[source], event_id
-
-
-def _timeline_event_group(event: dict[str, Any]) -> str | None:
-    timeline_kind = event.get("timeline_kind")
-    if not timeline_kind:
-        return None
-    kind = str(timeline_kind)
-    return kind if kind in TIMELINE_EVENT_KINDS[:-1] else "other"
-
-
-def _safe_local_timestamp_ms(value: datetime) -> int:
-    if value.tzinfo is not None:
-        return int(value.timestamp() * 1000)
-    try:
-        return int(value.timestamp() * 1000)
-    except (OSError, OverflowError, ValueError):
-        local_tz = datetime.now().astimezone().tzinfo
-        return int(value.replace(tzinfo=local_tz).timestamp() * 1000)
-
-
-def _timeline_event_time_ms(event: dict[str, Any]) -> int:
-    return _safe_local_timestamp_ms(_timeline_event_sort_key(event)[0])
-
-
-@dataclass
-class _PendingTimelineDetection:
-    row: dict[str, Any]
-    event: dict[str, Any]
-    created_at: datetime
-    timeline_kind: str
-    suppressed: bool = False
-
-
-def _iter_operational_timeline_rows(
-    core_id: str,
-    node_id: int,
-    *,
-    start_at: datetime,
-    end_at: datetime,
-    max_id: int | None,
-) -> Iterator[dict[str, Any]]:
-    after_created_at: str | None = None
-    after_id: int | None = None
-    while True:
-        rows = operational_events.list_timeline_events(
-            core_id=core_id,
-            node_id=node_id,
-            start_at=start_at,
-            end_at=end_at,
-            max_id=max_id,
-            after_created_at=after_created_at,
-            after_id=after_id,
-            limit=TIMELINE_EVENT_QUERY_CHUNK_SIZE,
-        )
-        if not rows:
-            return
-        for row in rows:
-            yield row
-        last = rows[-1]
-        after_created_at = str(last.get("created_at") or "")
-        after_id = int(last["id"])
-        if len(rows) < TIMELINE_EVENT_QUERY_CHUNK_SIZE:
-            return
-
-
-def _iter_detection_timeline_rows(
-    node_key_value: str,
-    *,
-    start_at: datetime,
-    end_at: datetime,
-    max_id: int | None,
-) -> Iterator[dict[str, Any]]:
-    after_created_at: str | None = None
-    after_id: int | None = None
-    while True:
-        rows = task_center.metrics.list_timeline_detection_events(
-            node_key_value,
-            start_at=start_at,
-            end_at=end_at,
-            max_id=max_id,
-            after_created_at=after_created_at,
-            after_id=after_id,
-            limit=TIMELINE_EVENT_QUERY_CHUNK_SIZE,
-        )
-        if not rows:
-            return
-        for row in rows:
-            yield row
-        last = rows[-1]
-        after_created_at = str(last.get("created_at") or "")
-        after_id = int(last["id"])
-        if len(rows) < TIMELINE_EVENT_QUERY_CHUNK_SIZE:
-            return
-
-
-def _next_valid_timeline_row(
-    rows: Iterator[dict[str, Any]],
-) -> tuple[datetime, int, dict[str, Any]] | None:
-    for row in rows:
-        created_at = _parse_iso_datetime(str(row.get("created_at") or ""))
-        if created_at is not None:
-            return created_at, int(row["id"]), row
-    return None
-
-
-def _merge_timeline_rows(
-    operational_rows: Iterator[dict[str, Any]],
-    detection_rows: Iterator[dict[str, Any]],
-) -> Iterator[tuple[str, datetime, dict[str, Any]]]:
-    operational = _next_valid_timeline_row(operational_rows)
-    detection = _next_valid_timeline_row(detection_rows)
-    while operational is not None or detection is not None:
-        if detection is None:
-            use_operational = True
-        elif operational is None:
-            use_operational = False
-        else:
-            operational_key = (operational[0], TIMELINE_EVENT_SOURCE_ORDER["operational"], operational[1])
-            detection_key = (detection[0], TIMELINE_EVENT_SOURCE_ORDER["detection"], detection[1])
-            use_operational = operational_key <= detection_key
-        if use_operational:
-            assert operational is not None
-            created_at, _event_id, row = operational
-            yield "operational", created_at, row
-            operational = _next_valid_timeline_row(operational_rows)
-        else:
-            assert detection is not None
-            created_at, _event_id, row = detection
-            yield "detection", created_at, row
-            detection = _next_valid_timeline_row(detection_rows)
-
-
-def _iter_timeline_events_for_node(
-    core_id: str,
-    node_id: int,
-    *,
-    start_at: datetime,
-    end_at: datetime,
-    operational_max_id: int | None,
-    detection_max_id: int | None,
-) -> Iterator[dict[str, Any]]:
-    key = node_key(core_id, node_id)
-    operational_rows = _iter_operational_timeline_rows(
-        core_id,
-        node_id,
-        start_at=start_at,
-        end_at=end_at + timedelta(seconds=NEARBY_DETECTION_EVENT_SECONDS),
-        max_id=operational_max_id,
-    )
-    detection_rows = _iter_detection_timeline_rows(
-        key,
-        start_at=start_at - timedelta(seconds=NEARBY_DETECTION_EVENT_SECONDS),
-        end_at=end_at,
-        max_id=detection_max_id,
-    )
-    merged_rows = _merge_timeline_rows(operational_rows, detection_rows)
-
-    # Hold detections for 180 seconds so a later operational event can absorb and suppress them.
-    pending_detections: deque[_PendingTimelineDetection] = deque()
-    recent_by_kind: dict[str, deque[_PendingTimelineDetection]] = {}
-    unmatched_by_kind: dict[str, deque[_PendingTimelineDetection]] = {}
-    ready: list[tuple[tuple[datetime, int, int], int, dict[str, Any]]] = []
-    ready_sequence = 0
-
-    def push_ready(event: dict[str, Any]) -> None:
-        nonlocal ready_sequence
-        event_time = _timeline_event_sort_key(event)[0]
-        if not start_at <= event_time <= end_at:
-            return
-        ready_sequence += 1
-        heapq.heappush(ready, (_timeline_event_sort_key(event), ready_sequence, event))
-
-    def finalize_detection(item: _PendingTimelineDetection) -> None:
-        recent = recent_by_kind[item.timeline_kind]
-        if not recent or recent[0] is not item:  # pragma: no cover - internal ordering invariant
-            raise RuntimeError("timeline detection ordering is inconsistent")
-        recent.popleft()
-        if not recent:
-            recent_by_kind.pop(item.timeline_kind, None)
-        if item.suppressed:
-            return
-        unmatched = unmatched_by_kind[item.timeline_kind]
-        if not unmatched or unmatched[0] is not item:  # pragma: no cover - internal ordering invariant
-            raise RuntimeError("timeline unmatched detection ordering is inconsistent")
-        unmatched.popleft()
-        if not unmatched:
-            unmatched_by_kind.pop(item.timeline_kind, None)
-        push_ready(item.event)
-
-    def finalize_before(cutoff: datetime, *, inclusive: bool) -> None:
-        while pending_detections:
-            created_at = pending_detections[0].created_at
-            if created_at > cutoff or (created_at == cutoff and not inclusive):
-                return
-            finalize_detection(pending_detections.popleft())
-
-    def drain_ready(cutoff: datetime | None, *, inclusive: bool = True) -> Iterator[dict[str, Any]]:
-        while ready:
-            created_at = ready[0][0][0]
-            if cutoff is not None and (created_at > cutoff or (created_at == cutoff and not inclusive)):
-                return
-            yield heapq.heappop(ready)[2]
-
-    group_time: datetime | None = None
-    group_rows: list[tuple[str, dict[str, Any]]] = []
-
-    def process_group(created_at: datetime, rows: list[tuple[str, dict[str, Any]]]) -> Iterator[dict[str, Any]]:
-        cutoff = created_at - timedelta(seconds=NEARBY_DETECTION_EVENT_SECONDS)
-        finalize_before(cutoff, inclusive=False)
-        yield from drain_ready(cutoff, inclusive=False)
-
-        for source, row in rows:
-            if source != "detection":
-                continue
-            event = _normalize_detection_node_event(row, [])
-            timeline_kind = _timeline_event_group(event)
-            if timeline_kind is None:
-                continue
-            item = _PendingTimelineDetection(
-                row=row,
-                event=event,
-                created_at=created_at,
-                timeline_kind=timeline_kind,
-            )
-            pending_detections.append(item)
-            recent_by_kind.setdefault(timeline_kind, deque()).append(item)
-            unmatched_by_kind.setdefault(timeline_kind, deque()).append(item)
-
-        for source, row in rows:
-            if source != "operational":
-                continue
-            event = _normalize_operational_node_event(row)
-            timeline_kind = _timeline_event_group(event)
-            if timeline_kind is None:
-                continue
-            recent = recent_by_kind.get(timeline_kind)
-            if recent:
-                event = _normalize_operational_node_event(row, [recent[-1].row])
-            unmatched = unmatched_by_kind.get(timeline_kind)
-            if unmatched:
-                while unmatched:
-                    item = unmatched.popleft()
-                    item.suppressed = True
-                unmatched_by_kind.pop(timeline_kind, None)
-            push_ready(event)
-
-        finalize_before(cutoff, inclusive=True)
-        yield from drain_ready(cutoff, inclusive=True)
-
-    for source, created_at, row in merged_rows:
-        if group_time is None:
-            group_time = created_at
-        if created_at != group_time:
-            yield from process_group(group_time, group_rows)
-            group_rows = []
-            group_time = created_at
-        group_rows.append((source, row))
-    if group_time is not None:
-        yield from process_group(group_time, group_rows)
-    while pending_detections:
-        finalize_detection(pending_detections.popleft())
-    yield from drain_ready(None)
-
-
-def _timeline_events_for_node(
-    core_id: str,
-    node_id: int,
-    *,
-    start_at: datetime,
-    end_at: datetime,
-    operational_max_id: int | None = None,
-    detection_max_id: int | None = None,
-) -> list[dict[str, Any]]:
-    return list(
-        _iter_timeline_events_for_node(
-            core_id,
-            node_id,
-            start_at=start_at,
-            end_at=end_at,
-            operational_max_id=operational_max_id,
-            detection_max_id=detection_max_id,
-        )
-    )
-
-
-def _iter_numbered_timeline_events(
-    core_id: str,
-    node_id: int,
-    *,
-    start_at: datetime,
-    end_at: datetime,
-    snapshot: dict[str, int],
-    cursor_key: tuple[datetime, int, int] | None = None,
-) -> Iterator[dict[str, Any]]:
-    scan_start = (cursor_key[0] if cursor_key else start_at).replace(hour=0, minute=0, second=0, microsecond=0)
-    day = None
-    counts: dict[str, int] = {}
-    for event in _iter_timeline_events_for_node(core_id, node_id, start_at=scan_start, end_at=end_at, **snapshot):
-        key = _timeline_event_sort_key(event)
-        event_day = key[0].date()
-        if event_day != day:
-            day = event_day
-            counts.clear()
-        group = _timeline_event_group(event)
-        if group is not None:
-            counts[group] = counts.get(group, 0) + 1
-            event["daily_occurrence_index"] = counts[group]
-        if key[0] >= start_at and (cursor_key is None or key > cursor_key):
-            yield event
-
-
-def _timeline_event_metadata(core_id: str, node_id: int) -> dict[str, Any]:
-    key = node_key(core_id, node_id)
-    operational = operational_events.timeline_event_metadata(core_id=core_id, node_id=node_id)
-    detection = task_center.metrics.timeline_detection_event_metadata(key)
-    start_values = [
-        parsed
-        for value in (operational.get("start_at"), detection.get("start_at"))
-        if (parsed := _parse_iso_datetime(value)) is not None
-    ]
-    end_values = [
-        parsed
-        for value in (operational.get("end_at"), detection.get("end_at"))
-        if (parsed := _parse_iso_datetime(value)) is not None
-    ]
-    history_start = min(start_values) if start_values else None
-    history_end = max(end_values) if end_values else None
-    operational_start = _parse_iso_datetime(operational.get("start_at"))
-    detection_start = _parse_iso_datetime(detection.get("start_at"))
-    if detection_start is not None and (operational_start is None or detection_start < operational_start):
-        boundary_events = _timeline_events_for_node(
-            core_id,
-            node_id,
-            start_at=detection_start,
-            end_at=detection_start + timedelta(seconds=NEARBY_DETECTION_EVENT_SECONDS),
-        )
-        if boundary_events:
-            history_start = min(_timeline_event_sort_key(event)[0] for event in boundary_events)
-    return {
-        "history_start_ms": _safe_local_timestamp_ms(history_start) if history_start is not None else None,
-        "history_end_ms": _safe_local_timestamp_ms(history_end) if history_end is not None else None,
-        "version": {
-            "operational": operational,
-            "detection": detection,
-        },
-    }
-
-
-def _timeline_datetime_from_ms(value: int, field_name: str) -> datetime:
-    try:
-        return datetime.fromtimestamp(int(value) / 1000)
-    except (OverflowError, OSError, ValueError) as error:
-        raise HTTPException(status_code=422, detail=f"invalid {field_name}") from error
-
-
-def _validate_timeline_window(start_ms: int, end_ms: int) -> tuple[datetime, datetime]:
-    start_at = _timeline_datetime_from_ms(start_ms, "start_ms")
-    end_at = (
-        _timeline_datetime_from_ms(end_ms, "end_ms")
-        + timedelta(milliseconds=1)
-        - timedelta(microseconds=1)
-    )
-    if int(end_ms) <= int(start_ms):
-        raise HTTPException(status_code=422, detail="end_ms must be greater than start_ms")
-    return start_at, end_at
-
-
-def _timeline_counts(events: list[dict[str, Any]]) -> dict[str, int]:
-    counts = {kind: 0 for kind in TIMELINE_EVENT_KINDS}
-    for event in events:
-        kind = _timeline_event_group(event)
-        if kind is not None:
-            counts[kind] += 1
-    return counts
-
-
-def _timeline_revision(
-    events: list[dict[str, Any]],
-    *,
-    start_ms: int,
-    end_ms: int,
-    global_version: dict[str, Any],
-    bucket_count: int | None = None,
-) -> str:
-    source = {
-        "version": TIMELINE_EVENT_CURSOR_VERSION,
-        "start_ms": int(start_ms),
-        "end_ms": int(end_ms),
-        "bucket_count": bucket_count,
-        "global_version": global_version,
-        "events": [
-            [event.get("id"), event.get("created_at"), event.get("timeline_kind"), event.get("daily_occurrence_index")]
-            for event in events
-        ],
-    }
-    encoded = json.dumps(source, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:20]
-
-
-def _timeline_page_snapshot(core_id: str, node_id: int) -> dict[str, int]:
-    operational = operational_events.timeline_event_metadata(core_id=core_id, node_id=node_id)
-    detection = task_center.metrics.timeline_detection_event_metadata(node_key(core_id, node_id))
-    return {
-        "operational_max_id": max(0, int(operational.get("max_id") or 0)),
-        "detection_max_id": max(0, int(detection.get("max_id") or 0)),
-    }
-
-
-def _timeline_page_revision(
-    *,
-    core_id: str,
-    node_id: int,
-    start_ms: int,
-    end_ms: int,
-    snapshot: dict[str, int],
-    total_count: int,
-) -> str:
-    source = {
-        "version": TIMELINE_EVENT_CURSOR_VERSION,
-        "core_id": str(core_id),
-        "node_id": int(node_id),
-        "start_ms": int(start_ms),
-        "end_ms": int(end_ms),
-        "snapshot": snapshot,
-        "total_count": max(0, int(total_count)),
-    }
-    encoded = json.dumps(source, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:20]
-
-
-def _timeline_encode_cursor(
-    *,
-    core_id: str,
-    node_id: int,
-    start_ms: int,
-    end_ms: int,
-    revision: str,
-    snapshot: dict[str, int],
-    total_count: int,
-    event: dict[str, Any],
-) -> str:
-    source, event_id = _timeline_event_storage_ref(event)
-    payload = {
-        "v": TIMELINE_EVENT_CURSOR_VERSION,
-        "core_id": str(core_id),
-        "node_id": int(node_id),
-        "start_ms": int(start_ms),
-        "end_ms": int(end_ms),
-        "revision": str(revision),
-        "snapshot": {
-            "operational_max_id": int(snapshot["operational_max_id"]),
-            "detection_max_id": int(snapshot["detection_max_id"]),
-        },
-        "total_count": max(0, int(total_count)),
-        "created_at": str(event.get("created_at") or ""),
-        "source": source,
-        "id": event_id,
-    }
-    encoded = json.dumps(payload, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    return base64.urlsafe_b64encode(encoded).decode("ascii").rstrip("=")
-
-
-def _timeline_decode_cursor(
-    cursor: str,
-    *,
-    core_id: str,
-    node_id: int,
-    start_ms: int,
-    end_ms: int,
-) -> dict[str, Any]:
-    try:
-        raw = cursor.encode("ascii")
-        raw += b"=" * (-len(raw) % 4)
-        payload = json.loads(base64.urlsafe_b64decode(raw).decode("utf-8"))
-        if not isinstance(payload, dict):
-            raise ValueError("cursor payload must be an object")
-        if int(payload.get("v")) != TIMELINE_EVENT_CURSOR_VERSION:
-            raise ValueError("cursor version mismatch")
-        if str(payload.get("core_id")) != str(core_id) or int(payload.get("node_id")) != int(node_id):
-            raise ValueError("cursor node mismatch")
-        if int(payload.get("start_ms")) != int(start_ms) or int(payload.get("end_ms")) != int(end_ms):
-            raise ValueError("cursor range mismatch")
-        snapshot_payload = payload.get("snapshot")
-        if not isinstance(snapshot_payload, dict):
-            raise ValueError("cursor snapshot is invalid")
-        snapshot = {
-            "operational_max_id": int(snapshot_payload.get("operational_max_id")),
-            "detection_max_id": int(snapshot_payload.get("detection_max_id")),
-        }
-        if any(value < 0 for value in snapshot.values()):
-            raise ValueError("cursor snapshot is invalid")
-        total_count = int(payload.get("total_count"))
-        if total_count < 0:
-            raise ValueError("cursor total count is invalid")
-        revision = _timeline_page_revision(
-            core_id=core_id,
-            node_id=node_id,
-            start_ms=start_ms,
-            end_ms=end_ms,
-            snapshot=snapshot,
-            total_count=total_count,
-        )
-        if str(payload.get("revision") or "") != revision:
-            raise ValueError("cursor revision mismatch")
-        source = str(payload.get("source") or "")
-        if source not in TIMELINE_EVENT_SOURCE_ORDER:
-            raise ValueError("cursor source is invalid")
-        created_at = _parse_iso_datetime(str(payload.get("created_at") or ""))
-        if created_at is None:
-            raise ValueError("cursor time is invalid")
-        event_id = int(payload.get("id"))
-        if event_id <= 0:
-            raise ValueError("cursor id is invalid")
-        if event_id > snapshot[f"{source}_max_id"]:
-            raise ValueError("cursor id exceeds snapshot")
-    except (binascii.Error, json.JSONDecodeError, UnicodeDecodeError, TypeError, ValueError) as error:
-        raise HTTPException(status_code=422, detail="invalid timeline cursor") from error
-    return {
-        "key": (created_at, TIMELINE_EVENT_SOURCE_ORDER[source], event_id),
-        "snapshot": snapshot,
-        "revision": revision,
-        "total_count": total_count,
-    }
+    return _timeline_queries().node_events_response(core_id, node_id, limit, before, cursor)
 
 
 def _timeline_events_page_response(
@@ -2436,83 +1117,9 @@ def _timeline_events_page_response(
     limit: int,
     cursor: str | None,
 ) -> dict[str, Any]:
-    start_at, end_at = _validate_timeline_window(start_ms, end_ms)
-    page_limit = max(1, min(TIMELINE_EVENT_PAGE_LIMIT_MAX, int(limit)))
-    probe_limit = page_limit + 1
-    if cursor:
-        decoded_cursor = _timeline_decode_cursor(
-            cursor,
-            core_id=core_id,
-            node_id=node_id,
-            start_ms=start_ms,
-            end_ms=end_ms,
-        )
-        snapshot = decoded_cursor["snapshot"]
-        revision = str(decoded_cursor["revision"])
-        cursor_key = decoded_cursor["key"]
-        total_count = int(decoded_cursor["total_count"])
-        events_probe: list[dict[str, Any]] = []
-        for event in _iter_numbered_timeline_events(
-            core_id,
-            node_id,
-            start_at=start_at,
-            end_at=end_at,
-            snapshot=snapshot,
-            cursor_key=cursor_key,
-        ):
-            events_probe.append(event)
-            if len(events_probe) >= probe_limit:
-                break
-    else:
-        snapshot = _timeline_page_snapshot(core_id, node_id)
-        cursor_key = None
-        events_probe = []
-        total_count = 0
-        for event in _iter_numbered_timeline_events(
-            core_id,
-            node_id,
-            start_at=start_at,
-            end_at=end_at,
-            snapshot=snapshot,
-        ):
-            total_count += 1
-            if len(events_probe) < probe_limit:
-                events_probe.append(event)
-        revision = _timeline_page_revision(
-            core_id=core_id,
-            node_id=node_id,
-            start_ms=start_ms,
-            end_ms=end_ms,
-            snapshot=snapshot,
-            total_count=total_count,
-        )
-    page_events = events_probe[:page_limit]
-    has_more = len(events_probe) > page_limit
-    next_cursor = None
-    if has_more and page_events:
-        next_cursor = _timeline_encode_cursor(
-            core_id=core_id,
-            node_id=node_id,
-            start_ms=start_ms,
-            end_ms=end_ms,
-            revision=revision,
-            snapshot=snapshot,
-            total_count=total_count,
-            event=page_events[-1],
-        )
-    return {
-        "core_id": core_id,
-        "node_id": int(node_id),
-        "node_key": node_key(core_id, node_id),
-        "start_ms": int(start_ms),
-        "end_ms": int(end_ms),
-        "limit": page_limit,
-        "revision": revision,
-        "total_count": total_count,
-        "has_more": has_more,
-        "next_cursor": next_cursor,
-        "events": page_events,
-    }
+    return _timeline_queries().timeline_events_page_response(
+        core_id, node_id, start_ms=start_ms, end_ms=end_ms, limit=limit, cursor=cursor,
+    )
 
 
 def _timeline_events_summary_response(
@@ -2523,90 +1130,9 @@ def _timeline_events_summary_response(
     end_ms: int,
     bucket_count: int,
 ) -> dict[str, Any]:
-    start_at, end_at = _validate_timeline_window(start_ms, end_ms)
-    metadata = _timeline_event_metadata(core_id, node_id)
-    window_start_ms = int(start_ms)
-    window_end_ms = int(end_ms)
-    window_events = list(_iter_numbered_timeline_events(
-        core_id,
-        node_id,
-        start_at=start_at,
-        end_at=end_at,
-        snapshot={
-            "operational_max_id": int(metadata["version"]["operational"].get("max_id") or 0),
-            "detection_max_id": int(metadata["version"]["detection"].get("max_id") or 0),
-        },
-    ))
-    safe_bucket_count = max(1, min(1024, int(bucket_count)))
-    duration_ms = max(1, window_end_ms - window_start_ms)
-    buckets_by_index: dict[int, dict[str, Any]] = {}
-    representative_distances: dict[int, dict[str, int]] = {}
-    for event in window_events:
-        kind = _timeline_event_group(event)
-        if kind is None:
-            continue
-        event_ms = _timeline_event_time_ms(event)
-        bucket_index = min(
-            safe_bucket_count - 1,
-            max(0, ((event_ms - window_start_ms) * safe_bucket_count) // duration_ms),
-        )
-        bucket = buckets_by_index.setdefault(
-            bucket_index,
-            {
-                "index": bucket_index,
-                "start_ms": window_start_ms + (duration_ms * bucket_index) // safe_bucket_count,
-                "end_ms": window_start_ms + (duration_ms * (bucket_index + 1)) // safe_bucket_count,
-                "counts": {event_kind: 0 for event_kind in TIMELINE_EVENT_KINDS},
-                "representatives": {event_kind: None for event_kind in TIMELINE_EVENT_KINDS},
-            },
-        )
-        bucket["counts"][kind] += 1
-        midpoint_ms = (int(bucket["start_ms"]) + int(bucket["end_ms"])) // 2
-        distance = abs(event_ms - midpoint_ms)
-        kind_distances = representative_distances.setdefault(bucket_index, {})
-        current = bucket["representatives"][kind]
-        if (
-            current is None
-            or distance < kind_distances[kind]
-            or (distance == kind_distances[kind] and _timeline_event_sort_key(event) < _timeline_event_sort_key(current))
-        ):
-            bucket["representatives"][kind] = event
-            kind_distances[kind] = distance
-
-    return {
-        "core_id": core_id,
-        "node_id": int(node_id),
-        "node_key": node_key(core_id, node_id),
-        "history_start_ms": metadata["history_start_ms"],
-        "history_end_ms": metadata["history_end_ms"],
-        "global_start_ms": metadata["history_start_ms"],
-        "global_end_ms": metadata["history_end_ms"],
-        "window_start_ms": window_start_ms,
-        "window_end_ms": window_end_ms,
-        "total_count": len(window_events),
-        "counts": _timeline_counts(window_events),
-        "bucket_count": safe_bucket_count,
-        "revision": _timeline_revision(
-            window_events,
-            start_ms=window_start_ms,
-            end_ms=window_end_ms,
-            global_version=metadata["version"],
-            bucket_count=safe_bucket_count,
-        ),
-        "buckets": [buckets_by_index[index] for index in sorted(buckets_by_index)],
-    }
-
-
-def _parse_iso_datetime(value: Any) -> datetime | None:
-    if not isinstance(value, str) or not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError:
-        return None
-    if parsed.tzinfo is not None:
-        return parsed.astimezone().replace(tzinfo=None)
-    return parsed
+    return _timeline_queries().timeline_events_summary_response(
+        core_id, node_id, start_ms=start_ms, end_ms=end_ms, bucket_count=bucket_count,
+    )
 
 
 def _preview_history_datetime_range(
@@ -2646,7 +1172,9 @@ SENSITIVE_CONFIG_PATH_PARTS = ("token", "password", "secret")
 
 def _redact_config_value(path: str, value: Any) -> Any:
     lowered = path.lower()
-    if any(part in lowered for part in SENSITIVE_CONFIG_PATH_PARTS):
+    if any(part in lowered for part in SENSITIVE_CONFIG_PATH_PARTS) or (
+        lowered.startswith("proxy.egresses.") and lowered.endswith(".username")
+    ):
         return "***"
     if isinstance(value, dict):
         return {
@@ -2683,6 +1211,7 @@ def _config_diff_response(current_raw: dict[str, Any], next_raw: dict[str, Any],
     next_config, normalized_raw, warnings, restart_required, replan_required, changed_fields = _validate_settings_raw(
         next_raw,
         current_raw,
+        from_backup=backup_id is not None,
     )
     _ = next_config
     changes = [
@@ -2743,12 +1272,11 @@ async def _apply_normalized_settings_config_locked(
         normalized_raw,
         next_config,
         request_replan=replan_required,
+        auth_session_invalidated=auth_session_invalidated,
     )
     await _broadcast_core_config_updates()
     _invalidate_read_snapshot_cache()
     notification_service.request_evaluate("settings_updated")
-    if auth_session_invalidated:
-        active_auth_tokens.clear()
     return _settings_config_response(
         normalized_raw,
         next_config,
@@ -2908,12 +1436,14 @@ def _live_stop_condition_still_applies(reason: str, session: dict[str, Any]) -> 
             or (connection is not None and core_registry.connections.get(core_id) is not connection)
         )
     if reason == "node_stopped":
-        node = task_center.nodes.get(str(session["node_key"]))
-        return node is None or _node_is_config_tombstone(str(session["node_key"])) or not bool(node.status)
-    if reason == "frame_timeout" and session.get("stream_mode") == "ws":
+        key = str(session["node_key"])
+        node = task_center.nodes.get(key)
+        return node is None or _node_is_config_tombstone(key) or task_center.is_maintenance_target(key) or not node.status
+    if reason == "frame_timeout":
         now = datetime.now()
         waited = (now - session["started_at"]).total_seconds()
-        if not session["core_ws_connected"] and waited > LIVE_STREAM_CONNECT_TIMEOUT_SECONDS:
+        if (session.get("stream_mode") == "ws" and not session["core_ws_connected"]
+                and waited > LIVE_STREAM_CONNECT_TIMEOUT_SECONDS):
             return True
         if session["frame_version"] == 0:
             return waited > LIVE_PREVIEW_COMMAND_TIMEOUT_SECONDS
@@ -2925,6 +1455,8 @@ def _live_stop_condition_still_applies(reason: str, session: dict[str, Any]) -> 
 async def _send_live_control(connection: CoreConnection, message_type: str, payload: dict[str, Any]) -> None:
     async with asyncio.timeout(1.0):
         async with connection.send_lock:
+            if message_type == "live.start":
+                task_center.require_no_maintenance(node_key=node_key(connection.core_id, payload["node_id"]))
             await connection.websocket.send_json({"type": message_type, "payload": payload})
 
 
@@ -3014,23 +1546,8 @@ async def _set_live_session_error(session_id: str, error: Exception | str) -> No
             frame_event.set()
 
 
-def _update_live_fps(session: dict[str, Any]) -> None:
-    timestamps = session["frame_timestamps"]
-    cutoff = time.monotonic() - 2.0
-    while timestamps and timestamps[0] <= cutoff:
-        timestamps.popleft()
-    session["fps"] = len(timestamps) / 2.0
-
-
 def _mark_live_frame(session: dict[str, Any]) -> None:
-    session["frame_version"] = int(session.get("frame_version") or 0) + 1
-    session["last_frame_at"] = session["last_activity_at"] = datetime.now()
-    session["last_error"] = None
-    session["state"] = "streaming"
-    if (frame_event := session.get("frame_event")) is not None:
-        session["frame_timestamps"].append(time.monotonic())
-        _update_live_fps(session)
-        frame_event.set()
+    live_stream.mark_live_frame(session, now=datetime.now, monotonic=time.monotonic)
 
 
 async def _set_live_session_frame(
@@ -3075,6 +1592,9 @@ async def _live_preview_loop(session_id: str) -> None:
                 live_settings=(session["compression_mode"], session["max_edge"], session["quality"]),
             )
             await _set_live_session_frame(session_id, data, size=_live_jpeg_dimensions(data))
+        except MaintenanceConflict:
+            await _stop_live_session(session_id, "node_stopped")
+            return
         except asyncio.TimeoutError:
             await _stop_live_session(session_id, "frame_timeout")
             return
@@ -3101,7 +1621,7 @@ async def _live_preview_watchdog(session_id: str) -> None:
             reason = "core_offline"
         elif _live_stop_condition_still_applies("node_stopped", session):
             reason = "node_stopped"
-        elif session.get("stream_mode") == "ws" and _live_stop_condition_still_applies("frame_timeout", session):
+        elif _live_stop_condition_still_applies("frame_timeout", session):
             reason = "frame_timeout"
         if reason is not None:
             stopped = await _stop_live_session(session_id, reason, only_if_invalid=True)
@@ -3262,6 +1782,8 @@ async def _runtime_window_cleanup_loop() -> None:
     while True:
         try:
             await asyncio.sleep(RUNTIME_WINDOW_CLEANUP_INTERVAL_SECONDS)
+            if task_center.lifecycle_state in {"stopped", "paused"} and task_center.node_tombstones:
+                await task_center.reconcile_node_tombstones()
             await _cleanup_expired_runtime_windows()
         except asyncio.CancelledError:
             raise
@@ -3352,6 +1874,7 @@ async def _runtime_windows_reconcile_loop(reason: str) -> None:
 async def _startup_backend_runtime() -> None:
     global preview_worker_task, runtime_window_cleanup_task
     _validate_backend_startup_security()
+    recovering_binding = proxy_bindings.restore_guard()
     await _cleanup_expired_runtime_windows()
     if task_center.node_tombstones:
         await task_center.reconcile_node_tombstones()
@@ -3361,11 +1884,12 @@ async def _startup_backend_runtime() -> None:
     if runtime_window_cleanup_task is None or runtime_window_cleanup_task.done():
         runtime_window_cleanup_task = asyncio.create_task(_runtime_window_cleanup_loop())
     await notification_service.start()
-    if _backend_startup_automation_enabled:
+    if _backend_startup_automation_enabled and not recovering_binding:
         await _maybe_resume_after_backend_auto_restart()
 
 
 async def _shutdown_backend_runtime() -> None:
+    await proxy_bindings.shutdown()
     await notification_service.stop()
     connect_tasks = tuple(core_connect_tasks)
     for task in connect_tasks:
@@ -3503,6 +2027,7 @@ async def _after_production_core_connect(connection: CoreConnection) -> None:
     if core_registry.connections.get(connection.core_id) is not connection:
         return
     _wake_preview_worker("core_connect")
+    await core_registry.send_proxy_config_update(connection)
     try:
         await task_center.reconcile_node_tombstones()
     except Exception as error:
@@ -3673,6 +2198,7 @@ async def card_preview(
         or not core_registry.has_configured_node(core_id, node_id)
     ):
         raise HTTPException(status_code=404, detail="node not found")
+    task_center.require_no_maintenance(node_key=node.key)
     if _live_session_is_active():
         raise HTTPException(status_code=409, detail="live preview is active")
     if not bool(node.status):
@@ -3681,6 +2207,8 @@ async def card_preview(
         raise HTTPException(status_code=409, detail="core is not connected")
     try:
         data = await _get_card_preview(core_id, node_id)
+    except MaintenanceConflict:
+        raise
     except CardPreviewConflict as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     except asyncio.TimeoutError as error:
@@ -3711,6 +2239,7 @@ async def start_live_preview(
         or not core_registry.has_configured_node(core_id, node_id)
     ):
         raise HTTPException(status_code=404, detail="node not found")
+    task_center.require_no_maintenance(node_key=node_key_value)
     if not bool(node.status):
         raise HTTPException(status_code=409, detail="node is not running")
     if core_id not in _connected_non_test_core_ids():
@@ -3724,12 +2253,13 @@ async def start_live_preview(
         )
     now = datetime.now()
     async with live_session_lock:
+        task_center.require_no_maintenance(node_key=node_key_value)
         if live_session is not None:
             raise HTTPException(status_code=409, detail="another live preview session is active")
         connection = core_registry.connections.get(core_id)
         capabilities = connection.capabilities if connection is not None else {}
         stream_mode = "ws" if not capabilities.get("test_mode") and capabilities.get("live_stream") == "ws" else "poll"
-        input_supported = stream_mode == "ws" and bool(capabilities.get("live_input"))
+        input_supported = stream_mode == "ws" and capabilities.get("live_input") is True
         codecs = capabilities.get("live_stream_codecs")
         codec = "h264" if (
             stream_mode == "ws" and payload.preferred_codec == "h264" and isinstance(codecs, list) and "h264" in codecs
@@ -3758,6 +2288,8 @@ async def start_live_preview(
             "codec_mime": None,
             "fmp4_init": None,
             "fmp4_init_gen": 0,
+            "fmp4_gen_ready": False,
+            "fmp4_init_at": None,
             "fmp4_chunks": deque(),
             "fmp4_bytes": 0,
             "fmp4_last_seq": 0,
@@ -3779,7 +2311,6 @@ async def start_live_preview(
             "capture_mode": None,
             "frame_width": None,
             "frame_height": None,
-            "fps": 0.0,
             "frame_timestamps": deque(),
             "stream_stats": None,
         }
@@ -3803,6 +2334,9 @@ async def start_live_preview(
             if codec == "h264":
                 start["codec"] = codec
             await _send_live_control(connection, "live.start", start)
+        except MaintenanceConflict:
+            await _stop_live_session(session_id, "node_stopped")
+            raise
         except (TimeoutError, OSError, RuntimeError, WebSocketDisconnect) as error:
             await _stop_live_session(session_id, "core_offline")
             raise HTTPException(status_code=502, detail="failed to start core live stream") from error
@@ -3874,17 +2408,7 @@ async def stop_live_preview(
 
 
 def _live_ws_json(message: dict[str, Any]) -> dict[str, Any] | None:
-    text = message.get("text")
-    try:
-        if (
-            not isinstance(text, str) or len(text) > LIVE_STREAM_TEXT_MAX_BYTES
-            or len(text.encode("utf-8")) > LIVE_STREAM_TEXT_MAX_BYTES
-        ):
-            return None
-        value = json.loads(text)
-    except (ValueError, RecursionError):
-        return None
-    return value if isinstance(value, dict) else None
+    return live_stream.live_ws_json(message, max_bytes=LIVE_STREAM_TEXT_MAX_BYTES)
 
 
 async def _live_ws_hello(websocket: WebSocket) -> dict[str, Any]:
@@ -3895,175 +2419,32 @@ async def _live_ws_hello(websocket: WebSocket) -> dict[str, Any]:
         return {}
 
 
-def _live_input_identity(payload: dict[str, Any]) -> dict[str, Any]:
-    identity = {}
-    if type(input_id := payload.get("id")) is int and 1 <= input_id <= 2_147_483_647:
-        identity["id"] = input_id
-    if (action := payload.get("action")) in ("tap", "swipe", "key"):
-        identity["action"] = action
-    return identity
-
-
 def _sanitize_live_input(payload: dict[str, Any], identity: dict[str, Any]) -> dict[str, Any] | None:
-    if (action := identity.get("action")) is None or ("id" in payload and "id" not in identity):
-        return None
-    if action == "key":
-        key = payload.get("key")
-        return {**identity, "key": key} if isinstance(key, str) and key in LIVE_INPUT_KEYCODES else None
-
-    fields = ("x", "y") if action == "tap" else ("x1", "y1", "x2", "y2")
-    coordinates = {field: payload.get(field) for field in fields}
-    # Both comparisons reject NaN and infinity without converting oversized integers to float.
-    if not all(type(value) in (int, float) and 0.0 <= value <= 1.0 for value in coordinates.values()):
-        return None
-    if action == "swipe":
-        duration = payload.get("duration_ms", 200)
-        if type(duration) is not int or not 50 <= duration <= 2000:
-            return None
-        coordinates["duration_ms"] = duration
-    return {**identity, **coordinates}
+    return live_stream.sanitize_live_input(payload, identity, keycodes=LIVE_INPUT_KEYCODES)
 
 
 def _sanitize_live_input_ack(payload: dict[str, Any]) -> dict[str, Any] | None:
-    identity = _live_input_identity(payload)
-    if (action := identity.get("action")) is None or type(ok := payload.get("ok")) is not bool:
-        return None
-    ack = {**identity, "ok": ok}
-    if ok and action == "key":
-        if isinstance(key := payload.get("key"), str) and key in LIVE_INPUT_KEYCODES:
-            ack["key"] = key
-    elif ok:
-        for field in ("x", "y"):
-            if type(value := payload.get(field)) is int and 0 <= value <= 4096:
-                ack[field] = value
-    elif isinstance(error := payload.get("error"), str):
-        ack["error"] = error[:256]
-    return ack
-
-
-def _queue_live_input_ack(session: dict[str, Any], viewer_gen: int, ack: dict[str, Any]) -> None:
-    session["viewer_input_acks"].append((viewer_gen, {"type": "input.ack", **ack}))
-    session["frame_event"].set()
-
-
-def _live_jpeg_dimensions(data: bytes) -> tuple[int, int] | None:
-    if not data.startswith(b"\xff\xd8") or not data.endswith(b"\xff\xd9"):
-        return None
-    # Read SOF before scan data; JPEG dimensions do not require decoding the image.
-    offset = 2
-    while offset + 3 < len(data) and data[offset] == 0xFF:
-        offset += 1
-        if data[offset] == 0xFF:
-            continue
-        marker = data[offset]
-        length = int.from_bytes(data[offset + 1:offset + 3], "big")
-        if marker in (0xDA, 0xD9) or length < 2 or offset + 1 + length > len(data):
-            return None
-        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC) and length >= 8:
-            height = int.from_bytes(data[offset + 4:offset + 6], "big")
-            width = int.from_bytes(data[offset + 6:offset + 8], "big")
-            return (width, height) if 1 <= width <= 4096 and 1 <= height <= 4096 else None
-        offset += 1 + length
-    return None
-
-
-def _sanitize_live_stream_stats(payload: dict[str, Any]) -> dict[str, Any] | None:
-    def _non_neg_float(key: str, limit: float = 60_000.0) -> float | None:
-        val = payload.get(key)
-        if type(val) not in (int, float) or not (0.0 <= val <= limit):
-            return None
-        return round(float(val), 1)
-
-    def _non_neg_int(key: str, limit: int = 100_000) -> int | None:
-        val = payload.get(key)
-        if type(val) is not int or not (0 <= val <= limit):
-            return None
-        return val
-
-    capture_ms = _non_neg_float("capture_ms")
-    encode_ms = _non_neg_float("encode_ms")
-    send_ms = _non_neg_float("send_ms")
-    avg_kb = _non_neg_float("avg_kb", limit=32_768.0)
-    captured = _non_neg_int("captured")
-    sent = _non_neg_int("sent")
-    skipped_static = _non_neg_int("skipped_static")
-    bitrate_kb_s = _non_neg_float("bitrate_kb_s", limit=100_000.0)
-    if None in (capture_ms, encode_ms, send_ms, avg_kb, captured, sent, skipped_static):
-        return None
-    if "bitrate_kb_s" in payload and bitrate_kb_s is None:
-        return None
-    return {
-        "capture_ms": capture_ms,
-        "encode_ms": encode_ms,
-        "send_ms": send_ms,
-        "captured": captured,
-        "sent": sent,
-        "skipped_static": skipped_static,
-        "avg_kb": avg_kb,
-        "bitrate_kb_s": bitrate_kb_s,
-    }
+    return live_stream.sanitize_live_input_ack(payload, _live_input_identity(payload), keycodes=LIVE_INPUT_KEYCODES)
 
 
 def _set_live_fmp4_init(session: dict[str, Any], data: bytes | None, init_gen: int = 0) -> None:
-    session["fmp4_init"] = data
-    session["fmp4_init_gen"] = init_gen
-    session["fmp4_chunks"].clear()
-    session["fmp4_bytes"] = 0
+    live_stream.set_live_fmp4_init(session, data, init_gen, monotonic=time.monotonic)
 
 
 def _accept_live_fmp4(session: dict[str, Any], data: bytes) -> None:
-    packet = parse_ldmp_packet(data, max_bytes=PREVIEW_UPLOAD_MAX_BYTES)
-    if packet.kind == LDMP_INIT:
-        _set_live_fmp4_init(session, data, packet.init_gen)
-        session["frame_event"].set()
-        return
-    if session["fmp4_init"] is None or packet.init_gen != session["fmp4_init_gen"]:
-        raise ValueError("LDMP media does not match the current init segment")
-    if packet.seq <= session["fmp4_last_seq"]:
-        raise ValueError("LDMP media sequence is out of order")
-    chunks = session["fmp4_chunks"]
-    chunks.append((packet.seq, packet.kind == LDMP_KEYFRAME, packet.init_gen, data))
-    session["fmp4_last_seq"] = packet.seq
-    total = session["fmp4_bytes"] + len(data)
-    while len(chunks) > LIVE_FMP4_MAX_CHUNKS or total > LIVE_FMP4_MAX_BYTES:
-        total -= len(chunks.popleft()[3])
-    session["fmp4_bytes"] = total
-    _mark_live_frame(session)
+    live_stream.accept_live_fmp4(
+        session,
+        data,
+        upload_max_bytes=PREVIEW_UPLOAD_MAX_BYTES,
+        max_bytes=LIVE_FMP4_MAX_BYTES,
+        max_chunks=LIVE_FMP4_MAX_CHUNKS,
+        set_init=_set_live_fmp4_init,
+        mark_frame=_mark_live_frame,
+    )
 
 
 def _accept_live_meta(session: dict[str, Any], payload: dict[str, Any]) -> None:
-    capture_mode, codec, mime = (payload.get(key) for key in ("capture_mode", "codec", "codec_mime"))
-    width, height = payload.get("width"), payload.get("height")
-    if capture_mode not in ("raw", "fallback_png", "h264"):
-        return
-    if "codec" in payload and codec not in ("jpeg", "h264"):
-        return
-    if "codec_mime" in payload and not (
-        isinstance(mime, str) and len(mime) <= 64 and mime.isprintable() and mime.isascii()
-        and re.fullmatch(r'video/mp4;\s*codecs="avc1\.[0-9a-fA-F]{6}"', mime)
-    ):
-        return
-    for field, value in (("width", width), ("height", height)):
-        if field in payload and not (type(value) is int and 1 <= value <= 4096):
-            return
-    current_codec = session["codec"]
-    if current_codec == "jpeg" and (codec == "h264" or capture_mode == "h264"):
-        return
-    if current_codec == "h264":
-        if codec == "jpeg":
-            _set_live_fmp4_init(session, None)
-            session["codec"] = "jpeg"
-            session["codec_mime"] = None
-        elif capture_mode == "h264" and mime is not None:
-            # New metadata precedes its init; old fragments must not follow the new status.
-            _set_live_fmp4_init(session, None)
-            session["codec_mime"] = mime
-    session["capture_mode"] = capture_mode
-    if width is not None:
-        session["frame_width"] = width
-    if height is not None:
-        session["frame_height"] = height
-    session["frame_event"].set()
+    live_stream.accept_live_meta(session, payload, clear_init=_set_live_fmp4_init)
 
 
 def _live_core_ws_is_current(session: dict[str, Any], websocket: WebSocket) -> bool:
@@ -4160,7 +2541,7 @@ async def core_live_stream(websocket: WebSocket, core_id: str, node_id: int) -> 
                     if (
                         payload.get("type") == "live.heartbeat" and session["frame_version"] > 0
                         and (
-                            (session["codec"] == "h264" and capture_mode == "h264")
+                            (session["codec"] == "h264" and capture_mode == "h264" and session["fmp4_gen_ready"])
                             or (session["codec"] == "jpeg" and capture_mode in ("raw", "fallback_png")
                                 and payload.get("skipped_static") is True and valid_size)
                         )
@@ -4224,6 +2605,7 @@ async def _send_live_viewer(websocket: WebSocket, session: dict[str, Any], token
     sent_init_gen = 0
     next_seq: int | None = None
     keyframe_requested_at: float | None = None
+    waiting_init: bytes | None = None
 
     def still_current() -> bool:
         return (
@@ -4267,10 +2649,16 @@ async def _send_live_viewer(websocket: WebSocket, session: dict[str, Any], token
             if not still_current() or session.get("codec", "jpeg") != codec:
                 continue
 
+            wait_seconds = 1.0
             if is_h264:
                 if session["fmp4_init"] is not init:
                     continue
-                if init is not None and chunks:
+                if waiting_init is not init:
+                    waiting_init = init
+                    sent_init_gen = 0
+                    next_seq = None
+                    keyframe_requested_at = None
+                if init is not None:
                     pending = ()
                     if sent_init_gen == init_gen and next_seq is not None:
                         pending = tuple(chunk for chunk in chunks if chunk[0] >= next_seq)
@@ -4293,11 +2681,15 @@ async def _send_live_viewer(websocket: WebSocket, session: dict[str, Any], token
                                 break
                         if sent_init_gen != init_gen and keyframe_requested_at is None:
                             now = time.monotonic()
-                            last_request = session["fmp4_keyframe_requested_at"]
-                            if last_request is None or now - last_request >= LIVE_KEYFRAME_COOLDOWN_SECONDS:
-                                last_request = session["fmp4_keyframe_requested_at"] = now
-                                asyncio.create_task(_request_live_keyframe(session))
-                            keyframe_requested_at = last_request
+                            grace_remaining = session["fmp4_init_at"] + 0.5 - now
+                            if grace_remaining > 0 and not session["fmp4_gen_ready"]:
+                                wait_seconds = min(wait_seconds, grace_remaining)
+                            else:
+                                last_request = session["fmp4_keyframe_requested_at"]
+                                if last_request is None or now - last_request >= LIVE_KEYFRAME_COOLDOWN_SECONDS:
+                                    last_request = session["fmp4_keyframe_requested_at"] = now
+                                    asyncio.create_task(_request_live_keyframe(session))
+                                keyframe_requested_at = last_request
                     if sent_init_gen == init_gen:
                         for seq, _, _, packet in pending:
                             if not still_current() or session["fmp4_init"] is not init:
@@ -4322,7 +2714,6 @@ async def _send_live_viewer(websocket: WebSocket, session: dict[str, Any], token
                     async with asyncio.timeout(2.0):
                         await websocket.send_json({"type": "status", "payload": status})
                     last_status = status
-            wait_seconds = 1.0
             if keyframe_requested_at is not None and is_h264:
                 wait_seconds = min(wait_seconds, keyframe_requested_at + LIVE_KEYFRAME_WAIT_SECONDS - time.monotonic())
             try:
@@ -4393,7 +2784,8 @@ async def _receive_live_viewer(websocket: WebSocket, session: dict[str, Any], to
                     or session["viewer_ws_gen"] != viewer_gen or token not in active_auth_tokens
                 ):
                     return False
-                if session["core_ws_ready"] and _live_core_ws_is_current(session, core_ws):
+                if (session["core_ws_ready"] and _live_core_ws_is_current(session, core_ws)
+                        and not task_center.is_maintenance_target(session["node_key"])):
                     async with asyncio.timeout(1.0):
                         await core_ws.send_json({"type": "live.input", "viewer_gen": viewer_gen, **command})
                     continue
@@ -4492,6 +2884,7 @@ async def dashboard_status(_: None = Depends(_require_auth)) -> dict[str, Any]:
     )
     status["event_store_healthy"] = bool(_event_store_health_snapshot()["healthy"])
     status["poll_interval_seconds"] = config.console.poll_interval_seconds
+    status["proxy_summary"] = build_dashboard_proxy_summary(config, core_registry)
     return status
 
 
@@ -4816,7 +3209,9 @@ async def screenshot_emulator(index: int, screenshot_name: str | None = None) ->
 
 @router.post("/emulators/quitall")
 async def quit_all_emulators() -> dict[str, str | None]:
-    output = await _remote_command_output(lambda: remote_commands.quitall("default"))
+    async with config_apply_lock:
+        task_center.require_no_maintenance()
+        output = await _remote_command_output(lambda: remote_commands.quitall("default"))
     return {"output": output}
 
 
@@ -4836,7 +3231,7 @@ async def list_nodes() -> dict[str, list[dict[str, Any]]]:
         "nodes",
         lambda: read_snapshot_cache.get("nodes", build_snapshot),
     )
-    return {"nodes": nodes}
+    return {"nodes": attach_nodes_proxy_info(nodes, config, core_registry, proxy_bindings.state.verified)}
 
 
 @router.post("/nodes")
@@ -4847,7 +3242,8 @@ async def add_node(payload: AddNodeRequest) -> dict[str, Any]:
             if payload.runtime_windows is not None
             else None
         )
-        result = await task_center.add_node(payload.index, runtime_windows=windows)
+        async with config_apply_lock:
+            result = await task_center.add_node(payload.index, runtime_windows=windows)
         _invalidate_read_snapshot_cache()
         return result
     except ValueError as error:
@@ -5176,7 +3572,7 @@ async def get_core_node(core_id: str, node_id: int) -> dict[str, Any]:
     node = task_center.get_node(node_id, core_id=core_id)
     if node is None:
         raise HTTPException(status_code=404, detail="node not found")
-    return node
+    return {**node, "proxy": build_node_proxy_info(config, core_registry, core_id, node_id, proxy_bindings.state.verified)}
 
 
 @router.get("/cores/{core_id}/nodes/{node_id}/detection-events")
@@ -5215,6 +3611,7 @@ async def get_core_node_events(
     node_id: int,
     limit: int = Query(100, ge=1),
     before: str | None = None,
+    cursor: str | None = None,
     _: None = Depends(_require_auth),
 ) -> dict[str, Any]:
     core_id = _validate_core_id_for_http(core_id)
@@ -5223,9 +3620,10 @@ async def get_core_node_events(
     parsed_before = _parse_iso_datetime(before) if before else None
     if before and parsed_before is None:
         raise HTTPException(status_code=400, detail="invalid before")
+    decoded_cursor = _event_decode_cursor(cursor)
     return await read_aggregation_limiter.run(
         "node_events",
-        lambda: asyncio.to_thread(_node_events_response, core_id, node_id, limit, parsed_before),
+        lambda: asyncio.to_thread(_node_events_response, core_id, node_id, limit, parsed_before, decoded_cursor),
     )
 
 
@@ -5384,7 +3782,15 @@ async def get_node(index: int) -> dict[str, Any]:
     node = task_center.get_node(index)
     if node is None:
         raise HTTPException(status_code=404, detail="node not found")
-    return node
+    return {**node, "proxy": build_node_proxy_info(config, core_registry, "default", index, proxy_bindings.state.verified)}
+
+
+@router.get("/nodes/{index}/events")
+async def get_node_events(
+    index: int, limit: int = Query(100, ge=1), before: str | None = None,
+    cursor: str | None = None, _: None = Depends(_require_auth),
+) -> dict[str, Any]:
+    return await get_core_node_events("default", index, limit=limit, before=before, cursor=cursor)
 
 
 @router.patch("/nodes/{index}")
@@ -5401,7 +3807,9 @@ async def patch_node(index: int, payload: NodeConfigPatch) -> dict[str, Any]:
 async def remove_node(index: int, payload: RemoveNodeRequest | None = None) -> dict[str, Any]:
     try:
         quit_running = payload.quit_running if payload else False
-        result = await task_center.remove_node(index, quit_running=quit_running)
+        async with config_apply_lock:
+            result = await task_center.remove_node(index, quit_running=quit_running)
+            proxy_bindings.state.retain_nodes(task_center.node_configs)
         _invalidate_read_snapshot_cache()
         return result
     except KeyError as error:
@@ -5503,6 +3911,7 @@ async def get_scheduler_config() -> dict[str, Any]:
 async def put_scheduler_config(payload: SchedulerConfigRequest) -> dict[str, Any]:
     scheduler_raw = payload.model_dump(exclude_none=True)
     async with config_apply_lock:
+        task_center.require_no_maintenance()
         current_raw = load_raw_config()
         current_scheduler_raw = current_raw.get("scheduler")
         if not isinstance(current_scheduler_raw, dict):
@@ -5576,6 +3985,7 @@ async def list_settings_config_backups(
 
 
 @router.get("/settings/config/backups/{backup_id}/diff")
+@router.get("/settings/backups/{backup_id}/diff", include_in_schema=False)
 async def diff_settings_config_backup(backup_id: str, _: None = Depends(_require_auth)) -> dict[str, Any]:
     try:
         return await config_limiter.run(
@@ -5605,12 +4015,14 @@ async def restore_settings_config_backup(
     if payload is None or not payload.confirm:
         raise HTTPException(status_code=422, detail="confirm=true is required to restore a config backup")
     async with config_apply_lock:
+        task_center.require_no_maintenance()
         current_raw = load_raw_config()
         try:
             backup = config_backups.load(backup_id)
             next_config, normalized_raw, warnings, restart_required, replan_required, changed_fields = _validate_settings_raw(
                 backup["config"],
                 current_raw,
+                from_backup=True,
             )
         except KeyError as error:
             raise HTTPException(status_code=404, detail=str(error)) from error
@@ -5636,10 +4048,15 @@ async def restore_settings_config_backup(
     return response
 
 
+class CoreNotificationReferenceConflict(ValueError):
+    pass
+
+
 @router.put("/settings/config")
 async def put_settings_config(payload: SettingsConfigRequest) -> dict[str, Any]:
     global config
     async with config_apply_lock:
+        task_center.require_no_maintenance()
         current_raw = load_raw_config()
         current_scheduler_raw = current_raw.get("scheduler")
         if not isinstance(current_scheduler_raw, dict):
@@ -5655,6 +4072,8 @@ async def put_settings_config(payload: SettingsConfigRequest) -> dict[str, Any]:
             )
         except HTTPException:
             raise
+        except CoreNotificationReferenceConflict as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
         except (TypeError, ValueError) as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
 
@@ -5711,6 +4130,7 @@ def _apply_config_to_runtime(next_config: AppConfig) -> tuple[CoreCredentialInva
         task_center=task_center,
         operational_events=operational_events,
         event_recorder=_record_event,
+        core_registry=core_registry,
     )
     # Apply retention last so a failed runtime update leaves the shared store unchanged.
     operational_events.set_timeline_event_retention_days(next_config.console.timeline_event_retention_days)
@@ -5722,27 +4142,26 @@ async def _disconnect_invalidated_core_credentials(
 ) -> None:
     if not invalidations:
         return
+    core_ids = {invalidation.core_id for invalidation in invalidations}
+    with card_preview_tasks_lock:
+        cards = [task for key, task in card_preview_tasks.items() if key.rsplit(":", 1)[0] in core_ids]
+    with preview_capture_lock:
+        captures = [(key, capture) for key, capture in pending_preview_captures.items() if capture["core_id"] in core_ids]
+    previous_live_session = live_session
     try:
         await core_registry.disconnect_invalidated_credentials(invalidations)
     except Exception as error:
         log.warning(f"failed to disconnect invalidated core credentials: {error}")
-    core_ids = tuple(dict.fromkeys(invalidation.core_id for invalidation in invalidations))
-    for core_id in core_ids:
-        _cancel_card_preview_tasks(core_id=core_id)
-        _cancel_preview_captures("core credentials changed", core_id=core_id)
-        current_live_session = live_session
-        if current_live_session is None or str(current_live_session.get("core_id")) != core_id:
-            continue
-        connection = current_live_session.get("core_connection")
-        if connection is not None and not any(item.connection is connection for item in invalidations):
-            continue
-        try:
-            await _stop_live_session(
-                str(current_live_session["session_id"]),
-                "core_credentials_changed",
-            )
-        except Exception as error:
-            log.warning(f"failed to stop invalidated core live session {core_id}: {error}")
+    _cancel_card_preview_tasks(tasks=cards)
+    for key, capture in captures:
+        _discard_preview_capture(key, "core credentials changed", expected=capture)
+    if previous_live_session is not None and previous_live_session["core_id"] in core_ids:
+        connection = previous_live_session.get("core_connection")
+        if connection is None or any(item.connection is connection for item in invalidations):
+            try:
+                await _stop_live_session(str(previous_live_session["session_id"]), "core_credentials_changed")
+            except Exception as error:
+                log.warning(f"failed to stop invalidated core live session {previous_live_session['core_id']}: {error}")
     _invalidate_read_snapshot_cache()
     _wake_preview_worker("core_credentials_changed")
 
@@ -5765,6 +4184,8 @@ async def _apply_staged_config_update_locked(
     *,
     replan_reason: str = "scheduler config changed",
     request_replan: bool = True,
+    auth_session_invalidated: bool = False,
+    reconcile_tombstones: bool = True,
 ) -> None:
     global config, operational_events
     previous_raw = load_raw_config()
@@ -5779,6 +4200,7 @@ async def _apply_staged_config_update_locked(
         runtime_apply_attempted = True
         invalidated_credentials = tuple(_apply_config_to_runtime(next_config) or ())
         config = next_config
+        proxy_bindings.state.retain_nodes(next_config.node_keys)
     except Exception:
         try:
             await task_center.abort_config_update(prepared)
@@ -5797,6 +4219,7 @@ async def _apply_staged_config_update_locked(
                     task_center=task_center,
                     operational_events=previous_operational_events,
                     event_recorder=_record_event,
+                    core_registry=core_registry,
                 )
             except Exception as notification_restore_error:
                 log.warning(
@@ -5808,12 +4231,27 @@ async def _apply_staged_config_update_locked(
         except Exception as rollback_error:
             log.warning(f"failed to restore config file after staged config failure: {rollback_error}")
         raise
+    if core_registry.proxy_status_listener is not None:
+        core_registry.proxy_status_listener.prune(next_config)
+    previous_endpoints, next_endpoints = (
+        {entry.id: (entry.protocol_version, entry.host, entry.ddns_api_port_wan, entry.api_path)
+         for entry in current.proxy.receivers}
+        for current in (previous_config, next_config)
+    )
+    for receiver_id in list(proxy_receiver_revocations):
+        if previous_endpoints.get(receiver_id) != next_endpoints.get(receiver_id):
+            del proxy_receiver_revocations[receiver_id]
+    if auth_session_invalidated:
+        active_auth_tokens.clear()
+        if live_session is not None:
+            live_session["frame_event"].set()
     await _disconnect_invalidated_core_credentials(invalidated_credentials)
     try:
-        await task_center.finalize_config_update(prepared, reconcile=False)
+        finalize_options = {} if reconcile_tombstones else {"reconcile_tombstones": False}
+        await task_center.finalize_config_update(prepared, reconcile=False, **finalize_options)
     except Exception as finalize_error:
         log.warning(f"failed to finalize committed task center config update: {finalize_error}")
-    _prune_timeline_events_after_config_commit()
+    await asyncio.to_thread(_prune_timeline_events_after_config_commit)
     if request_replan:
         try:
             task_center.request_replan(replan_reason)
@@ -5821,11 +4259,24 @@ async def _apply_staged_config_update_locked(
             log.warning(f"failed to request scheduler replan after config commit: {replan_error}")
 
 
+async def _apply_proxy_binding_config(core_id: str, changes: dict) -> None:
+    raw = load_raw_config()
+    raw["proxy"] = proxy_config_to_raw(config.proxy)
+    current = raw["proxy"]["cores"][core_id]
+    if all(current[key] == value for key, value in changes.items()):
+        return
+    current.update(changes)
+    await _apply_staged_config_update_locked(
+        raw, parse_config(raw), request_replan=False, reconcile_tombstones=False,
+    )
+    _invalidate_read_snapshot_cache()
+
+
 async def _broadcast_core_config_updates() -> None:
     try:
         await core_registry.broadcast_core_configs()
-    except Exception:
-        pass
+    except Exception as error:
+        log.warning(f"failed to broadcast core configuration: {error}")
 
 
 def _auth_fields_changed(current_raw: dict[str, Any], next_raw: dict[str, Any]) -> bool:
@@ -5942,6 +4393,7 @@ def _settings_config_response(
     editable["hash_list"] = dict(app_config.hash_list)
     editable["screenshot_detection"] = screenshot_detection_to_raw(app_config.screenshot_detection)
     editable["notifications"] = notifications_raw
+    editable["proxy"] = proxy_config_to_public_raw(app_config.proxy)
     return {
         "config": editable,
         "password_configured": password_configured,
@@ -5949,6 +4401,7 @@ def _settings_config_response(
         "available_priorities": _available_priorities(),
         "references": _scheduler_references(editable["scheduler"], app_config.nodes),
         "recognition_references": _screenshot_detection_references(editable["screenshot_detection"]),
+        "proxy_references": proxy_references(app_config.proxy),
         "warnings": warnings,
         "field_groups": _settings_field_groups(),
         "restart_required": restart_required,
@@ -5961,6 +4414,8 @@ def _settings_config_response(
 def _validate_settings_raw(
     incoming_raw: dict[str, Any],
     current_raw: dict[str, Any],
+    *,
+    from_backup: bool = False,
 ) -> tuple[AppConfig, dict[str, Any], tuple[str, ...], bool, bool, list[str]]:
     if not isinstance(incoming_raw, dict):
         raise ValueError("settings config must be an object")
@@ -5976,6 +4431,7 @@ def _validate_settings_raw(
         "screenshot_detection",
         "nodes",
         "notifications",
+        "proxy",
     }
     unknown_top_level = sorted(set(incoming_raw) - allowed_top_level)
     if unknown_top_level:
@@ -6007,12 +4463,32 @@ def _validate_settings_raw(
     raw["console"] = _validate_console(raw.get("console"), current_raw.get("console", {}))
     raw["global_settings"] = _validate_global_settings(raw.get("global_settings"), current_global_settings)
     raw["cores"] = _validate_cores(raw.get("cores"), current_raw.get("cores"))
+    if "proxy" in incoming_raw or "proxy" in current_raw:
+        previous_proxy = current_raw.get("proxy", {})
+        if from_backup:
+            raw["proxy"] = deepcopy(incoming_raw.get("proxy", {}))
+        else:
+            raw["proxy"] = merge_proxy_secrets(incoming_raw.get("proxy", previous_proxy), previous_proxy)
+        try:
+            protect_proxy_deletions(raw["proxy"], previous_proxy, {core["id"] for core in raw["cores"]})
+        except ProxyReferenceConflict as error:
+            raise HTTPException(status_code=409, detail=str(error)) from None
     legacy_core_values_changed = raw["paths"] != current_paths or raw["global_settings"] != current_global_settings
     raw["runtime"] = _validate_runtime(raw.get("runtime"), current_raw.get("runtime", {}))
     raw["click_targets"] = _validate_click_targets(raw.get("click_targets"), current_raw.get("click_targets", {}))
     raw["hash_list"] = _validate_hash_list(raw.get("hash_list"), current_raw.get("hash_list", {}))
     if "notifications" in incoming_raw or "notifications" in current_raw:
         raw["notifications"] = _validate_notifications(raw.get("notifications"), current_raw.get("notifications", {}))
+        if "cores" in incoming_raw:
+            removed_cores = {core.id for core in parse_cores(current_raw.get("cores"))} - {
+                core["id"] for core in raw["cores"]
+            }
+            for policy in raw["notifications"]["policies"]:
+                core_id = policy["scope"].get("core_id")
+                if core_id in removed_cores:
+                    raise CoreNotificationReferenceConflict(
+                        f"notification policy {policy['id']!r} scope references unknown core {core_id!r}"
+                    )
     else:
         raw.pop("notifications", None)
     nodes = parse_nodes(raw.get("nodes"))
@@ -6043,6 +4519,8 @@ def _validate_settings_raw(
     raw["scheduler"] = scheduler_config_to_raw(scheduler)
 
     app_config = parse_config(raw)
+    if "proxy" in raw:
+        raw["proxy"] = proxy_config_to_raw(app_config.proxy)
     _validate_management_credentials_for_bind(
         os.environ.get(BACKEND_BIND_HOST_ENV, "127.0.0.1"),
         app_config.console.auth_username,
@@ -6404,6 +4882,7 @@ def _settings_field_groups() -> list[dict[str, Any]]:
         {"id": "notifications", "title": "通知与邮件", "risk": "high"},
         {"id": "recognition", "title": "卡死检测与点击", "risk": "high"},
         {"id": "nodes", "title": "节点配置", "risk": "high"},
+        {"id": "proxy", "title": "代理网关", "risk": "high"},
     ]
 
 
@@ -6623,7 +5102,15 @@ def _preview_upload_failure_message(result: Any) -> str | None:
 
 
 async def _preview_loop() -> None:
+    next_prune = time.monotonic()
+    prune_cursor = None
     while True:
+        if time.monotonic() >= next_prune:
+            next_prune = time.monotonic() + 3600
+            try:
+                prune_cursor = await core_registry.prune_expired_event_previews(prune_cursor)
+            except Exception as error:
+                log.warning(f"failed to prune expired event previews: {error}")
         try:
             await _request_preview_round()
         except asyncio.CancelledError:
@@ -6797,6 +5284,8 @@ async def _request_preview_round_for_core(
                     next_request_at = now + spacing
             if _live_session_is_active():
                 core_registry.record_preview_skip(node.core_id, node.node_id, "live_paused")
+                return
+            if task_center.is_maintenance_target(node.key):
                 return
             previous_status = core_registry.get_preview_status(node.core_id, node.node_id)
             try:
@@ -7132,7 +5621,17 @@ def create_app() -> FastAPI:
     )
     application.middleware("http")(require_management_auth)
     application.add_middleware(RuntimeCORSMiddleware, origins_provider=_runtime_cors_origins)
+
+    @application.exception_handler(MaintenanceConflict)
+    async def maintenance_conflict(_request: Request, error: MaintenanceConflict) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": str(error)})
+
     application.include_router(router)
+    application.include_router(make_proxy_router(
+        lambda: config, lambda: core_registry, _record_event, revocations=proxy_receiver_revocations,
+        binding_summary=lambda core_id: proxy_bindings.summary(core_id),
+    ))
+    application.include_router(make_binding_router(lambda: proxy_bindings))
     return application
 
 

@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import asyncio
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta
 import os
 from pathlib import Path
 import sqlite3
+import struct
 import tempfile
 import unittest
 from unittest.mock import patch
+
+from fastapi.testclient import TestClient
 
 from backend import api
 from ldplayer2_core.remote_commands import PreviewHistoryStore, RemoteCoreRegistry
@@ -171,6 +175,65 @@ class PreviewHistoryAtomicPersistenceTests(unittest.TestCase):
         history_dir = self.registry.preview_history_dir(self.core_id, self.node_id)
         self.assertEqual(list(history_dir.glob("*.jpg")), [])
         self.assertEqual(self.registry.preview_history_store.count(), 0)
+
+    def test_persistent_preview_rejects_oversized_png_before_decode_in_both_modes(self) -> None:
+        png = bytearray(preview_png(50))
+        struct.pack_into(">I", png, 16, 65536)
+        core = next(core for core in api.config.cores if core.id == self.core_id)
+        headers = {"X-Core-Token": core.token, "Content-Type": "image/png"}
+        with (
+            patch.object(api, "core_registry", self.registry),
+            patch("ldplayer2_core.remote_commands.cv2.imdecode", side_effect=AssertionError("must validate before decode")) as decode,
+            TestClient(api.app, raise_server_exceptions=False) as client,
+        ):
+            for kind in ("", "event"):
+                response = client.post(
+                    f"/cores/{self.core_id}/nodes/{self.node_id}/preview", content=bytes(png),
+                    headers={**headers, "X-Preview-Kind": kind},
+                )
+                self.assertEqual(response.status_code, 422, response.text)
+        decode.assert_not_called()
+        self.assertEqual(self.registry.preview_history_store.count(), 0)
+
+    def test_expired_event_previews_prune_stopped_and_retired_nodes_and_retry_locked_files(self) -> None:
+        now = datetime.now()
+        expired = now - timedelta(days=self.registry.config.console.preview_event_retention_days + 1)
+        stopped = self.registry._save_preview_history(
+            self.core_id, self.node_id, preview_png(50), expired, event_preview=True, extension=".png",
+        )
+        retired = self.registry._save_preview_history("retired", 999, self.data, expired, event_preview=True)
+        recent = self.registry._save_preview_history("retired", 999, self.data, now, event_preview=True)
+        normal = self.registry._save_preview_history("retired", 999, self.data, expired, event_preview=False)
+        image_id = stopped.stem
+        old_jpeg = stopped.with_suffix(".jpg")
+        old_thumb = stopped.with_name(f"{image_id}.timeline.thumb.jpg")
+        old_jpeg.write_bytes(self.data)
+        old_thumb.write_bytes(self.data)
+        original_unlink = Path.unlink
+
+        def unlink_locked(path, *args, **kwargs):
+            if path == stopped:
+                raise PermissionError("simulated Windows file in use")
+            return original_unlink(path, *args, **kwargs)
+
+        async def prune():
+            with patch.object(Path, "unlink", unlink_locked):
+                cursor = await self.registry.prune_expired_event_previews(limit=1)
+                self.assertTrue(stopped.exists())
+                self.assertTrue(retired.exists())
+                self.assertIsNotNone(cursor)
+                self.assertEqual(self.registry.preview_history_store.count(), 4)
+                cursor = await self.registry.prune_expired_event_previews(cursor, limit=1)
+                self.assertFalse(retired.exists())
+                self.assertIsNone(await self.registry.prune_expired_event_previews(cursor, limit=1))
+            self.assertIsNone(await self.registry.prune_expired_event_previews())
+
+        asyncio.run(prune())
+        for path in (stopped, retired, old_jpeg, old_thumb, stopped.with_name(f"{image_id}.thumb.jpg")):
+            self.assertFalse(path.exists())
+        self.assertTrue(recent.exists())
+        self.assertTrue(normal.exists())
+        self.assertEqual(self.registry.preview_history_store.count(), 2)
 
 
 class PreviewHistoryRebuildConsistencyTests(unittest.TestCase):

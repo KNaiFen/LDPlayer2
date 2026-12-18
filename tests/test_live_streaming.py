@@ -215,7 +215,7 @@ class AdbH264CaptureTests(unittest.IsolatedAsyncioTestCase):
             writer.write(b"OKAY" + annex_b(SPS_480, PPS, IDR, DELTA))
 
         async with self.adb(recording) as (capture, services, _):
-            self.assertEqual(await capture.query_display_size(1), (960, 540))
+            self.assertEqual(await capture.probe_display_size(1), (960, 540))
             units = [au async for au in capture.stream_segment(1, 480, 270, 800_000)]
         self.assertEqual(units, [replace(IDR_AU, nals=(IDR,)), DELTA_AU])
         self.assertEqual(services, [
@@ -579,7 +579,8 @@ class AdbScreencapTests(unittest.IsolatedAsyncioTestCase):
         self.display_response = b"Physical size: 0x720\r\nOverride size: not available\r\n"
         self.assertIsNone(await self.capture.probe_display_size(1))
         self.assertEqual(self.capture._serial_cache, {2: "emulator-5558"})
-        self.assertEqual(await self.capture.query_display_size(1), (1280, 720))
+        self.display_response = b"Physical size: 1280x720\r\n"
+        self.assertEqual(await self.capture.probe_display_size(1), (1280, 720))
 
     async def test_adb_input_uses_only_typed_commands_and_requires_exit_marker(self):
         await self.capture.input_tap(1, 0, 4096)
@@ -804,8 +805,11 @@ class CoreLiveStreamingTests(unittest.IsolatedAsyncioTestCase):
     async def test_live_input_probe_never_uses_h264_recording_default(self):
         adb = SimpleNamespace(probe_display_size=AsyncMock(return_value=None), input_tap=AsyncMock())
         agent = CoreAgent(agent_config(), raw_live_capturer=adb)
-        state = {"display": None, "frame": (480, 270)}
+        state = {"display": None, "sent_frame": (480, 270)}
         payload = {"id": 2, "viewer_gen": 1, "action": "tap", "x": 1, "y": 1}
+        waiting = await agent._execute_live_input(1, payload, {**state, "sent_frame": None})
+        self.assertEqual((waiting["ok"], waiting["error"]), (False, "画面切换中，请稍候"))
+        adb.probe_display_size.assert_not_awaited()
         ack = await agent._execute_live_input(1, payload, state)
         self.assertFalse(ack["ok"])
         self.assertEqual(ack["error"], "无法确认模拟器分辨率")
@@ -954,6 +958,106 @@ class CoreLiveStreamingTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(json.loads(socket.send.await_args_list[0].args[0]), {"type": "live.meta", "capture_mode": "fallback_png"})
             self.assertTrue(socket.send.await_args_list[1].args[0].startswith(b"\xff\xd8"))
 
+    async def test_control_stop_retires_slow_png_cleanup_and_starts_with_new_keyframe_event(self):
+        moving, release = asyncio.Event(), asyncio.Event()
+
+        async def backend(websocket):
+            await websocket.recv()
+            await websocket.send('{"type":"live.hello.ok"}')
+            await websocket.wait_closed()
+
+        with tempfile.TemporaryDirectory() as root:
+            shared, temp = Path(root) / "Temp_Screenshots", Path(root) / "Temp"
+            shared.mkdir()
+            temp.mkdir()
+
+            async def screencap(_node_id, name):
+                (shared / f"{name}.png").write_bytes(preview_png(50))
+
+            async def move(name):
+                if name.endswith("_old123"):
+                    moving.set()
+                    await release.wait()
+                (shared / f"{name}.png").replace(temp / f"{name}.png")
+                return True
+
+            async def control():
+                for kind, payload in (
+                    ("live.stop", {"session_id": "old123"}),
+                    ("live.start", self.payload("new456")),
+                    ("live.keyframe", {"session_id": "old123"}),
+                ):
+                    yield json.dumps({"type": kind, "payload": payload})
+
+            async with websockets.serve(backend, "127.0.0.1", 0) as server:
+                port = server.sockets[0].getsockname()[1]
+                config = agent_config()
+                paths = replace(config.paths, temp_screenshots=str(shared), temp_folder=str(temp))
+                agent = CoreAgent(replace(config, paths=paths, backend_ws_url=f"ws://127.0.0.1:{port}/core/ws"))
+                agent.commands = SimpleNamespace(paths=paths, screencap_to_shared_pictures=screencap, move_shared_screenshot_to_temp=move)
+                await agent._start_live_stream(self.payload("old123"))
+                old_task, old_event = agent._live_stream_task, agent._live_stream_keyframe_event
+                try:
+                    await asyncio.wait_for(moving.wait(), 1)
+                    await asyncio.wait_for(agent._websocket_reader(control(), None), 1)
+                    self.assertIn(old_task, agent._retiring_live_tasks)
+                    self.assertEqual(old_task.cancelling(), 1)
+                    self.assertEqual(agent._live_stream_session_id, "new456")
+                    self.assertIsNot(old_event, agent._live_stream_keyframe_event)
+                    self.assertFalse(agent._live_stream_keyframe_event.is_set())
+                finally:
+                    release.set()
+                    await agent._stop_live_stream()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await asyncio.wait_for(old_task, 1)
+                self.assertFalse(agent._retiring_live_tasks)
+                self.assertFalse(list(shared.glob("*old123*")) + list(temp.glob("*old123*")))
+
+    async def test_jpeg_static_resends_after_successful_input_and_ten_seconds(self):
+        offset = 0.0
+        raw = raw_frame(30)
+        adb = SimpleNamespace(capture_raw=AsyncMock(return_value=raw), input_keyevent=AsyncMock())
+        delivered = asyncio.Future()
+
+        async def backend(websocket):
+            try:
+                await websocket.recv()
+                await websocket.send('{"type":"live.hello.ok"}')
+                self.assertEqual(json.loads(await websocket.recv())["type"], "live.meta")
+                first = await websocket.recv()
+                with self.assertRaises(TimeoutError):
+                    await asyncio.wait_for(websocket.recv(), 0.35)
+                await websocket.send('{"type":"live.input","action":"key","key":"back","viewer_gen":1}')
+                seen = set()
+                while len(seen) < 2:
+                    message = await websocket.recv()
+                    if isinstance(message, bytes):
+                        self.assertEqual(message, first)
+                        seen.add("frame")
+                    else:
+                        ack = json.loads(message)
+                        self.assertEqual((ack["type"], ack["ok"]), ("live.input.ack", True))
+                        seen.add("ack")
+                nonlocal offset
+                offset += 10.1
+                self.assertEqual(await websocket.recv(), first)
+            except Exception as error:
+                delivered.set_exception(error)
+            else:
+                delivered.set_result(None)
+
+        async with websockets.serve(backend, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            config = replace(agent_config(), backend_ws_url=f"ws://127.0.0.1:{port}/core/ws")
+            agent = CoreAgent(config, raw_live_capturer=adb)
+            with patch("run_core_agent.perf_counter", side_effect=lambda: time.perf_counter() + offset):
+                await agent._start_live_stream(self.payload())
+                try:
+                    await asyncio.wait_for(delivered, 3)
+                    adb.input_keyevent.assert_awaited_once_with(1, "back")
+                finally:
+                    await agent._stop_live_stream()
+
     async def test_live_pipeline_disables_ws_compression_resizes_before_bgr_and_emits_stats(self):
         import run_core_agent
 
@@ -1011,7 +1115,7 @@ class CoreLiveStreamingTests(unittest.IsolatedAsyncioTestCase):
             return DummyConnect()
 
         with patch("run_core_agent.websockets.connect", side_effect=fake_connect):
-            await agent._run_live_stream("s1", 1, 960, 78, "core", 8.0)
+            await agent._run_live_stream("s1", 1, 960, 78, "core", 8.0, keyframe_event=asyncio.Event())
         self.assertIs(seen_kwargs.get("compression"), None)
 
     async def test_h264_eof_and_coalesced_keyframe_reopen_without_resetting_timeline(self):
@@ -1046,6 +1150,7 @@ class CoreLiveStreamingTests(unittest.IsolatedAsyncioTestCase):
         capturer = SimpleNamespace(probe_display_size=AsyncMock(return_value=(1280, 720)), stream_segment=segment)
         agent = CoreAgent(agent_config(), h264_live_capturer=capturer)
         agent._live_stream_session_id = "current"
+        agent._live_stream_keyframe_event = keyframe_event = asyncio.Event()
 
         async def control(*session_ids):
             for session_id in session_ids:
@@ -1055,17 +1160,25 @@ class CoreLiveStreamingTests(unittest.IsolatedAsyncioTestCase):
             message = await asyncio.wait_for(seen.get(), 1)
             return parse_ldmp_packet(message) if isinstance(message, bytes) else json.loads(message)
 
-        websocket = SimpleNamespace(send=AsyncMock(side_effect=seen.put_nowait))
-        display_state = {"display": None, "frame": None}
+        release_idr = asyncio.Event()
+
+        async def send(message):
+            if isinstance(message, bytes) and parse_ldmp_packet(message).seq == 1:
+                await release_idr.wait()
+            seen.put_nowait(message)
+
+        websocket = SimpleNamespace(send=AsyncMock(side_effect=send))
+        display_state = {"display": None, "sent_frame": None}
         with patch("run_core_agent.LIVE_STATS_INTERVAL_SECONDS", 0):
-            running = asyncio.create_task(agent._send_live_h264_frames(websocket.send, capturer, 1, 480, display_state))
+            running = asyncio.create_task(agent._send_live_h264_frames(websocket.send, capturer, 1, 480, display_state, keyframe_event))
             try:
                 self.assertEqual(await receive(), {
                     "type": "live.meta", "capture_mode": "h264", "codec": "h264",
                     "codec_mime": 'video/mp4; codecs="avc1.42c015"', "width": 480, "height": 270,
                 })
                 self.assertEqual((await receive()).kind, LDMP_INIT)
-                self.assertEqual(display_state, {"display": (1280, 720), "frame": (480, 270)})
+                self.assertEqual(display_state, {"display": (1280, 720), "sent_frame": None})
+                release_idr.set()
                 for seq, kind in ((1, LDMP_KEYFRAME), (2, LDMP_DELTA), (3, LDMP_KEYFRAME)):
                     packet = await receive()
                     self.assertEqual((packet.kind, packet.init_gen, packet.seq, decode_time(packet)),
@@ -1073,6 +1186,7 @@ class CoreLiveStreamingTests(unittest.IsolatedAsyncioTestCase):
                     stats = await receive()
                     self.assertEqual((stats["type"], stats["captured"], stats["sent"]), ("live.stats", 1, 1))
                     self.assertGreater(stats["bitrate_kb_s"], 0)
+                self.assertEqual(display_state["sent_frame"], (480, 270))
                 self.assertEqual(closed_segments, [1])
                 await agent._websocket_reader(control("previous"), None)
                 self.assertFalse(agent._live_stream_keyframe_event.is_set())
@@ -1085,6 +1199,7 @@ class CoreLiveStreamingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await receive())["type"], "live.stats")
                 self.assertEqual((await receive())["type"], "live.heartbeat")
                 self.assertEqual(closed_segments, [1, 2])
+                self.assertEqual(capturer.probe_display_size.await_count, 3)
             finally:
                 running.cancel()
                 with suppress(asyncio.CancelledError):
@@ -1143,7 +1258,9 @@ class CoreLiveStreamingTests(unittest.IsolatedAsyncioTestCase):
         agent = CoreAgent(agent_config(), h264_live_capturer=capturer)
         websocket = SimpleNamespace(send=AsyncMock())
         with self.assertLogs(agent.logger, level="WARNING"):
-            self.assertTrue(await asyncio.wait_for(agent._send_live_h264_frames(websocket.send, capturer, 1, 480, {}), 1))
+            self.assertTrue(await asyncio.wait_for(
+                agent._send_live_h264_frames(websocket.send, capturer, 1, 480, {}, asyncio.Event()), 1,
+            ))
         self.assertEqual(opened, 3)
         self.assertEqual(json.loads(websocket.send.await_args.args[0]), {"type": "live.error", "error": "recorder stopped"})
 
@@ -1396,12 +1513,15 @@ class BackendLiveRaceTests(unittest.IsolatedAsyncioTestCase):
                                         if isinstance(message, str) and (ack := json.loads(message))["type"] == "input.ack":
                                             return ack
 
-                                self.assertEqual(await send_input(id=1, action="tap", x=0.5, y=1, node_id=999),
+                                self.assertEqual(await send_input(id=1, action="tap", x=0.5, y=1, node_id=999, frame_width=80, frame_height=40),
                                                  {"type": "input.ack", "id": 1, "action": "tap", "ok": True, "x": 4, "y": 3})
                                 self.assertEqual(await send_input(id=2, action="swipe", x1=0, y1=1, x2=1, y2=0),
                                                  {"type": "input.ack", "id": 2, "action": "swipe", "ok": True, "x": 7, "y": 0})
                                 self.assertEqual(await send_input(action="key", key="home"),
                                                  {"type": "input.ack", "action": "key", "ok": True, "key": "home"})
+                                for fw, fh in ((40, 80), (60, 40), (40, 40)):
+                                    ack = await send_input(action="tap", x=0.5, y=0.5, frame_width=fw, frame_height=fh)
+                                    self.assertEqual((ack["ok"], ack["error"]), (False, "画面方向或分辨率已变化，请重试"))
                                 adb.input_tap.assert_awaited_once_with(node.node_id, 4, 3)
                                 adb.input_swipe.assert_awaited_once_with(node.node_id, 0, 3, 7, 0, 200)
                                 adb.input_keyevent.assert_awaited_once_with(node.node_id, "home")
@@ -1412,20 +1532,23 @@ class BackendLiveRaceTests(unittest.IsolatedAsyncioTestCase):
                                     {"action": "tap", "x": 0, "y": float("inf")}, {"action": "text"},
                                     {"action": "swipe", "x1": 0, "y1": 0, "x2": 1, "y2": 1, "duration_ms": 2001},
                                     {"action": "key", "key": "power"}, {"action": "key", "key": "back", "id": True},
+                                    {"action": "tap", "x": 0, "y": 0, "frame_width": 10},
+                                    {"action": "tap", "x": 0, "y": 0, "frame_width": True, "frame_height": 10},
+                                    {"action": "swipe", "x1": 0, "y1": 0, "x2": 1, "y2": 1, "frame_width": 10, "frame_height": 4097},
                                 )
                                 for payload in invalid:
                                     with self.subTest(payload=payload):
                                         ack = await send_input(**payload)
                                         self.assertEqual((ack["ok"], ack["error"]), (False, "invalid input payload"))
-                                for input_id in range(4, 13):
+                                for input_id in range(7, 13):
                                     self.assertTrue((await send_input(id=input_id, action="key", key="back"))["ok"])
                                 self.assertEqual(await send_input(id=13, action="key", key="back"), {
                                     "type": "input.ack", "id": 13, "action": "key", "ok": False, "error": "操作过于频繁",
                                 })
-                                self.assertEqual(adb.input_keyevent.await_count, 10)
+                                self.assertEqual(adb.input_keyevent.await_count, 7)
                                 now += 1.0
                                 self.assertTrue((await send_input(id=14, action="key", key="back"))["ok"])
-                                self.assertEqual(adb.input_keyevent.await_count, 11)
+                                self.assertEqual(adb.input_keyevent.await_count, 8)
                         finally:
                             await agent._stop_live_stream()
                             await api._stop_live_session(status["session_id"], "closed")
@@ -1434,8 +1557,9 @@ class BackendLiveRaceTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(serving, 3)
 
     async def test_live_input_checks_capability_and_completed_core_hello(self):
-        for supported in (False, True):
-            caps = {"live_stream": "ws", "live_input": supported}
+        for capability in (False, True, "true", 1):
+            caps = {"live_stream": "ws", "live_input": capability}
+            supported = capability is True
             with self.subTest(supported=supported), backend_fixture(capabilities=caps) as (core, node, _):
                 session_id = await self.start(core, node)
                 session = api.live_session
@@ -1568,8 +1692,8 @@ class BackendLiveRaceTests(unittest.IsolatedAsyncioTestCase):
                     activity = datetime.now() - timedelta(seconds=19)
                     session["last_activity_at"] = activity
                     session["frame_timestamps"][0] -= 3.0  # A status read must not mutate the prior sample.
-                    fps = session["fps"]
                     frame_timestamps = tuple(session["frame_timestamps"])
+                    self.assertEqual(api._live_session_status(session)["fps"], 0.0)
                     error = "x" * 300
                     core_in.put_nowait({"type": "websocket.receive", "text": json.dumps({
                         "type": "live.input.ack", "id": request["id"], "viewer_gen": request["viewer_gen"],
@@ -1578,7 +1702,8 @@ class BackendLiveRaceTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(await asyncio.wait_for(viewer_out.get(), 1), {
                         "type": "input.ack", "id": 2, "action": "key", "ok": False, "error": error[:256],
                     })
-                    self.assertEqual((session["last_activity_at"], session["frame_version"], session["fps"]), (activity, 1, fps))
+                    self.assertEqual((session["last_activity_at"], session["frame_version"]), (activity, 1))
+                    self.assertEqual(api._live_session_status(session)["fps"], 0.0)
                     self.assertEqual(tuple(session["frame_timestamps"]), frame_timestamps)
                     session["last_activity_at"] -= timedelta(seconds=2)
                     await asyncio.wait_for(watchdog, 1)
@@ -1765,6 +1890,40 @@ class BackendLiveRaceTests(unittest.IsolatedAsyncioTestCase):
             incoming.put_nowait({"type": "websocket.disconnect"})
             await asyncio.wait_for(handling, 1)
             self.assertEqual(session["ended_reason"], "core_stream_closed")
+
+    async def test_poll_watchdog_releases_lease_on_repeated_soft_failures(self):
+        for sent_frame in (False, True):
+            with (
+                self.subTest(sent_frame=sent_frame),
+                backend_fixture(capabilities={}) as (core, node, _),
+                patch.object(api, "LIVE_PREVIEW_REFRESH_SECONDS", 0.01),
+                patch.object(api, "LIVE_PREVIEW_WATCHDOG_SECONDS", 0.01),
+            ):
+                failed_twice = asyncio.Event()
+                captures = 0
+
+                async def capture(_node_id, capture_id, **_kwargs):
+                    nonlocal captures
+                    captures += 1
+                    if sent_frame and captures == 1:
+                        api.pending_preview_captures[capture_id]["future"].set_result(preview_jpeg(20))
+                        return {"uploaded": True}
+                    if captures >= 3:
+                        failed_twice.set()
+                    return {"uploaded": False}
+
+                with patch.object(api.remote_commands, "capture_live_preview", side_effect=capture):
+                    await self.start(core, node)
+                    session = api.live_session
+                    await asyncio.wait_for(failed_twice.wait(), 1)
+                    self.assertEqual(session["frame_version"], int(sent_frame))
+                    deadline_field = "last_activity_at" if sent_frame else "started_at"
+                    session[deadline_field] = datetime.now() - timedelta(seconds=11)
+                    self.assertFalse(api._live_stop_condition_still_applies("frame_timeout", session))
+                    session[deadline_field] -= timedelta(seconds=10)
+                    await asyncio.wait_for(api.live_lease_task, 1)
+                    self.assertEqual(session["ended_reason"], "frame_timeout")
+                    self.assertIsNone(api.live_session)
 
     async def test_control_start_failure_releases_preview(self):
         with backend_fixture() as (core, node, connection):
@@ -1955,6 +2114,63 @@ class BackendLiveRaceTests(unittest.IsolatedAsyncioTestCase):
                 incoming.put_nowait({"type": "websocket.disconnect"})
                 await asyncio.wait_for(source_task, 2)
                 await asyncio.wait_for(viewer_task, 2)
+
+    async def test_h264_generation_needs_retained_idr_before_deltas_and_heartbeats_keep_it_alive(self):
+        caps = {"live_stream": "ws", "live_stream_codecs": ["h264"]}
+        with backend_fixture(capabilities=caps) as (core, node, control):
+            session_id = await self.start(core, node, codec="h264")
+            control.websocket.send_json.reset_mock()
+            session = api.live_session
+            _, incoming, source_task = await self.connect_core(core, node, session_id)
+            viewer, outgoing, viewer_task = self.h264_viewer(session)
+            init, muxer = live_fragments()
+            stats = dict(type="live.stats", capture_ms=0, encode_ms=0, send_ms=0, avg_kb=0, captured=0, sent=0, skipped_static=0)
+            heartbeat = {"type": "live.heartbeat", "capture_mode": "h264"}
+            try:
+                await self.push_live(session, incoming, init, live_media(muxer, DELTA_AU), heartbeat, stats)
+                self.assertEqual(session["frame_version"], 0)
+                self.assertIsNone(session["last_activity_at"])
+                self.assertFalse(session["fmp4_chunks"])
+                self.assertFalse(session["fmp4_gen_ready"])
+                first_idr = live_media(muxer, IDR_AU)
+                await self.push_live(session, incoming, first_idr)
+                output = [await asyncio.wait_for(outgoing.get(), 1) for _ in range(3)]
+                while sum(isinstance(item, bytes) for item in output) < 2:
+                    output.append(await asyncio.wait_for(outgoing.get(), 1))
+                self.assertEqual([item for item in output if isinstance(item, bytes)], [init, first_idr])
+                self.assertTrue(session["fmp4_gen_ready"])
+                control.websocket.send_json.assert_not_awaited()
+                self.assertEqual(viewer.send_bytes.await_count, 2)
+
+                generation, _, _, _, init_data = muxer.update_init(SPS_960, PPS)
+                next_init = pack_ldmp_packet(LDMP_INIT, generation, 0, init_data)
+                activity = datetime.now() - timedelta(seconds=19)
+                session["last_activity_at"] = activity
+                box_size = api.LIVE_FMP4_MAX_BYTES
+                oversized_idr = live_media(muxer, replace(IDR_AU, sps=SPS_960)) + struct.pack(">I4s", box_size, b"free") + bytes(box_size - 8)
+                await self.push_live(
+                    session, incoming, next_init, oversized_idr, live_media(muxer, replace(DELTA_AU, sps=SPS_960)), heartbeat, stats,
+                )
+                self.assertIn("buffer byte limit", session["last_error"])
+                self.assertEqual((session["last_activity_at"], session["frame_version"]), (activity, 1))
+                self.assertFalse(session["fmp4_gen_ready"])
+                self.assertFalse(session["fmp4_chunks"])
+                self.assertEqual(session["fmp4_bytes"], 0)
+
+                # An empty generation requests an IDR after the grace period.
+                asked = asyncio.Event()
+                control.websocket.send_json.side_effect = lambda _: asked.set()
+                await asyncio.wait_for(asked.wait(), 1.0)
+                self.assertEqual(control.websocket.send_json.await_args.args[0]["type"], "live.keyframe")
+                await self.push_live(session, incoming, live_media(muxer, replace(IDR_AU, sps=SPS_960)))
+                self.assertTrue(session["fmp4_gen_ready"])
+                self.assertEqual(session["frame_version"], 2)
+                session["last_activity_at"] = activity
+                await self.push_live(session, incoming, heartbeat)
+                self.assertGreater(session["last_activity_at"], activity)
+            finally:
+                incoming.put_nowait({"type": "websocket.disconnect"})
+                await asyncio.wait_for(asyncio.gather(source_task, viewer_task), 2)
 
     async def test_h264_invalid_packets_do_not_refresh_activity_and_stale_core_cannot_publish(self):
         caps = {"live_stream": "ws", "live_stream_codecs": ["h264"]}

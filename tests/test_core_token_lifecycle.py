@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 from secrets import token_urlsafe
 import unittest
+from contextlib import suppress
 from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
@@ -181,6 +182,91 @@ class CoreTokenRegistryContractTests(unittest.IsolatedAsyncioTestCase):
             token=new_token,
         )
         self.assertIs(registry.connections.get(core.id), connection)
+
+    async def test_rotation_closes_slow_old_socket_without_cancelling_new_card_capture(self) -> None:
+        registry = RemoteCoreRegistry(api.config)
+        core = api.config.cores[0]
+        node = next(item for item in api.config.nodes if item.core_id == core.id)
+        closing = asyncio.Event()
+
+        async def slow_close(**_kwargs):
+            closing.set()
+            await asyncio.Future()
+
+        old_socket = AsyncMock()
+        old_socket.close.side_effect = slow_close
+        await registry.register(core.id, old_socket, token=core.token)
+        token = token_urlsafe(32)
+        invalidated = registry.update_config(_rotated_config(token))
+
+        def register_capture():
+            return api._register_preview_capture(
+                kind="card", core_id=core.id, node_id=node.node_id, session_id=None,
+                deadline_monotonic=api.time.monotonic() + 30,
+                compression_mode="core", preview_live_max_edge=480, preview_live_jpeg_quality=65,
+            )
+
+        async def card():
+            await asyncio.Future()
+
+        with (
+            patch.object(api, "core_registry", registry),
+            patch.object(api, "pending_preview_captures", {}),
+            patch.object(api, "card_preview_tasks", {}),
+        ):
+            old_id, old_capture = register_capture()
+            old_card = asyncio.create_task(card())
+            api.card_preview_tasks[node.key] = old_card
+            rotation = asyncio.create_task(api._disconnect_invalidated_core_credentials(invalidated))
+            new_card = None
+            try:
+                await asyncio.wait_for(closing.wait(), 1)
+                new_socket = AsyncMock()
+                new_connection = await registry.register(core.id, new_socket, token=token)
+                new_id, new_capture = register_capture()
+                new_card = asyncio.create_task(card())
+                api.card_preview_tasks[node.key] = new_card
+                await asyncio.wait_for(rotation, 2.5)
+                with self.assertRaises(asyncio.CancelledError):
+                    await old_card
+                self.assertNotIn(old_id, api.pending_preview_captures)
+                self.assertIn("credentials changed", str(old_capture.exception()))
+                self.assertIs(api.card_preview_tasks[node.key], new_card)
+                self.assertFalse(new_card.done())
+                self.assertIs(api.pending_preview_captures[new_id]["future"], new_capture)
+                self.assertFalse(new_capture.done())
+                self.assertIs(registry.connections[core.id], new_connection)
+                new_socket.close.assert_not_awaited()
+            finally:
+                for task in (rotation, old_card, new_card):
+                    if task is not None:
+                        if not task.done():
+                            task.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await task
+
+    async def test_config_broadcast_times_out_send_and_lock_in_one_window(self) -> None:
+        core = api.config.cores[0]
+        other = replace(core, id="other-core")
+        registry = RemoteCoreRegistry(replace(api.config, cores=(core, other)))
+        sending = asyncio.Event()
+
+        async def stall(_message):
+            sending.set()
+            await asyncio.Future()
+
+        socket = AsyncMock()
+        socket.send_text.side_effect = stall
+        blocked_send = await registry.register(core.id, socket)
+        blocked_lock = await registry.register(other.id, AsyncMock())
+        async with blocked_lock.send_lock:
+            broadcast = asyncio.create_task(registry.broadcast_core_configs())
+            await asyncio.wait_for(sending.wait(), 1)
+            self.assertEqual((blocked_send.config_status, blocked_lock.config_status), ("sending", "sending"))
+            await asyncio.wait_for(broadcast, 5.5)
+        for connection in (blocked_send, blocked_lock):
+            self.assertEqual((connection.config_status, connection.last_error), ("error", "core config update timed out"))
+        blocked_lock.websocket.send_text.assert_not_awaited()
 
 
 class CoreTokenEndpointContractTests(unittest.TestCase):

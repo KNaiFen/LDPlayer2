@@ -12,7 +12,13 @@ function mergeEventPages(current: OperationalEventsResponse, page: OperationalEv
   return { ...page, events: [...current.events, ...page.events] };
 }
 
-export function OperationalEventsPanel({ events }: { events: OperationalEvent[] }) {
+export function OperationalEventsPanel({
+  events,
+  privacyMode = false,
+}: {
+  events: OperationalEvent[];
+  privacyMode?: boolean;
+}) {
   const [expandedEventsOpen, setExpandedEventsOpen] = useState(false);
   const recentEvents = events.slice(0, 6);
 
@@ -43,7 +49,7 @@ export function OperationalEventsPanel({ events }: { events: OperationalEvent[] 
                 <span className={`sq ${squareTone}`} aria-hidden="true" />
                 <div className="pulse-event-copy">
                   <em className="mono">{formatDateTime(event.created_at)}</em>
-                  <span>{operationalEventDisplayText(event)}</span>
+                  <span>{operationalEventDisplayText(event, { privacyMode })}</span>
                 </div>
               </div>
             );
@@ -53,12 +59,23 @@ export function OperationalEventsPanel({ events }: { events: OperationalEvent[] 
         </div>
       </div>
 
-      {expandedEventsOpen && <OperationalEventsModal onClose={() => setExpandedEventsOpen(false)} />}
+      {expandedEventsOpen && (
+        <OperationalEventsModal
+          privacyMode={privacyMode}
+          onClose={() => setExpandedEventsOpen(false)}
+        />
+      )}
     </>
   );
 }
 
-function OperationalEventsModal({ onClose }: { onClose: () => void }) {
+function OperationalEventsModal({
+  privacyMode = false,
+  onClose,
+}: {
+  privacyMode?: boolean;
+  onClose: () => void;
+}) {
   const [eventRangeStart, setEventRangeStart] = useState("");
   const [eventRangeEnd, setEventRangeEnd] = useState("");
   const [eventRangeError, setEventRangeError] = useState("");
@@ -150,7 +167,7 @@ function OperationalEventsModal({ onClose }: { onClose: () => void }) {
         {modalEvents.map((event) => (
           <span className={`event-line ${event.severity}`} key={event.id}>
             <em className="mono">{formatDateTime(event.created_at)}</em>
-            {operationalEventDisplayText(event)}
+            {operationalEventDisplayText(event, { privacyMode })}
           </span>
         ))}
         {!loading && !error && modalEvents.length === 0 && <span>当前时间范围内暂无运维事件</span>}

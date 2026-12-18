@@ -29,20 +29,29 @@ import {
   stripTransientSettings,
   validateSettingsDraft,
 } from "./logic";
-import { SETTINGS_TABS, type RecognitionSettingsTab, type SchedulerSettingsTab, type SettingsTab } from "./constants";
+import {
+  SETTINGS_TABS,
+  type ProxySettingsTab,
+  type RecognitionSettingsTab,
+  type SchedulerSettingsTab,
+  type SettingsTab,
+} from "./constants";
 
 export function useSettingsPageState({
   onChanged,
   onDirtyChange,
+  requestedTab,
 }: {
   onChanged: () => void;
   onDirtyChange: (dirty: boolean) => void;
+  requestedTab?: { tab: SettingsTab; nonce: number } | null;
 }) {
   const [response, setResponse] = useState<SettingsConfigResponse | null>(null);
   const [draft, setDraft] = useState<AppSettingsConfig | null>(null);
-  const [tab, setTab] = useState<SettingsTab>("common");
+  const [tab, setTab] = useState<SettingsTab>(() => requestedTab?.tab ?? "common");
   const [schedulerTab, setSchedulerTab] = useState<SchedulerSettingsTab>("modes");
   const [recognitionTab, setRecognitionTab] = useState<RecognitionSettingsTab>("rules");
+  const [proxyTab, setProxyTab] = useState<ProxySettingsTab>("egresses");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [restoring, setRestoring] = useState(false);
@@ -121,7 +130,11 @@ export function useSettingsPageState({
       return;
     }
     const submittedDraft = clonePlain(draft);
-    const localErrors = validateSettingsDraft(draft, response?.available_priorities ?? ["quick", "normal"]);
+    const localErrors = validateSettingsDraft(
+      draft,
+      response?.available_priorities ?? ["quick", "normal"],
+      { savedProxy: response?.config.proxy, proxyReferences: response?.proxy_references },
+    );
     if (localErrors.length > 0) {
       setError(localErrors[0]);
       return;
@@ -254,11 +267,23 @@ export function useSettingsPageState({
   const dirty = isSettingsDraftDirty(draft, response);
 
   useEffect(() => {
+    if (requestedTab?.tab) {
+      setTab(requestedTab.tab);
+      window.scrollTo({ top: 0, left: 0 });
+    }
+  }, [requestedTab?.nonce, requestedTab?.tab]);
+
+  useEffect(() => {
     onDirtyChange(dirty);
   }, [dirty, onDirtyChange]);
 
   const schedulerConfig = draft && response ? schedulerConfigFromDraft(draft, response) : null;
-  const localErrors = draft && response ? validateSettingsDraft(draft, response.available_priorities) : [];
+  const localErrors = draft && response
+    ? validateSettingsDraft(draft, response.available_priorities, {
+      savedProxy: response.config.proxy,
+      proxyReferences: response.proxy_references,
+    })
+    : [];
   const activeMeta = SETTINGS_TABS.find((item) => item.id === tab) ?? SETTINGS_TABS[0];
 
   function updateDraft(patch: Partial<AppSettingsConfig>) {
@@ -313,6 +338,7 @@ export function useSettingsPageState({
     tab,
     schedulerTab,
     recognitionTab,
+    proxyTab,
     loading,
     busy,
     restoring,
@@ -322,7 +348,6 @@ export function useSettingsPageState({
     backups: backupPage?.backups ?? [],
     backupsTotalCount: backupPage?.total_count ?? 0,
     backupsHasMore: backupPage?.has_more ?? false,
-    backupsNextCursor: backupPage?.next_cursor ?? null,
     backupsLoadingMore,
     backupError,
     diffResult,
@@ -338,6 +363,7 @@ export function useSettingsPageState({
     activeMeta,
     setSchedulerTab,
     setRecognitionTab,
+    setProxyTab,
     setError,
     load,
     loadMoreBackups,

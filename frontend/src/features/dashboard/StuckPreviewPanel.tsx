@@ -288,7 +288,9 @@ function StuckPreviewTile({
     <button ref={tileRef} className="stuck-preview-tile" type="button" onClick={onOpen} disabled={!event.image_id}>
       <div className="stuck-preview-thumb">
         {thumbnail?.url ? (
-          <img src={thumbnail.url} alt={`${event.node_key} 卡死截图 ${formatDateTime(event.created_at)}`} />
+          <img src={thumbnail.url} alt={`${event.node_key} 卡死截图 ${formatDateTime(event.created_at)}`} onError={() => {
+            setThumbnail({ url: null, error: "事件缩略图已损坏" });
+          }} />
         ) : (
           <span>{thumbnail?.error ?? (thumbnail ? "加载中" : event.image_id ? "等待加载" : "暂无事件截图")}</span>
         )}
@@ -302,7 +304,7 @@ function StuckPreviewTile({
 }
 
 function StuckPreviewLightbox({ event, onClose }: { event: StuckPreviewEvent; onClose: () => void }) {
-  const closeButton = useLightboxCloseButton();
+  const { dialog, closeButton } = useLightboxCloseButton(onClose);
   const [imageUrl, setImageUrl] = useState<string | null>(null);
   const [error, setError] = useState("");
 
@@ -332,7 +334,7 @@ function StuckPreviewLightbox({ event, onClose }: { event: StuckPreviewEvent; on
 
   return createPortal(
     <div className="history-lightbox-backdrop" onMouseDown={onClose}>
-      <section className="history-lightbox stuck-preview-lightbox" role="dialog" aria-modal="true" aria-label="卡死截图" onMouseDown={(event) => event.stopPropagation()}>
+      <section ref={dialog} className="history-lightbox stuck-preview-lightbox" role="dialog" aria-modal="true" aria-label="卡死截图" tabIndex={-1} onMouseDown={(event) => event.stopPropagation()}>
         <div className="history-lightbox-header">
           <div>
             <strong>{event.node_key} 卡死截图</strong>
@@ -341,8 +343,8 @@ function StuckPreviewLightbox({ event, onClose }: { event: StuckPreviewEvent; on
           <button ref={closeButton} className="icon-button" type="button" title="关闭大图" aria-label="关闭大图" onClick={onClose}><X size={16} /></button>
         </div>
         <div className="history-lightbox-stage">
-          {imageUrl ? (
-            <img src={imageUrl} alt={`${event.node_key} 卡死事件完整截图`} />
+          {imageUrl && !error ? (
+            <img src={imageUrl} alt={`${event.node_key} 卡死事件完整截图`} onError={() => setError("事件截图已损坏")} />
           ) : (
             <div className={`history-lightbox-empty ${error ? "error" : ""}`}>{error || "加载中"}</div>
           )}

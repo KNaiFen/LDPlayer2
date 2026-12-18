@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 import json
 from pathlib import Path
@@ -44,6 +44,9 @@ class TaskCenterRuntimeSnapshot:
     launch_queue: list[str]
     nodes: dict[str, dict[str, Any]]
     saved_at: datetime
+    pending_window_exit_stops: set[str] = field(default_factory=set)
+    window_metric_recovery_blocked: set[str] = field(default_factory=set)
+    fingerprint_matched: bool = True
 
 
 class TaskCenterRuntimeStore:
@@ -98,20 +101,17 @@ class TaskCenterRuntimeStore:
         if version != RUNTIME_STATE_VERSION:
             self._discard_invalid_snapshot(f"unsupported version {version}")
             return None
-        if str(row["fingerprint"]) != fingerprint:
-            self._discard_invalid_snapshot("fingerprint mismatch")
-            return None
         try:
             payload = json.loads(str(row["payload"]))
             if not isinstance(payload, dict):
                 raise ValueError("runtime snapshot payload must be an object")
             snapshot = _snapshot_from_payload(payload)
-            if snapshot.fingerprint != fingerprint:
+            if snapshot.fingerprint != row["fingerprint"]:
                 raise ValueError("runtime snapshot payload fingerprint mismatch")
         except (AttributeError, KeyError, TypeError, ValueError, OverflowError) as error:
             self._discard_invalid_snapshot(f"invalid payload: {error}")
             return None
-        return snapshot
+        return replace(snapshot, fingerprint_matched=snapshot.fingerprint == fingerprint)
 
     def clear(self) -> None:
         def _clear(conn: sqlite3.Connection) -> None:
@@ -191,6 +191,8 @@ def _snapshot_to_payload(snapshot: TaskCenterRuntimeSnapshot) -> dict[str, Any]:
         "launch_queue": snapshot.launch_queue,
         "nodes": snapshot.nodes,
         "saved_at": snapshot.saved_at.isoformat(),
+        "pending_window_exit_stops": sorted(snapshot.pending_window_exit_stops),
+        "window_metric_recovery_blocked": sorted(snapshot.window_metric_recovery_blocked),
     }
 
 
@@ -232,7 +234,21 @@ def _snapshot_from_payload(payload: dict[str, Any]) -> TaskCenterRuntimeSnapshot
     if any(not isinstance(node_state, dict) for node_state in raw_nodes.values()):
         raise ValueError("runtime snapshot node state must be an object")
     nodes = {str(node_key): dict(node_state) for node_key, node_state in raw_nodes.items()}
+    pending_window_exit_stops = payload.get("pending_window_exit_stops", [])
+    if not isinstance(pending_window_exit_stops, list) or not all(
+        isinstance(key, str) for key in pending_window_exit_stops
+    ):
+        raise ValueError("runtime snapshot pending_window_exit_stops must be a list of node keys")
+    blocked_windows = payload.get("window_metric_recovery_blocked", [])
+    if not isinstance(blocked_windows, list) or not all(isinstance(key, str) for key in blocked_windows):
+        raise ValueError("runtime snapshot window_metric_recovery_blocked must be a list of window keys")
     for node_key, node_state in nodes.items():
+        window_key = node_state.get("run_window_key")
+        if window_key is not None and not isinstance(window_key, str):
+            raise ValueError(f"runtime snapshot node {node_key} run_window_key must be a string")
+        occurrence_date = node_state.get("run_occurrence_date")
+        if occurrence_date is not None:
+            date.fromisoformat(occurrence_date)
         for field in (
             "death_time",
             "last_screen_time",
@@ -278,4 +294,6 @@ def _snapshot_from_payload(payload: dict[str, Any]) -> TaskCenterRuntimeSnapshot
         launch_queue=[str(item) for item in payload.get("launch_queue", [])],
         nodes=nodes,
         saved_at=datetime.fromisoformat(str(payload["saved_at"])),
+        pending_window_exit_stops=set(pending_window_exit_stops),
+        window_metric_recovery_blocked=set(blocked_windows),
     )

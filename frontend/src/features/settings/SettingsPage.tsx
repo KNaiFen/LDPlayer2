@@ -16,18 +16,24 @@ import {
 } from "./GeneralSettingsSections";
 import { NotificationSettingsSection } from "./NotificationSettingsSection";
 import { NodesSettingsSection } from "./NodesSettingsSection";
+import { ProxySettingsSection } from "./ProxySettingsSection";
 import { RecognitionSettingsSection } from "./RecognitionSettingsSection";
 import { SchedulerSettingsSection } from "./SchedulerSettingsSection";
+import type { SettingsTab } from "./constants";
 import { useSettingsPageState } from "./useSettingsPageState";
 
 export function SettingsPage({
   onChanged,
   onDirtyChange,
+  requestedTab,
+  onOpenProxyCore,
 }: {
   onChanged: () => void;
   onDirtyChange: (dirty: boolean) => void;
+  requestedTab?: { tab: SettingsTab; nonce: number } | null;
+  onOpenProxyCore?: (coreId: string) => void;
 }) {
-  const state = useSettingsPageState({ onChanged, onDirtyChange });
+  const state = useSettingsPageState({ onChanged, onDirtyChange, requestedTab });
 
   if (state.loading) {
     return <div className="loading-state">加载设置...</div>;
@@ -129,6 +135,19 @@ export function SettingsPage({
               onChange={(nodes) => state.updateDraft({ nodes })}
             />
           )}
+          {state.tab === "proxy" && (
+            <ProxySettingsSection
+              proxy={state.draft.proxy}
+              savedProxy={state.response.config.proxy}
+              cores={state.draft.cores}
+              nodes={state.draft.nodes}
+              proxyReferences={state.response.proxy_references}
+              activeTab={state.proxyTab}
+              onTabChange={state.setProxyTab}
+              onChange={(proxy) => state.updateDraft({ proxy })}
+              onOpenProxyCore={onOpenProxyCore}
+            />
+          )}
 
           <div className={`settings-savebar ${state.dirty ? "is-dirty" : ""}`.trim()}>
             <div className="settings-savebar-status">
@@ -180,7 +199,9 @@ export function SettingsPage({
       {state.pendingRestoreBackup && (
         <ConfirmModal
           title="确认回滚配置？"
-          description={`将恢复 ${formatDateTime(state.pendingRestoreBackup.created_at)} 的配置备份。`}
+          description={`将恢复 ${formatDateTime(state.pendingRestoreBackup.created_at)} 的配置备份。${
+            state.dirty ? "当前有未保存修改，回滚后本地草稿将被丢弃；服务端自动备份仅保存已提交配置。" : ""
+          }`}
           body={<RestoreBackupConfirmBody backup={state.pendingRestoreBackup} diff={state.restoreDiff} />}
           confirmText="确认回滚"
           busy={state.busy}

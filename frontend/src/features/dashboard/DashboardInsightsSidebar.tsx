@@ -90,7 +90,7 @@ export function DashboardInsightsSidebar({
               onOpen={openRankingNode}
               key={rankingIdentity(item)}
             />
-          )) : (
+          )) : burstAlerts.length === 0 && (
             <div className="anomaly-empty">
               <span className="sq green" aria-hidden="true" />
               <span>当前没有值得注意的异常</span>

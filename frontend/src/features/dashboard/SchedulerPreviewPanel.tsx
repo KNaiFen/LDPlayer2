@@ -4,10 +4,10 @@ import { priorityText } from "../../utils";
 
 export function SchedulerPreviewPanel({
   preview,
-  mode = "full",
+  mode,
 }: {
   preview: SchedulerPreview | null;
-  mode?: "full" | "summary" | "candidates";
+  mode: "summary" | "candidates";
 }) {
   const displayNodes = (preview?.eligible_nodes ?? []).slice(0, 6);
   const scenarioLabel = preview?.scenario === "start_now" ? "启动预演" : "当前状态";
@@ -18,7 +18,7 @@ export function SchedulerPreviewPanel({
   const maxRunningCount = preview ? preview.capacity.max_running_nodes : "—";
   const availableSlots = preview ? preview.capacity.available_slots : "—";
 
-  const summaryBlock = (
+  if (mode === "summary") return (
     <div className="scheduler-inline-metrics mono">
       <span className="scheduler-scenario-tag">{scenarioLabel}</span>
       <span>
@@ -39,11 +39,7 @@ export function SchedulerPreviewPanel({
     </div>
   );
 
-  if (mode === "summary") {
-    return summaryBlock;
-  }
-
-  const candidatesBlock = (
+  return (
     <div className="scheduler-candidate-block">
       <span className="scheduler-candidate-label mono">候选启动节点</span>
       <div className="scheduler-candidate-strip" aria-label="候选启动节点">
@@ -61,17 +57,4 @@ export function SchedulerPreviewPanel({
     </div>
   );
 
-  if (mode === "candidates") {
-    return candidatesBlock;
-  }
-
-  return (
-    <div className="scheduler-preview-block">
-      <div className="scheduler-preview-top">
-        <h3>调度预演</h3>
-        {summaryBlock}
-      </div>
-      {candidatesBlock}
-    </div>
-  );
 }

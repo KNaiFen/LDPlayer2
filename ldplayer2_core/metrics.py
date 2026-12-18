@@ -8,10 +8,11 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Mapping, TypeVar
+from typing import Any, Callable, Iterable, Iterator, Mapping, NamedTuple, TypeVar
 from uuid import uuid4
 
 from .config import PROJECT_ROOT
+from .identity import NodeKey
 from .logger import log
 from .node_stability import STABILITY_EVENT_TYPES
 from .sqlite_helpers import SQLiteAccess, get_sqlite_background_writer
@@ -22,6 +23,12 @@ T = TypeVar("T")
 
 TIMELINE_DETECTION_RESULTS = ("threshold_reboot", "reboot", "quit_success")
 DETECTION_EVENT_RETENTION_PER_NODE = 500
+
+
+class ProxyRouteSnapshot(NamedTuple):
+    primary_egress_id: str = ""
+    active_egress_id: str = ""
+    egress_name: str = "未确认/未绑定"
 
 
 @dataclass(frozen=True)
@@ -103,6 +110,8 @@ class DailyMetricsStore:
         run_seconds: int = 0,
         outcome: str | None = None,
         when: datetime | None = None,
+        *,
+        proxy_route: ProxyRouteSnapshot | None = None,
     ) -> None:
         self._increment(
             index,
@@ -112,6 +121,7 @@ class DailyMetricsStore:
             run_seconds=max(run_seconds, 0),
             outcome=outcome,
             when=when,
+            proxy_route=proxy_route,
         )
 
     def record_quit_with_runtime_outcome(
@@ -123,10 +133,11 @@ class DailyMetricsStore:
         runtime_context: Mapping[str, Any],
         runtime_outcome: str,
         when: datetime | None = None,
+        proxy_route: ProxyRouteSnapshot | None = None,
     ) -> None:
         self._validate_runtime_outcome(runtime_outcome)
         if not self._has_runtime_context(runtime_context):
-            self.record_quit(index, run_seconds=run_seconds, outcome=daily_outcome, when=when)
+            self.record_quit(index, run_seconds=run_seconds, outcome=daily_outcome, when=when, proxy_route=proxy_route)
             return
         runtime_context = dict(runtime_context)
         event_time = self._event_time(when)
@@ -152,11 +163,76 @@ class DailyMetricsStore:
                 day=day,
                 event_time=event_time,
             )
+            if daily_outcome == "timeout" and proxy_route is not None:
+                self._increment_proxy_line(conn, day, index, proxy_route, "timeout_count")
 
         self._write_telemetry("record quit and runtime outcome metrics", _record)
 
-    def record_reboot(self, index: str, when: datetime | None = None) -> None:
-        self._increment(index, "reboot_count", 1, "reboot", when=when)
+    def record_reboot(
+        self, index: str, when: datetime | None = None, *, proxy_route: ProxyRouteSnapshot | None = None,
+    ) -> None:
+        self._increment(index, "reboot_count", 1, "reboot", when=when, proxy_route=proxy_route)
+
+    @staticmethod
+    def _increment_proxy_line(
+        conn: sqlite3.Connection, day: str, index: str, route: ProxyRouteSnapshot, counter: str,
+    ) -> None:
+        node = NodeKey.parse(index)
+        conn.execute(
+            f"""INSERT INTO daily_proxy_line_metrics
+                    (day, core_id, node_id, primary_egress_id, active_egress_id, egress_name, {counter})
+                VALUES (?, ?, ?, ?, ?, ?, 1)
+                ON CONFLICT(day, core_id, node_id, primary_egress_id, active_egress_id) DO UPDATE SET
+                    {counter} = {counter} + 1, egress_name = excluded.egress_name""",
+            (day, node.core_id, node.node_id, *route),
+        )
+
+    def get_proxy_line_metrics(
+        self, core_id: str, days: int, bound_counts_by_egress: Mapping[str, int],
+        current_egress_names: Mapping[str, str],
+    ) -> list[dict]:
+        since = (date.today() - timedelta(days=days - 1)).isoformat()
+        unknown_name = ProxyRouteSnapshot().egress_name
+
+        def _query(conn: sqlite3.Connection) -> dict:
+            return {row["active_egress_id"]: row for row in conn.execute(
+                """WITH attributed AS (
+                       SELECT *, COALESCE(NULLIF(active_egress_id, ''), primary_egress_id) AS egress_id,
+                              NULLIF(egress_name, ?) AS known_name
+                       FROM daily_proxy_line_metrics WHERE core_id = ? AND day >= ?
+                   ), incidents AS (
+                       SELECT *, FIRST_VALUE(known_name) OVER (
+                           PARTITION BY egress_id
+                           ORDER BY known_name IS NULL, day DESC, node_id, primary_egress_id
+                       ) AS latest_name
+                       FROM attributed
+                   )
+                   SELECT egress_id AS active_egress_id, MAX(latest_name) AS egress_name,
+                          SUM(timeout_count) AS timeout_count, SUM(stuck_reboot_count) AS stuck_reboot_count,
+                          SUM(CASE WHEN active_egress_id = '' AND primary_egress_id != ''
+                                   THEN timeout_count + stuck_reboot_count ELSE 0 END) AS unavailable_incident_count,
+                          COUNT(DISTINCT node_id) AS affected_node_count
+                   FROM incidents GROUP BY egress_id""", (unknown_name, core_id, since),
+            )}
+
+        incidents = self._read("read daily proxy line metrics", _query)
+        results = []
+        for egress_id in current_egress_names.keys() | incidents.keys():
+            row = incidents.get(egress_id)
+            timeouts = row["timeout_count"] if row else 0
+            reboots = row["stuck_reboot_count"] if row else 0
+            total = timeouts + reboots
+            bound = bound_counts_by_egress.get(egress_id, 0)
+            results.append({
+                "active_egress_id": egress_id, "is_unknown": not egress_id,
+                "egress_name": (current_egress_names.get(egress_id) or (row and row["egress_name"]) or egress_id)
+                              if egress_id else unknown_name,
+                "timeout_count": timeouts, "stuck_reboot_count": reboots, "total_incidents": total,
+                "unavailable_incident_count": row["unavailable_incident_count"] if row else 0,
+                "affected_node_count": row["affected_node_count"] if row else 0, "bound_node_count": bound,
+                "incidents_per_bound_node": total / bound if bound else None,
+            })
+        return sorted(results, key=lambda item: (-item["total_incidents"], item["active_egress_id"]))
 
     def record_stability_event(
         self, node_key: str, event_type: str, *, current_reboot_count: int = 0, when: datetime | None = None
@@ -331,34 +407,30 @@ class DailyMetricsStore:
         mode_id: str,
         cycle: int,
         require_success: bool,
-        day: str | date | None = None,
+        window_start_dt: datetime,
+        window_end_dt: datetime,
     ) -> bool:
-        params = (str(node_key), str(plan_id), str(mode_id), int(cycle))
-        day_filter = ""
-        if day is not None:
-            day_filter = "AND day = ?"
-            params = (*params, self._normalize_day(day))
-
         def _completed(conn: sqlite3.Connection) -> sqlite3.Row | None:
             return conn.execute(
-                f"""
-                SELECT COALESCE(SUM(success_count), 0) AS success_count,
-                       COALESCE(SUM(timeout_count), 0) AS timeout_count
+                """
+                SELECT 1
                 FROM runtime_mode_metrics
-                WHERE node_key = ?
+                WHERE day = ?
+                  AND node_key = ?
                   AND plan_id = ?
                   AND mode_id = ?
                   AND cycle = ?
-                  {day_filter}
+                  AND require_success = ?
+                  AND last_outcome = ?
+                  AND last_outcome_time >= ? AND last_outcome_time < ?
                 """,
-                params,
+                (
+                    self._day(window_start_dt), node_key, plan_id, mode_id, int(cycle), int(require_success),
+                    "success" if require_success else "timeout",
+                    self._event_time(window_start_dt), self._event_time(window_end_dt),
+                ),
             ).fetchone()
-        row = self._read("check completed runtime cycle", _completed)
-        if row is None:
-            return False
-        if int(row["success_count"] or 0) > 0:
-            return True
-        return not require_success and int(row["timeout_count"] or 0) > 0
+        return self._read("check completed runtime cycle", _completed) is not None
 
     def record_detection_event(
         self,
@@ -452,13 +524,21 @@ class DailyMetricsStore:
 
         return self._read("list recent detection events", _list)
 
-    def list_detection_events(self, node_key: str, *, limit: int = 20, before: datetime | str | None = None) -> list[dict[str, Any]]:
+    def list_detection_events(
+        self, node_key: str, *, limit: int = 20, before: datetime | str | None = None,
+        before_id: int | None = None, include_equal_created_at: bool = False,
+    ) -> list[dict[str, Any]]:
         bounded_limit = max(1, int(limit))
         clauses = ["node_key = ?"]
         params: list[Any] = [str(node_key)]
         if before is not None:
-            clauses.append("created_at < ?")
-            params.append(before.isoformat() if isinstance(before, datetime) else str(before))
+            before_text = before.isoformat() if isinstance(before, datetime) else before
+            if before_id is not None:
+                clauses.append("(created_at, id) < (?, ?)")
+                params.extend((before_text, before_id))
+            else:
+                clauses.append("created_at <= ?" if include_equal_created_at else "created_at < ?")
+                params.append(before_text)
         def _list(conn: sqlite3.Connection) -> list[sqlite3.Row]:
             return conn.execute(
                 f"""
@@ -798,6 +878,19 @@ class DailyMetricsStore:
 
     def _init_schema(self) -> None:
         def _init(conn: sqlite3.Connection) -> None:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS daily_proxy_line_metrics (
+                    day TEXT NOT NULL,
+                    core_id TEXT NOT NULL,
+                    node_id INTEGER NOT NULL,
+                    primary_egress_id TEXT NOT NULL DEFAULT '',
+                    active_egress_id TEXT NOT NULL DEFAULT '',
+                    egress_name TEXT NOT NULL DEFAULT '',
+                    timeout_count INTEGER NOT NULL DEFAULT 0,
+                    stuck_reboot_count INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (day, core_id, node_id, primary_egress_id, active_egress_id)
+                )
+            """)
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS daily_node_metrics (
@@ -840,6 +933,11 @@ class DailyMetricsStore:
                 ON node_stability_events(created_at ASC, id ASC)
                 """
             )
+            conn.execute("BEGIN IMMEDIATE")
+            primary_key = {row["name"] for row in conn.execute("PRAGMA table_info(runtime_mode_metrics)") if row["pk"]}
+            migrate = bool(primary_key and "require_success" not in primary_key)
+            if migrate:
+                conn.execute("ALTER TABLE runtime_mode_metrics RENAME TO runtime_mode_metrics_legacy")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS runtime_mode_metrics (
@@ -858,10 +956,13 @@ class DailyMetricsStore:
                     error_count INTEGER NOT NULL DEFAULT 0,
                     last_outcome TEXT,
                     last_outcome_time TEXT,
-                    PRIMARY KEY (day, node_key, plan_id, mode_id, cycle)
+                    PRIMARY KEY (day, node_key, plan_id, mode_id, cycle, require_success)
                 )
                 """
             )
+            if migrate:
+                conn.execute("INSERT INTO runtime_mode_metrics SELECT * FROM runtime_mode_metrics_legacy")
+                conn.execute("DROP TABLE runtime_mode_metrics_legacy")
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_runtime_mode_metrics_success_day_group
@@ -874,6 +975,7 @@ class DailyMetricsStore:
                 ON runtime_mode_metrics(node_key, plan_id, mode_id, cycle, day)
                 """
             )
+            conn.commit()
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS node_detection_events (
@@ -1012,6 +1114,7 @@ class DailyMetricsStore:
         run_seconds: int = 0,
         outcome: str | None = None,
         when: datetime | None = None,
+        proxy_route: ProxyRouteSnapshot | None = None,
     ) -> None:
         event_time = self._event_time(when)
         day = self._day(when)
@@ -1028,6 +1131,11 @@ class DailyMetricsStore:
                 run_seconds=run_seconds,
                 outcome=outcome,
             )
+            if proxy_route is not None:
+                if event == "reboot":
+                    self._increment_proxy_line(conn, day, index, proxy_route, "stuck_reboot_count")
+                elif outcome == "timeout":
+                    self._increment_proxy_line(conn, day, index, proxy_route, "timeout_count")
         self._write_telemetry(f"increment daily metrics {counter}", _increment)
 
     def _increment_row(
@@ -1145,10 +1253,9 @@ class DailyMetricsStore:
                 timeout_count, error_count, last_outcome, last_outcome_time
             )
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(day, node_key, plan_id, mode_id, cycle) DO UPDATE SET
+            ON CONFLICT(day, node_key, plan_id, mode_id, cycle, require_success) DO UPDATE SET
                 plan_name = excluded.plan_name,
                 priority = excluded.priority,
-                require_success = excluded.require_success,
                 death_minutes = excluded.death_minutes,
                 success_count = success_count + excluded.success_count,
                 success_run_seconds = success_run_seconds + excluded.success_run_seconds,

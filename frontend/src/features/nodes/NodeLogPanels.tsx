@@ -58,8 +58,9 @@ export function NodeEventsPanel({
             );
           })}
           {events.length === 0 && <span className="muted-text">暂无该节点事件</span>}
-          {loadingMore && <span className="muted-text">正在加载更早事件...</span>}
-          {!loadingMore && hasMore && events.length > 0 && <span className="muted-text">继续向下滚动加载更早事件</span>}
+          {hasMore && <button className="secondary-button compact-button" type="button" onClick={onLoadMore} disabled={loadingMore}>
+            {loadingMore ? "正在加载更早事件..." : "加载更早事件"}
+          </button>}
           {!loadingMore && !hasMore && events.length > 0 && <span className="muted-text">已加载全部事件</span>}
           {error && <div className="form-error">{error}</div>}
         </div>

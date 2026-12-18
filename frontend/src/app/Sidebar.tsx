@@ -1,5 +1,5 @@
 import React from "react";
-import { Activity, Grid2X2, LogOut, Settings } from "lucide-react";
+import { Activity, Grid2X2, LogOut, Network, Settings } from "lucide-react";
 import type { Page } from "./types";
 
 export function Sidebar({
@@ -34,6 +34,17 @@ export function Sidebar({
       >
         <Activity size={18} aria-hidden="true" />
         <span>节点</span>
+      </button>
+      <button
+        className={`nav-item ${page === "proxy" ? "active" : ""}`.trim()}
+        type="button"
+        title="代理"
+        aria-label="代理"
+        aria-current={page === "proxy" ? "page" : undefined}
+        onClick={() => onPageChange("proxy")}
+      >
+        <Network size={18} aria-hidden="true" />
+        <span>代理</span>
       </button>
       <button
         className={`nav-item ${page === "settings" ? "active" : ""}`.trim()}

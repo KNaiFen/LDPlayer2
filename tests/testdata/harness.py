@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from backend import api
 from backend import notifications as notification_module
+from backend.proxy_binding import BindingState
 from ldplayer2_core import config as config_module
 from ldplayer2_core import config_backups as config_backups_module
 from ldplayer2_core import operational_events as operational_events_module
@@ -19,6 +20,7 @@ from ldplayer2_core.config import parse_config
 from ldplayer2_core.config_backups import ConfigBackupStore
 from ldplayer2_core.operational_events import OperationalEventStore
 from ldplayer2_core.remote_commands import RemoteCommandAPI, RemoteCoreRegistry
+from ldplayer2_core.sqlite_helpers import flush_sqlite_background_writes
 from ldplayer2_core.task_center import TaskCenter
 
 from tests.backend_isolation import FakeCommands, FakeNotificationAdapter
@@ -38,7 +40,8 @@ def seeded_backend_client(preset: str = "smoke", **options: Any) -> Iterator[Tes
 
         config = parse_config(json.loads(config_path.read_text(encoding="utf-8")))
         registry = RemoteCoreRegistry(config=config)
-        center = TaskCenter(commands=FakeCommands(config, registry=registry), config=config)
+        center = TaskCenter(commands=FakeCommands(config, registry=registry), config=config,
+                            proxy_route_resolver=api._resolve_proxy_route)
         events = OperationalEventStore(timeline_event_retention_days=config.console.timeline_event_retention_days)
         notifications = notification_module.NotificationService(
             config=config, task_center=center, operational_events=events,
@@ -49,6 +52,7 @@ def seeded_backend_client(preset: str = "smoke", **options: Any) -> Iterator[Tes
             ("task_center", center), ("operational_events", events), ("notification_service", notifications),
             ("config_backups", ConfigBackupStore(root / "data" / "config_backups")),
             ("active_auth_tokens", set()), ("login_attempts", {}),
+            ("proxy_bindings", api._new_proxy_binding_service(BindingState(root / "data" / "proxy_bindings_state.json"))),
         ):
             stack.enter_context(patch.object(api, name, value))
         api.active_auth_tokens.clear()
@@ -58,5 +62,6 @@ def seeded_backend_client(preset: str = "smoke", **options: Any) -> Iterator[Tes
             with closing(TestClient(api.app)) as client:
                 yield client
         finally:
+            flush_sqlite_background_writes()
             api.active_auth_tokens.clear()
             api.read_snapshot_cache.invalidate()

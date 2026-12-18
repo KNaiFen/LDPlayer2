@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import json
 import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from itertools import takewhile
 from pathlib import Path
 import signal
 import subprocess
@@ -13,11 +15,13 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 
 from .config import PROJECT_ROOT
+from .identity import validate_core_id
 
 
 AUTO_RESTART_MARKER_NAME = "backend_auto_restart.marker.json"
 DEFAULT_DEBOUNCE_SECONDS = 5
 MARKER_MAX_AGE_SECONDS = 300
+CHILD_RETRY_DELAYS = (1, 2, 5, 10, 30)
 EXCLUDED_PARTS = {
     ".git",
     ".venv",
@@ -180,6 +184,8 @@ def is_watched_source(path: str | Path, role: str, root: str | Path = PROJECT_RO
         return rel.parts[:1] in (("backend",), ("ldplayer2_core",))
     if role == "core":
         return rel == Path("run_core_agent.py") or rel.parts[:1] == ("ldplayer2_core",)
+    if role == "proxy":
+        return rel == Path("run_proxy_gateway.py") or rel.parts[:1] == ("ss2socks5",)
     raise ValueError(f"unknown supervisor role: {role}")
 
 
@@ -216,6 +222,8 @@ class ProcessSupervisor:
         settings_path: str | Path | None = None,
         poll_interval_seconds: float = 1.0,
         popen_factory: Callable[..., subprocess.Popen[Any]] = subprocess.Popen,
+        enable_proxy_gateway: bool = True,
+        lock_core_instance: bool = True,
     ) -> None:
         if role not in {"backend", "core"}:
             raise ValueError(f"unknown supervisor role: {role}")
@@ -228,50 +236,205 @@ class ProcessSupervisor:
         self._debounce = DebouncedSourceChange()
         self.process: subprocess.Popen[Any] | None = None
         self._stopping = False
+        self._signal_code = 0
+        self._job = None
+        self._process_groups = False
+        self._lock_core_instance = role == "core" and lock_core_instance
+        self._enable_proxy = role == "core" and enable_proxy_gateway and not any(
+            arg.startswith("--test") and "--test-mode".startswith(arg)
+            for arg in takewhile(lambda arg: arg != "--", self.command)
+        )
+        self._core_retry_at = 0.0
+        self._core_started_at = 0.0
+        self._core_failures = 0
+        self.proxy_process: subprocess.Popen[Any] | None = None
+        self._proxy_retry_at = 0.0
+        self._proxy_started_at = 0.0
+        self._proxy_failures = 0
+        self._proxy_snapshot: dict[str, int] | None = None
+
+    def _core_id(self) -> str:
+        try:
+            raw = json.loads(self.settings_path.read_text(encoding="utf-8-sig"))
+            return validate_core_id(raw["core_id"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return "default"
 
     def run(self) -> int:
         self._install_signal_handlers()
-        self._start_child()
-        try:
-            while self.process is not None:
-                code = self.process.poll()
-                if code is not None:
-                    return int(code)
+        with ExitStack() as resources:
+            if self.role == "core":
+                self.core_id = self._core_id()
+                self.proxy_data_dir = self.settings_path.parent.resolve() / "data" / "proxy" / self.core_id
+                if self._lock_core_instance:
+                    lock_path = self.root / "data" / f"core_supervisor_{self.core_id}.lock"
+                    lock_path.parent.mkdir(parents=True, exist_ok=True)
+                    lock = resources.enter_context(lock_path.open("a+b"))
+                    try:
+                        if os.name == "nt":
+                            import msvcrt
+                            lock.seek(64)
+                            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                        else:
+                            import fcntl
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except OSError as error:
+                        raise RuntimeError(f"could not acquire Core supervisor lock for {self.core_id}: {error}") from error
+                if sys.platform == "win32":
+                    from .supervisor_job import SupervisorJob
+
+                    try:
+                        self._job = SupervisorJob()
+                        resources.callback(self._job.close)
+                    except OSError as error:
+                        self._warn(f"could not create Windows Job Object: {error}")
+                else:
+                    self._process_groups = True
+            resources.callback(self._stop_children)
+            self._start_child()
+            while not self._stopping:
+                now = time.monotonic()
+                if self.process is not None:
+                    if now - self._core_started_at >= 60:
+                        self._core_failures = 0
+                    code = self.process.poll()
+                    if code is not None:
+                        if self._stopping:
+                            break
+                        if not self._manages_proxy():
+                            return int(code)
+                        self.process = None
+                        self._delay_core_retry(f"Core Agent exited with code {code}")
+                if self._enable_proxy and (
+                    self._proxy_snapshot is not None or (self.root / "run_proxy_gateway.py").is_file()
+                ):
+                    self._tick_proxy()
                 settings = load_auto_restart_settings(self.role, self.settings_path)
-                snapshot = scan_source_mtimes(self.root, self.role)
                 if self._debounce.should_restart(
-                    snapshot,
-                    enabled=settings.enabled,
+                    scan_source_mtimes(self.root, self.role), enabled=settings.enabled or self.process is None,
                     debounce_seconds=settings.debounce_seconds,
                 ):
                     self._restart_child()
-                time.sleep(self.poll_interval_seconds)
-        finally:
-            self._terminate_child(mark_backend_restart=False)
-        return 0
+                elif self.process is None and now >= self._core_retry_at:
+                    self._start_child()
+                if not self._stopping:
+                    time.sleep(self.poll_interval_seconds)
+        return self._signal_code
+
+    def _warn(self, message: str) -> None:
+        print(f"[supervisor:{self.role}] {message}", file=sys.stderr, flush=True)
+
+    def _manages_proxy(self) -> bool:
+        return self._enable_proxy and (self.proxy_process is not None or self._has_proxy_config())
+
+    def _has_proxy_config(self) -> bool:
+        return any((self.proxy_data_dir / name).is_file() for name in (
+            "desired_config.json", "active_config.json",
+            "desired_config.json.last-good", "active_config.json.last-good",
+        ))
+
+    def _tick_proxy(self) -> None:
+        from ss2socks5.config import atomic_write_json
+        from ss2socks5.gateway import RESTART_EXIT_CODE
+
+        snapshot = scan_source_mtimes(self.root, "proxy")
+        marker = self.proxy_data_dir / "code_update_pending.json"
+        if self._proxy_snapshot is not None and snapshot != self._proxy_snapshot:
+            try:
+                atomic_write_json(marker, {"changed_at": time.time()})
+            except OSError as error:
+                self._warn(f"could not mark a pending gateway code update: {error}")
+            else:
+                self._proxy_snapshot = snapshot
+        else:
+            self._proxy_snapshot = snapshot
+        now = time.monotonic()
+        if self.proxy_process is not None:
+            code = self.proxy_process.poll()
+            if code is None:
+                return
+            self.proxy_process = None
+            if code == RESTART_EXIT_CODE:
+                self._proxy_retry_at = now
+                self._proxy_failures = 0
+            elif code == 0:
+                self._proxy_retry_at = float("inf")
+            else:
+                if now - self._proxy_started_at >= 60:
+                    self._proxy_failures = 0
+                self._delay_proxy_retry(now, f"gateway exited with code {code}")
+        if self._stopping or now < self._proxy_retry_at or not self._has_proxy_config():
+            return
+        try:
+            self.proxy_process = self._spawn([
+                self.command[0], str(self.root.resolve() / "run_proxy_gateway.py"),
+                "--core-id", self.core_id, "--data-dir", str(self.proxy_data_dir),
+            ])
+        except OSError as error:
+            self._delay_proxy_retry(now, f"gateway could not start: {error}")
+            return
+        self._proxy_started_at = now
+        try:
+            marker.unlink(missing_ok=True)
+        except OSError as error:
+            self._warn(f"could not clear the gateway code update marker: {error}")
+
+    def _delay_proxy_retry(self, now: float, message: str) -> None:
+        delay = CHILD_RETRY_DELAYS[min(self._proxy_failures, len(CHILD_RETRY_DELAYS) - 1)]
+        self._proxy_failures += 1
+        self._proxy_retry_at = now + delay
+        self._warn(f"{message}; retry in {delay}s")
+
+    def _delay_core_retry(self, message: str) -> None:
+        delay = CHILD_RETRY_DELAYS[min(self._core_failures, len(CHILD_RETRY_DELAYS) - 1)]
+        self._core_failures += 1
+        self._core_retry_at = time.monotonic() + delay
+        self._warn(f"{message}; retry in {delay}s")
 
     def _install_signal_handlers(self) -> None:
         def handle_signal(signum: int, _frame: object) -> None:
             self._stopping = True
-            self._terminate_child(mark_backend_restart=False)
-            raise SystemExit(128 + signum)
+            self._signal_code = 128 + signum
 
-        for signum in (signal.SIGINT, signal.SIGTERM):
+        signals = [signal.SIGINT, signal.SIGTERM]
+        if sys.platform == "win32":
+            signals.append(signal.SIGBREAK)
+        for signum in signals:
             try:
                 signal.signal(signum, handle_signal)
             except ValueError:
                 pass
 
     def _start_child(self) -> None:
+        if self._stopping:
+            return
         print(f"[supervisor:{self.role}] starting: {' '.join(self.command)}", flush=True)
+        try:
+            self.process = self._spawn(self.command)
+        except OSError as error:
+            if not self._manages_proxy():
+                raise
+            self._delay_core_retry(f"Core Agent could not start: {error}")
+        else:
+            self._core_started_at = time.monotonic()
+
+    def _spawn(self, command: list[str]) -> subprocess.Popen[Any]:
         creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
-        self.process = self.popen_factory(self.command, cwd=str(self.root), creationflags=creationflags)
+        options = {"start_new_session": True} if self._process_groups else {}
+        process = self.popen_factory(command, cwd=str(self.root), creationflags=creationflags, **options)
+        if self._job is not None:
+            try:
+                self._job.assign(int(process._handle))
+            except OSError as error:
+                self._warn(f"could not assign child to Windows Job Object: {error}")
+        return process
 
     def _restart_child(self) -> None:
         if self._stopping:
             return
         print(f"[supervisor:{self.role}] source change stable; restarting", flush=True)
         self._terminate_child(mark_backend_restart=self.role == "backend")
+        self.process = None
         self._start_child()
 
     def _terminate_child(self, *, mark_backend_restart: bool) -> None:
@@ -280,19 +443,44 @@ class ProcessSupervisor:
             return
         if mark_backend_restart:
             write_backend_restart_marker(self.root, reason="source_change")
+        self._signal_child(process)
+        self._wait_child(process)
+
+    def _stop_children(self) -> None:
+        self._stopping = True
+        children = [process for process in (self.process, self.proxy_process)
+                    if process is not None and process.poll() is None]
+        for process in children:
+            self._signal_child(process)
+        for process in children:
+            self._wait_child(process)
+
+    def _signal_child(self, process: subprocess.Popen[Any]) -> None:
         windows = sys.platform == "win32"
         if windows:
             try:
                 process.send_signal(signal.CTRL_BREAK_EVENT)
             except OSError as error:
                 print(f"[supervisor:{self.role}] could not send Ctrl+Break: {error}", file=sys.stderr, flush=True)
+        elif self._process_groups:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                return
         else:
             process.terminate()
+
+    def _wait_child(self, process: subprocess.Popen[Any]) -> None:
         try:
             process.wait(timeout=15)
         except subprocess.TimeoutExpired:
-            if windows:
+            if sys.platform == "win32":
                 process.terminate()  # TerminateProcess on Windows; kill() is an alias.
+            elif self._process_groups:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
             else:
                 process.kill()
             process.wait(timeout=5)

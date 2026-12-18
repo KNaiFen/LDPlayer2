@@ -8,7 +8,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+from ldplayer2_core import node as node_module
 from ldplayer2_core.config import ScheduleWindow
+from ldplayer2_core.events import NodeEventType
+from ldplayer2_core.remote_commands import RemoteCoreError
 from ldplayer2_core.sqlite_helpers import flush_sqlite_background_writes
 from ldplayer2_core.task_center import NodeTombstone, TaskCenter
 from tests.helpers import FakeCommands, fast_node_sleep, frozen_datetime, make_config
@@ -247,6 +250,315 @@ class SchedulerExitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(center.window_node_next_cycles, {windows[0].key: {}})
         daily = center.metrics.get_node_daily(node.key)
         self.assertEqual((daily.success_count, daily.timeout_count, daily.launch_count), (0, 0, 0))
+
+    async def test_staggered_cutover_keeps_continuous_plan_and_in_flight_patch(self) -> None:
+        base = self.config
+        for shared_core in (True, False):
+            with self.subTest(shared_core=shared_core):
+                main = replace(base.scheduler.plans[0], schedule=(
+                    ScheduleWindow(start="00:00", end="12:00", mode="Run"),
+                    ScheduleWindow(start="12:00", end="23:59", mode="Run"),
+                ))
+                steady = replace(main, id="steady", schedule=(ScheduleWindow(start="00:00", end="23:59", mode="Run"),))
+                steady_core = "default" if shared_core else "other"
+                self.config = replace(
+                    base,
+                    cores=(*base.cores, replace(base.cores[0], id="other")),
+                    nodes=(base.nodes[0], replace(base.nodes[1], core_id=steady_core, plan_id="steady")),
+                    scheduler=replace(base.scheduler, plans=(main, steady)),
+                    console=replace(base.console, metrics_db=str(Path(base.console.metrics_db).with_name(f"parallel-{shared_core}.db"))),
+                )
+                center = self.make_center()
+                old, continuous = center.get_active_windows(NOW - timedelta(minutes=1))
+                center._set_active_windows((old, continuous))
+                self.mark_running(center)
+                running = center.nodes[f"{steady_core}:2"]
+                self.mark_running(center, running.key)
+                running.run_plan_id = "steady"
+                running.run_window_key = continuous.key
+                running.run_occurrence_date = continuous.occurrence_date.isoformat()
+                center.group_current_times = {"main": 2, "steady": 5}
+                progress_maps = (
+                    center.window_node_attempts, center.window_node_next_cycles, center.window_node_retry_positions,
+                    center.window_node_success_cycles, center.window_node_completed,
+                )
+                lookups = ({running.key: 1}, {running.key: 1}, {running.key: 4}, {running.key: {1}}, {"gone"})
+                for mapping, value in zip(progress_maps, lookups):
+                    mapping[continuous.key] = value
+                center._window_progress_generation[continuous.key] = 6
+                center.runtime_store.save(center.build_runtime_snapshot("paused"))
+                restored = TaskCenter(commands=self.commands, config=center.config)
+                self.assertEqual(restored.current_window_keys, (continuous.key,))
+                self.assertTrue(restored.nodes[running.key].status)
+                self.assertEqual(restored.nodes[running.key].run_window_key, continuous.key)
+                self.assertEqual(restored.group_current_times, {"steady": 5})
+                self.assertEqual(restored.window_node_retry_positions, {continuous.key: {running.key: 4}})
+                self.assertTrue(restored.nodes["default:1"].status)
+                self.assertEqual(restored._pending_window_exit_stops, {"default:1"})
+                self.assertIsNone(restored.nodes["default:1"].run_cycle)
+                self.commands.running.discard((steady_core, 2))
+                entered, release = asyncio.Event(), asyncio.Event()
+                original_launch = self.commands.launch
+
+                async def patch_launch(index: int, *, core_id: str) -> None:
+                    entered.set()
+                    await release.wait()
+                    await original_launch(index, core_id=core_id)
+
+                with patch.object(self.commands, "launch", side_effect=patch_launch):
+                    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+                        patch_run = tasks.create_task(center._relaunch_unexpected_stopped_node(running, continuous, continuous.mode))
+                        await entered.wait()
+                        center.stop_requested = True
+                        await center.running(center.get_active_windows())
+                        center.stop_requested = False
+                        release.set()
+                    self.assertTrue(patch_run.result())
+                await center.status_check(center.current_windows)
+                self.assertFalse(center.nodes["default:1"].status)
+                self.assertEqual(center.group_current_times, {"main": 0, "steady": 5})
+                self.assertEqual(center._window_progress_generation[continuous.key], 6)
+                for mapping, value in zip(progress_maps, lookups):
+                    self.assertIs(mapping[continuous.key], value)
+                    self.assertNotIn(old.key, mapping)
+                self.assertTrue(running.status)
+                self.assertEqual(running.run_window_key, continuous.key)
+                self.assertEqual(running.current_reboot_count, 1)
+                destructive = {"quitall", "adb_restart", "delete_all_temp_files"}
+                self.assertEqual(
+                    [(action, core) for action, core, _ in self.commands.calls if action in destructive],
+                    [(action, "other" if shared_core else "default") for action in
+                     ("quitall", "adb_restart", "delete_all_temp_files")],
+                )
+                if shared_core:
+                    self.assertIn(("quit", "default", 1), self.commands.calls)
+
+    async def test_launch_and_patch_confirmation_revalidate_hot_update_plan_move_and_same_mode_cutover(self) -> None:
+        base = self.config
+        for action in ("launch", "patch"):
+            for change in ("sequence", "plan", "occurrence"):
+                with self.subTest(action=action, change=change):
+                    before = NOW - timedelta(minutes=5)
+                    now = before
+
+                    class MovingDateTime(datetime):
+                        @classmethod
+                        def now(cls, tz=None):
+                            return cls.fromtimestamp(now.timestamp(), tz)
+
+                    main = replace(base.scheduler.plans[0], schedule=(
+                        ScheduleWindow(start="00:00", end="12:00", mode="Run"),
+                        ScheduleWindow(start="12:00", end="23:59", mode="Run"),
+                    ))
+                    second = replace(main, id="second", schedule=(ScheduleWindow(start="00:00", end="23:59", mode="Run"),))
+                    db = Path(base.console.metrics_db).with_name(f"{action}-{change}.db")
+                    self.config = replace(
+                        base, nodes=base.nodes[:1], scheduler=replace(base.scheduler, plans=(main, second)),
+                        console=replace(base.console, metrics_db=str(db)),
+                    )
+                    center = self.make_center()
+                    window = center.get_active_window(before)
+                    center._set_active_windows(center.get_active_windows(before))
+                    node = center.nodes["default:1"]
+                    plan = center._resolve_run_plan(node, window.mode, window, now=before)
+                    active_tasks = ({"id": "old-task"},)
+                    plan = replace(plan, active_tasks=active_tasks)
+                    deadline = NOW + timedelta(minutes=30)
+                    if action == "patch":
+                        self.mark_running(center)
+                        node.update_state(
+                            death_time=deadline, run_window_key=window.key, run_occurrence_date=window.occurrence_date.isoformat(),
+                            run_active_tasks=list(active_tasks),
+                        )
+                    entered, release = asyncio.Event(), asyncio.Event()
+                    original_launch = self.commands.launch
+
+                    async def launch(index: int, *, core_id: str) -> None:
+                        entered.set()
+                        await release.wait()
+                        await original_launch(index, core_id=core_id)
+
+                    with (
+                        patch("ldplayer2_core.task_center.datetime", MovingDateTime),
+                        patch.object(self.commands, "launch", side_effect=launch),
+                    ):
+                        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+                            task = tasks.create_task(
+                                center._run_node(node, deadline, plan=plan, active_window=window) if action == "launch"
+                                else center._relaunch_unexpected_stopped_node(node, window, window.mode)
+                            )
+                            await entered.wait()
+                            if change == "sequence":
+                                changed = replace(window.mode, sequence=(
+                                    replace(window.mode.sequence[0], require_success=False),
+                                ))
+                                next_config = replace(center.config, scheduler=replace(center.scheduler, modes={"Run": changed}))
+                            elif change == "plan":
+                                next_config = replace(center.config, nodes=(replace(center.config.nodes[0], plan_id="second"),))
+                            else:
+                                now = NOW
+                                next_config = None
+                            if next_config is not None:
+                                center.commit_config_update(center.prepare_config_update(next_config))
+                            release.set()
+                        self.assertTrue(task.result())
+                        self.assertTrue(node.status)
+                        self.assertEqual(node.death_time, deadline)
+                        self.assertTrue(node.run_require_success)
+                        self.assertEqual(node.run_active_tasks, list(active_tasks))
+                        self.assertEqual(node.run_source, "config_reset")
+                        self.assertEqual((node.run_plan_id, node.run_mode_id, node.run_cycle,
+                                          node.run_window_key, node.run_occurrence_date), (None,) * 5)
+                        self.assertFalse(center.window_node_attempts[window.key])
+                        expected_pending = {node.key} if change != "sequence" else set()
+                        self.assertEqual(center._pending_window_exit_stops, expected_pending)
+                        center.runtime_store.save(center.build_runtime_snapshot("paused"))
+                        restored = TaskCenter(commands=self.commands, config=center.config)
+                        self.assertTrue(restored.nodes[node.key].status)
+                        self.assertEqual(restored._pending_window_exit_stops, expected_pending)
+                        self.assertIsNone(restored.nodes[node.key].run_cycle)
+
+    async def test_sampling_distinguishes_reconnected_unsampled_core_from_empty_result(self) -> None:
+        for status_method in ("status_check", "reconcile_emulator_status_once"):
+            with self.subTest(status_method=status_method):
+                center = self.make_center(extra_cores=("other",))
+                self.track_current_window(center)
+                self.mark_running(center)
+                self.mark_running(center, "default:2")
+                center.nodes["default:2"].death_time = NOW - timedelta(seconds=1)
+                self.commands.running.clear()
+                online = {"other"}
+                sampled = []
+
+                async def list_running(*, core_id: str) -> list[int]:
+                    sampled.append(core_id)
+                    online.add("default")
+                    return []
+
+                async def check() -> None:
+                    if status_method == "status_check":
+                        await center.status_check(center.current_windows)
+                    else:
+                        await center.reconcile_emulator_status_once(refresh_windows=True)
+
+                with (
+                    patch.object(center, "_core_available", side_effect=online.__contains__),
+                    patch.object(self.commands, "get_running_list", side_effect=list_running),
+                ):
+                    await check()
+                    self.assertEqual(sampled, ["other"])
+                    self.assertFalse(any(call[0] == "launch" for call in self.commands.calls))
+                    self.assertIn(("quit", "default", 2), self.commands.calls)
+                    self.assertTrue(center.nodes["default:1"].status)
+                    await check()
+                self.assertEqual(sampled, ["other", "default", "other"])
+                self.assertEqual(self.commands.calls.count(("launch", "default", 1)), 1)
+
+    async def test_missing_scheduled_emulator_releases_slot_without_execution_error(self) -> None:
+        center = self.make_center()
+        self.track_current_window(center)
+        self.mark_running(center)
+        node = center.nodes["default:1"]
+        node.need_quit = True
+        node.need_quit_detected_at = NOW
+        original_quit = self.commands.quit
+
+        async def missing(index: int, *, core_id: str) -> None:
+            await original_quit(index, core_id=core_id)
+            raise RemoteCoreError("removed", error_code="emulator_not_found")
+
+        with patch.object(self.commands, "quit", side_effect=missing):
+            await center.status_check(center.current_windows)
+        self.assertFalse(node.status)
+        self.assertEqual(sum(item.status for item in center.nodes.values()), 0)
+        await self.assert_single_success(center, advance=True)
+        self.assertIsNone(center.actors[node.key].last_error)
+        self.assertEqual(center.stability.evaluate(node.key, now=NOW).errors_24h, 0)
+
+    async def test_confirmed_quit_settles_once_before_cleanup_or_sleep_can_be_cancelled(self) -> None:
+        base = self.config
+        for phase in ("cleanup", "sleep"):
+            for transition in ("pause", "prepare_for_backend_restart"):
+                with self.subTest(phase=phase, transition=transition):
+                    db = Path(base.console.metrics_db).with_name(f"quit-{phase}-{transition}.db")
+                    self.config = replace(base, console=replace(base.console, metrics_db=str(db)))
+                    center = self.make_center()
+                    self.track_current_window(center)
+                    self.mark_running(center)
+                    self.detect_success(center)
+                    center.lifecycle_state = "running"
+                    entered = asyncio.Event()
+
+                    async def block(*args, **kwargs) -> None:
+                        entered.set()
+                        await asyncio.Event().wait()
+
+                    target, method = (self.commands, "delete_number_temp_files") if phase == "cleanup" else (
+                        node_module, "_node_sleep",
+                    )
+                    with patch.object(target, method, side_effect=block):
+                        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+                            check = tasks.create_task(center.status_check(center.current_windows))
+                            await entered.wait()
+                            self.assertFalse(center.nodes["default:1"].status)
+                            self.assertEqual(center.nodes["default:1"].times, 1)
+                            self.assertEqual(center.window_node_success_cycles[center.current_window_keys[0]], {"default:1": {1}})
+                            await getattr(center, transition)()
+                    self.assertTrue(check.cancelled())
+                    await self.assert_single_success(center, advance=True)
+                    restored = self.make_center()
+                    self.assertEqual(restored.nodes["default:1"].times, 1)
+                    self.assertFalse(restored.nodes["default:1"].status)
+                    self.assertEqual(restored.window_node_success_cycles, center.window_node_success_cycles)
+
+    async def test_zero_idle_delay_and_idle_reconciler_do_not_resave_unchanged_state(self) -> None:
+        self.config = replace(self.config, runtime=replace(self.config.runtime, idle_reset_sleep_seconds=0))
+        center = self.make_center()
+        waits = []
+
+        async def tick(seconds: float) -> None:
+            waits.append(seconds)
+            if len(waits) == 3:
+                center.stop_requested = True
+
+        with (
+            patch.object(center, "get_active_windows", return_value=()),
+            patch.object(center, "reconcile_emulator_status_forever", new_callable=AsyncMock),
+            patch.object(center, "_sleep", side_effect=tick),
+            patch.object(center.runtime_store, "save", wraps=center.runtime_store.save) as save,
+        ):
+            await center.run_forever()
+            self.assertEqual(waits, [0.5] * 3)
+            save.assert_called_once()
+        center.stop_requested = False
+        waits.clear()
+        with (
+            patch.object(center, "get_active_windows", return_value=()),
+            patch("ldplayer2_core.task_center.asyncio.sleep", side_effect=tick),
+            patch.object(center.runtime_store, "save", wraps=center.runtime_store.save) as save,
+        ):
+            await center.reconcile_emulator_status_forever()
+            self.assertEqual(len(waits), 3)
+            save.assert_not_called()
+
+    async def test_auto_tap_rejects_an_older_actor_state_version(self) -> None:
+        center = self.make_center()
+        self.track_current_window(center)
+        self.mark_running(center)
+        node = center.nodes["default:1"]
+        node.need_click = [12, 34]
+        original_list = self.commands.get_running_list
+
+        async def list_after_config_change(*, core_id: str) -> list[int]:
+            await center.actors[node.key].ask(NodeEventType.CONFIG_CHANGED)
+            return await original_list(core_id=core_id)
+
+        with patch.object(self.commands, "get_running_list", side_effect=list_after_config_change):
+            await center.status_check(center.current_windows)
+        self.assertEqual(node.need_click, [12, 34])
+        self.assertFalse(any(call[0] == "tap" for call in self.commands.calls))
+        await center.status_check(center.current_windows)
+        self.assertEqual(self.commands.calls.count(("tap", "default", 1)), 1)
 
     def detect_success(self, center: TaskCenter) -> None:
         center._apply_detection_result(center.nodes["default:1"], {"type": "quit_success"})

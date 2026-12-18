@@ -1,0 +1,108 @@
+import { useLayoutEffect, useRef, type RefObject } from "react";
+
+type ModalLayer = {
+  container: HTMLElement;
+  onEscape: () => void;
+  initialFocus: () => HTMLElement | null | undefined;
+  restoreFocus?: () => HTMLElement | null | undefined;
+};
+
+const layers: ModalLayer[] = [];
+const focusSelector = 'a[href], button, input, select, textarea, summary, [tabindex], [contenteditable="true"]';
+
+function isFocusable(element: HTMLElement): boolean {
+  return element.isConnected
+    && !element.matches(":disabled")
+    && !element.closest('[inert], [aria-hidden="true"]')
+    && element.getClientRects().length > 0
+    && getComputedStyle(element).visibility === "visible";
+}
+
+function tabStops(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>(focusSelector))
+    .filter((element) => element.tabIndex >= 0 && isFocusable(element))
+    .sort((a, b) => (a.tabIndex || Infinity) - (b.tabIndex || Infinity));
+}
+
+function focusLayer(layer: ModalLayer) {
+  const preferred = layer.initialFocus();
+  const target = preferred && isFocusable(preferred) ? preferred : tabStops(layer.container)[0] ?? layer.container;
+  target.focus({ preventScroll: true });
+}
+
+function handleKeyDown(event: KeyboardEvent) {
+  const top = layers.at(-1);
+  if (!top || (event.key !== "Escape" && event.key !== "Tab")) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  if (event.key === "Escape") {
+    if (!event.repeat) top.onEscape();
+    return;
+  }
+
+  const stops = tabStops(top.container);
+  const index = stops.findIndex((element) => element === document.activeElement);
+  const next = event.shiftKey ? (index <= 0 ? stops.length - 1 : index - 1) : (index === stops.length - 1 ? 0 : index + 1);
+  (stops[next] ?? top.container).focus();
+}
+
+function handleFocusIn(event: FocusEvent) {
+  const top = layers.at(-1);
+  if (top && event.target instanceof Node && !top.container.contains(event.target)) focusLayer(top);
+}
+
+let previousOverflow = "";
+
+export function registerModalLayer(layer: ModalLayer): () => void {
+  const trigger = document.activeElement;
+  if (layers.length === 0) {
+    previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    window.addEventListener("keydown", handleKeyDown, true);
+    window.addEventListener("focusin", handleFocusIn, true);
+  }
+  layers.push(layer);
+  focusLayer(layer);
+
+  return () => {
+    const index = layers.indexOf(layer);
+    const wasTop = index === layers.length - 1;
+    layers.splice(index, 1);
+    if (layers.length === 0) {
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener("keydown", handleKeyDown, true);
+      window.removeEventListener("focusin", handleFocusIn, true);
+    }
+    if (!wasTop) return;
+    const top = layers.at(-1);
+    // A trigger may be re-rendered in the same commit that removes its dialog.
+    queueMicrotask(() => {
+      if (top !== layers.at(-1)) return;
+      const target = layer.restoreFocus?.() ?? trigger;
+      if (target instanceof HTMLElement && isFocusable(target) && (!top || top.container.contains(target))) {
+        target.focus({ preventScroll: true });
+      } else if (top && !top.container.contains(document.activeElement)) {
+        focusLayer(top);
+      }
+    });
+  };
+}
+
+export function useModalLayer<T extends HTMLElement>(
+  containerRef: RefObject<T | null>,
+  onEscape: () => void,
+  options: { open?: boolean; initialFocus?: () => HTMLElement | null | undefined; restoreFocus?: () => HTMLElement | null | undefined } = {},
+) {
+  const { open = true } = options;
+  const latest = useRef({ onEscape, ...options });
+  latest.current = { onEscape, ...options };
+  useLayoutEffect(() => {
+    if (!open || !containerRef.current) return;
+    return registerModalLayer({
+      container: containerRef.current,
+      onEscape: () => latest.current.onEscape(),
+      initialFocus: () => latest.current.initialFocus?.(),
+      restoreFocus: () => latest.current.restoreFocus?.(),
+    });
+  }, [containerRef, open]);
+}

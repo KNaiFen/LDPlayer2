@@ -16,11 +16,14 @@ export function rankingIdentity(item: { core_id?: string; node_id?: number; node
 }
 
 export function findNodeForRanking(nodes: NodeInfo[], item: { core_id?: string; node_id?: number; node_key?: string; index: number }): NodeInfo | null {
-  const identity = rankingIdentity(item);
-  return nodes.find((node) => nodeIdentity(node) === identity)
-    ?? nodes.find((node) => node.core_id === item.core_id && node.node_id === item.node_id)
-    ?? nodes.find((node) => node.index === item.index)
-    ?? null;
+  if (item.node_key) {
+    return nodes.find((node) => nodeIdentity(node) === item.node_key) ?? null;
+  }
+  if (item.core_id) {
+    return nodes.find((node) => node.core_id === item.core_id && node.node_id === item.node_id) ?? null;
+  }
+  const matches = nodes.filter((node) => node.index === item.index);
+  return matches.length === 1 ? matches[0] : null;
 }
 
 export function syncWindowsFromNode(node: NodeInfo): string {

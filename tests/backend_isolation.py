@@ -215,12 +215,15 @@ def activate_backend_test_isolation() -> BackendTestIsolation:
         commands: object | None = None,
         indexes: object | None = None,
         config: AppConfig | None = None,
+        proxy_route_resolver=None,
     ) -> object:
         next_config = config or getattr(commands, "config", None)
         if next_config is None:
             raise ValueError("isolated TaskCenter requires an explicit config")
         fake_commands = FakeCommands(next_config, registry=getattr(commands, "registry", None))
-        return real_task_center(commands=fake_commands, indexes=indexes, config=next_config)
+        return real_task_center(
+            commands=fake_commands, indexes=indexes, config=next_config, proxy_route_resolver=proxy_route_resolver,
+        )
 
     def create_fake_notification_service(*args: object, **kwargs: object) -> object:
         if "state_store" not in kwargs:

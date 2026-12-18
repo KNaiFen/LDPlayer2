@@ -11,10 +11,32 @@ from .identity import node_key
 from .logger import log
 from .remote_commands import RemoteCoreError
 from .temp_cleanup import UnsafeTempCleanupError
-from .utils import get_time_interval
+from .utils import CommandExecutionError, get_time_interval
 
 
 _node_sleep = asyncio.sleep
+
+
+async def _emulator_is_missing(
+    commands: EmulatorCommandAPI, node: EmulatorNode, error: Exception,
+    core_available: Callable[[str], bool] | None,
+) -> bool:
+    if getattr(error, "error_code", None) == "emulator_not_found" or (
+        isinstance(error, CommandExecutionError)
+        and error.signed_return_code == -1001
+        and "player don't exist" in error.stdout.lower()
+    ):
+        return True
+    if (
+        isinstance(error, RemoteCoreError) and error.error_code is None and "exit code -1001" in str(error)
+        and (core_available is None or core_available(node.core_id))
+    ):
+        try:
+            running = await commands.get_running_list(core_id=node.core_id)
+            return isinstance(running, list) and node.index not in {int(index) for index in running}
+        except (RemoteCoreError, CommandExecutionError, OSError, ValueError, TypeError) as lookup_error:
+            log.warning(f"client {node.label()}: failed to verify missing emulator: {lookup_error}")
+    return False
 
 
 @dataclass
@@ -41,6 +63,8 @@ class EmulatorNode:
     run_mode_id: str | None = None
     run_plan_id: str | None = None
     run_plan_name: str | None = None
+    run_window_key: str | None = None
+    run_occurrence_date: str | None = None
     run_cycle: int | None = None
     run_priority: str | None = None
     run_require_success: bool = True
@@ -74,6 +98,8 @@ class EmulatorNode:
         mode_id: str | None = None,
         plan_id: str | None = None,
         plan_name: str | None = None,
+        window_key: str | None = None,
+        occurrence_date: str | None = None,
         death_minutes: int | None = None,
         run_source: str | None = None,
         active_tasks: list[dict[str, Any]] | None = None,
@@ -111,6 +137,8 @@ class EmulatorNode:
         self.run_mode_id = mode_id
         self.run_plan_id = plan_id
         self.run_plan_name = plan_name
+        self.run_window_key = window_key
+        self.run_occurrence_date = occurrence_date
         self.run_cycle = cycle
         self.run_priority = priority
         self.run_require_success = require_success
@@ -122,7 +150,10 @@ class EmulatorNode:
         self.run_active_task_results = {}
         return True
 
-    async def quit(self, commands: EmulatorCommandAPI, mode: Mode = Mode.Quit_Good, reason: str | None = None) -> None:
+    async def quit(
+        self, commands: EmulatorCommandAPI, mode: Mode = Mode.Quit_Good, reason: str | None = None,
+        *, on_confirmed: Callable[[], None] | None = None, core_available: Callable[[str], bool] | None = None,
+    ) -> None:
         if mode == Mode.Quit_Good:
             log.success(f"client {self.label()}[{get_time_interval(self.start_times)}]: done, quit")
         elif mode == Mode.Quit:
@@ -131,15 +162,17 @@ class EmulatorNode:
         elif mode == Mode.Quit_Patch:
             log.warning(f"client {self.label()}[{get_time_interval(self.start_times)}]: unexpected running, quit")
 
-        await commands.quit(self.index, core_id=self.core_id)
         try:
-            await commands.delete_number_temp_files(f"{self.index}", core_id=self.core_id)
+            await commands.quit(self.index, core_id=self.core_id)
         except Exception as error:
-            log.warning(f"client {self.label()}: temp cleanup after quit failed: {error}")
+            if not await _emulator_is_missing(commands, self, error, core_available):
+                raise
+            log.info(f"client {self.label()}: emulator no longer exists")
         self.init_screen()
         self.start_times = None
         self.death_time = None
         self.status = False
+        self.need_reboot = False
         self.need_quit = False
         self.need_quit_detected_at = None
         self.health_status = "idle"
@@ -148,6 +181,12 @@ class EmulatorNode:
             self.last_end_time = datetime.now()
             self.times += 1
             self.run_completed = True
+        if on_confirmed is not None:
+            on_confirmed()
+        try:
+            await commands.delete_number_temp_files(f"{self.index}", core_id=self.core_id)
+        except Exception as error:
+            log.warning(f"client {self.label()}: temp cleanup after quit failed: {error}")
         await _node_sleep(2)
 
     async def reboot(
@@ -155,6 +194,7 @@ class EmulatorNode:
         commands: EmulatorCommandAPI,
         mode: Mode = Mode.ReBoot,
         runtime: RuntimeSettings | None = None,
+        on_confirmed: Callable[[], None] | None = None,
     ) -> None:
         if mode == Mode.ReBoot:
             log.warning(f"client {self.label()}[{get_time_interval(self.start_times)}]: suspected stuck, reboot")
@@ -174,6 +214,8 @@ class EmulatorNode:
         self.need_reboot = False
         self.need_quit = False
         self.need_quit_detected_at = None
+        if on_confirmed is not None:
+            on_confirmed()
         try:
             await commands.delete_number_temp_files(f"{self.index}", core_id=self.core_id)
         except (OSError, UnsafeTempCleanupError, RemoteCoreError) as error:
@@ -204,6 +246,8 @@ class EmulatorNode:
         self.run_mode_id = None
         self.run_plan_id = None
         self.run_plan_name = None
+        self.run_window_key = None
+        self.run_occurrence_date = None
         self.run_cycle = None
         self.run_priority = None
         self.run_require_success = True
@@ -249,6 +293,8 @@ class EmulatorNode:
             "run_mode_id",
             "run_plan_id",
             "run_plan_name",
+            "run_window_key",
+            "run_occurrence_date",
             "run_cycle",
             "run_priority",
             "run_require_success",

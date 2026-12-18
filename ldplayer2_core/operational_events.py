@@ -174,10 +174,9 @@ class OperationalEventStore:
         row = write("record operational event", _record)
         return self._row_to_event(row)
 
-    def list(
-        self,
+    @staticmethod
+    def _scope_filters(
         *,
-        limit: int = 100,
         category: str | None = None,
         severity: str | None = None,
         core_id: str | None = None,
@@ -186,11 +185,7 @@ class OperationalEventStore:
         node_keys: Iterable[str] | None = None,
         start_at: datetime | str | None = None,
         end_at: datetime | str | None = None,
-        before: datetime | str | None = None,
-        before_id: int | None = None,
-        include_equal_created_at: bool = False,
-        max_limit: int = 200,
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[list[str], list[Any]]:
         clauses: list[str] = []
         params: list[Any] = []
         if category:
@@ -219,6 +214,29 @@ class OperationalEventStore:
         if end_at is not None:
             clauses.append("created_at <= ?")
             params.append(end_at.isoformat() if isinstance(end_at, datetime) else str(end_at))
+        return clauses, params
+
+    def list(
+        self,
+        *,
+        limit: int = 100,
+        category: str | None = None,
+        severity: str | None = None,
+        core_id: str | None = None,
+        node_id: int | None = None,
+        actions: Iterable[str] | None = None,
+        node_keys: Iterable[str] | None = None,
+        start_at: datetime | str | None = None,
+        end_at: datetime | str | None = None,
+        before: datetime | str | None = None,
+        before_id: int | None = None,
+        include_equal_created_at: bool = False,
+        max_limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        clauses, params = self._scope_filters(
+            category=category, severity=severity, core_id=core_id, node_id=node_id,
+            actions=actions, node_keys=node_keys, start_at=start_at, end_at=end_at,
+        )
         if before is not None:
             before_text = before.isoformat() if isinstance(before, datetime) else str(before)
             if before_id is not None:
@@ -287,34 +305,10 @@ class OperationalEventStore:
         end_at: datetime | str | None = None,
         grouped: bool = False,
     ) -> list[sqlite3.Row]:
-        clauses: list[str] = []
-        params: list[Any] = []
-        if category:
-            clauses.append("category = ?")
-            params.append(category)
-        if severity:
-            clauses.append("severity = ?")
-            params.append(severity)
-        if core_id:
-            clauses.append("core_id = ?")
-            params.append(core_id)
-        if node_id is not None:
-            clauses.append("node_id = ?")
-            params.append(int(node_id))
-        action_values = [str(action) for action in (actions or []) if str(action)]
-        if action_values:
-            clauses.append(f"action IN ({', '.join('?' for _ in action_values)})")
-            params.extend(action_values)
-        node_key_values = [str(key) for key in (node_keys or []) if str(key)]
-        if node_key_values:
-            clauses.append(f"node_key IN ({', '.join('?' for _ in node_key_values)})")
-            params.extend(node_key_values)
-        if start_at is not None:
-            clauses.append("created_at >= ?")
-            params.append(start_at.isoformat() if isinstance(start_at, datetime) else str(start_at))
-        if end_at is not None:
-            clauses.append("created_at <= ?")
-            params.append(end_at.isoformat() if isinstance(end_at, datetime) else str(end_at))
+        clauses, params = self._scope_filters(
+            category=category, severity=severity, core_id=core_id, node_id=node_id,
+            actions=actions, node_keys=node_keys, start_at=start_at, end_at=end_at,
+        )
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         columns = "node_key, action, COUNT(*) AS count" if grouped else "COUNT(*) AS count"
         group_by = "GROUP BY node_key, action" if grouped else ""
@@ -339,25 +333,9 @@ class OperationalEventStore:
         start_at: datetime | str | None = None,
         end_at: datetime | str | None = None,
     ) -> list[dict[str, Any]]:
-        clauses: list[str] = []
-        params: list[Any] = []
-        if category:
-            clauses.append("category = ?")
-            params.append(category)
-        action_values = [str(action) for action in (actions or []) if str(action)]
-        if action_values:
-            clauses.append(f"action IN ({', '.join('?' for _ in action_values)})")
-            params.extend(action_values)
-        node_key_values = [str(key) for key in (node_keys or []) if str(key)]
-        if node_key_values:
-            clauses.append(f"node_key IN ({', '.join('?' for _ in node_key_values)})")
-            params.extend(node_key_values)
-        if start_at is not None:
-            clauses.append("created_at >= ?")
-            params.append(start_at.isoformat() if isinstance(start_at, datetime) else str(start_at))
-        if end_at is not None:
-            clauses.append("created_at <= ?")
-            params.append(end_at.isoformat() if isinstance(end_at, datetime) else str(end_at))
+        clauses, params = self._scope_filters(
+            category=category, actions=actions, node_keys=node_keys, start_at=start_at, end_at=end_at,
+        )
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         def _list_refs(conn: sqlite3.Connection) -> list[sqlite3.Row]:
             return conn.execute(

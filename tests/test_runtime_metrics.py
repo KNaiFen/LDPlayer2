@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -15,7 +16,7 @@ from ldplayer2_core.config import Mode, ModeSequenceStep, SchedulePlan, Schedule
 from ldplayer2_core.metrics import DailyMetricsStore
 from ldplayer2_core.sqlite_helpers import flush_sqlite_background_writes
 from ldplayer2_core.task_center import TaskCenter
-from tests.helpers import FakeCommands, auth_headers, fast_node_sleep, make_config, today_at_noon
+from tests.helpers import FakeCommands, auth_headers, fast_node_sleep, frozen_datetime, make_config, today_at_noon
 
 
 def runtime_context(**overrides: object) -> dict[str, object]:
@@ -42,6 +43,68 @@ def first_group(response: dict[str, object]) -> dict[str, object]:
 
 
 class RuntimeMetricsStoreTests(unittest.TestCase):
+    def test_migrates_legacy_table_once_and_keeps_same_day_success_buckets_separate(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "metrics.sqlite3"
+            with sqlite3.connect(path) as conn:
+                conn.execute("""
+                    CREATE TABLE runtime_mode_metrics (
+                        day TEXT NOT NULL, node_key TEXT NOT NULL, plan_id TEXT NOT NULL, plan_name TEXT NOT NULL,
+                        mode_id TEXT NOT NULL, cycle INTEGER NOT NULL, priority TEXT NOT NULL, require_success INTEGER NOT NULL,
+                        death_minutes INTEGER NOT NULL, success_count INTEGER NOT NULL, success_run_seconds INTEGER NOT NULL,
+                        timeout_count INTEGER NOT NULL, error_count INTEGER NOT NULL, last_outcome TEXT, last_outcome_time TEXT,
+                        PRIMARY KEY (day, node_key, plan_id, mode_id, cycle)
+                    )""")
+                legacy = ("2026-05-30", "default:9", "main", "Legacy", "Run", 3, "quick", 0,
+                          12, 2, 777, 3, 4, "error", "2026-05-30T12:00:00")
+                conn.execute("INSERT INTO runtime_mode_metrics VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", legacy)
+                conn.execute("CREATE INDEX idx_runtime_mode_metrics_node_cycle_day ON runtime_mode_metrics(node_key, plan_id, mode_id, cycle, day)")
+            conn.close()
+            for _ in range(2):
+                store = DailyMetricsStore(path)
+                with store._connect() as conn:
+                    migrated = conn.execute("SELECT * FROM runtime_mode_metrics").fetchall()
+                    self.assertEqual([tuple(row) for row in migrated], [legacy])
+                    primary_key = sorted((row["pk"], row["name"]) for row in conn.execute(
+                        "PRAGMA table_info(runtime_mode_metrics)"
+                    ) if row["pk"])
+                    self.assertEqual([name for _, name in primary_key], [
+                        "day", "node_key", "plan_id", "mode_id", "cycle", "require_success",
+                    ])
+                    indexes = {row["name"] for row in conn.execute("PRAGMA index_list(runtime_mode_metrics)")}
+                    self.assertIn("idx_runtime_mode_metrics_node_cycle_day", indexes)
+                    self.assertIn("idx_runtime_mode_metrics_success_day_group", indexes)
+
+            when = datetime(2026, 5, 30, 13)
+            for required, outcome, seconds in ((True, "success", 120), (False, "timeout", 0), (True, "success", 180)):
+                store.record_runtime_outcome(**runtime_context(require_success=required), outcome=outcome, run_seconds=seconds, when=when)
+            group = first_group(store.get_runtime_metrics(range_name="day", day="2026-05-30"))
+            self.assertEqual((group["success_count"], group["avg_success_seconds"], group["timeout_count"]), (2, 150, 0))
+            with store._connect() as conn:
+                rows = conn.execute("""
+                    SELECT require_success, success_count, success_run_seconds, timeout_count
+                    FROM runtime_mode_metrics WHERE node_key = 'default:1' ORDER BY require_success
+                """).fetchall()
+            self.assertEqual([tuple(row) for row in rows], [(0, 0, 0, 1), (1, 2, 300, 0)])
+
+    def test_completion_requires_matching_outcome_in_the_same_bucket_and_occurrence(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = DailyMetricsStore(Path(temp_dir) / "metrics.sqlite3")
+            start = datetime(2026, 5, 30, 13)
+            end = start + timedelta(hours=1)
+            criteria = dict(node_key="default:1", plan_id="main", mode_id="Run", cycle=1,
+                            window_start_dt=start, window_end_dt=end)
+            store.record_runtime_outcome(**runtime_context(), outcome="success", when=start - timedelta(seconds=1))
+            store.record_runtime_outcome(**runtime_context(require_success=False), outcome="timeout", when=start)
+            self.assertFalse(store.has_completed_runtime_cycle(**criteria, require_success=True))
+            self.assertTrue(store.has_completed_runtime_cycle(**criteria, require_success=False))
+            store.record_runtime_outcome(**runtime_context(), outcome="error", when=start)
+            self.assertFalse(store.has_completed_runtime_cycle(**criteria, require_success=True))
+            store.record_runtime_outcome(**runtime_context(), outcome="success", when=end)
+            self.assertFalse(store.has_completed_runtime_cycle(**criteria, require_success=True))
+            store.record_runtime_outcome(**runtime_context(), outcome="success", when=end - timedelta(seconds=1))
+            self.assertTrue(store.has_completed_runtime_cycle(**criteria, require_success=True))
+
     def test_success_average_uses_only_successful_runs(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             store = DailyMetricsStore(Path(temp_dir) / "metrics.sqlite3")
@@ -588,6 +651,58 @@ class TaskCenterRuntimeMetricsTests(unittest.IsolatedAsyncioTestCase):
         assert candidate is not None
         self.assertEqual(candidate.node.key, "default:2")
         self.assertEqual(candidate.plan.cycle, 2)
+
+    async def test_quick_required_timeouts_share_one_slot_in_retry_fifo_order(self) -> None:
+        mode = replace(self.config.scheduler.modes["Run"], sequence=(
+            ModeSequenceStep(cycle=1, priority="quick", require_success=True, death_minutes=5),
+        ))
+        config = replace(self.config, scheduler=replace(self.config.scheduler, modes={"Run": mode}),
+                         runtime=replace(self.config.runtime, max_running_nodes=1))
+        commands = FakeCommands(config)
+        center = self.make_task_center(commands, config)
+        now = today_at_noon()
+        with patch("ldplayer2_core.task_center.datetime", frozen_datetime(now)):
+            windows = center.get_active_windows()
+            center._set_active_windows(windows)
+            for expected in (1, 2, 1, 2, 1, 2):
+                await center.launch(windows)
+                self.assertEqual(commands.running, {("default", expected)})
+                center.nodes[f"default:{expected}"].death_time = now - timedelta(seconds=1)
+                await center.status_check(windows)
+                self.assertFalse(commands.running)
+        self.assertEqual([idx for action, _, idx in commands.calls if action == "launch"], [1, 2, 1, 2, 1, 2])
+
+    async def test_gapped_sequence_starts_at_first_configured_cycle_and_advances_across_restart(self) -> None:
+        for cycles in ((1, 3), (3,)):
+            for repeat in (False, True):
+                with self.subTest(cycles=cycles, repeat=repeat):
+                    mode = replace(self.config.scheduler.modes["Run"], repeat_last_cycle=repeat, sequence=tuple(
+                        ModeSequenceStep(cycle=cycle, priority="normal", require_success=False, death_minutes=5)
+                        for cycle in cycles
+                    ))
+                    config = replace(
+                        self.config, nodes=self.config.nodes[:1], scheduler=replace(self.config.scheduler, modes={"Run": mode}),
+                        console=replace(self.config.console, metrics_db=str(Path(self.temp_dir.name) / f"gap-{cycles}-{repeat}.db")),
+                    )
+                    commands = FakeCommands(config)
+                    now = today_at_noon()
+                    with patch("ldplayer2_core.task_center.datetime", frozen_datetime(now)):
+                        center = self.make_task_center(commands, config)
+                        windows = center.get_active_windows()
+                        center._set_active_windows(windows)
+                        for cycle in cycles:
+                            await center.launch(windows)
+                            node = center.nodes["default:1"]
+                            self.assertTrue(node.status)
+                            self.assertEqual(node.run_cycle, cycle)
+                            node.death_time = now - timedelta(seconds=1)
+                            await center.status_check(windows)
+                            center.runtime_store.save(center.build_runtime_snapshot("paused"))
+                            center = self.make_task_center(commands, config)
+                        await center.launch(windows)
+                        node = center.nodes["default:1"]
+                        self.assertEqual(node.status, repeat)
+                        self.assertEqual(node.run_cycle, 3 if repeat else None)
 
     async def test_repeated_last_cycle_records_runtime_metrics_under_configured_cycle(self) -> None:
         scheduler = SchedulerConfig(

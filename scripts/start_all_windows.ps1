@@ -133,15 +133,24 @@ function Resolve-ConfigPath {
     return Join-Path $RootDir $Path
 }
 
-function Stop-ProcessTree {
+function Get-ProcessDescendants {
     param([int]$ProcessId)
 
     $children = Get-CimInstance Win32_Process -Filter "ParentProcessId = $ProcessId" -ErrorAction SilentlyContinue
     foreach ($child in $children) {
-        Stop-ProcessTree -ProcessId ([int]$child.ProcessId)
+        [int]$child.ProcessId
+        Get-ProcessDescendants -ProcessId ([int]$child.ProcessId)
     }
+}
 
+function Stop-ProcessTree {
+    param([int]$ProcessId)
+
+    $descendants = @(Get-ProcessDescendants -ProcessId $ProcessId)
     Stop-Process -Id $ProcessId -Force -ErrorAction SilentlyContinue
+    foreach ($childId in $descendants) {
+        Stop-Process -Id $childId -Force -ErrorAction SilentlyContinue
+    }
 }
 
 function Test-PortInUse {

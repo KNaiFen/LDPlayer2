@@ -215,7 +215,8 @@ npm.cmd --prefix frontend run build
 
 - **Dashboard（总览）**：查看任务中心状态、总体健康、队列压力、当前窗口进度、异常排行、平均运行时长、调度预演、预览健康与最近运维事件，控制任务中心启动/停止/暂停/继续。
 - **Nodes（节点）**：按核心查看节点卡片、实时预览、筛选状态，点开节点详情可查看计划上下文、卡死检测日志、7 天时间轴、历史截图与 1 秒级正式直播，或手动执行启动、退出、重启、截图与设置额外运行时间段（危险操作前会展示调度影响预览）。
-- **Settings（设置）**：分为 8 个标签页——常用设置、调度设置、运行参数、模拟器与路径、控制台与安全、通知与邮件、卡死检测与点击、节点配置；支持保存前差异对比以及一键从历史备份回滚。
+- **Proxy（代理）**：按核心查看独立代理网关运行状态、活跃 TCP/UDP 连接、出口 10m/1h/24h/7d 健康率与探测失败率、手工/自动禁用状态及公网 IP DDNS 同步情况，支持立即探测、立即同步 DDNS、手工禁用/解除出口、受控重启代理网关以及二次确认导出单节点 VPS Receiver 配置。
+- **Settings（设置）**：分为 9 个标签页——常用设置、调度设置、运行参数、模拟器与路径、控制台与安全、通知与邮件、卡死检测与点击、节点配置、代理网络；支持保存前差异对比以及一键从历史备份回滚。
 
 ### 任务中心四种操作
 
@@ -257,6 +258,7 @@ npm.cmd --prefix frontend run build
 | `nodes` | 节点列表：唯一身份为 `core_id:node_id`（`id` 须等于 `node_id`）；**列表顺序影响普通任务调度优先级**；`automation_enabled: false` 不参与自动调度；`runtime_windows: null` 表示无额外时段限制。 |
 | `scheduler` | 运行模式（含每轮优先级、`death_minutes`、`require_success`、`repeat_last_cycle` 与主动任务）及运行计划（按 `HH:MM` 匹配当天时段）。`repeat_last_cycle: true` 会循环最后一轮并将结果归并到最后一轮展示；`false` 则完成目标后本窗口不再启动。 |
 | `notifications` | SMTP 邮件通道、默认收件人与告警/日报策略，可在 Settings“通知与邮件”中配置并发送测试邮件。 |
+| `proxy` | 可选的 Core 级独立代理网关配置：共享 SOCKS5 出口库、共享 VPS DDNS Receiver 库与按核心显式绑定的 Shadowsocks 端口段、固定槽位防漂移策略、屏蔽规则、出口健康监控及来源 IP 同步配置（默认关闭，凭据在网页端脱敏不回显）。 |
 | `hash_list` / `screenshot_detection` / `click_targets` | 截图识别哈希、裁剪区域、按顺序匹配的规则动作（`quit_success` / `reboot` / `click` / `warn` / `ignore`）与点击坐标。 |
 
 ### Core Token 安全轮换

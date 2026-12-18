@@ -1,8 +1,18 @@
 import type { AppSettingsConfig } from "../../types";
 
-export type SettingsTab = "common" | "scheduler" | "runtime" | "emulator" | "console" | "notifications" | "recognition" | "nodes";
+export type SettingsTab =
+  | "common"
+  | "scheduler"
+  | "runtime"
+  | "emulator"
+  | "console"
+  | "notifications"
+  | "recognition"
+  | "nodes"
+  | "proxy";
 export type SchedulerSettingsTab = "modes" | "plans";
 export type RecognitionSettingsTab = "rules" | "regions" | "hashes" | "targets";
+export type ProxySettingsTab = "egresses" | "receivers" | "cores";
 
 export const SETTINGS_TABS: Array<{ id: SettingsTab; title: string }> = [
   { id: "common", title: "常用设置" },
@@ -13,6 +23,7 @@ export const SETTINGS_TABS: Array<{ id: SettingsTab; title: string }> = [
   { id: "notifications", title: "通知与邮件" },
   { id: "recognition", title: "卡死检测与点击" },
   { id: "nodes", title: "节点配置" },
+  { id: "proxy", title: "代理网络" },
 ];
 
 export const PATH_FIELDS: Array<{ key: keyof AppSettingsConfig["paths"]; label: string }> = [

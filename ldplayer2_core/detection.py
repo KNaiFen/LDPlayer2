@@ -69,7 +69,7 @@ def inspect_screenshot_images_detailed(
     for rule in detection.rules:
         if not rule.enabled:
             continue
-        if not all(_condition_matches(condition, hash_list, phash) for condition in rule.conditions):
+        if not all(_condition_matches(condition, hash_list, phash, load_image) for condition in rule.conditions):
             continue
         action = _action_to_result(rule, click_targets)
         matches.append(
@@ -100,6 +100,7 @@ def _condition_matches(
     condition: ScreenshotDetectionCondition,
     hash_list: dict[str, str],
     phash: Callable[[str, str], str | None],
+    load_image: Callable[[str], np.ndarray | None],
 ) -> bool:
     if condition.type == "hash_match":
         actual_hash = phash(condition.image or "now", condition.region)
@@ -113,6 +114,9 @@ def _condition_matches(
                 return True
         return False
     if condition.type == "image_distance":
+        before, now = load_image("before"), load_image("now")
+        if before is None or now is None or before.shape[:2] != now.shape[:2]:
+            return False
         before_hash = phash("before", condition.region)
         if before_hash is None:
             return False

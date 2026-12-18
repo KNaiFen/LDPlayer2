@@ -92,6 +92,152 @@ test("stale 401 does not clear a newer auth token", { timeout: 3000 }, async (t)
   assert.deepStrictEqual(dispatched, []);
 });
 
+test("live queue completes late-start compensation before starting another mount", { timeout: 3000 }, async () => {
+  const { startQueuedLiveSession, queueLiveSessionOperation } = loadTsModule("features/nodes/livePreviewLogic.ts");
+  const steps = [];
+  let cancelled = false;
+  let startReply;
+  let stopReply;
+  const oldMount = startQueuedLiveSession({
+    start: () => {
+      steps.push("old POST");
+      return new Promise((resolve) => { startReply = resolve; });
+    },
+    cancelled: () => cancelled,
+    stop: (id) => {
+      steps.push(`compensate ${id}`);
+      return new Promise((resolve) => { stopReply = resolve; });
+    },
+    onStarted: () => assert.fail("cancelled mount must not activate"),
+  });
+  await new Promise(setImmediate);
+  cancelled = true;
+  const newMount = startQueuedLiveSession({
+    start: async () => { steps.push("new POST"); return { session_id: "new" }; },
+    cancelled: () => false,
+    stop: () => assert.fail("active mount must not be compensated"),
+    onStarted: ({ session_id }) => steps.push(`attach ${session_id}`),
+  });
+  startReply({ session_id: "old" });
+  await new Promise(setImmediate);
+  assert.deepEqual(steps, ["old POST", "compensate old"]);
+  stopReply();
+  await Promise.all([oldMount, newMount]);
+  const downgrade = startQueuedLiveSession({
+    start: async () => { steps.push("jpeg POST"); return { session_id: "jpeg" }; },
+    previousSessionId: "new",
+    cancelled: () => false,
+    stop: async (id) => { steps.push(`downgrade DELETE ${id}`); },
+    onStarted: ({ session_id }) => steps.push(`attach ${session_id}`),
+  });
+  const queuedStop = queueLiveSessionOperation(async () => { steps.push("explicit DELETE"); });
+  await Promise.all([downgrade, queuedStop]);
+  assert.deepEqual(steps, [
+    "old POST", "compensate old", "new POST", "attach new", "downgrade DELETE new", "jpeg POST", "attach jpeg", "explicit DELETE",
+  ]);
+});
+
+test("live POST and DELETE deadlines abort requests without blocking later queue entries", { timeout: 3000 }, async (t) => {
+  const { startLivePreview, stopLivePreview } = loadTsModule("api.ts");
+  const { startQueuedLiveSession, queueLiveSessionOperation } = loadTsModule("features/nodes/livePreviewLogic.ts");
+  mockGlobal(t, "localStorage", { getItem: () => null });
+  const timers = new Map();
+  t.mock.method(globalThis, "setTimeout", (callback, delay) => {
+    const handle = Symbol();
+    timers.set(handle, { callback, delay });
+    return handle;
+  });
+  t.mock.method(globalThis, "clearTimeout", (handle) => timers.delete(handle));
+  const methods = [];
+  t.mock.method(globalThis, "fetch", async (_, { method, signal }) => {
+    methods.push(method);
+    if (methods.length <= 2) {
+      return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    }
+    return { ok: true, json: async () => ({ session_id: "recovered" }) };
+  });
+  async function expireAt(delay, failure) {
+    const assertion = assert.rejects(failure, { name: "TimeoutError" });
+    await new Promise(setImmediate);
+    assert.equal(timers.size, 1);
+    const timer = [...timers.values()][0];
+    assert.equal(timer.delay, delay);
+    timer.callback();
+    await assertion;
+  }
+  const target = { core_id: "test", node_id: 2, index: 2 };
+  const first = queueLiveSessionOperation(async () => { await startLivePreview(target); });
+  const second = queueLiveSessionOperation(async () => { await stopLivePreview("previous"); });
+  let activeId;
+  const recovered = startQueuedLiveSession({
+    start: () => startLivePreview(target),
+    stop: () => assert.fail("active mount must not be compensated"),
+    cancelled: () => false,
+    onStarted: ({ session_id }) => { activeId = session_id; },
+  });
+  await expireAt(15000, first);
+  await expireAt(8000, second);
+  await recovered;
+  assert.deepEqual(methods, ["POST", "DELETE", "POST"]);
+  assert.equal(activeId, "recovered");
+  assert.equal(timers.size, 0);
+});
+
+test("node events sends the cursor and keeps before compatible with legacy backends", async (t) => {
+  const { fetchNodeEvents } = loadTsModule("api.ts");
+  mockGlobal(t, "localStorage", { getItem: () => null });
+  const paths = [];
+  t.mock.method(globalThis, "fetch", async (path) => {
+    paths.push(new URL(path, "http://local.test"));
+    return { ok: true, json: async () => ({ next_cursor: "next", events: [] }) };
+  });
+  const node = { core_id: "east", node_id: 7, index: 7 };
+  assert.equal((await fetchNodeEvents(node, { cursor: "page+&=" })).next_cursor, "next");
+  await fetchNodeEvents(node, { before: "2026-09-07T00:00:00Z" });
+  assert.equal(paths[0].pathname, "/cores/east/nodes/7/events");
+  assert.equal(paths[0].searchParams.get("cursor"), "page+&=");
+  assert.equal(paths[0].searchParams.get("before"), null);
+  assert.equal(paths[1].searchParams.get("before"), "2026-09-07T00:00:00Z");
+  assert.equal(paths[1].searchParams.get("cursor"), null);
+});
+
+test("H.264 reports a new init generation and waits for current decoded data instead of resize metadata", (t) => {
+  const { LiveMsePlayer } = loadTsModule("features/nodes/liveMsePlayer.ts");
+  mockGlobal(t, "MediaSource", class extends EventTarget {
+    static isTypeSupported() { return true; }
+  });
+  t.mock.method(URL, "createObjectURL", () => "blob:test");
+  t.mock.method(URL, "revokeObjectURL", () => {});
+  const video = Object.assign(new EventTarget(), {
+    readyState: 1, videoWidth: 960, videoHeight: 540,
+    pause() {}, removeAttribute() {}, load() { this.readyState = 1; },
+  });
+  const ready = [];
+  const player = new LiveMsePlayer(video, {
+    onInitGenerationChange: () => ready.push("init"),
+    onFrameReady: (size) => ready.push(size),
+    onError: (error) => assert.fail(error),
+  });
+  t.after(() => player.dispose());
+  const packet = new Uint8Array();
+  player.pushPacket(1, 1, packet);
+  player.pushPacket(2, 1, packet);
+  video.dispatchEvent(new Event("resize"));
+  assert.deepEqual(ready, ["init"]);
+  video.readyState = 2;
+  video.dispatchEvent(new Event("loadeddata"));
+  assert.deepEqual(ready, ["init", { width: 960, height: 540 }]);
+  player.pushPacket(1, 2, packet);
+  video.videoWidth = 540;
+  video.videoHeight = 960;
+  video.dispatchEvent(new Event("resize"));
+  assert.deepEqual(ready, ["init", { width: 960, height: 540 }, "init"]);
+  player.pushPacket(2, 2, packet);
+  video.readyState = 2;
+  video.dispatchEvent(new Event("loadeddata"));
+  assert.deepEqual(ready, ["init", { width: 960, height: 540 }, "init", { width: 540, height: 960 }]);
+});
+
 test("settings save rebases edits made while request is in flight", () => {
   const moduleUnderTest = loadTsModule("features/settings/logic.ts");
   const { rebaseSettingsDraftAfterSave } = moduleUnderTest;

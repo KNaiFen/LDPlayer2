@@ -199,6 +199,12 @@ class EndpointLimiterTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ReadSnapshotCacheTests(unittest.TestCase):
+    EMPTY_PROXY_SUMMARY = dict.fromkeys((
+        "configured_cores", "enabled_cores", "running_cores", "offline_or_error_cores",
+        "restart_required_cores", "active_connections", "egress_total", "egress_healthy",
+        "egress_unhealthy", "egress_disabled", "ddns_error_cores",
+    ), 0)
+
     def setUp(self) -> None:
         api.active_auth_tokens.clear()
         clear_read_cache_if_present()
@@ -228,6 +234,7 @@ class ReadSnapshotCacheTests(unittest.TestCase):
             "call": 1,
             "event_store_healthy": True,
             "poll_interval_seconds": api.config.console.poll_interval_seconds,
+            "proxy_summary": self.EMPTY_PROXY_SUMMARY,
         }
         self.assertEqual(first.json(), expected)
         self.assertEqual(second.json(), expected)
@@ -268,6 +275,7 @@ class ReadSnapshotCacheTests(unittest.TestCase):
                 "call": 1,
                 "event_store_healthy": True,
                 "poll_interval_seconds": api.config.console.poll_interval_seconds,
+                "proxy_summary": self.EMPTY_PROXY_SUMMARY,
             },
         )
         self.assertEqual(
@@ -276,6 +284,7 @@ class ReadSnapshotCacheTests(unittest.TestCase):
                 "call": 1,
                 "event_store_healthy": False,
                 "poll_interval_seconds": api.config.console.poll_interval_seconds,
+                "proxy_summary": self.EMPTY_PROXY_SUMMARY,
             },
         )
         self.assertEqual(calls, 1)
@@ -284,11 +293,12 @@ class ReadSnapshotCacheTests(unittest.TestCase):
         calls = 0
         configured_node = api.config.nodes[0]
         configured_key = f"{configured_node.core_id}:{configured_node.node_id}"
+        identity = {"core_id": configured_node.core_id, "node_id": configured_node.node_id, "node_key": configured_key}
 
         def fake_list_nodes(*, daily) -> list[dict[str, object]]:
             nonlocal calls
             calls += 1
-            return [{"node_key": configured_key, "call": calls}]
+            return [{**identity, "call": calls}]
 
         async def fake_set_runtime_windows(*_args: object, **_kwargs: object) -> dict[str, object]:
             return {"node_key": configured_key, "runtime_windows": None}
@@ -312,9 +322,9 @@ class ReadSnapshotCacheTests(unittest.TestCase):
         self.assertEqual(second.status_code, 200, second.text)
         self.assertEqual(update.status_code, 200, update.text)
         self.assertEqual(third.status_code, 200, third.text)
-        self.assertEqual(first.json()["nodes"], [{"node_key": configured_key, "call": 1}])
-        self.assertEqual(second.json()["nodes"], [{"node_key": configured_key, "call": 1}])
-        self.assertEqual(third.json()["nodes"], [{"node_key": configured_key, "call": 2}])
+        self.assertEqual(first.json()["nodes"], [{**identity, "call": 1, "proxy": None}])
+        self.assertEqual(second.json()["nodes"], [{**identity, "call": 1, "proxy": None}])
+        self.assertEqual(third.json()["nodes"], [{**identity, "call": 2, "proxy": None}])
         self.assertEqual(calls, 2)
 
     def test_read_aggregation_limiter_returns_503_without_running_work_when_busy(self) -> None:
@@ -403,7 +413,7 @@ class AsyncReadSnapshotCacheTests(unittest.IsolatedAsyncioTestCase):
 
                 def serialize(*, daily):
                     self.assertEqual(threading.get_ident(), loop_thread)
-                    return daily if builder == "get_dashboard_status" else [daily]
+                    return daily if builder == "get_dashboard_status" else [{"core_id": "default", "node_id": 1, **daily}]
 
                 with (
                     patch.object(api, "read_snapshot_cache", api.ReadSnapshotCache(ttl_seconds=60)),

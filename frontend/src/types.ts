@@ -198,10 +198,19 @@ export type NotificationScope =
   | { type: "core"; core_id: string }
   | { type: "node"; core_id: string; node_id: number };
 
+export type ProxyAnomalyCondition =
+  | "gateway_offline"
+  | "gateway_error"
+  | "egress_auto_disabled"
+  | "egress_unhealthy"
+  | "ddns_failed"
+  | "monitor_degraded";
+
 export type NotificationAlertTrigger =
   | { type: "rolling_total_reboots"; window_minutes: number; threshold: number }
   | { type: "rolling_node_reboots"; window_minutes: number; threshold: number }
-  | { type: "rolling_abnormal_nodes"; window_minutes: number; threshold: number; severities: Array<"warning" | "critical"> };
+  | { type: "rolling_abnormal_nodes"; window_minutes: number; threshold: number; severities: Array<"warning" | "critical"> }
+  | { type: "proxy_anomaly"; conditions: ProxyAnomalyCondition[] };
 
 export type NotificationReportTrigger = {
   type: "daily_report";
@@ -240,6 +249,138 @@ export type NotificationSettings = {
   policies: NotificationPolicy[];
 };
 
+export type ProxyCipherMethod =
+  | "aes-128-gcm"
+  | "aes-192-gcm"
+  | "aes-256-gcm"
+  | "chacha20-ietf-poly1305"
+  | string;
+
+export type ProxyAllocationStrategy = "fixed_slot_with_fallback" | "legacy_modulo" | "explicit_only" | string;
+
+export type ProxyMonitorProbeMode = "tcp_connect" | "receiver_tcp" | "receiver_tcp_udp" | string;
+
+export type ProxyEgressConfig = {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  username?: string | null;
+  password?: string;
+  clear_password?: boolean;
+  password_configured?: boolean;
+  password_fingerprint?: string | null;
+  receiver_id?: string | null;
+  monitor_probe_host?: string | null;
+  monitor_probe_port?: number | null;
+};
+
+export type ProxyReceiverConfig = {
+  id: string;
+  name: string;
+  host: string;
+  protocol_version: number;
+  ddns_api_port_lan?: number | null;
+  ddns_api_port_wan?: number | null;
+  token?: string;
+  token_configured?: boolean;
+  token_fingerprint?: string | null;
+  header_name: string;
+  timestamp_header_name: string;
+  max_clock_skew_seconds: number;
+  api_path: string;
+  monitor_probe_path: string;
+};
+
+export type ProxyDirectEgressConfig = {
+  id: string;
+  name: string;
+  local_host: string;
+  allow_fallback: boolean;
+};
+
+export type ProxySlotBindingConfig = {
+  slot_id: string;
+  egress_type: "direct" | "socks5";
+  egress_id: string;
+  enabled: boolean;
+  allow_fallback: boolean;
+  monitor_enabled: boolean;
+  ddns_enabled: boolean;
+};
+
+export type ProxyCoreShadowsocksConfig = {
+  listen_host: string;
+  listen_port_start: number;
+  listen_port_end: number;
+  method: ProxyCipherMethod;
+  password?: string;
+  password_configured?: boolean;
+  password_fingerprint?: string | null;
+};
+
+export type ProxyDefaultsConfig = {
+  connect_timeout_seconds: number;
+  idle_timeout_seconds: number;
+  listen_backlog: number;
+};
+
+export type ProxyRequestFilterConfig = {
+  blocked_domains: string[];
+  blocked_ip_cidrs: string[];
+};
+
+export type ProxyMonitorConfig = {
+  enabled: boolean;
+  interval_seconds: number;
+  timeout_seconds: number;
+  probe_mode: ProxyMonitorProbeMode;
+  target_host: string;
+  target_port: number;
+  auto_disable_enabled: boolean;
+  auto_disable_health_threshold: number;
+  auto_disable_min_samples: number;
+  auto_disable_window_seconds: number;
+  auto_disable_duration_seconds: number;
+  auto_disable_recovery_window_seconds: number;
+  auto_disable_recovery_min_samples: number;
+};
+
+export type ProxyDdnsConfig = {
+  enabled: boolean;
+  interval_seconds: number;
+  request_timeout_seconds: number;
+  public_ip_urls: string[];
+};
+
+export type ProxyCoreConfig = {
+  enabled: boolean;
+  source_id: string;
+  allocation_strategy: ProxyAllocationStrategy;
+  shadowsocks: ProxyCoreShadowsocksConfig;
+  direct_egresses: ProxyDirectEgressConfig[];
+  slots: ProxySlotBindingConfig[];
+  slot_overrides: Record<string, string>;
+  proxy_defaults: ProxyDefaultsConfig;
+  request_filter: ProxyRequestFilterConfig;
+  monitor: ProxyMonitorConfig;
+  ddns: ProxyDdnsConfig;
+  node_ports: Record<string, number>;
+  ss_client_host?: string;
+};
+
+export type ProxySettingsConfig = {
+  schema_version: number;
+  egresses: ProxyEgressConfig[];
+  receivers: ProxyReceiverConfig[];
+  cores: Record<string, ProxyCoreConfig>;
+};
+
+export type ProxyReferences = {
+  egresses: Record<string, Array<{ core_id: string; slot_id: string }>>;
+  receivers: Record<string, string[]>;
+};
+
 export type AppSettingsConfig = {
   paths: EmulatorPathsConfig;
   cores: CoreConfig[];
@@ -252,6 +393,7 @@ export type AppSettingsConfig = {
   screenshot_detection: ScreenshotDetectionConfig;
   scheduler: Pick<SchedulerConfig, "schema_version" | "modes" | "plans">;
   notifications: NotificationSettings;
+  proxy?: ProxySettingsConfig;
 };
 
 export type SettingsConfigResponse = {
@@ -261,12 +403,411 @@ export type SettingsConfigResponse = {
   available_priorities: string[];
   references: SchedulerConfig["references"];
   recognition_references: RecognitionReferences;
+  proxy_references?: ProxyReferences;
   warnings: string[];
   field_groups: Array<{ id: string; title: string; risk: "safe" | "medium" | "high" | string }>;
   restart_required: boolean;
   replan_required: boolean;
   changed_fields: string[];
   auth_session_invalidated: boolean;
+};
+
+export type ProxyWindowKey = "10m" | "1h" | "24h" | "7d";
+
+export type ProxyWindowStats = {
+  samples: number;
+  health_rate: number | null;
+  failure_rate: number | null;
+  avg_latency_ms: number | null;
+};
+
+export type ProxyEgressHealthCounts = {
+  total: number;
+  healthy: number;
+  unhealthy: number;
+  unknown: number;
+  disabled: number;
+};
+
+export type ProxyDdnsOverview = {
+  enabled: boolean;
+  state: "disabled" | "error" | "synced" | "pending" | string;
+  current_public_ip: string | null;
+  last_checked_at: number | null;
+  last_error: string | null;
+};
+
+export type ProxyBindingSyncState = "synced" | "needs_sync" | "unsynced";
+
+export type ProxyBindingJobState =
+  | "preparing"
+  | "running"
+  | "waiting_for_slot"
+  | "provisioning"
+  | "recovering"
+  | "recovery_required"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export type ProxyBindingJobResult = {
+  node_id: number;
+  port: number;
+  ok: boolean;
+  error: string | null;
+};
+
+export type ProxyBindingRunningBusinessNode = {
+  node_key: string;
+  core_id: string;
+  node_id: number;
+  managed?: boolean;
+  death_time: string | null;
+};
+
+export type ProxyBindingJob = {
+  job_id: string;
+  core_id: string;
+  state: ProxyBindingJobState | string;
+  prior_task_center_state: string;
+  sync_target_node_ids: number[];
+  target_node_id: number | null;
+  results: ProxyBindingJobResult[];
+  recovery_required: boolean;
+  error: string | null;
+  running_business_nodes: ProxyBindingRunningBusinessNode[];
+  occupied_count: number;
+  unavailable_core_ids: string[];
+  created_at: string;
+  updated_at: string;
+};
+
+export type ProxyBindingSummary = {
+  mapped_node_count: number;
+  unmapped_node_count: number;
+  synced_node_count: number;
+  unsynced_node_count: number;
+  needs_sync_node_count: number;
+  unpinned_route_count: number;
+  active_job: ProxyBindingJob | null;
+};
+
+export type ProxyBindingMode = "ports_and_routes" | "ports_only" | "routes_only";
+
+export type ProxyBindingRequest = {
+  mode?: ProxyBindingMode;
+  ss_client_host?: string | null;
+  switch_to_explicit_only?: boolean;
+  include_direct?: boolean;
+  rebalance_node_ids?: number[];
+  route_overrides?: Record<string, string>;
+  node_ids?: number[] | null;
+};
+
+export type ProxyBindingCommit = ProxyBindingRequest & {
+  plan_revision: string;
+};
+
+export type ProxyBindingPreflightResponse = {
+  ok: boolean;
+  list2_ok: boolean;
+  list2_error: string | null;
+  running_instances: Array<{
+    node_id: number;
+    android_started: boolean;
+    dnplayer_pid: number | null;
+    vbox_pid: number | null;
+  }>;
+  records_status: {
+    ok: boolean;
+    dir: string;
+    play_on_boot_files: string[];
+    errors: string[];
+  };
+  recovery_state: {
+    pending: boolean;
+    conflict: boolean;
+    node_id: number | null;
+    job_id: string | null;
+    error: string | null;
+  };
+  gateway_status: {
+    state: string | null;
+    active_config_version: string | null;
+    desired_config_version: string | null;
+    restart_required: boolean;
+    last_apply_error: boolean;
+    config_error: boolean;
+  };
+};
+
+export type ProxyBindingPreviewNode = {
+  node_id: number;
+  node_key: string;
+  name: string;
+  port: number | null;
+  current_port: number | null;
+  requires_sync: boolean;
+  current_slot_id: string | null;
+  planned_slot_id: string | null;
+  current_egress_id: string | null;
+  planned_egress_id: string | null;
+  current_egress_name: string | null;
+  planned_egress_name: string | null;
+  route_action: "unassigned" | "keep" | "assign" | "change" | string;
+};
+
+export type ProxyBindingSlotDistribution = {
+  slot_id: string;
+  egress_id: string;
+  egress_name: string | null;
+  before_count: number;
+  after_count: number;
+  before_node_ids: number[];
+  after_node_ids: number[];
+};
+
+export type ProxyBindingConflict =
+  | { type: "duplicate_node_port"; port: number; node_ids: number[] }
+  | { type: "manual_override"; port: number }
+  | { type: "route_without_port"; node_id: number }
+  | { type: "unpinned_ports_on_explicit_switch"; ports: number[]; node_ids: number[] };
+
+export type ProxyBindingPreviewResponse = {
+  core_id: string;
+  mode: ProxyBindingMode;
+  plan_revision: string;
+  ss_client_host: string;
+  allocation_strategy: ProxyAllocationStrategy;
+  nodes: ProxyBindingPreviewNode[];
+  slot_distribution: ProxyBindingSlotDistribution[];
+  conflicts: ProxyBindingConflict[];
+  node_ports: Record<string, number>;
+  slot_overrides: Record<string, string>;
+  preserved_orphan_ports: Record<string, number>;
+  reclaimed_orphan_ports: Record<string, number>;
+  port_shortage: number;
+  unallocated_node_ids: number[];
+  suggested_port_end: number | null;
+  sync_target_node_ids: number[];
+};
+
+export type ProxyBindingSyncResponse = {
+  ok: boolean;
+  job: ProxyBindingJob;
+};
+
+export type ProxyBindingRoutesResponse = {
+  ok: boolean;
+  updated_ports: number[];
+  route_change_count: number;
+  allocation_strategy?: ProxyAllocationStrategy;
+  route_overrides_effective?: boolean;
+  gateway_applied?: boolean;
+  tcp_notice: string;
+};
+
+export type ProxyBindingJobResponse = {
+  job: ProxyBindingJob | null;
+};
+
+export type ProxyBindingRecoverResponse = {
+  ok: boolean;
+  recovered: boolean;
+  job: ProxyBindingJob;
+};
+
+export type ProxyLineMetricItem = {
+  active_egress_id: string;
+  is_unknown: boolean;
+  egress_name: string;
+  timeout_count: number;
+  stuck_reboot_count: number;
+  total_incidents: number;
+  unavailable_incident_count?: number;
+  affected_node_count: number;
+  bound_node_count: number;
+  incidents_per_bound_node: number | null;
+};
+
+export type ProxyLineMetricsResponse = {
+  core_id: string;
+  days: number;
+  lines: ProxyLineMetricItem[];
+};
+
+export type ProxyCoreOverview = {
+  core_id: string;
+  name: string;
+  core_online: boolean;
+  proxy_gateway_supported: boolean;
+  ss_provision_supported?: boolean;
+  configured: boolean;
+  enabled: boolean;
+  gateway_state: "running" | "disabled" | "starting" | "offline" | "error" | "not_configured" | string;
+  status_stale: boolean;
+  last_seen_at: string | null;
+  tcp_active: number;
+  udp_sessions_active: number;
+  active_connections: number;
+  egress_health: ProxyEgressHealthCounts;
+  restart_required: boolean;
+  code_update_pending: boolean;
+  ddns: ProxyDdnsOverview;
+  binding_summary?: ProxyBindingSummary | null;
+};
+
+export interface ProxyReceiverBoundCore {
+  core_id: string;
+  name: string;
+  source_id: string;
+  enabled: boolean;
+}
+
+export interface ProxyReceiverOverview {
+  id: string;
+  name: string;
+  protocol_version: 1 | 2;
+  host: string;
+  ddns_api_port_lan: number | null;
+  ddns_api_port_wan: number | null;
+  api_path: string;
+  token_configured: boolean;
+  bound_ddns_cores: ProxyReceiverBoundCore[];
+  last_synced_sources: Record<string, string> | null;
+  last_synced_at: number | null;
+  last_revoked_sources: Record<string, string> | null;
+  last_revoked_at: string | null;
+}
+
+export interface ProxyRevokeSourceResponse {
+  ok: boolean;
+  receiver_id: string;
+  source_id: string;
+  changed: boolean;
+  sources: Record<string, string>;
+}
+
+export type ProxyOverviewResponse = {
+  cores: ProxyCoreOverview[];
+  receivers?: ProxyReceiverOverview[];
+};
+
+export type ProxyEgressStatus = {
+  id?: string;
+  name?: string;
+  host?: string;
+  port?: number;
+  local_host?: string;
+  allow_fallback?: boolean;
+  receiver_id?: string | null;
+  monitor_probe_host?: string | null;
+  monitor_probe_port?: number | null;
+  password_configured?: boolean;
+  password_fingerprint?: string | null;
+  egress_id: string;
+  egress_type: "direct" | "socks5" | string;
+  primary_slot_ids: string[];
+  active_port_count: number;
+  windows: Record<ProxyWindowKey, ProxyWindowStats>;
+  last_ok: boolean | null;
+  last_latency_ms: number | null;
+  last_probe_at: number | null;
+  last_error: string | null;
+  disabled: boolean;
+  manual_disabled: boolean;
+  manual_disabled_until: number | null;
+  manual_reason: string | null;
+  auto_disabled: boolean;
+  auto_disabled_until: number | null;
+  auto_reason: string | null;
+};
+
+export type ProxyDdnsReceiverStatus = {
+  name: string;
+  endpoint: string;
+  status: "pending" | "synced" | "error" | string;
+  synced_ip: string | null;
+  last_synced_at: number | null;
+  last_error: string | null;
+  protocol_version?: 1 | 2;
+  active_sources?: Record<string, string> | null;
+  last_revoked_sources?: Record<string, string> | null;
+  last_revoked_at?: string | null;
+};
+
+export type ProxyRuntimeLatencySummary = {
+  count: number;
+  avg: number;
+  p95: number;
+  max: number;
+};
+
+export type ProxyRuntimeStats = {
+  tcp_active: number;
+  udp_sessions_active: number;
+  uptime_s: number;
+  counters: Record<string, number>;
+  latency_ms: Record<string, ProxyRuntimeLatencySummary>;
+  interval_s?: number;
+  loop_lag_ms?: number;
+  process_cpu_pct?: number;
+};
+
+export type ProxyRoutingSummary = {
+  port_count: number;
+  available_ports: number;
+  fallback_ports: number;
+  unavailable_ports: number;
+  active_ports_by_egress: Record<string, number>;
+};
+
+export type ProxyRuntimeInfo = {
+  instance_id: string | null;
+  pid: number | null;
+  started_at: number | null;
+  active_config_version: string | null;
+  desired_config_version: string | null;
+  restart_required_fields: string[] | null;
+  last_error: string | null;
+  last_apply_error: string | null;
+  control_error: string | null;
+  config_error: string | null;
+  monitor_degraded: boolean | null;
+  monitor_error: string | null;
+  stats: ProxyRuntimeStats | null;
+  routing_summary: ProxyRoutingSummary | null;
+};
+
+export type ProxyCoreDetailResponse = Omit<ProxyCoreOverview, "ddns"> & {
+  config_summary: ProxyCoreConfig | null;
+  egresses: ProxyEgressStatus[];
+  receivers: ProxyReceiverConfig[];
+  ddns: ProxyDdnsOverview & {
+    receivers: Record<string, ProxyDdnsReceiverStatus>;
+  };
+  runtime: ProxyRuntimeInfo;
+};
+
+export type ProxyRestartPayload = {
+  expected_instance_id: string;
+  target_config_version: string;
+};
+
+export type ProxyDisableEgressPayload = {
+  duration_seconds?: number | null;
+  reason?: string;
+};
+
+export type ProxyReleaseEgressPayload = {
+  target?: "manual" | "auto" | "all";
+  reason?: string;
+};
+
+export type ProxyOperationResponse = {
+  ok: boolean;
+  accepted: boolean;
+  op_id: string | null;
 };
 
 export type DailyMetrics = {
@@ -353,11 +894,51 @@ export type CurrentPlan = {
   death_minutes: number | null;
 };
 
+export interface NodeProxyInfo {
+  port: number;
+  gateway_enabled: boolean;
+  gateway_state: "starting" | "disabled" | "running" | "offline" | "error" | string;
+  status_stale: boolean;
+  primary_slot_id: string | null;
+  primary_egress_id: string | null;
+  primary_egress_name: string | null;
+  active_egress_id: string | null;
+  active_egress_name: string | null;
+  active_egress_type: "direct" | "socks5" | null;
+  is_fallback: boolean;
+  unavailable_reason: string | null;
+  health_state: "healthy" | "unhealthy" | "disabled" | "unknown" | "unavailable" | "direct" | "offline";
+  last_ok: boolean | null;
+  last_latency_ms: number | null;
+  sync_state?: ProxyBindingSyncState;
+  verified_at?: string | null;
+  pinned_slot_id?: string | null;
+  pinned_egress_id?: string | null;
+  pinned_egress_name?: string | null;
+  allocation_strategy?: ProxyAllocationStrategy;
+  gateway_applied?: boolean;
+}
+
+export interface DashboardProxySummary {
+  configured_cores: number;
+  enabled_cores: number;
+  running_cores: number;
+  offline_or_error_cores: number;
+  restart_required_cores: number;
+  active_connections: number;
+  egress_total: number;
+  egress_healthy: number;
+  egress_unhealthy: number;
+  egress_disabled: number;
+  ddns_error_cores: number;
+}
+
 export type NodeInfo = {
   core_id: string;
   node_id: number;
   node_key: string;
   index: number;
+  status: boolean;
   state: "idle" | "starting" | "running" | "screenshotting" | "rebooting" | "stopping" | "cooldown" | "disabled" | "error" | string;
   health: "healthy" | "warning" | "critical" | "idle" | string;
   current_action: string | null;
@@ -395,6 +976,7 @@ export type NodeInfo = {
   config_tombstone?: boolean;
   config_tombstone_error?: string | null;
   preview_health?: NodePreviewHealth;
+  proxy?: NodeProxyInfo | null;
 };
 
 export type LiveStreamStats = {
@@ -407,6 +989,15 @@ export type LiveStreamStats = {
   avg_kb: number;
   bitrate_kb_s?: number | null;
 };
+
+type LiveInputFrameSize = { frame_width?: number; frame_height?: number };
+
+export type LiveInputKey = "back" | "home";
+
+export type LiveInputCommand =
+  | ({ action: "tap"; x: number; y: number } & LiveInputFrameSize)
+  | ({ action: "swipe"; x1: number; y1: number; x2: number; y2: number; duration_ms: number } & LiveInputFrameSize)
+  | { action: "key"; key: LiveInputKey };
 
 export type LivePreviewStatus = {
   session_id: string;
@@ -665,6 +1256,7 @@ export type DashboardStatus = {
     last_event_time: string | null;
   }>;
   burst_alerts?: DashboardBurstAlert[];
+  proxy_summary?: DashboardProxySummary;
   nodes: NodeInfo[];
 };
 
@@ -832,6 +1424,7 @@ export type NodeEventsResponse = {
   before: string | null;
   has_more: boolean;
   next_before: string | null;
+  next_cursor?: string | null;
   events: NodeTimelineEvent[];
 };
 

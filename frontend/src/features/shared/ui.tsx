@@ -1,4 +1,5 @@
-import React, { useEffect } from "react";
+import React, { useRef } from "react";
+import { useModalLayer } from "./modalStack";
 import { clampNumber } from "./number";
 
 export function BrandMark({ size = 18 }: { size?: number }) {
@@ -12,20 +13,26 @@ export function ConfirmModal({
   confirmText,
   cancelText = "取消",
   busy = false,
+  privacyMode = false,
   onCancel,
   onConfirm,
 }: {
-  title: string;
-  description?: string;
+  title: React.ReactNode;
+  description?: React.ReactNode;
   body: React.ReactNode;
   confirmText: string;
   cancelText?: string;
   busy?: boolean;
+  privacyMode?: boolean;
   onCancel: () => void;
   onConfirm: () => void;
 }) {
   return (
-    <ModalShell className="small" backdropClassName="confirm-modal-backdrop" onClose={onCancel}>
+    <ModalShell
+      className="small"
+      backdropClassName={`confirm-modal-backdrop ${privacyMode ? "privacy-mode" : ""}`.trim()}
+      onClose={onCancel}
+    >
       <div className="modal-header">
         <div>
           <h2>{title}</h2>
@@ -34,7 +41,7 @@ export function ConfirmModal({
       </div>
       <div className="modal-warning">{body}</div>
       <div className="button-row confirm-actions">
-        <button className="secondary-button" type="button" onClick={onCancel} disabled={busy}>{cancelText}</button>
+        <button className="secondary-button" type="button" data-modal-focus onClick={onCancel} disabled={busy}>{cancelText}</button>
         <button className="dark-button" type="button" onClick={onConfirm} disabled={busy}>
           {busy ? "处理中..." : confirmText}
         </button>
@@ -185,75 +192,34 @@ export function OptionalNumberField({
   );
 }
 
-export function StatCard({ title, value, note, icon }: { title: string; value: string | number; note: string; icon: React.ReactNode }) {
-  return (
-    <article className="stat-card">
-      <div className="stat-icon">{icon}</div>
-      <span>{title}</span>
-      <strong>{value}</strong>
-      <p>{note}</p>
-    </article>
-  );
-}
-
-export function HealthStrip({ counts }: { counts: Record<string, number> }) {
-  const items = [
-    ["healthy", "健康", counts.healthy ?? 0],
-    ["warning", "警告", counts.warning ?? 0],
-    ["critical", "异常", counts.critical ?? 0],
-    ["idle", "空闲", counts.idle ?? 0],
-  ];
-  return (
-    <div className="health-strip">
-      {items.map(([key, label, value]) => (
-        <div className={`health-pill ${key}`} key={key}>
-          <span />
-          <strong>{value}</strong>
-          <em>{label}</em>
-        </div>
-      ))}
-    </div>
-  );
-}
-
 export function ModalShell({
   children,
   className = "",
   backdropClassName = "",
   onClose,
+  onEscape = onClose,
 }: {
   children: React.ReactNode;
   className?: string;
   backdropClassName?: string;
   onClose: () => void;
+  onEscape?: () => void;
 }) {
-  useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [onClose]);
+  const dialog = useRef<HTMLElement>(null);
+  useModalLayer(dialog, onEscape, { initialFocus: () => dialog.current?.querySelector<HTMLElement>("[data-modal-focus]") });
 
   return (
     <div className={`modal-backdrop ${backdropClassName}`.trim()} onMouseDown={onClose}>
       <section
+        ref={dialog}
         className={`modal ${className}`.trim()}
         role="dialog"
         aria-modal="true"
+        tabIndex={-1}
         onMouseDown={(event) => event.stopPropagation()}
       >
         {children}
       </section>
-    </div>
-  );
-}
-
-export function Metric({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="metric-box">
-      <span>{label}</span>
-      <strong>{value}</strong>
     </div>
   );
 }

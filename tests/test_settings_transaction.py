@@ -6,6 +6,7 @@ from dataclasses import asdict, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 import tempfile
+from threading import Event, get_ident
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -22,6 +23,8 @@ from ldplayer2_core.config import (
     screenshot_detection_to_raw,
 )
 from ldplayer2_core.events import NodeEventType
+from ldplayer2_core.operational_events import OperationalEventStore
+from ldplayer2_core.remote_commands import RemoteCommandAPI, RemoteCoreRegistry
 from ldplayer2_core.sqlite_helpers import flush_sqlite_background_writes
 from ldplayer2_core.task_center import TaskCenter
 from tests.helpers import FakeCommands, frozen_datetime, make_config, today_at_noon
@@ -131,7 +134,77 @@ class SettingsTransactionTests(unittest.IsolatedAsyncioTestCase):
                     next_raw,
                     next_config,
                     request_replan=expected_replan,
+                    auth_session_invalidated=False,
                 )
+
+    async def test_password_commit_revokes_old_token_before_prune_and_slow_broadcast(self) -> None:
+        current_raw = config_to_raw(self.config)
+        next_config = replace(self.config, console=replace(self.config.console, auth_password="isolated-rotated-password"))
+        next_raw = config_to_raw(next_config)
+        next_raw["console"]["auth_password"] = next_config.console.auth_password
+        registry = RemoteCoreRegistry(self.config)
+        store = OperationalEventStore(Path(self.temp_dir.name) / "operational.sqlite3")
+        pruning_started, broadcasting, release_broadcast = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        release_prune = Event()
+        frame_event = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        loop_thread = get_ident()
+        prune_threads = []
+        prune = self.task_center.metrics.prune_timeline_events
+
+        def slow_prune():
+            prune_threads.append(get_ident())
+            loop.call_soon_threadsafe(pruning_started.set)
+            if not release_prune.wait(2):
+                raise TimeoutError("prune did not leave the event loop")
+            return prune()
+
+        async def slow_send(_message):
+            broadcasting.set()
+            await release_broadcast.wait()
+
+        websocket = AsyncMock()
+        websocket.send_text.side_effect = slow_send
+        await registry.register(self.config.cores[0].id, websocket)
+        with (
+            patch.object(api, "task_center", self.task_center),
+            patch.object(api, "config", self.config),
+            patch.object(api, "operational_events", store),
+            patch.object(api, "core_registry", registry),
+            patch.object(api, "remote_commands", RemoteCommandAPI(registry)),
+            patch.object(api, "active_auth_tokens", {"old-token"}),
+            patch.object(api, "login_attempts", {}),
+            patch.object(api, "live_session", {"frame_event": frame_event}),
+            patch.object(api, "load_raw_config", return_value=current_raw),
+            patch.object(api, "write_raw_config"),
+            patch.object(api.notification_service, "update_context"),
+            patch.object(api.notification_service, "request_evaluate"),
+            patch.object(self.task_center.metrics, "prune_timeline_events", side_effect=slow_prune),
+        ):
+            saving = asyncio.create_task(api._apply_normalized_settings_config(
+                next_raw, next_config, warnings=[], restart_required=False, replan_required=False,
+                changed_fields=["console.auth_password"], auth_session_invalidated=True,
+            ))
+            try:
+                await asyncio.wait_for(pruning_started.wait(), 1)
+                self.assertNotEqual(prune_threads, [loop_thread])
+                self.assertTrue(frame_event.is_set())
+                self.assertFalse(saving.done())
+                with self.assertRaises(api.HTTPException) as revoked:
+                    await api.auth_session(api.SessionRequest(token="old-token"))
+                self.assertEqual(revoked.exception.status_code, 401)
+                release_prune.set()
+                await asyncio.wait_for(broadcasting.wait(), 1)
+                request = api.Request({"type": "http", "client": ("isolated-settings-test", 1)})
+                login = await api.login(api.LoginRequest(
+                    username=next_config.console.auth_username, password=next_config.console.auth_password,
+                ), request)
+                self.assertFalse(saving.done())
+            finally:
+                release_prune.set()
+                release_broadcast.set()
+                await asyncio.wait_for(saving, 2)
+            self.assertEqual(await api.auth_session(api.SessionRequest(token=login["token"])), {"ok": True})
 
     async def test_write_failure_preserves_removed_actor_and_pending_command(self) -> None:
         current_raw = config_to_raw(self.config)

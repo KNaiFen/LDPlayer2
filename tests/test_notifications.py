@@ -282,6 +282,34 @@ class FakeEmailAdapter:
 
 
 class NotificationRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rolling_node_reboots_counts_only_the_target_core_and_node(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir).resolve()
+            raw = config_to_raw(make_config(str(root / "data" / "metrics.sqlite3")))
+            notifications = sample_notifications()
+            policy = notifications["policies"][1]
+            policy["trigger"].update(window_minutes=10, threshold=2)
+            raw["notifications"] = {**notifications, "policies": [policy]}
+            with patch.object(config_module, "PROJECT_ROOT", root):
+                config = parse_config(raw)
+            store = OperationalEventStore(root / "events.sqlite3")
+            now = datetime(2026, 7, 5, 12)
+            adapter = FakeEmailAdapter()
+            service = NotificationService(
+                config=config, task_center=TaskCenter(commands=FakeCommands(config), config=config),
+                operational_events=store, state_store=NotificationStateStore(root / "notification_state.sqlite3"),
+                adapter_factory=lambda *_: adapter,
+            )
+            for core_id, node_id in (("default", 1), ("other", 1), ("default", 2)):
+                store.record(category="node", action="reboot", core_id=core_id, node_id=node_id,
+                             message="offline regression fixture", when=now - timedelta(minutes=1))
+            self.assertEqual((await service.evaluate_once(now=now))[0]["status"], "not_triggered")
+            store.record(category="node", action="scheduler_reboot", core_id="default", node_id=1,
+                         message="offline regression fixture", when=now)
+            self.assertEqual((await service.evaluate_once(now=now))[0]["status"], "sent")
+            self.assertEqual(len(adapter.messages), 1)
+            self.assertIn("default:1", adapter.messages[0]["body"])
+
     async def test_alert_cooldown_survives_service_restart(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             project_root = Path(temp_dir).resolve()

@@ -378,7 +378,7 @@ class TaskCenterResumeTests(unittest.IsolatedAsyncioTestCase):
             resumed = TaskCenter(commands=FakeCommands(self.config), config=self.config)
 
         self.assertIn(("default", 1), self.commands.running)
-        self.assertNotIn(("quitall", None, None), self.commands.calls)
+        self.assertFalse(any(action == "quitall" for action, *_ in self.commands.calls))
         self.assertEqual(resumed.lifecycle_state, "paused")
         self.assertTrue(resumed.nodes["default:1"].status)
 
@@ -417,14 +417,16 @@ class TaskCenterResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(restored.current_window_keys, ())
         self.assertEqual(restored.window_node_attempts, {})
         self.assertEqual(restored.window_node_next_cycles, {})
-        self.assertFalse(restored.nodes["default:1"].status)
+        self.assertTrue(restored.nodes["default:1"].status)
+        self.assertIsNone(restored.nodes["default:1"].run_cycle)
+        self.assertEqual(restored._pending_window_exit_stops, {"default:1"})
 
     async def test_same_process_resume_discards_stale_progress_and_preserves_tombstone(self) -> None:
         paused_at = datetime(2026, 7, 20, 12)
         for elapsed, mode_id in ((timedelta(days=1), "Run"), (timedelta(minutes=5), "InvalidMode")):
             with self.subTest(elapsed=elapsed, mode_id=mode_id):
                 config = replace(self.config, console=replace(
-                    self.config.console, metrics_db=str(Path(self.temp_dir.name) / f"{mode_id}.sqlite3")
+                    self.config.console, metrics_db=str(Path(self.temp_dir.name) / f"{elapsed.days}.sqlite3")
                 ))
                 commands = FakeCommands(config)
                 with patch("ldplayer2_core.task_center.datetime", frozen_datetime(paused_at)):
@@ -453,14 +455,18 @@ class TaskCenterResumeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(await center.resume())
                     await center.worker_task
                     worker.assert_awaited_once_with(reset_on_window_entry=False, generation=center._lifecycle_generation)
-                    self.assertFalse(node.status)
+                    self.assertTrue(node.status)
+                    self.assertEqual(node.death_time, paused_at + timedelta(minutes=30))
                     self.assertIsNone(node.run_plan_id)
-                    self.assertIsNone(node.death_time)
-                    self.assertEqual(center.window_node_attempts, {})
-                    self.assertEqual(center.window_node_next_cycles, {})
+                    self.assertEqual(center._pending_window_exit_stops, {node.key})
+                    self.assertEqual(center.window_node_attempts, {window.key: {}})
+                    self.assertEqual(center.window_node_next_cycles, {window.key: {}})
                     self.assertIs(center.node_tombstones[tombstone.key], tombstone)
                     self.assertTrue(tombstone.requires_quit)
                     active_windows = center.get_active_windows()
+                    self.assertIsNone(center._select_next_launch_candidate(active_windows))
+                    await center.reconcile_emulator_status_once(refresh_windows=True, policy_only=True)
+                    self.assertFalse(node.status)
                     candidate = center._select_next_launch_candidate(active_windows)
                     assert candidate is not None
                     self.assertEqual(candidate.plan.cycle, 1)
@@ -551,7 +557,8 @@ class TaskCenterResumeTests(unittest.IsolatedAsyncioTestCase):
 
                 expected = [] if boundary == "quick" else [("launch", "default", 1)]
                 self.assertEqual([call for call in commands.calls if call[0] == "launch"], expected)
-                self.assertEqual(center.current_times, len(expected))
+                self.assertEqual(center.current_times, 1 if boundary == "sleep" else 0)
+                self.assertEqual(center._pending_window_exit_stops, {"default:1"} if boundary == "command" else set())
                 self.assertFalse(center.nodes["default:2"].status)
 
     async def test_policy_stop_keeps_short_cycle_retryable_and_real_timeout_advances_it(self) -> None:
@@ -584,7 +591,10 @@ class TaskCenterResumeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(daily.quit_count, 1)
             self.assertGreaterEqual(daily.run_seconds, 120)
             self.assertEqual(daily.timeout_count, 0)
-            cycle = dict(node_key=node.key, plan_id="main", mode_id="Run", cycle=1, require_success=False, day=now.date())
+            cycle = dict(
+                node_key=node.key, plan_id="main", mode_id="Run", cycle=1, require_success=False,
+                window_start_dt=now.replace(hour=0), window_end_dt=now.replace(hour=23, minute=59),
+            )
             self.assertFalse(center.metrics.has_completed_runtime_cycle(**cycle))
             self.assertEqual(sum(event.get("action") == "scheduler_policy_stop" for event in events), 1)
             self.assertFalse(any(event.get("action") == "scheduler_timeout_stop" for event in events))
@@ -621,11 +631,12 @@ class TaskCenterResumeTests(unittest.IsolatedAsyncioTestCase):
             await center.quit_node(1, mode=Mode.Quit)
 
         self.assertFalse(center.metrics.has_completed_runtime_cycle(
-            node_key="default:1", plan_id="main", mode_id="Run", cycle=1, require_success=False, day=now.date()
+            node_key="default:1", plan_id="main", mode_id="Run", cycle=1, require_success=False,
+            window_start_dt=now.replace(hour=0), window_end_dt=now.replace(hour=23, minute=59),
         ))
         self.assertEqual(center.metrics.get_daily()["default:1"].quit_count, 1)
 
-    async def test_live_queue_queries_only_unsettled_attempts_and_preserves_retry_order(self) -> None:
+    async def test_live_queue_never_queries_telemetry_or_repairs_cursors(self) -> None:
         now = today_at_noon()
         center = TaskCenter(commands=self.commands, config=self.config)
         window = center.get_active_window(now)
@@ -643,12 +654,11 @@ class TaskCenterResumeTests(unittest.IsolatedAsyncioTestCase):
             query.assert_not_called()
             self.assertEqual(center.retry_sequence, 7)
 
-            # The missing cursor makes only node 1 eligible for live repair.
+            # A missing cursor is repaired only when a snapshot is restored.
             center.window_node_next_cycles[window.key].pop("default:1")
-            self.assertEqual(center.rebuild_launch_queue((window,)), ["default:1"])
-            self.assertGreater(query.call_count, 0)
-            self.assertTrue(all(call.kwargs["node_key"] == "default:1" for call in query.call_args_list))
-            self.assertEqual(center.window_node_next_cycles[window.key]["default:1"], 1)
+            center.rebuild_launch_queue((window,))
+            query.assert_not_called()
+            self.assertNotIn("default:1", center.window_node_next_cycles[window.key])
             self.assertEqual(center.window_node_retry_positions[window.key]["default:1"], 7)
             self.assertEqual(center.retry_sequence, 7)
 
@@ -665,7 +675,7 @@ class TaskCenterResumeTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual(after, before)
             self.assertEqual(center.runtime_fingerprint(), after)
             sha256.assert_called_once()
-    async def test_restore_from_window_a_to_b_drops_stale_node_and_progress(self) -> None:
+    async def test_restore_from_window_a_to_b_marks_stale_node_pending_and_drops_progress(self) -> None:
         scheduler = SchedulerConfig(
             modes={
                 "Run_A": SchedulerMode(
@@ -722,9 +732,11 @@ class TaskCenterResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(restored.resume_available)
         self.assertEqual(restored.current_window_keys, ())
         self.assertEqual(restored.window_node_attempts, {})
-        self.assertFalse(restored.nodes["default:1"].status)
+        self.assertTrue(restored.nodes["default:1"].status)
+        self.assertEqual(restored._pending_window_exit_stops, {"default:1"})
+        self.assertIsNone(restored.nodes["default:1"].run_window_key)
 
-    async def test_snapshot_is_ignored_when_scheduling_runtime_changes(self) -> None:
+    async def test_snapshot_preserves_pause_when_scheduling_runtime_changes(self) -> None:
         first = TaskCenter(commands=self.commands, config=self.config)
         first.runtime_store.save(first.build_runtime_snapshot("paused"))
         changed_config = replace(
@@ -737,10 +749,11 @@ class TaskCenterResumeTests(unittest.IsolatedAsyncioTestCase):
 
         restored = TaskCenter(commands=FakeCommands(changed_config), config=changed_config)
 
-        self.assertEqual(restored.lifecycle_state, "stopped")
-        self.assertFalse(restored.resume_available)
+        self.assertEqual(restored.lifecycle_state, "paused")
+        self.assertTrue(restored.resume_available)
+        self.assertEqual(restored.window_node_attempts, {})
 
-    async def test_snapshot_is_ignored_when_node_runtime_windows_change(self) -> None:
+    async def test_snapshot_preserves_pause_when_node_runtime_windows_change(self) -> None:
         first = TaskCenter(commands=self.commands, config=self.config)
         first.runtime_store.save(first.build_runtime_snapshot("paused"))
         changed_node = replace(
@@ -754,8 +767,9 @@ class TaskCenterResumeTests(unittest.IsolatedAsyncioTestCase):
 
         restored = TaskCenter(commands=FakeCommands(changed_config), config=changed_config)
 
-        self.assertEqual(restored.lifecycle_state, "stopped")
-        self.assertFalse(restored.resume_available)
+        self.assertEqual(restored.lifecycle_state, "paused")
+        self.assertTrue(restored.resume_available)
+        self.assertEqual(restored.window_node_attempts, {})
 
     async def test_pause_surfaces_required_snapshot_save_failure(self) -> None:
         task_center = TaskCenter(commands=self.commands, config=self.config)
@@ -786,7 +800,7 @@ class TaskCenterResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(task_center.restored_snapshot_status)
         self.assertIsNone(task_center.worker_task)
 
-    async def test_stop_clears_runtime_state_when_hard_stop_command_fails(self) -> None:
+    async def test_stop_preserves_unconfirmed_running_status_when_hard_stop_command_fails(self) -> None:
         commands = FailingQuitAllCommands(self.config)
         task_center = TaskCenter(commands=commands, config=self.config)
         events: list[dict[str, object]] = []
@@ -801,10 +815,11 @@ class TaskCenterResumeTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(task_center.lifecycle_state, "stopped")
         self.assertFalse(task_center.resume_available)
-        self.assertTrue(all(not node.status for node in task_center.nodes.values()))
+        self.assertTrue(node.status)
+        self.assertFalse(task_center.nodes["default:2"].status)
         self.assertIsNone(task_center.runtime_store.load(task_center.runtime_fingerprint()))
-        self.assertIn(("quitall", None, None), commands.calls)
-        self.assertIn(("adb_restart", None, None), commands.calls)
+        self.assertIn(("quitall", "default", None), commands.calls)
+        self.assertIn(("adb_restart", "default", None), commands.calls)
         self.assertTrue(
             any(event.get("action") == "task_center_hard_stop_command_failed" for event in events),
             events,
@@ -1743,7 +1758,7 @@ class TaskCenterResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(node.run_cycle)
         self.assertIsNone(rendered["current_plan"])
 
-    async def test_live_launch_selection_repairs_stale_stopped_attempts_before_next_cycle(self) -> None:
+    async def test_startup_repairs_stale_stopped_attempts_before_next_cycle(self) -> None:
         scheduler = SchedulerConfig(
             modes={
                 "Run_PIG": SchedulerMode(
@@ -1767,7 +1782,8 @@ class TaskCenterResumeTests(unittest.IsolatedAsyncioTestCase):
         )
         config = replace(self.config, scheduler=scheduler, nodes=(self.config.nodes[0],))
         task_center = TaskCenter(commands=FakeCommands(config), config=config)
-        window = task_center.get_active_window(datetime(2026, 5, 26, 12, 0))
+        now = datetime(2026, 5, 26, 12, 0)
+        window = task_center.get_active_window(now)
         assert window is not None
         task_center.current_windows = (window,)
         task_center.current_window = window
@@ -1783,17 +1799,55 @@ class TaskCenterResumeTests(unittest.IsolatedAsyncioTestCase):
             require_success=False,
             death_minutes=11,
             outcome="timeout",
-            when=datetime.now(),
+            when=now,
         )
 
-        candidate = task_center._select_next_launch_candidate((window,))
+        with patch("ldplayer2_core.task_center.datetime", frozen_datetime(now)):
+            task_center.runtime_store.save(task_center.build_runtime_snapshot("paused"))
+            restored = TaskCenter(commands=FakeCommands(config), config=config)
+            candidate = restored._select_next_launch_candidate((window,))
 
         self.assertIsNotNone(candidate)
         assert candidate is not None
         self.assertEqual(candidate.node.key, "default:1")
         self.assertEqual(candidate.plan.cycle, 2)
         self.assertEqual(candidate.plan.death_minutes, 110)
-        self.assertEqual(task_center.window_node_attempts[window.key]["default:1"], 2)
+        self.assertEqual(restored.window_node_attempts[window.key]["default:1"], 2)
+
+    async def test_startup_retries_when_telemetry_cannot_prove_current_window_or_sequence(self) -> None:
+        now = datetime(2026, 7, 20, 13)
+        for hot_reset in (False, True):
+            with self.subTest(hot_reset=hot_reset):
+                main = replace(self.config.scheduler.plans[0], schedule=(
+                    ScheduleWindow(start="08:00", end="12:00", mode="Run"),
+                    ScheduleWindow(start="12:00", end="15:00", mode="Run"),
+                ))
+                config = replace(
+                    self.config, nodes=self.config.nodes[:1], scheduler=replace(self.config.scheduler, plans=(main,)),
+                    console=replace(self.config.console, metrics_db=str(Path(self.temp_dir.name) / f"recovery-{hot_reset}.db")),
+                )
+                with patch("ldplayer2_core.task_center.datetime", frozen_datetime(now)):
+                    center = TaskCenter(commands=FakeCommands(config), config=config)
+                    center._set_active_windows(center.get_active_windows())
+                    window = center.current_windows[0]
+                    context = dict(node_key="default:1", plan_id="main", plan_name="Main", mode_id="Run",
+                                   cycle=1, priority="normal", require_success=True, death_minutes=30)
+                    center.metrics.record_runtime_outcome(**context, outcome="success", when=now if hot_reset else now.replace(hour=10))
+                    if hot_reset:
+                        step = window.mode.sequence[0]
+                        mode = replace(window.mode, sequence=(replace(step, death_minutes=step.death_minutes + 1),))
+                        config = replace(config, scheduler=replace(config.scheduler, modes={"Run": mode}))
+                        center.commit_config_update(center.prepare_config_update(config))
+                    else:
+                        center.metrics.record_runtime_outcome(**context, outcome="error", when=now)
+                    center.window_node_attempts[window.key] = {"default:1": 1}
+                    center.window_node_next_cycles[window.key] = {"default:1": 1}
+                    center.runtime_store.save(center.build_runtime_snapshot("paused"))
+                    restored = TaskCenter(commands=FakeCommands(config), config=config)
+                    self.assertEqual(restored.window_node_retry_positions[window.key], {"default:1": 1})
+                    self.assertEqual(restored.window_node_next_cycles[window.key], {"default:1": 1})
+                    self.assertEqual(restored.rebuild_launch_queue(restored.current_windows), ["default:1"])
+                    self.assertFalse(restored.window_node_completed[window.key])
 
     async def test_restore_running_plan_rolls_back_when_previous_cycle_has_no_outcome(self) -> None:
         scheduler = SchedulerConfig(
@@ -1974,6 +2028,17 @@ class TaskCenterResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(detection_event["details"]["run_context"]["cycle"], 2)
         self.assertEqual(detection_event["details"]["run_context"]["state"], "running")
 
+    async def test_failed_screenshot_move_preserves_last_inspection_baseline(self) -> None:
+        self.commands.screenshot_result = {"moved_to_host": False, "actions": []}
+        task_center = TaskCenter(commands=self.commands, config=self.config)
+        node = task_center.nodes["default:1"]
+        node.status = True
+        node.screenshot_before = "1_good"
+        self.assertFalse(await task_center._capture_and_inspect_screen(node, "1_failed"))
+        self.assertEqual(node.screenshot_before, "1_good")
+        event = task_center.metrics.list_detection_events("default:1", limit=1)[0]
+        self.assertEqual(event["skipped_reason"], "not_moved")
+
     async def test_screenshot_inspection_does_not_publish_non_decision_results(self) -> None:
         self.commands.screenshot_result = {
             "moved_to_host": True,
@@ -2153,8 +2218,11 @@ class TaskCenterResumeTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(task_center._should_request_status_screenshot(node))
 
-    def test_snapshot_is_ignored_when_scheduler_topology_changes(self) -> None:
+    def test_snapshot_preserves_pause_and_tombstone_when_scheduler_topology_changes(self) -> None:
         first = TaskCenter(commands=self.commands, config=self.config)
+        node = first.nodes["default:1"]
+        node.status = True
+        first.node_tombstones[node.key] = NodeTombstone(node.key, requires_quit=True)
         first.runtime_store.save(first.build_runtime_snapshot("paused"))
         changed_scheduler = SchedulerConfig(
             modes={
@@ -2171,8 +2239,15 @@ class TaskCenterResumeTests(unittest.IsolatedAsyncioTestCase):
 
         restored = TaskCenter(commands=FakeCommands(changed_config), config=changed_config)
 
-        self.assertEqual(restored.lifecycle_state, "stopped")
-        self.assertFalse(restored.resume_available)
+        self.assertEqual(restored.lifecycle_state, "paused")
+        self.assertTrue(restored.resume_available)
+        self.assertTrue(restored.nodes[node.key].status)
+        self.assertTrue(restored.node_tombstones[node.key].requires_quit)
+        self.assertNotIn(node.key, restored.indexes)
+        snapshot = restored.runtime_store.load(restored.runtime_fingerprint())
+        self.assertTrue(snapshot.fingerprint_matched)
+        self.assertEqual(snapshot.status, "paused")
+        self.assertEqual(snapshot.window_node_attempts, {})
 
 
 class TaskCenterApiLifecycleTests(unittest.TestCase):

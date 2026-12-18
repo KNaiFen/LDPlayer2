@@ -1,6 +1,8 @@
 import type { UIEvent } from "react";
 import type {
   NodeInfo,
+  NodeEventsResponse,
+  NodeProxyInfo,
   NodeTimelineEvent,
   RuntimeMetricsGroup,
   RuntimeMetricsResponse,
@@ -12,7 +14,9 @@ import type {
 } from "../../types";
 import { formatDateTime, priorityText } from "../../utils";
 import { isDateInputValue, toDateInputValue } from "../shared/date";
+import { maskIpsInText } from "../shared/privacy";
 import {
+  mergeNodeTimelineEvents,
   nodeEventScreenshotText,
   nodeTimelineEventDisplayText,
   payloadBoolean,
@@ -22,11 +26,60 @@ import { isActiveNode, nodeIdentity } from "./utils";
 
 export type NodeAction = "launch" | "quit" | "reboot";
 export type NodeSortMode = "attention" | "running";
+export type NodeProxyFilterValue =
+  | "all"
+  | "fallback"
+  | "unavailable"
+  | "unbound"
+  | `egress:${string}`;
 export type BatchWindowScope = "daily" | "today" | "tomorrow" | "custom";
 export type NodeRuntimeMetricGroup = RuntimeMetricsGroup & { nodeMetric: RuntimeMetricsGroup["nodes"][number] };
 
 export const SCREENSHOT_HISTORY_REFRESH_MS = 15000;
 export const NODE_EVENTS_PAGE_SIZE = 100;
+const NODE_EVENTS_POLL_LIMIT = 500;
+
+type NodeEventContinuation = { cursor: string } | { before: string };
+type NodeEventFeed = {
+  events: NodeTimelineEvent[];
+  boundaries: ReadonlyMap<string, NodeEventContinuation>;
+  next: NodeEventContinuation | null;
+};
+
+export const EMPTY_NODE_EVENT_FEED: NodeEventFeed = { events: [], boundaries: new Map(), next: null };
+
+export function updateNodeEventFeed(
+  current: NodeEventFeed, page: NodeEventsResponse, mode: "poll" | "older",
+): { feed: NodeEventFeed; invalidateOlder: boolean } {
+  const tail = page.events.at(-1);
+  const next = page.has_more
+    ? page.next_cursor ? { cursor: page.next_cursor } : page.next_before ? { before: page.next_before } : null
+    : null;
+  const currentIds = new Set(current.events.map((event) => event.id));
+  const replace = mode === "poll" && (!page.has_more || !page.events.some((event) => currentIds.has(event.id)));
+  const boundaries = new Map(replace ? [] : current.boundaries);
+  if (tail && next) boundaries.set(tail.id, next);
+  if (replace) return { feed: { events: page.events, boundaries, next }, invalidateOlder: true };
+  if (mode === "older") {
+    return { feed: { events: mergeNodeTimelineEvents(current.events, page.events), boundaries, next }, invalidateOlder: false };
+  }
+
+  let events = mergeNodeTimelineEvents(page.events, current.events);
+  if (events.length > NODE_EVENTS_POLL_LIMIT && events.length > current.events.length) {
+    // Only cut where the API gave us a cursor for the exact tail, including ties by timestamp.
+    let end = NODE_EVENTS_POLL_LIMIT;
+    while (end > 0 && !boundaries.has(events[end - 1].id)) end -= 1;
+    events = events.slice(0, end);
+    const retainedIds = new Set(events.map((event) => event.id));
+    for (const id of boundaries.keys()) if (!retainedIds.has(id)) boundaries.delete(id);
+    const retainedTail = events.at(-1);
+    return {
+      feed: { events, boundaries, next: retainedTail ? boundaries.get(retainedTail.id) ?? null : null },
+      invalidateOlder: true,
+    };
+  }
+  return { feed: { events, boundaries, next: current.next }, invalidateOlder: false };
+}
 export const DETECTION_EVENTS_PAGE_SIZE = 50;
 export const NODE_LOG_SCROLL_THRESHOLD_PX = 48;
 export const DETAIL_NODE_REFRESH_MS = 5000;
@@ -127,6 +180,210 @@ export function nodeSortGroup(node: NodeInfo, mode: NodeSortMode): number {
   }
   if (node.automation_enabled) return 2;
   return 3;
+}
+
+export function isNodeProxyUnavailableOrOffline(proxy: NodeProxyInfo): boolean {
+  return (
+    proxy.health_state === "offline"
+    || proxy.health_state === "unavailable"
+    || proxy.health_state === "unhealthy"
+    || proxy.health_state === "disabled"
+    || proxy.gateway_state === "offline"
+    || proxy.gateway_state === "error"
+    || Boolean(proxy.unavailable_reason)
+  );
+}
+
+export function collectNodeProxyEgressNames(nodes: readonly NodeInfo[]): string[] {
+  const names = new Set<string>();
+  for (const node of nodes) {
+    const proxy = node.proxy;
+    if (!proxy) continue;
+    const primary = (proxy.primary_egress_name || proxy.primary_egress_id || "").trim();
+    const active = (proxy.active_egress_name || proxy.active_egress_id || "").trim();
+    if (primary) names.add(primary);
+    if (active) names.add(active);
+  }
+  return Array.from(names).sort((left, right) => left.localeCompare(right, "zh-CN"));
+}
+
+export function resolveNodeProxyFilter(
+  filter: NodeProxyFilterValue,
+  egressNames: readonly string[],
+): NodeProxyFilterValue {
+  if (filter.startsWith("egress:")) {
+    const target = filter.slice("egress:".length);
+    if (!egressNames.includes(target)) return "all";
+  }
+  return filter;
+}
+
+export function nodeMatchesProxyFilter(node: NodeInfo, filter: NodeProxyFilterValue): boolean {
+  if (filter === "all") return true;
+  if (filter === "unbound") return node.proxy == null;
+  const proxy = node.proxy;
+  if (!proxy) return false;
+  if (filter === "fallback") return proxy.is_fallback;
+  if (filter === "unavailable") return isNodeProxyUnavailableOrOffline(proxy);
+  const target = filter.slice("egress:".length);
+  const activeName = (proxy.active_egress_name || proxy.active_egress_id || "").trim();
+  const primaryName = (proxy.primary_egress_name || proxy.primary_egress_id || "").trim();
+  return activeName === target || primaryName === target;
+}
+
+export function nodeMatchesSearchQuery(node: NodeInfo, query: string): boolean {
+  const text = query.trim();
+  if (!text) return true;
+  const normalizedText = text.toLowerCase();
+  if (/^:\d+$/.test(normalizedText)) {
+    const portPart = normalizedText.slice(1);
+    return node.proxy != null && String(node.proxy.port).includes(portPart);
+  }
+  const identity = nodeIdentity(node).toLowerCase();
+  const proxy = node.proxy;
+  const proxyMatches = proxy != null && (
+    String(proxy.port).includes(normalizedText)
+    || (proxy.active_egress_name ?? "").toLowerCase().includes(normalizedText)
+    || (proxy.primary_egress_name ?? "").toLowerCase().includes(normalizedText)
+    || (proxy.active_egress_id ?? "").toLowerCase().includes(normalizedText)
+    || (proxy.primary_egress_id ?? "").toLowerCase().includes(normalizedText)
+  );
+  if (/^[a-z0-9_-]+:\d+$/.test(normalizedText)) {
+    return identity === normalizedText || proxyMatches;
+  }
+  return node.index.toString().includes(normalizedText)
+    || identity.includes(normalizedText)
+    || node.name.toLowerCase().includes(normalizedText)
+    || (node.plan_name ?? node.group_name ?? "").toLowerCase().includes(normalizedText)
+    || (node.plan_id ?? node.group_id ?? "").toLowerCase().includes(normalizedText)
+    || proxyMatches;
+}
+
+export function filterNodes(
+  nodes: readonly NodeInfo[],
+  query: string,
+  proxyFilter: NodeProxyFilterValue = "all",
+): NodeInfo[] {
+  return nodes.filter((node) => nodeMatchesProxyFilter(node, proxyFilter) && nodeMatchesSearchQuery(node, query));
+}
+
+function formatCompactProxyLatency(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || !Number.isFinite(ms)) return "";
+  const formatted = ms < 10 ? ms.toFixed(1) : String(Math.round(ms));
+  return `${formatted}ms`;
+}
+
+export function nodeProxyHealthLabel(proxy: NodeProxyInfo): string {
+  if (!proxy.gateway_enabled || proxy.gateway_state === "disabled") return "网关已停用";
+  if (proxy.gateway_state === "offline" || proxy.health_state === "offline") return "网关离线";
+  if (proxy.gateway_state === "error") return "网关异常";
+  if (proxy.gateway_state === "starting") return "网关启动中";
+  switch (proxy.health_state) {
+    case "healthy":
+      return "健康";
+    case "unhealthy":
+      return "探测异常";
+    case "disabled":
+      return "出口已禁用";
+    case "unavailable":
+      return "无可用出口";
+    case "direct":
+      return "本机直连";
+    default:
+      return "待同步";
+  }
+}
+
+export function formatNodeProxyBadge(
+  proxy: NodeProxyInfo,
+  privacyMode = false,
+): {
+  label: string;
+  title: string;
+  tone: "normal" | "warn" | "error" | "muted";
+  squareTone: "green" | "yellow" | "orange" | "red" | "gray";
+} {
+  const portText = `:${proxy.port}`;
+  const activeName = maskIpsInText(proxy.active_egress_name || proxy.active_egress_id || "", privacyMode);
+  const primaryName = maskIpsInText(proxy.primary_egress_name || proxy.primary_egress_id || "", privacyMode);
+  const latencyText = proxy.active_egress_type === "direct" ? "" : formatCompactProxyLatency(proxy.last_latency_ms);
+  const parts = [portText];
+  let tone: "normal" | "warn" | "error" | "muted" = "normal";
+  let squareTone: "green" | "yellow" | "orange" | "red" | "gray" = "green";
+
+  if (!proxy.gateway_enabled || proxy.gateway_state === "disabled") {
+    parts.push("已停用");
+    tone = "muted";
+    squareTone = "gray";
+  } else if (proxy.gateway_state === "offline" || proxy.health_state === "offline") {
+    parts.push("网关离线");
+    tone = "error";
+    squareTone = "red";
+  } else if (proxy.gateway_state === "error") {
+    parts.push("网关异常");
+    tone = "error";
+    squareTone = "red";
+  } else if (proxy.gateway_state === "starting") {
+    parts.push("网关启动中");
+    tone = "warn";
+    squareTone = "yellow";
+  } else if (proxy.health_state === "unavailable" || proxy.unavailable_reason) {
+    parts.push("无可用出口");
+    tone = "error";
+    squareTone = "red";
+  } else if (proxy.health_state === "disabled") {
+    parts.push(activeName ? `${activeName} · 已禁用` : "已禁用");
+    tone = "muted";
+    squareTone = "gray";
+  } else if (proxy.is_fallback) {
+    const target = proxy.active_egress_type === "direct" ? "直连" : (activeName || "备用");
+    parts.push(`回退→${target}`);
+    if (proxy.health_state === "unhealthy") {
+      parts.push(latencyText || "异常");
+      tone = "error";
+      squareTone = "orange";
+    } else {
+      if (latencyText) parts.push(latencyText);
+      tone = "warn";
+      squareTone = "yellow";
+    }
+  } else if (proxy.active_egress_type === "direct" || proxy.health_state === "direct") {
+    parts.push("直连");
+    tone = "normal";
+    squareTone = "green";
+  } else if (proxy.health_state === "unhealthy") {
+    parts.push(activeName || primaryName || "SOCKS5");
+    parts.push(latencyText ? `${latencyText} 异常` : "异常");
+    tone = "warn";
+    squareTone = "orange";
+  } else if (proxy.health_state === "unknown") {
+    parts.push(activeName || primaryName || "待同步");
+    if (latencyText) parts.push(latencyText);
+    tone = "muted";
+    squareTone = "gray";
+  } else {
+    parts.push(activeName || primaryName || "SOCKS5");
+    if (latencyText) parts.push(latencyText);
+    tone = "normal";
+    squareTone = "green";
+  }
+
+  const titleParts = [
+    `端口 ${portText}`,
+    `主出口 ${primaryName || "未分配"}`,
+    `当前 ${proxy.active_egress_type === "direct" ? (activeName ? `直连 (${activeName})` : "直连") : (activeName || "无")}`,
+    `状态 ${nodeProxyHealthLabel(proxy)}`,
+  ];
+  if (proxy.is_fallback) titleParts.push("回退中");
+  if (proxy.status_stale) titleParts.push("快照陈旧");
+  if (latencyText) titleParts.push(`延迟 ${latencyText}`);
+
+  return {
+    label: parts.join(" · "),
+    title: maskIpsInText(titleParts.join(" · "), privacyMode),
+    tone,
+    squareTone,
+  };
 }
 
 export function formatPlan(node: NodeInfo): string {
@@ -575,12 +832,13 @@ export function precisionTimelineHalfWindowMs(timelineSpanMs: number): number {
 
 export function precisionTimelineWindow(
   centerMs: number,
-  timelineSpanMs: number,
+  mainWindow: { startMs: number; endMs: number },
 ): { startMs: number; endMs: number } {
-  const halfWindowMs = precisionTimelineHalfWindowMs(timelineSpanMs);
+  const halfWindowMs = precisionTimelineHalfWindowMs(mainWindow.endMs - mainWindow.startMs);
+  const center = Math.round(centerMs);
   return {
-    startMs: centerMs - halfWindowMs,
-    endMs: centerMs + halfWindowMs,
+    startMs: Math.max(mainWindow.startMs, center - halfWindowMs),
+    endMs: Math.min(mainWindow.endMs, center + halfWindowMs),
   };
 }
 
@@ -621,7 +879,7 @@ export function precisionSelectionTargets(
   events: NodeTimelineEvent[],
   associationItems: ScreenshotHistoryItem[] = items,
 ): TimelineSelectionTarget[] {
-  const sortedAssociationItems = sortScreenshotHistoryItems(associationItems);
+  const findPreviewItem = timelineEventPreviewLookup(associationItems);
   const screenshotTargets: TimelineSelectionTarget[] = items.map((item) => ({
     kind: "screenshot",
     key: `screenshot:${item.id}`,
@@ -640,7 +898,7 @@ export function precisionSelectionTargets(
         timeMs,
         item: null,
         event,
-        previewItem: previewItemForTimelineEventFromSortedItems(event, sortedAssociationItems),
+        previewItem: findPreviewItem(event),
       };
     })
     .filter((target): target is TimelineSelectionTarget => target !== null);
@@ -686,7 +944,11 @@ export function nearestTimelineSelectionTarget(
 }
 
 export function previewItemForTimelineEvent(event: NodeTimelineEvent, items: ScreenshotHistoryItem[]): ScreenshotHistoryItem | null {
-  return previewItemForTimelineEventFromSortedItems(event, sortScreenshotHistoryItems(items));
+  return timelineEventPreviewLookup(items)(event);
+}
+
+export function timelineEventScreenshotId(event: NodeTimelineEvent): string {
+  return payloadString(event.payload, "screenshot_id") || payloadString(event.payload, "image_id");
 }
 
 export function mergeScreenshotHistoryPages(
@@ -772,21 +1034,29 @@ export class ObjectUrlLruCache {
   }
 }
 
-function previewItemForTimelineEventFromSortedItems(
-  event: NodeTimelineEvent,
-  sortedItems: ScreenshotHistoryItem[],
-): ScreenshotHistoryItem | null {
-  if (sortedItems.length === 0) return null;
-  if (payloadBoolean(event.payload, "preview_uploaded") === false) return null;
-  const screenshotCapturedAt = payloadString(event.payload, "screenshot_captured_at");
-  const screenshotName = payloadString(event.payload, "screenshot_name");
-  const targetMs = new Date(screenshotCapturedAt || event.created_at).getTime();
-  if (!Number.isFinite(targetMs)) return null;
-  const item = nearestSortedScreenshotHistoryItem(sortedItems, targetMs);
-  if (!item) return null;
-  const hasExplicitScreenshot = Boolean(screenshotCapturedAt || screenshotName || payloadBoolean(event.payload, "preview_uploaded") === true);
-  const toleranceMs = hasExplicitScreenshot ? 5 * 60 * 1000 : 60 * 1000;
-  return Math.abs(item.captured_at_ms - targetMs) <= toleranceMs ? item : null;
+function timelineEventPreviewLookup(items: ScreenshotHistoryItem[]) {
+  const sorted = sortScreenshotHistoryItems(items);
+  const eventImages = sorted.filter((item) => item.event_preview === true);
+  const byId = new Map(items.map((item) => [item.id, item]));
+  return (event: NodeTimelineEvent): ScreenshotHistoryItem | null => {
+    if (payloadBoolean(event.payload, "preview_uploaded") === false) return null;
+    const screenshotId = timelineEventScreenshotId(event);
+    const screenshotName = payloadString(event.payload, "screenshot_name");
+    const identified = byId.get(screenshotId) ?? byId.get(screenshotName)
+      ?? byId.get(screenshotName.replace(/\.(?:jpg|png)$/i, ""));
+    if (identified) return identified;
+    const capturedAt = payloadString(event.payload, "screenshot_captured_at");
+    const targetMs = new Date(capturedAt || event.created_at).getTime();
+    if (!Number.isFinite(targetMs)) return null;
+    if (capturedAt) {
+      const exact = nearestSortedScreenshotHistoryItem(sorted, targetMs);
+      if (exact?.captured_at_ms === targetMs) return exact;
+    }
+    const candidate = nearestSortedScreenshotHistoryItem(eventImages, targetMs);
+    const hasScreenshotHint = Boolean(screenshotId || screenshotName || capturedAt || payloadBoolean(event.payload, "preview_uploaded") === true);
+    const toleranceMs = hasScreenshotHint ? 5 * 60 * 1000 : 60 * 1000;
+    return candidate && Math.abs(candidate.captured_at_ms - targetMs) <= toleranceMs ? candidate : null;
+  };
 }
 
 export function formatTimelineTick(value: number): string {

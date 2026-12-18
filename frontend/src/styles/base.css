@@ -232,10 +232,6 @@ button:disabled {
   background: var(--red);
 }
 
-.sq.ink {
-  background: var(--foreground);
-}
-
 .sq.gray {
   background: var(--faint);
 }
@@ -380,7 +376,6 @@ button:disabled {
 
 /* Unified Button Family (3px Industrial Micro-Radius) */
 .primary-button,
-.btn-orange,
 .dark-button,
 .secondary-button,
 .ghost-button,
@@ -405,15 +400,13 @@ button:disabled {
     opacity var(--motion-fast) var(--ease-smooth);
 }
 
-.primary-button,
-.btn-orange {
+.primary-button {
   background: var(--accent);
   color: #ffffff;
   border-color: transparent;
 }
 
-.primary-button:not(:disabled):hover,
-.btn-orange:not(:disabled):hover {
+.primary-button:not(:disabled):hover {
   background: var(--accent-hover);
 }
 
@@ -461,7 +454,6 @@ button:disabled {
 }
 
 .primary-button:not(:disabled):active,
-.btn-orange:not(:disabled):active,
 .dark-button:not(:disabled):active,
 .secondary-button:not(:disabled):active,
 .ghost-button:not(:disabled):active,
@@ -470,7 +462,6 @@ button:disabled {
 }
 
 .primary-button:disabled,
-.btn-orange:disabled,
 .dark-button:disabled,
 .secondary-button:disabled,
 .ghost-button:disabled,
@@ -479,7 +470,6 @@ button:disabled {
 }
 
 .primary-button:focus-visible,
-.btn-orange:focus-visible,
 .dark-button:focus-visible,
 .secondary-button:focus-visible,
 .ghost-button:focus-visible,

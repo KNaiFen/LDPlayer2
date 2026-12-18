@@ -1,6 +1,9 @@
 import type {
   AppSettingsConfig,
   NodeConfig,
+  ProxyAnomalyCondition,
+  ProxyReferences,
+  ProxySettingsConfig,
   SchedulePlanConfig,
   SchedulerConfig,
   SchedulerModeConfig,
@@ -8,6 +11,7 @@ import type {
 } from "../../types";
 import { isDateInputValue } from "../shared/date";
 import { keepDraftRowKey } from "./draftRowKey";
+import { clearProxyCredentialDraftFields, normalizeProxySettings, validateProxySettings } from "./proxyLogic";
 
 export const RUNTIME_FIELDS: Array<{ key: keyof AppSettingsConfig["runtime"]; label: string; min: number }> = [
   { key: "max_running_nodes", label: "最大并发节点", min: 1 },
@@ -23,6 +27,29 @@ export const RUNTIME_FIELDS: Array<{ key: keyof AppSettingsConfig["runtime"]; la
 ];
 
 export const DETECTION_ACTIONS = ["quit_success", "reboot", "click", "warn", "ignore"];
+
+export const PROXY_ANOMALY_CONDITION_OPTIONS: ReadonlyArray<{
+  value: ProxyAnomalyCondition;
+  label: string;
+}> = [
+  { value: "gateway_offline", label: "代理网关离线" },
+  { value: "gateway_error", label: "代理网关错误 / 应用失败" },
+  { value: "egress_auto_disabled", label: "出口自动禁用" },
+  { value: "egress_unhealthy", label: "出口探测异常" },
+  { value: "ddns_failed", label: "DDNS 同步失败" },
+  { value: "monitor_degraded", label: "出口监控降级" },
+];
+
+export const DEFAULT_PROXY_ANOMALY_CONDITIONS: ProxyAnomalyCondition[] = [
+  "gateway_offline",
+  "gateway_error",
+  "egress_auto_disabled",
+  "ddns_failed",
+];
+
+const PROXY_ANOMALY_CONDITION_SET = new Set<string>(
+  PROXY_ANOMALY_CONDITION_OPTIONS.map((item) => item.value),
+);
 const CORE_TOKEN_RANDOM_BYTES = 32;
 const CORE_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43,256}$/;
 
@@ -56,15 +83,30 @@ function plainValuesEqual(left: unknown, right: unknown): boolean {
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
+function recordIdentityKey(row: Record<string, unknown>): string | null {
+  if (Object.prototype.hasOwnProperty.call(row, "id")) {
+    return JSON.stringify([row.core_id, row.id]);
+  }
+  if (Object.prototype.hasOwnProperty.call(row, "slot_id")) {
+    return JSON.stringify(["slot", row.slot_id]);
+  }
+  return null;
+}
+
 function cloneRebaseValue(value: unknown, current: unknown = value): unknown {
   if (Array.isArray(value)) {
     if (!Array.isArray(current)) return clonePlain(value);
     // The server may reorder rows; match saved records by their persisted identity.
-    const byId = new Map(current.filter(isPlainRecord).filter((row) => "id" in row)
-      .map((row) => [JSON.stringify([row.core_id, row.id]), row]));
+    const byId = new Map<string, Record<string, unknown>>();
+    for (const row of current) {
+      if (!isPlainRecord(row)) continue;
+      const key = recordIdentityKey(row);
+      if (key !== null) byId.set(key, row);
+    }
     return value.map((item, index) => {
+      const key = isPlainRecord(item) ? recordIdentityKey(item) : null;
       const source = current === value ? item
-        : isPlainRecord(item) && "id" in item ? byId.get(JSON.stringify([item.core_id, item.id]))
+        : key !== null ? byId.get(key)
         : current.length === value.length ? current[index] : null;
       return cloneRebaseValue(item, source ?? null);
     });
@@ -84,10 +126,16 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 function indexIdentifiedArray(items: unknown[]): Map<unknown, Record<string, unknown>> | null {
   const indexed = new Map<unknown, Record<string, unknown>>();
   for (const item of items) {
-    if (!isPlainRecord(item) || !Object.prototype.hasOwnProperty.call(item, "id") || indexed.has(item.id)) {
+    if (!isPlainRecord(item)) return null;
+    const key = Object.prototype.hasOwnProperty.call(item, "id")
+      ? item.id
+      : Object.prototype.hasOwnProperty.call(item, "slot_id")
+        ? item.slot_id
+        : undefined;
+    if (key === undefined || indexed.has(key)) {
       return null;
     }
-    indexed.set(item.id, item);
+    indexed.set(key, item);
   }
   return indexed;
 }
@@ -156,7 +204,12 @@ function rebaseSavedValue(saved: unknown, submitted: unknown, current: unknown):
       rebased[key] = cloneRebaseValue(current[key]);
       continue;
     }
-    rebased[key] = rebaseSavedValue(saved[key], submitted[key], current[key]);
+    const nextValue = rebaseSavedValue(saved[key], submitted[key], current[key]);
+    if (nextValue === undefined) {
+      delete rebased[key];
+    } else {
+      rebased[key] = nextValue;
+    }
   }
   return keepDraftRowKey(current, rebased);
 }
@@ -165,12 +218,19 @@ export function rebaseSettingsDraftAfterSave<T>(saved: T, submitted: T, current:
   return rebaseSavedValue(saved, submitted, current) as T;
 }
 
+export function clearCredentialDraftFields(config: AppSettingsConfig): AppSettingsConfig {
+  const next = cloneSettingsConfig(config);
+  next.console.auth_password = "";
+  next.notifications.email.password = "";
+  next.cores = next.cores.map((core) => ({ ...core, token: "" }));
+  if (next.proxy) {
+    next.proxy = clearProxyCredentialDraftFields(next.proxy);
+  }
+  return next;
+}
+
 export function settingsDraftFromResponse(config: AppSettingsConfig): AppSettingsConfig {
-  const draft = normalizeSettingsForCompare(config);
-  draft.console.auth_password = "";
-  draft.notifications.email.password = "";
-  draft.cores = draft.cores.map((core) => ({ ...core, token: "" }));
-  return draft;
+  return clearCredentialDraftFields(normalizeSettingsForCompare(config));
 }
 
 export function normalizeSettingsForCompare(config: AppSettingsConfig): AppSettingsConfig {
@@ -204,6 +264,24 @@ export function normalizeSettingsForCompare(config: AppSettingsConfig): AppSetti
     global_settings: { ...core.global_settings },
     cpu_affinity_enabled: Boolean(core.cpu_affinity_enabled),
   }));
+  if (next.notifications?.policies) {
+    next.notifications.policies = next.notifications.policies.map((policy) => {
+      if (policy.kind === "alert" && policy.trigger.type === "proxy_anomaly") {
+        const rawConditions = Array.isArray(policy.trigger.conditions) ? policy.trigger.conditions : [];
+        return {
+          ...policy,
+          trigger: {
+            type: "proxy_anomaly",
+            conditions: Array.from(new Set(rawConditions)),
+          },
+        };
+      }
+      return policy;
+    });
+  }
+  if (next.proxy) {
+    next.proxy = normalizeProxySettings(next.proxy);
+  }
   return next;
 }
 
@@ -233,7 +311,14 @@ export function parseTokenList(value: string): string[] {
     .filter(Boolean);
 }
 
-export function validateSettingsDraft(config: AppSettingsConfig, priorities: string[]): string[] {
+export function validateSettingsDraft(
+  config: AppSettingsConfig,
+  priorities: string[],
+  options?: {
+    savedProxy?: ProxySettingsConfig | null;
+    proxyReferences?: ProxyReferences | null;
+  },
+): string[] {
   const errors: string[] = [];
   const requiredText: Array<[string, string]> = [
     [config.paths.dnconsole, "dnconsole 路径不能为空"],
@@ -422,6 +507,14 @@ export function validateSettingsDraft(config: AppSettingsConfig, priorities: str
     }
   }
   validateNotificationSettings(errors, config);
+  if (config.proxy) {
+    errors.push(...validateProxySettings(
+      normalizeProxySettings(config.proxy),
+      config.cores,
+      options?.savedProxy,
+      options?.proxyReferences,
+    ));
+  }
   return errors;
 }
 
@@ -618,21 +711,36 @@ function validateNotificationSettings(errors: string[], config: AppSettingsConfi
         errors.push(`通知规则 ${policy.id} 的 cooldown_minutes 必须 >= 0`);
       }
       const trigger = policy.trigger;
-      if (!("window_minutes" in trigger) || !Number.isInteger(trigger.window_minutes) || trigger.window_minutes < 1) {
-        errors.push(`通知规则 ${policy.id} 的 window_minutes 必须 > 0`);
-      }
-      if (!("threshold" in trigger) || !Number.isInteger(trigger.threshold) || trigger.threshold < 1) {
-        errors.push(`通知规则 ${policy.id} 的 threshold 必须 >= 1`);
-      }
-      if (trigger.type === "rolling_node_reboots" && policy.scope.type !== "node") {
-        errors.push(`通知规则 ${policy.id} 的 rolling_node_reboots 只能用于节点作用域`);
-      }
-      if ((trigger.type === "rolling_total_reboots" || trigger.type === "rolling_abnormal_nodes") && policy.scope.type === "node") {
-        errors.push(`通知规则 ${policy.id} 的 ${trigger.type} 只能用于全局或核心作用域`);
-      }
-      if (trigger.type === "rolling_abnormal_nodes") {
-        if (!Array.isArray(trigger.severities) || trigger.severities.length === 0) {
-          errors.push(`通知规则 ${policy.id} 的 severities 不能为空`);
+      if (trigger.type === "proxy_anomaly") {
+        if (policy.scope.type !== "global" && policy.scope.type !== "core") {
+          errors.push(`通知规则 ${policy.id} 的 proxy_anomaly 只能用于全局或核心作用域`);
+        }
+        const conditions = Array.isArray(trigger.conditions) ? trigger.conditions : [];
+        if (conditions.length === 0) {
+          errors.push(`通知规则 ${policy.id} 至少需要选择一个代理异常条件`);
+        } else {
+          const invalidConditions = conditions.filter((item) => !PROXY_ANOMALY_CONDITION_SET.has(item));
+          if (invalidConditions.length > 0) {
+            errors.push(`通知规则 ${policy.id} 包含不支持的代理异常条件：${invalidConditions.join(", ")}`);
+          }
+        }
+      } else {
+        if (!("window_minutes" in trigger) || !Number.isInteger(trigger.window_minutes) || trigger.window_minutes < 1) {
+          errors.push(`通知规则 ${policy.id} 的 window_minutes 必须 > 0`);
+        }
+        if (!("threshold" in trigger) || !Number.isInteger(trigger.threshold) || trigger.threshold < 1) {
+          errors.push(`通知规则 ${policy.id} 的 threshold 必须 >= 1`);
+        }
+        if (trigger.type === "rolling_node_reboots" && policy.scope.type !== "node") {
+          errors.push(`通知规则 ${policy.id} 的 rolling_node_reboots 只能用于节点作用域`);
+        }
+        if ((trigger.type === "rolling_total_reboots" || trigger.type === "rolling_abnormal_nodes") && policy.scope.type === "node") {
+          errors.push(`通知规则 ${policy.id} 的 ${trigger.type} 只能用于全局或核心作用域`);
+        }
+        if (trigger.type === "rolling_abnormal_nodes") {
+          if (!Array.isArray(trigger.severities) || trigger.severities.length === 0) {
+            errors.push(`通知规则 ${policy.id} 的 severities 不能为空`);
+          }
         }
       }
     }

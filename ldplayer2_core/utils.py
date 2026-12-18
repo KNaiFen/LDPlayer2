@@ -193,15 +193,21 @@ async def _async_run_process(
     command_label: str,
     timeout: float,
     encoding: str,
+    log_output: bool = True,
 ) -> str:
     if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not math.isfinite(timeout):
         raise ValueError("command timeout must be a finite number")
     if timeout <= 0:
         raise ValueError("command timeout must be positive")
 
+    start = asyncio.ensure_future(spawn())
     try:
-        proc = await spawn()
+        proc = await asyncio.shield(start)
     except asyncio.CancelledError:
+        result, = await asyncio.gather(start, return_exceptions=True)
+        if not isinstance(result, BaseException):
+            await _terminate_process_tree(result, _attach_windows_job(result))
+            await _reap_process(result, asyncio.create_task(result.communicate()))
         raise
     except Exception as error:
         log.error(f"Async_Run_Cmd exception error={error!r} timeout={timeout}s command={command_label!r}")
@@ -214,6 +220,8 @@ async def _async_run_process(
     except asyncio.TimeoutError as error:
         await _terminate_process_tree(proc, windows_job)
         stdout, stderr = await _reap_process(proc, communicate_task)
+        if not log_output:
+            stdout = stderr = b""
         log.error(
             f"Async_Run_Cmd timeout timeout={timeout}s command={command_label!r} "
             f"stdout={_short_command_output(stdout, encoding)!r} "
@@ -233,6 +241,8 @@ async def _async_run_process(
 
     if proc.returncode != 0:
         await _terminate_process_tree(proc, windows_job)
+        if not log_output:
+            stdout = stderr = b""
         log.error(_command_failure_message(command_label, proc.returncode, stdout, stderr, encoding, timeout))
         signed_return_code = _signed_return_code(proc.returncode)
         raise CommandExecutionError(
@@ -274,6 +284,8 @@ async def async_run_exec(
     argv: Sequence[str | PathLike[str]],
     timeout: float = 10,
     encoding: str = "utf-8",
+    *,
+    log_output: bool = True,
 ) -> str:
     if isinstance(argv, (str, bytes)) or not argv:
         raise ValueError("command argv must be a non-empty sequence")
@@ -289,6 +301,7 @@ async def async_run_exec(
         command_label,
         timeout,
         encoding,
+        log_output,
     )
 
 

@@ -1,18 +1,22 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Camera, Play, Power, Radio, RotateCw, X } from "lucide-react";
+import { AlertTriangle, Camera, GitBranch, Play, Power, Radio, RotateCw, X } from "lucide-react";
 import {
   fetchDetectionEvents,
   fetchNode,
   fetchNodeActionImpact,
   fetchNodeEvents,
   fetchPreviewHealth,
+  fetchProxyCoreDetail,
+  fetchProxyOverview,
   fetchRuntimeMetrics,
   launchNode,
+  previewProxyBindings,
   quitNode,
   rebootNode,
   screenshotNode,
   setNodeWindows,
+  updateProxyBindingRoutes,
 } from "../../api";
 import { runtimeMetricsRequestParams } from "../../runtimeMetrics";
 import type {
@@ -20,7 +24,9 @@ import type {
   NodeActionImpact,
   NodeInfo,
   NodePreviewHealth,
-  NodeTimelineEvent,
+  ProxyAllocationStrategy,
+  ProxyBindingPreviewResponse,
+  ProxySlotBindingConfig,
   RuntimeMetricsRange,
   RuntimeMetricsResponse,
 } from "../../types";
@@ -33,22 +39,31 @@ import {
   parseWindows,
   stateText,
 } from "../../utils";
-import {
-  mergeDetectionEvents,
-  mergeNodeTimelineEvents,
-} from "../events/formatters";
+import { mergeDetectionEvents } from "../events/formatters";
 import { previewHealthText } from "../shared/previewHealth";
+import { maskIpsInText } from "../shared/privacy";
 import { ConfirmModal, ModalShell } from "../shared/ui";
 import {
   DETAIL_NODE_REFRESH_MS,
   DETECTION_EVENTS_PAGE_SIZE,
+  EMPTY_NODE_EVENT_FEED,
   formatPlan,
+  nodeProxyHealthLabel,
   nodeRuntimeMetricGroupsForNode,
   NODE_ACTION_CONFIRMATION,
   NODE_EVENTS_PAGE_SIZE,
   SCREENSHOT_HISTORY_REFRESH_MS,
+  updateNodeEventFeed,
   type NodeAction,
 } from "./logic";
+import {
+  filterSelectableSlotsForRoutes,
+  formatBindingConflict,
+  formatBindingErrorMessage,
+  formatRouteUpdateNotice,
+  nodeSyncStateMeta,
+  proxyAllocationStrategyLabel,
+} from "../proxy/logic";
 import { NodeActionImpactBody, DetectionLogPanel, NodeEventsPanel } from "./NodeLogPanels";
 import { NodeRuntimeMetricsSection } from "./NodeRuntimeMetricsSection";
 import { ScreenshotHistoryPanel } from "./ScreenshotHistoryPanel";
@@ -67,6 +82,7 @@ export function NodeModal({
   onLivePreviewActiveChange,
   onClose,
   onChanged,
+  onOpenProxyCore,
 }: {
   node: NodeInfo;
   previewHealth: NodePreviewHealth | null;
@@ -76,6 +92,7 @@ export function NodeModal({
   onLivePreviewActiveChange: (active: boolean) => void;
   onClose: () => void;
   onChanged: () => void;
+  onOpenProxyCore?: (coreId: string) => void;
 }) {
   const [nodeState, setNodeState] = useState(node);
   const [previewHealthState, setPreviewHealthState] = useState<NodePreviewHealth | null>(previewHealth);
@@ -95,14 +112,19 @@ export function NodeModal({
   const [detectionEventsHasMore, setDetectionEventsHasMore] = useState(false);
   const [detectionEventsNextBefore, setDetectionEventsNextBefore] = useState<string | null>(null);
   const [detectionEventsLoadingMore, setDetectionEventsLoadingMore] = useState(false);
-  const [nodeEvents, setNodeEvents] = useState<NodeTimelineEvent[]>([]);
+  const [nodeEventFeed, setNodeEventFeed] = useState(EMPTY_NODE_EVENT_FEED);
+  const nodeEventFeedRef = useRef(nodeEventFeed);
   const [nodeEventsError, setNodeEventsError] = useState("");
-  const [nodeEventsHasMore, setNodeEventsHasMore] = useState(false);
-  const [nodeEventsNextBefore, setNodeEventsNextBefore] = useState<string | null>(null);
   const [nodeEventsLoadingMore, setNodeEventsLoadingMore] = useState(false);
+  const olderNodeEventsRequest = useRef<AbortController | null>(null);
+  const historyEscapeRef = useRef<(() => boolean) | null>(null);
   const [livePreviewOpen, setLivePreviewOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<NodeDetailTab>("overview");
   const [activeLogTab, setActiveLogTab] = useState<NodeLogSubTab>("events");
+  const [coreProxyEnabled, setCoreProxyEnabled] = useState(false);
+  const [coreAvailableSlots, setCoreAvailableSlots] = useState<ProxySlotBindingConfig[]>([]);
+  const [routeSwitchOpen, setRouteSwitchOpen] = useState(false);
+  const [proxyNotice, setProxyNotice] = useState("");
   const nodeRuntimeMetricsRangeRef = useRef(nodeRuntimeMetricsRange);
   const runtimeMetricsRequestIdRef = useRef(0);
   const detailRequestGenerationRef = useRef(0);
@@ -118,6 +140,7 @@ export function NodeModal({
     nodeState.health !== "idle" ? `健康：${healthText(nodeState.health)}` : "",
   ].filter(Boolean);
   const attentionToneClass = nodeState.attention_level === "critical" ? "critical" : "";
+  const nodeEvents = nodeEventFeed.events;
   const totalLogCount = nodeEvents.length + detectionEvents.length;
 
   useEffect(() => {
@@ -172,6 +195,43 @@ export function NodeModal({
       window.clearInterval(timer);
     };
   }, [node]);
+
+  const nodeCoreId = nodeState.core_id ?? "default";
+  const hasMappedProxy = nodeState.proxy != null;
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let cancelled = false;
+
+    if (hasMappedProxy) {
+      setCoreProxyEnabled(true);
+      void fetchProxyCoreDetail(nodeCoreId, controller.signal)
+        .then((detail) => {
+          if (cancelled) return;
+          const slots = detail.config_summary?.slots ?? [];
+          setCoreAvailableSlots(filterSelectableSlotsForRoutes(slots, true));
+        })
+        .catch(() => {
+          if (!cancelled) setCoreAvailableSlots([]);
+        });
+    } else {
+      setCoreAvailableSlots([]);
+      void fetchProxyOverview(controller.signal)
+        .then((overview) => {
+          if (cancelled) return;
+          const core = overview.cores.find((item) => item.core_id === nodeCoreId);
+          setCoreProxyEnabled(Boolean(core?.configured && core?.enabled));
+        })
+        .catch(() => {
+          if (!cancelled) setCoreProxyEnabled(false);
+        });
+    }
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [hasMappedProxy, nodeCoreId]);
 
   async function changeNodeRuntimeMetricsRange(range: RuntimeMetricsRange) {
     nodeRuntimeMetricsRangeRef.current = range;
@@ -245,32 +305,31 @@ export function NodeModal({
   }, [nodeState.node_key]);
 
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
     let receivedInitialEvents = false;
     let eventsRequestInFlight = false;
-    setNodeEvents([]);
-    setNodeEventsHasMore(false);
-    setNodeEventsNextBefore(null);
+    nodeEventFeedRef.current = EMPTY_NODE_EVENT_FEED;
+    setNodeEventFeed(EMPTY_NODE_EVENT_FEED);
+    setNodeEventsLoadingMore(false);
+    setNodeEventsError("");
     async function loadEvents() {
       if (eventsRequestInFlight) return;
       eventsRequestInFlight = true;
       try {
-        const response = await fetchNodeEvents(nodeState, { limit: NODE_EVENTS_PAGE_SIZE });
-        if (!cancelled) {
-          const shouldReplace = !receivedInitialEvents;
-          receivedInitialEvents = true;
-          setNodeEvents((current) => shouldReplace ? response.events : mergeNodeTimelineEvents(response.events, current));
-          if (shouldReplace) {
-            setNodeEventsHasMore(response.has_more);
-            setNodeEventsNextBefore(response.next_before);
-          }
-          setNodeEventsError("");
+        const response = await fetchNodeEvents(nodeState, { limit: NODE_EVENTS_PAGE_SIZE }, controller.signal);
+        if (controller.signal.aborted) return;
+        receivedInitialEvents = true;
+        const { feed, invalidateOlder } = updateNodeEventFeed(nodeEventFeedRef.current, response, "poll");
+        if (invalidateOlder && olderNodeEventsRequest.current) {
+          olderNodeEventsRequest.current.abort();
+          olderNodeEventsRequest.current = null;
+          setNodeEventsLoadingMore(false);
         }
+        nodeEventFeedRef.current = feed;
+        setNodeEventFeed(feed);
+        setNodeEventsError("");
       } catch (err) {
-        if (!cancelled && !receivedInitialEvents) {
-          setNodeEvents([]);
-          setNodeEventsHasMore(false);
-          setNodeEventsNextBefore(null);
+        if (!controller.signal.aborted && !receivedInitialEvents) {
           setNodeEventsError(err instanceof Error ? err.message : "最近事件加载失败");
         }
       } finally {
@@ -280,27 +339,36 @@ export function NodeModal({
     void loadEvents();
     const timer = window.setInterval(() => void loadEvents(), SCREENSHOT_HISTORY_REFRESH_MS);
     return () => {
-      cancelled = true;
+      controller.abort();
+      olderNodeEventsRequest.current?.abort();
+      olderNodeEventsRequest.current = null;
       window.clearInterval(timer);
     };
   }, [nodeState.node_key]);
 
   async function loadOlderNodeEvents() {
-    if (!nodeEventsHasMore || !nodeEventsNextBefore || nodeEventsLoadingMore) return;
+    const next = nodeEventFeedRef.current.next;
+    if (!next || olderNodeEventsRequest.current) return;
+    const controller = new AbortController();
+    olderNodeEventsRequest.current = controller;
     setNodeEventsLoadingMore(true);
     setNodeEventsError("");
     try {
       const response = await fetchNodeEvents(nodeState, {
         limit: NODE_EVENTS_PAGE_SIZE,
-        before: nodeEventsNextBefore,
-      });
-      setNodeEvents((current) => mergeNodeTimelineEvents(current, response.events));
-      setNodeEventsHasMore(response.has_more);
-      setNodeEventsNextBefore(response.next_before);
+        ...next,
+      }, controller.signal);
+      if (controller.signal.aborted) return;
+      const { feed } = updateNodeEventFeed(nodeEventFeedRef.current, response, "older");
+      nodeEventFeedRef.current = feed;
+      setNodeEventFeed(feed);
     } catch (err) {
-      setNodeEventsError(err instanceof Error ? err.message : "更早事件加载失败");
+      if (!controller.signal.aborted) setNodeEventsError(err instanceof Error ? err.message : "更早事件加载失败");
     } finally {
-      setNodeEventsLoadingMore(false);
+      if (olderNodeEventsRequest.current === controller) {
+        olderNodeEventsRequest.current = null;
+        setNodeEventsLoadingMore(false);
+      }
     }
   }
 
@@ -326,6 +394,10 @@ export function NodeModal({
   function closeNodeModal() {
     if (livePreviewOpen) {
       setLivePreviewOpen(false);
+      return;
+    }
+    if (routeSwitchOpen) {
+      setRouteSwitchOpen(false);
       return;
     }
     if (!pendingAction && !busyFlag) onClose();
@@ -368,11 +440,13 @@ export function NodeModal({
   }
 
   return (
-    <ModalShell className="node-detail-modal" backdropClassName="node-drawer-backdrop" onClose={closeNodeModal}>
+    <ModalShell className="node-detail-modal" backdropClassName="node-drawer-backdrop" onClose={closeNodeModal} onEscape={() => {
+      if (!historyEscapeRef.current?.()) closeNodeModal();
+    }}>
       <div className="node-modal-chrome">
         <div className="node-modal-header-top">
           <div className="node-modal-heading">
-            <h2 className="node-modal-title">
+            <h2 className="node-modal-title" data-modal-focus tabIndex={-1}>
               <span className={`status-dot ${nodeState.health}`} aria-hidden="true" />
               <span className="node-modal-id mono">ID {nodeState.index}</span>
               <span className={`node-modal-name ${privacyMode ? "privacy-node-name" : ""}`}>{nodeState.name || `节点 ${nodeState.index}`}</span>
@@ -487,7 +561,7 @@ export function NodeModal({
                 保存
               </button>
             </div>
-            <ScreenshotHistoryPanel node={nodeState} />
+            <ScreenshotHistoryPanel node={nodeState} escapeRef={historyEscapeRef} />
             <div className="detail-kv-groups tabular-nums">
               <section className="detail-kv-group">
                 <h3>调度与计划</h3>
@@ -521,6 +595,35 @@ export function NodeModal({
                 <DetailKvRow label="最后错误" value={nodeState.last_error ?? "无"} isError={Boolean(nodeState.last_error)} />
               </section>
             </div>
+            {nodeState.proxy ? (
+              <NodeProxyDetailSection
+                proxy={nodeState.proxy}
+                coreId={nodeCoreId}
+                privacyMode={privacyMode}
+                canChangeRoute={coreAvailableSlots.length > 0}
+                notice={proxyNotice}
+                onOpenChangeRoute={() => {
+                  setProxyNotice("");
+                  setRouteSwitchOpen(true);
+                }}
+                onOpenProxyCore={onOpenProxyCore}
+              />
+            ) : coreProxyEnabled ? (
+              <section className="detail-kv-group detail-kv-group-full" aria-label="代理端口状态">
+                <div className="node-proxy-unbound-row">
+                  <span className="detail-kv-label">未绑定代理端口</span>
+                  {onOpenProxyCore && (
+                    <button
+                      className="inline-link-button"
+                      type="button"
+                      onClick={() => onOpenProxyCore(nodeCoreId)}
+                    >
+                      前往代理页绑定 →
+                    </button>
+                  )}
+                </div>
+              </section>
+            ) : null}
           </div>
         )}
 
@@ -566,7 +669,7 @@ export function NodeModal({
               <NodeEventsPanel
                 events={nodeEvents}
                 error={nodeEventsError}
-                hasMore={nodeEventsHasMore}
+                hasMore={nodeEventFeed.next !== null}
                 loadingMore={nodeEventsLoadingMore}
                 liveUpdates
                 onLoadMore={() => void loadOlderNodeEvents()}
@@ -590,6 +693,29 @@ export function NodeModal({
           onClose={() => setLivePreviewOpen(false)}
           onActiveChange={onLivePreviewActiveChange}
         />
+      )}
+      {routeSwitchOpen && nodeState.proxy && createPortal(
+        <NodeRouteSwitchModal
+          node={nodeState}
+          coreId={nodeCoreId}
+          currentProxy={nodeState.proxy}
+          privacyMode={privacyMode}
+          onApplied={async (noticeText) => {
+            setRouteSwitchOpen(false);
+            setProxyNotice(noticeText);
+            try {
+              const refreshed = await fetchNode(nodeState);
+              detailRequestGenerationRef.current += 1;
+              setNodeState(refreshed);
+            } catch {
+              // Refresh callback below still updates list state.
+            }
+            onChanged();
+          }}
+          onOpenProxyCore={onOpenProxyCore}
+          onClose={() => setRouteSwitchOpen(false)}
+        />,
+        document.body,
       )}
       {pendingActionCopy && createPortal(
         <ConfirmModal
@@ -623,5 +749,486 @@ function DetailKvRow({
       <span className="detail-kv-label">{label}</span>
       <span className={`detail-kv-value ${isError ? "is-error" : ""}`.trim()}>{value}</span>
     </div>
+  );
+}
+
+function NodeProxyDetailSection({
+  proxy,
+  coreId,
+  privacyMode,
+  canChangeRoute = false,
+  notice = "",
+  onOpenChangeRoute,
+  onOpenProxyCore,
+}: {
+  proxy: NonNullable<NodeInfo["proxy"]>;
+  coreId: string;
+  privacyMode: boolean;
+  canChangeRoute?: boolean;
+  notice?: string;
+  onOpenChangeRoute?: () => void;
+  onOpenProxyCore?: (coreId: string) => void;
+}) {
+  const primaryName = maskIpsInText(proxy.primary_egress_name || proxy.primary_egress_id || "未分配", privacyMode);
+  const primaryValue = proxy.primary_slot_id ? `${primaryName} (${proxy.primary_slot_id})` : primaryName;
+  const activeName = maskIpsInText(proxy.active_egress_name || proxy.active_egress_id || "", privacyMode);
+  const activeTypeLabel = proxy.active_egress_type === "direct"
+    ? "直连"
+    : proxy.active_egress_type === "socks5"
+      ? "SOCKS5"
+      : "";
+  const activeValue = proxy.unavailable_reason === "no_available_egress"
+    ? "无可用出口"
+    : proxy.active_egress_id
+      ? [
+          activeName || proxy.active_egress_id,
+          activeTypeLabel,
+          proxy.is_fallback ? "已回退" : "",
+        ].filter(Boolean).join(" · ")
+      : !proxy.gateway_enabled
+        ? "网关已停用"
+        : proxy.gateway_state !== "running"
+          ? "未运行"
+          : "未分配";
+  const latencyText = proxy.last_latency_ms !== null && proxy.last_latency_ms !== undefined && proxy.active_egress_type !== "direct"
+    ? (proxy.last_latency_ms < 10 ? `${proxy.last_latency_ms.toFixed(1)} ms` : `${Math.round(proxy.last_latency_ms)} ms`)
+    : "";
+  const healthParts = [
+    nodeProxyHealthLabel(proxy),
+    latencyText,
+    proxy.status_stale ? "快照陈旧" : "",
+  ].filter(Boolean);
+  const hasProxyIssue = proxy.health_state === "offline"
+    || proxy.health_state === "unavailable"
+    || proxy.health_state === "unhealthy"
+    || proxy.gateway_state === "error"
+    || proxy.gateway_state === "offline"
+    || proxy.is_fallback;
+
+  const syncMeta = nodeSyncStateMeta(proxy.sync_state);
+  const syncValue = proxy.verified_at
+    ? `${syncMeta.label} · ${formatDateTime(proxy.verified_at)}`
+    : syncMeta.label;
+  const pinnedName = maskIpsInText(
+    proxy.pinned_egress_name || proxy.pinned_egress_id || "",
+    privacyMode,
+  );
+  const pinnedValue = proxy.pinned_slot_id
+    ? `${pinnedName || proxy.pinned_slot_id} (${proxy.pinned_slot_id})`
+    : "未固定";
+  const strategyValue = proxyAllocationStrategyLabel(proxy.allocation_strategy);
+  const appliedValue = proxy.gateway_applied === undefined
+    ? "—"
+    : proxy.gateway_applied
+      ? "已下发生效"
+      : proxy.gateway_enabled
+        ? "待生效 / 陈旧"
+        : "网关已停用";
+
+  return (
+    <section className="detail-kv-group detail-kv-group-full tabular-nums" aria-label="代理路由">
+      <div className="detail-kv-group-header">
+        <h3>代理路由</h3>
+        <div className="node-proxy-header-actions">
+          {canChangeRoute && onOpenChangeRoute && (
+            <button
+              className="secondary-button node-proxy-switch-btn"
+              type="button"
+              onClick={onOpenChangeRoute}
+            >
+              <GitBranch size={13} aria-hidden="true" /> 修改线路
+            </button>
+          )}
+          {onOpenProxyCore && (
+            <button
+              className="inline-link-button"
+              type="button"
+              onClick={() => onOpenProxyCore(coreId)}
+            >
+              查看代理 →
+            </button>
+          )}
+        </div>
+      </div>
+      {notice && <div className="form-success node-proxy-notice">{maskIpsInText(notice, privacyMode)}</div>}
+      <div className="detail-kv-subgrid">
+        <DetailKvRow label="监听端口" value={`:${proxy.port}`} />
+        <DetailKvRow label="主槽位出口" value={primaryValue} />
+        <DetailKvRow
+          label="当前实际出口"
+          value={activeValue}
+          isError={proxy.is_fallback || proxy.health_state === "unavailable"}
+        />
+        <DetailKvRow
+          label="健康与延迟"
+          value={healthParts.join(" · ")}
+          isError={hasProxyIssue}
+        />
+        <DetailKvRow
+          label="客户端同步"
+          value={syncValue}
+          isError={proxy.sync_state === "needs_sync"}
+        />
+        <DetailKvRow label="固定线路" value={pinnedValue} />
+        <DetailKvRow label="策略模式" value={strategyValue} />
+        <DetailKvRow
+          label="网关配置"
+          value={appliedValue}
+          isError={proxy.gateway_enabled && proxy.gateway_applied === false}
+        />
+      </div>
+    </section>
+  );
+}
+
+function NodeRouteSwitchModal({
+  node,
+  coreId,
+  currentProxy,
+  privacyMode,
+  onApplied,
+  onOpenProxyCore,
+  onClose,
+}: {
+  node: NodeInfo;
+  coreId: string;
+  currentProxy: NonNullable<NodeInfo["proxy"]>;
+  privacyMode: boolean;
+  onApplied: (notice: string) => Promise<void> | void;
+  onOpenProxyCore?: (coreId: string) => void;
+  onClose: () => void;
+}) {
+  const targetNodeId = node.node_id ?? node.index;
+  const [slots, setSlots] = useState<ProxySlotBindingConfig[]>([]);
+  const [detailStrategy, setDetailStrategy] = useState<ProxyAllocationStrategy>(currentProxy.allocation_strategy ?? "");
+  const [detailLoaded, setDetailLoaded] = useState(false);
+  const [selectedSlotId, setSelectedSlotId] = useState(currentProxy.pinned_slot_id ?? "");
+  const [switchToExplicitOnly, setSwitchToExplicitOnly] = useState(false);
+  const [previewState, setPreviewState] = useState<{
+    preview: ProxyBindingPreviewResponse;
+    slotId: string;
+    switchToExplicitOnly: boolean;
+  } | null>(null);
+  const [loadingDetail, setLoadingDetail] = useState(true);
+  const [previewing, setPreviewing] = useState(false);
+  const [previewRefreshNonce, setPreviewRefreshNonce] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const previewRequestIdRef = useRef(0);
+  const privacyModeRef = useRef(privacyMode);
+  privacyModeRef.current = privacyMode;
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let cancelled = false;
+    setLoadingDetail(true);
+    setDetailLoaded(false);
+    setPreviewState(null);
+    setError("");
+    void fetchProxyCoreDetail(coreId, controller.signal)
+      .then((detail) => {
+        if (cancelled) return;
+        const enabledSlots = filterSelectableSlotsForRoutes(detail.config_summary?.slots ?? [], true);
+        setSlots(enabledSlots);
+        setDetailStrategy(detail.config_summary?.allocation_strategy ?? currentProxy.allocation_strategy ?? "");
+        const currentPinned = currentProxy.pinned_slot_id ?? "";
+        if (currentPinned && enabledSlots.some((slot) => slot.slot_id === currentPinned)) {
+          setSelectedSlotId(currentPinned);
+        } else {
+          setSelectedSlotId(enabledSlots[0]?.slot_id ?? "");
+        }
+        setDetailLoaded(true);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(formatBindingErrorMessage(err, privacyModeRef.current));
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingDetail(false);
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [coreId, currentProxy.allocation_strategy, currentProxy.pinned_slot_id]);
+
+  useEffect(() => {
+    if (!detailLoaded || !selectedSlotId) {
+      setPreviewing(false);
+      return undefined;
+    }
+    const controller = new AbortController();
+    const requestId = ++previewRequestIdRef.current;
+    setPreviewing(true);
+    setError("");
+    void previewProxyBindings(
+      coreId,
+      {
+        mode: "routes_only",
+        node_ids: [targetNodeId],
+        switch_to_explicit_only: switchToExplicitOnly,
+        route_overrides: { [String(targetNodeId)]: selectedSlotId },
+      },
+      controller.signal,
+    )
+      .then((nextPreview) => {
+        if (controller.signal.aborted || requestId !== previewRequestIdRef.current) return;
+        setPreviewState({
+          preview: nextPreview,
+          slotId: selectedSlotId,
+          switchToExplicitOnly,
+        });
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || requestId !== previewRequestIdRef.current) return;
+        setError(formatBindingErrorMessage(err, privacyModeRef.current));
+      })
+      .finally(() => {
+        if (!controller.signal.aborted && requestId === previewRequestIdRef.current) {
+          setPreviewing(false);
+        }
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [coreId, detailLoaded, previewRefreshNonce, selectedSlotId, switchToExplicitOnly, targetNodeId]);
+
+  const preview = previewState?.preview ?? null;
+  const previewMatchesCurrent = Boolean(
+    previewState
+    && previewState.slotId === selectedSlotId
+    && previewState.switchToExplicitOnly === switchToExplicitOnly,
+  );
+  const previewConflicts = previewMatchesCurrent ? (preview?.conflicts ?? []) : [];
+  const currentStrategy: ProxyAllocationStrategy = detailStrategy || currentProxy.allocation_strategy || "";
+  const selectedDist = preview?.slot_distribution.find((item) => item.slot_id === selectedSlotId);
+  const selectedSlot = slots.find((slot) => slot.slot_id === selectedSlotId);
+  const selectedSlotLabel = selectedDist
+    ? maskIpsInText(selectedDist.egress_name || selectedDist.egress_id || selectedDist.slot_id, privacyMode)
+    : selectedSlot
+      ? maskIpsInText(selectedSlot.egress_id || selectedSlot.slot_id, privacyMode)
+      : selectedSlotId;
+  const currentPinnedLabel = currentProxy.pinned_slot_id
+    ? `${maskIpsInText(currentProxy.pinned_egress_name || currentProxy.pinned_egress_id || currentProxy.pinned_slot_id, privacyMode)} (${currentProxy.pinned_slot_id})`
+    : "未固定";
+
+  const isSameAsCurrent = Boolean(
+    selectedSlotId
+    && selectedSlotId === currentProxy.pinned_slot_id
+    && !(switchToExplicitOnly && currentStrategy !== "explicit_only"),
+  );
+  const isLegacyModuloWarning = currentStrategy === "legacy_modulo" && !switchToExplicitOnly;
+  const canSubmit = Boolean(
+    previewMatchesCurrent
+    && selectedSlotId
+    && slots.length > 0
+    && !loadingDetail
+    && !previewing
+    && !busy
+    && !error
+    && previewConflicts.length === 0
+    && !isSameAsCurrent,
+  );
+
+  async function confirmSwitch() {
+    if (!previewState || !previewMatchesCurrent || !selectedSlotId || busy) return;
+    try {
+      setBusy(true);
+      setError("");
+      const res = await updateProxyBindingRoutes(coreId, {
+        mode: "routes_only",
+        node_ids: [targetNodeId],
+        plan_revision: previewState.preview.plan_revision,
+        switch_to_explicit_only: switchToExplicitOnly,
+        route_overrides: { [String(targetNodeId)]: selectedSlotId },
+      });
+      setConfirmOpen(false);
+      await onApplied(formatRouteUpdateNotice(res, `节点 #${targetNodeId}（${selectedSlotLabel}）`));
+    } catch (err) {
+      setConfirmOpen(false);
+      setError(formatBindingErrorMessage(err, privacyModeRef.current));
+      setPreviewRefreshNonce((n) => n + 1);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <>
+      <ModalShell
+        className="small"
+        backdropClassName={`node-route-switch-backdrop ${privacyMode ? "privacy-mode" : ""}`.trim()}
+        onClose={() => { if (!busy && !confirmOpen) onClose(); }}
+      >
+        <div className="modal-header">
+          <div>
+            <h2>修改节点线路</h2>
+            <p className="mono">
+              <span className="privacy-node-name">{node.name || `节点 ${targetNodeId}`}</span> · {nodeIdentity(node)} · 端口 :{currentProxy.port}
+            </p>
+          </div>
+          <button
+            className="icon-button"
+            type="button"
+            title="关闭"
+            aria-label="关闭"
+            disabled={busy}
+            onClick={onClose}
+          >
+            <X size={18} />
+          </button>
+        </div>
+
+        {loadingDetail ? (
+          <div className="loading-state">正在读取可用线路...</div>
+        ) : (
+          <div className="proxy-modal-form">
+            <div className="node-route-switch-current mono">
+              <span>当前固定线路：{currentPinnedLabel}</span>
+            </div>
+
+            {isLegacyModuloWarning && (
+              <div className="proxy-modal-signal-alert" role="status">
+                <AlertTriangle size={15} aria-hidden="true" />
+                <div className="proxy-modal-signal-body">
+                  <span>
+                    当前为旧版取模策略，单独保存固定线路不会改变实际出口；建议前往代理页「线路均摊分配」批量切换为仅显式绑定
+                  </span>
+                  {onOpenProxyCore && (
+                    <button
+                      className="inline-link-button"
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        onClose();
+                        onOpenProxyCore(coreId);
+                      }}
+                    >
+                      前往代理页「线路分配」→
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {slots.length === 0 ? (
+              <div className="form-error">该 Core 暂无可用的已启用线路槽位。</div>
+            ) : (
+              <label className="field-line compact-field">
+                目标线路槽位
+                <select
+                  value={selectedSlotId}
+                  disabled={busy}
+                  onChange={(event) => setSelectedSlotId(event.target.value)}
+                >
+                  {slots.map((slot) => {
+                    const dist = preview?.slot_distribution.find((item) => item.slot_id === slot.slot_id);
+                    const name = maskIpsInText(dist?.egress_name || slot.egress_id || slot.slot_id, privacyMode);
+                    const countText = dist ? ` · 当前 ${dist.before_count} 台` : "";
+                    const typeTag = slot.egress_type === "direct" ? " [直连]" : "";
+                    return (
+                      <option key={slot.slot_id} value={slot.slot_id}>
+                        {name} ({slot.slot_id}){typeTag}{countText}
+                      </option>
+                    );
+                  })}
+                </select>
+              </label>
+            )}
+
+            {currentStrategy !== "explicit_only" && (
+              <label className="inline-check">
+                <input
+                  type="checkbox"
+                  checked={switchToExplicitOnly}
+                  disabled={busy}
+                  onChange={(event) => setSwitchToExplicitOnly(event.target.checked)}
+                />
+                同时将 Core 切换为仅显式绑定 (explicit_only)
+              </label>
+            )}
+
+            {previewConflicts.length > 0 && (
+              <div className="form-error" role="alert">
+                <div className="proxy-route-conflict-list">
+                  {previewConflicts.map((conflict, idx) => (
+                    <div key={`${conflict.type}-${idx}`}>{formatBindingConflict(conflict)}</div>
+                  ))}
+                  <div>
+                    请前往代理页「线路均摊分配」批量迁移全量固定线路，或取消勾选切换策略。
+                    {onOpenProxyCore && (
+                      <>
+                        {" "}
+                        <button
+                          className="inline-link-button"
+                          type="button"
+                          disabled={busy}
+                          onClick={() => {
+                            onClose();
+                            onOpenProxyCore(coreId);
+                          }}
+                        >
+                          前往代理页 →
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <div className="proxy-release-summary mono">
+              {isLegacyModuloWarning
+                ? "当前为旧版取模策略，保存后仅写入固定线路配置；需切换为仅显式绑定后生效。"
+                : "已有 TCP 连接沿用原线路，新连接立即使用新线路；不启动模拟器、不走 ADB。"}
+            </div>
+
+            {error && <div className="form-error" role="alert">{error}</div>}
+
+            <div className="button-row confirm-actions">
+              <button className="secondary-button" type="button" data-modal-focus onClick={onClose} disabled={busy}>
+                取消
+              </button>
+              <button
+                className="primary-button"
+                type="button"
+                disabled={!canSubmit}
+                onClick={() => setConfirmOpen(true)}
+              >
+                {previewing ? "校验方案中..." : "确认切换线路"}
+              </button>
+            </div>
+          </div>
+        )}
+      </ModalShell>
+
+      {confirmOpen && previewState && previewMatchesCurrent && createPortal(
+        <ConfirmModal
+          title={`确认切换节点 #${targetNodeId} 线路？`}
+          description={<span className="privacy-node-name">{node.name || nodeIdentity(node)}</span>}
+          privacyMode={privacyMode}
+          body={(
+            <div className="action-impact-body">
+              <p>
+                {isLegacyModuloWarning
+                  ? "当前为旧版取模策略，本次仅保存固定线路配置，不会改变实际出口。"
+                  : "已有 TCP 连接沿用原线路，新连接立即使用新线路（纯热更新，无需重启模拟器）。"}
+              </p>
+              <div className="action-impact-panel mono">
+                <span>目标线路：{selectedSlotLabel} ({selectedSlotId})</span>
+                <span>映射端口：:{currentProxy.port}</span>
+              </div>
+            </div>
+          )}
+          confirmText={isLegacyModuloWarning ? "保存线路配置" : "热切换生效"}
+          busy={busy}
+          onCancel={() => { if (!busy) setConfirmOpen(false); }}
+          onConfirm={() => void confirmSwitch()}
+        />,
+        document.body,
+      )}
+    </>
   );
 }

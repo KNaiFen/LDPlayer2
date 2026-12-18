@@ -102,6 +102,7 @@ export function DashboardPage({
   lifecycleBusy,
   privacyMode,
   onOpenNode,
+  onOpenProxy,
 }: {
   dashboard: DashboardStatus | null;
   nodes: NodeInfo[];
@@ -122,6 +123,7 @@ export function DashboardPage({
   lifecycleBusy: boolean;
   privacyMode: boolean;
   onOpenNode: (node: NodeInfo) => void;
+  onOpenProxy?: () => void;
 }) {
   const summary = dashboard?.summary;
   const attention = dashboard?.attention_summary ?? {};
@@ -180,6 +182,17 @@ export function DashboardPage({
   const currentWindowSummary = currentWindows.length > 0
     ? currentWindows.map((item) => `${item.plan_name ?? item.group_name} ${item.start}-${item.end} · ${item.mode}`).join(" / ")
     : "当前不在运行时间段";
+  const proxySummary = dashboard?.proxy_summary;
+  const showProxySummary = Boolean(proxySummary && proxySummary.configured_cores > 0);
+  const proxySummarySquareTone = !proxySummary || proxySummary.enabled_cores === 0
+    ? "gray"
+    : proxySummary.offline_or_error_cores > 0 || proxySummary.ddns_error_cores > 0
+      ? "red"
+      : proxySummary.egress_unhealthy > 0 || proxySummary.restart_required_cores > 0 || proxySummary.egress_disabled > 0
+        ? "yellow"
+        : proxySummary.running_cores > 0
+          ? "green"
+          : "gray";
 
   return (
     <div className="dashboard-page">
@@ -269,6 +282,56 @@ export function DashboardPage({
         </div>
       </section>
 
+      {showProxySummary && proxySummary && (
+        <section className="proxy-summary-strip" aria-label="代理网络健康摘要">
+          <div className="proxy-summary-lead">
+            <span className={`sq ${proxySummarySquareTone}`} aria-hidden="true" />
+            <span className="proxy-summary-title mono">代理网络</span>
+          </div>
+          <div className="proxy-summary-metrics mono tabular-nums">
+            <span className="proxy-summary-item">
+              核心 <strong>{proxySummary.running_cores}/{proxySummary.enabled_cores}</strong> 运行
+            </span>
+            {proxySummary.offline_or_error_cores > 0 && (
+              <span className="proxy-summary-item is-alert">
+                异常/离线 <strong>{proxySummary.offline_or_error_cores}</strong>
+              </span>
+            )}
+            <span className="proxy-summary-item">
+              出口 <strong>{proxySummary.egress_healthy}/{proxySummary.egress_total}</strong> 健康
+            </span>
+            {proxySummary.egress_unhealthy > 0 && (
+              <span className="proxy-summary-item is-alert">
+                异常出口 <strong>{proxySummary.egress_unhealthy}</strong>
+              </span>
+            )}
+            {proxySummary.egress_disabled > 0 && (
+              <span className="proxy-summary-item is-warn">
+                禁用出口 <strong>{proxySummary.egress_disabled}</strong>
+              </span>
+            )}
+            <span className="proxy-summary-item">
+              活跃连接 <strong>{proxySummary.active_connections}</strong>
+            </span>
+            {proxySummary.ddns_error_cores > 0 && (
+              <span className="proxy-summary-item is-alert">
+                DDNS 失败 <strong>{proxySummary.ddns_error_cores}</strong>
+              </span>
+            )}
+            {proxySummary.restart_required_cores > 0 && (
+              <span className="proxy-summary-item is-warn">
+                待重启 <strong>{proxySummary.restart_required_cores}</strong>
+              </span>
+            )}
+          </div>
+          {onOpenProxy && (
+            <button className="inline-link-button proxy-summary-link" type="button" onClick={onOpenProxy}>
+              查看代理 →
+            </button>
+          )}
+        </section>
+      )}
+
       <section className="dashboard-split">
         <div className="dashboard-primary-col">
           <CurrentWindowPanel
@@ -298,7 +361,7 @@ export function DashboardPage({
           <section className="system-pulse-section" aria-label="系统脉搏">
             <PreviewHealthPanel health={previewHealth} />
             <div className="section-divider" />
-            <OperationalEventsPanel events={operationalEvents} />
+            <OperationalEventsPanel events={operationalEvents} privacyMode={privacyMode} />
           </section>
         </aside>
       </section>

@@ -8,7 +8,7 @@ from .command_base import EmulatorCommandAPI
 from .config import Mode, RuntimeSettings
 from .events import NodeActionResult, NodeEvent, NodeEventType, NodeHealth, NodeState
 from .logger import log
-from .metrics import DailyMetricsStore
+from .metrics import DailyMetricsStore, ProxyRouteSnapshot
 from .node import EmulatorNode
 
 
@@ -31,6 +31,7 @@ class NodeActor:
         hard_stop_in_progress: Callable[[], bool] | None = None,
         config_generation: Callable[[], int] | None = None,
         stability_event_recorder: Callable[[str, str, int, datetime], None] | None = None,
+        core_available: Callable[[str], bool] | None = None,
     ) -> None:
         self.node = node
         self.commands = commands
@@ -40,10 +41,12 @@ class NodeActor:
         self._hard_stop_in_progress = hard_stop_in_progress
         self._config_generation = config_generation
         self._stability_event_recorder = stability_event_recorder
+        self._core_available = core_available
         self.queue: asyncio.Queue[NodeEvent] = asyncio.Queue()
         self.worker_task: asyncio.Task | None = None
         self.state = NodeState.RUNNING if node.status else NodeState.IDLE
         self.current_action: str | None = None
+        self.launch_in_flight = False
         self.last_error: str | None = None
         self.last_error_time: datetime | None = None
         self.connection_error_day: str | None = None
@@ -196,8 +199,6 @@ class NodeActor:
                 completed = True
             except asyncio.CancelledError:
                 if self.state in _TRANSITION_STATES:
-                    if self.state == NodeState.STOPPING and not self.node.status and self.node.run_completed:
-                        self.cooldown_until = self.node.last_end_time + timedelta(minutes=self.runtime.cooldown_minutes)
                     self.state = NodeState.IDLE
                     self._sync_passive_state()
                 if event.result_future and not event.result_future.done():
@@ -284,30 +285,39 @@ class NodeActor:
                 return False
             if before_launch is not None:
                 before_launch()
+            self.launch_in_flight = True
             return True
 
-        launched = await self.node.run(
-            self.commands,
-            event.payload["death_time"],
-            mode=mode,
-            priority=priority,
-            require_success=bool(event.payload.get("require_success", True)),
-            cycle=cycle,
-            mode_id=event.payload.get("mode_id"),
-            plan_id=event.payload.get("plan_id"),
-            plan_name=event.payload.get("plan_name"),
-            death_minutes=event.payload.get("death_minutes"),
-            run_source=event.payload.get("run_source"),
-            active_tasks=event.payload.get("active_tasks") if isinstance(event.payload.get("active_tasks"), list) else None,
-            before_launch=ready_to_launch if before_launch is not None or can_dispatch is not None else None,
-            preserve_reboot_count=is_relaunch,
-        )
+        try:
+            launched = await self.node.run(
+                self.commands,
+                event.payload["death_time"],
+                mode=mode,
+                priority=priority,
+                require_success=bool(event.payload.get("require_success", True)),
+                cycle=cycle,
+                mode_id=event.payload.get("mode_id"),
+                plan_id=event.payload.get("plan_id"),
+                plan_name=event.payload.get("plan_name"),
+                window_key=event.payload.get("window_key") if event.payload.get("keep_window_context", True) else None,
+                occurrence_date=event.payload.get("occurrence_date") if event.payload.get("keep_window_context", True) else None,
+                death_minutes=event.payload.get("death_minutes"),
+                run_source=event.payload.get("run_source"),
+                active_tasks=event.payload.get("active_tasks") if isinstance(event.payload.get("active_tasks"), list) else None,
+                before_launch=ready_to_launch,
+                preserve_reboot_count=is_relaunch,
+            )
+        finally:
+            self.launch_in_flight = False
         if not launched:
             self.state = NodeState.IDLE
             self._sync_passive_state()
             return _STALE_EVENT_RESULT
         if is_relaunch:
             self.node.current_reboot_count += 1
+        if on_confirmed := event.payload.get("on_confirmed"):
+            on_confirmed()
+        if is_relaunch:
             self._emit_stability_event("relaunch", self.node.current_reboot_count, datetime.now())
         self._record_metrics("launch", self.metrics.record_launch, self.node.key)
         self.state = NodeState.RUNNING
@@ -324,60 +334,78 @@ class NodeActor:
         pre_quit_run_source = self.node.run_source
         runtime_context = self.node.runtime_metric_context()
         reason = event.payload.get("reason")
-        await self.node.quit(self.commands, mode=mode, reason=reason)
-        now = datetime.now()
-        run_seconds = int(now.timestamp() - started_at) if started_at else 0
-        outcome = None
-        if mode == Mode.Quit_Good:
-            outcome = "success"
-        elif mode == Mode.Quit and reason == "timeout":
-            outcome = "timeout"
-        require_success = runtime_context.get("require_success") if runtime_context is not None else pre_quit_require_success
-        expected_timeout = outcome == "timeout" and require_success is False
-        daily_outcome = None if expected_timeout else outcome
-        if outcome == "timeout" and not expected_timeout:
-            self._emit_stability_event("timeout", pre_quit_reboot_count, now)
-        elif (
-            mode == Mode.Quit_Good
-            and was_running
-            and pre_quit_run_source in {"scheduler", "config_reset"}
-            and event.payload.get("event_source") != "manual"
-            and pre_quit_require_success is not False
-            and pre_quit_reboot_count == 0
-        ):
-            self._emit_stability_event("clean_success", 0, now)
-        if outcome and runtime_context:
-            self._record_metrics(
-                "quit",
-                self.metrics.record_quit_with_runtime_outcome,
-                index=self.node.key,
-                run_seconds=run_seconds,
-                daily_outcome=daily_outcome,
-                runtime_context=runtime_context,
-                runtime_outcome=outcome,
-            )
-        else:
-            self._record_metrics(
-                "quit",
-                self.metrics.record_quit,
-                self.node.key,
-                run_seconds=run_seconds,
-                outcome=daily_outcome,
-            )
-        if mode == Mode.Quit_Good:
-            self.cooldown_until = self.node.last_end_time + timedelta(minutes=self.runtime.cooldown_minutes)
-            self.state = NodeState.COOLDOWN
-        else:
-            self.cooldown_until = None
-            self.state = NodeState.IDLE
+        def confirmed() -> None:
+            if on_confirmed := event.payload.get("on_confirmed"):
+                on_confirmed()
+            now = datetime.now()
+            run_seconds = int(now.timestamp() - started_at) if started_at else 0
+            outcome = None
+            if mode == Mode.Quit_Good:
+                outcome = "success"
+            elif mode == Mode.Quit and reason == "timeout":
+                outcome = "timeout"
+            require_success = runtime_context.get("require_success") if runtime_context is not None else pre_quit_require_success
+            expected_timeout = outcome == "timeout" and require_success is False
+            daily_outcome = None if expected_timeout else outcome
+            proxy = {}
+            if outcome == "timeout" and not expected_timeout:
+                self._emit_stability_event("timeout", pre_quit_reboot_count, now)
+                proxy["proxy_route"] = event.payload.get("proxy_route_snapshot") or ProxyRouteSnapshot()
+            elif (
+                mode == Mode.Quit_Good
+                and was_running
+                and pre_quit_run_source in {"scheduler", "config_reset"}
+                and event.payload.get("event_source") != "manual"
+                and pre_quit_require_success is not False
+                and pre_quit_reboot_count == 0
+            ):
+                self._emit_stability_event("clean_success", 0, now)
+            if outcome and runtime_context:
+                self._record_metrics(
+                    "quit",
+                    self.metrics.record_quit_with_runtime_outcome,
+                    index=self.node.key,
+                    run_seconds=run_seconds,
+                    daily_outcome=daily_outcome,
+                    runtime_context=runtime_context,
+                    runtime_outcome=outcome,
+                    when=now,
+                    **proxy,
+                )
+            else:
+                self._record_metrics(
+                    "quit",
+                    self.metrics.record_quit,
+                    self.node.key,
+                    run_seconds=run_seconds,
+                    outcome=daily_outcome,
+                    when=now,
+                    **proxy,
+                )
+            if mode == Mode.Quit_Good:
+                self.cooldown_until = self.node.last_end_time + timedelta(minutes=self.runtime.cooldown_minutes)
+                self.state = NodeState.COOLDOWN
+            else:
+                self.cooldown_until = None
+                self.state = NodeState.IDLE
+
+        await self.node.quit(
+            self.commands, mode=mode, reason=reason, on_confirmed=confirmed, core_available=self._core_available,
+        )
 
     async def _reboot(self, event: NodeEvent) -> None:
         mode = event.payload.get("mode", Mode.ReBoot)
         self.state = NodeState.REBOOTING
         self.current_action = mode.value if isinstance(mode, Mode) else str(mode)
-        await self.node.reboot(self.commands, mode=mode, runtime=self.runtime)
-        self._emit_stability_event("reboot", self.node.current_reboot_count, datetime.now())
-        self._record_metrics("reboot", self.metrics.record_reboot, self.node.key)
+        def confirmed() -> None:
+            now = datetime.now()
+            self._emit_stability_event("reboot", self.node.current_reboot_count, now)
+            proxy = {}
+            if event.payload.get("event_source") == "scheduler" and event.payload.get("reason") == "detection_reboot":
+                proxy["proxy_route"] = event.payload.get("proxy_route_snapshot") or ProxyRouteSnapshot()
+            self._record_metrics("reboot", self.metrics.record_reboot, self.node.key, when=now, **proxy)
+
+        await self.node.reboot(self.commands, mode=mode, runtime=self.runtime, on_confirmed=confirmed)
         self.state = NodeState.RUNNING if self.node.status else NodeState.IDLE
 
     async def _screenshot(self, event: NodeEvent) -> dict[str, Any] | None:

@@ -1127,6 +1127,72 @@ class CoreAgentTestModeTests(unittest.IsolatedAsyncioTestCase):
                     if command in {"quitall", "delete_all_temp_files"}:
                         self.assertEqual(list(agent._inspect_frame_cache), [33])
 
+    async def test_inspection_cache_keeps_two_rounds_for_forty_online_nodes_and_shrinks(self) -> None:
+        _, raw, _ = detailed_test_frame()
+        detection = {
+            "regions": {"detail": [3, 2, 38, 21]},
+            "rules": [{
+                "id": "same_detail", "conditions": [{"type": "image_distance", "region": "detail", "max_distance": 0}],
+                "action": {"type": "reboot"},
+            }],
+        }
+        with tempfile.TemporaryDirectory() as root:
+            paths = replace(test_paths(), temp_folder=root, temp_screenshots=str(Path(root) / "shared"))
+            agent = CoreAgent(replace(test_config(), paths=paths), raw_live_capturer=SimpleNamespace(capture_raw=AsyncMock(return_value=raw)))
+            nodes = list(range(1, 41))
+            running = AsyncMock(side_effect=[nodes, False, []])
+            agent.commands = SimpleNamespace(paths=paths, get_running_list=running)
+            self.assertEqual(await agent._handle_command("get_running_list", {}), {"running": nodes})
+            for node in nodes:
+                await agent._handle_command("screenshot_inspect", {"node_id": node, "screenshot_name": f"{node}_first"})
+            self.assertEqual(await agent._handle_command("get_running_list", {}), {"running": False})
+            for node in nodes:
+                result = await agent._handle_command("screenshot_inspect", {
+                    "node_id": node, "screenshot_name": f"{node}_second", "previous_screenshot_name": f"{node}_first",
+                    "detection": detection, "min_screenshot_bytes": len(raw) + 1,
+                })
+                self.assertEqual(result["actions"], [{"type": "reboot", "rule_id": "same_detail"}], node)
+                self.assertEqual(result["inspection"]["details"]["previous_size"], len(raw))
+            self.assertEqual(await agent._handle_command("get_running_list", {}), {"running": []})
+            self.assertEqual(list(agent._inspect_frame_cache), nodes[-32:])
+
+    async def test_inspection_missing_baseline_only_matches_current_frame_rules_and_rejects_invalid_regions(self) -> None:
+        bgr, raw, _ = detailed_test_frame()
+        region = [3, 2, 38, 21]
+        hash_list = {"current": phash_image(bgr, *region)}
+        exact = {"type": "hash_match", "region": "detail", "hashes": ["current"], "max_distance": 0}
+        detection = {
+            "regions": {"detail": region},
+            "rules": [
+                {"id": "distance", "conditions": [{"type": "image_distance", "region": "detail", "max_distance": 0}], "action": {"type": "reboot"}},
+                {"id": "before_only", "conditions": [{**exact, "image": "before"}], "action": {"type": "reboot"}},
+                {"id": "now_only", "conditions": [{**exact, "image": "now"}], "action": {"type": "quit_success"}},
+            ],
+        }
+        self.assertIsNone(phash_image(bgr, 0, 0, 49, 24))
+        self.assertIsNone(phash_image(bgr, -1, 0, 48, 24))
+        self.assertIsNone(phash_image(np.array([1]), 0, 0, 1, 1))
+        with tempfile.TemporaryDirectory() as root:
+            paths = replace(test_paths(), temp_folder=root, temp_screenshots=str(Path(root) / "shared"))
+            agent = CoreAgent(replace(test_config(), paths=paths), raw_live_capturer=SimpleNamespace(capture_raw=AsyncMock(return_value=raw)))
+            agent.commands = SimpleNamespace(paths=paths)
+            payload = {"node_id": 1, "screenshot_name": "now", "detection": detection, "hash_list": hash_list}
+            first = await agent._handle_command("screenshot_inspect", payload)
+            self.assertEqual(first["inspection"]["skipped_reason"], "missing_previous_screenshot")
+            result = await agent._handle_command("screenshot_inspect", {**payload, "previous_screenshot_name": "missing"})
+            self.assertFalse(result["inspection"]["details"]["previous_exists"])
+            self.assertEqual(result["actions"], [{"type": "quit_success", "rule_id": "now_only"}])
+
+            # Both regions fit and match exactly, but the full images differ in size.
+            other = cv2.copyMakeBorder(bgr, 0, 1, 0, 1, cv2.BORDER_CONSTANT)
+            (Path(root) / "different_size.png").write_bytes(cv2.imencode(".png", other)[1].tobytes())
+            result = await agent._handle_command("screenshot_inspect", {
+                **payload, "detection": {**detection, "rules": detection["rules"][:1]},
+                "previous_screenshot_name": "different_size",
+            })
+            self.assertEqual(result["inspection"]["status"], "no_match")
+            self.assertEqual(result["actions"], [])
+
     async def test_screenshot_inspect_success_updates_actions_count(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             paths = EmulatorPaths(

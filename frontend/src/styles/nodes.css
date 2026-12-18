@@ -176,6 +176,36 @@
   font-size: 12.5px;
 }
 
+.nodes-proxy-filter {
+  flex: 0 1 176px;
+  min-width: 136px;
+  max-width: 220px;
+  height: 34px;
+  padding: 0 4px;
+  border: 0;
+  border-bottom: 1px solid var(--line-strong);
+  border-radius: 0;
+  background: transparent;
+  color: var(--foreground);
+  font-size: 12.5px;
+  font-weight: 500;
+  outline: none;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  transition:
+    border-color var(--motion-fast) var(--ease-smooth),
+    color var(--motion-fast) var(--ease-smooth);
+}
+
+.nodes-proxy-filter:focus {
+  border-bottom-color: var(--focus-border);
+}
+
+.nodes-proxy-filter option {
+  background: var(--popover);
+  color: var(--foreground);
+}
+
 @container (max-width: 960px) {
   .nodes-summary {
     flex: 1 1 100%;
@@ -183,11 +213,21 @@
 
   .nodes-toolbar-controls {
     width: 100%;
-    justify-content: space-between;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    gap: 10px 14px;
+  }
+
+  .nodes-proxy-filter {
+    flex: 0 1 180px;
   }
 
   .search-box {
-    flex: 1 1 240px;
+    flex: 1 1 200px;
+  }
+
+  .nodes-batch-button {
+    margin-left: auto;
   }
 }
 
@@ -205,9 +245,15 @@
     margin-left: auto;
   }
 
-  .search-box {
+  .nodes-proxy-filter {
     order: 3;
-    flex: 1 1 100%;
+    flex: 1 1 160px;
+    max-width: none;
+  }
+
+  .search-box {
+    order: 4;
+    flex: 1 1 200px;
     min-width: 0;
   }
 }
@@ -219,9 +265,11 @@
   }
 
   .nodes-batch-button,
+  .nodes-proxy-filter,
   .search-box {
     width: 100%;
     flex: 1 1 100%;
+    max-width: none;
     margin-left: 0;
   }
 }
@@ -295,6 +343,20 @@
   top: 8px;
   right: 8px;
   z-index: 10;
+}
+
+.node-actions.open::before {
+  content: "";
+  position: absolute;
+  top: 100%;
+  left: min(0px, calc(100% + var(--node-popover-shift-x, 0px) - var(--node-popover-width, 314px)));
+  right: min(0px, calc(0px - var(--node-popover-shift-x, 0px)));
+  height: 8px;
+}
+
+.node-actions.open.popover-up::before {
+  top: auto;
+  bottom: 100%;
 }
 
 .node-actions button {
@@ -807,6 +869,46 @@
   font-weight: 500;
   line-height: 1.35;
   text-align: right;
+}
+
+.node-proxy-line {
+  grid-column: 1 / -1;
+  grid-row: 3;
+  min-width: 0;
+  margin-top: 2px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--muted);
+}
+
+.node-proxy-line .sq {
+  width: 6px;
+  height: 6px;
+}
+
+.node-proxy-line > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.node-proxy-line.is-warn {
+  color: var(--warning-text);
+}
+
+.node-proxy-line.is-error {
+  color: var(--error-text);
+  font-weight: 600;
+}
+
+.node-proxy-line.is-muted {
+  color: var(--faint);
 }
 
 /* Shared global feedback & empty states */

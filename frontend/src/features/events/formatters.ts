@@ -1,5 +1,6 @@
 import type { DetectionEvent, NodeTimelineEvent, OperationalEvent } from "../../types";
 import { formatDateTime } from "../../utils";
+import { maskIpsInText } from "../shared/privacy";
 
 const OPERATIONAL_EVENT_TEMPLATES: Record<string, string> = {
   core_connected: "核心 {core} 已连接",
@@ -49,6 +50,20 @@ const OPERATIONAL_EVENT_TEMPLATES: Record<string, string> = {
   preview_failed: "预览截图失败：{node}",
   preview_error: "预览截图失败：{node}",
   diagnostics_commands: "核心命令诊断已完成",
+  proxy_gateway_error: "核心 {core} 代理网关异常",
+  proxy_gateway_recovered: "核心 {core} 代理网关已恢复",
+  proxy_gateway_offline: "核心 {core} 代理网关已离线",
+  proxy_gateway_online: "核心 {core} 代理网关已上线",
+  proxy_monitor_degraded: "核心 {core} 出口监控已降级",
+  proxy_monitor_recovered: "核心 {core} 出口监控已恢复",
+  proxy_egress_auto_disabled: "核心 {core} 出口 {egress} 已自动禁用",
+  proxy_egress_auto_recovered: "核心 {core} 出口 {egress} 已自动恢复",
+  proxy_egress_manual_disabled: "核心 {core} 出口 {egress} 已手工禁用",
+  proxy_egress_manual_released: "核心 {core} 出口 {egress} 已解除禁用",
+  proxy_ddns_failed: "核心 {core} DDNS 同步失败",
+  proxy_ddns_recovered: "核心 {core} DDNS 同步已恢复",
+  proxy_ddns_source_revoked: "已从 Receiver {receiver} 撤销 DDNS 来源 {source}",
+  proxy_gateway_restart_requested: "核心 {core} 已请求热重启代理网关",
 };
 
 const KNOWN_ENGLISH_EVENT_MESSAGES: Record<string, string> = {
@@ -94,25 +109,43 @@ const EVENT_REASON_TEXT: Record<string, string> = {
   active_task: "主动任务",
 };
 
-export function operationalEventDisplayText(event: OperationalEvent): string {
+export function operationalEventDisplayText(
+  event: OperationalEvent,
+  options: { privacyMode?: boolean } = {},
+): string {
   const payload = eventPayloadWithMessageError(event.payload, event.message);
+  let text = "";
   if (event.action === "scheduler_timeout_stop" && isExpectedTimeoutPayload(payload)) {
-    return withEventContext(formatEventTemplate("预期超时完成节点 {node}", {
+    text = withEventContext(formatEventTemplate("预期超时完成节点 {node}", {
       node: operationalEventNodeText(event),
     }), payload);
+  } else {
+    const template =
+      (event.category === "node" && event.action === "screenshot" ? OPERATIONAL_EVENT_TEMPLATES.node_capture_request : undefined)
+      ?? OPERATIONAL_EVENT_TEMPLATES[`${event.category}_${event.action}`]
+      ?? OPERATIONAL_EVENT_TEMPLATES[event.action];
+    if (template) {
+      const egress = eventPayloadText(payload, "egress_name")
+        || eventPayloadText(payload, "egress_id")
+        || "未知出口";
+      const receiver = eventPayloadText(payload, "receiver_name")
+        || eventPayloadText(payload, "receiver_id")
+        || "未知 Receiver";
+      const source = eventPayloadText(payload, "source_id")
+        || "未知来源";
+      text = withEventContext(formatEventTemplate(template, {
+        core: event.core_id || eventPayloadText(payload, "core_id") || "未知核心",
+        node: operationalEventNodeText(event),
+        egress,
+        receiver,
+        source,
+      }), payload, { includeError: event.action.endsWith("_failed") || event.severity === "critical" });
+    } else {
+      const translated = translateKnownEnglishMessage(event.message, payload);
+      text = translated || event.message;
+    }
   }
-  const template =
-    (event.category === "node" && event.action === "screenshot" ? OPERATIONAL_EVENT_TEMPLATES.node_capture_request : undefined)
-    ?? OPERATIONAL_EVENT_TEMPLATES[`${event.category}_${event.action}`]
-    ?? OPERATIONAL_EVENT_TEMPLATES[event.action];
-  if (template) {
-    return withEventContext(formatEventTemplate(template, {
-      core: event.core_id || eventPayloadText(payload, "core_id") || "未知核心",
-      node: operationalEventNodeText(event),
-    }), payload, { includeError: event.action.endsWith("_failed") || event.severity === "critical" });
-  }
-  const translated = translateKnownEnglishMessage(event.message, payload);
-  return translated || event.message;
+  return maskIpsInText(text, Boolean(options.privacyMode));
 }
 
 export function nodeEventSourceText(source: string): string {

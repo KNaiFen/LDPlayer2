@@ -1,0 +1,86 @@
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Any
+
+PROXY_COMMANDS = {
+    "proxy_probe_now": "op.probe_now",
+    "proxy_ddns_sync_now": "op.ddns_sync_now",
+    "proxy_set_egress_disable": "op.set_egress_disable",
+    "proxy_release_egress_disable": "op.release_egress_disable",
+    "proxy_restart": "gateway.restart",
+}
+
+
+class ProxyBridge:
+    def __init__(self, data_dir: Path, core_id: str) -> None:
+        self.data_dir = data_dir
+        self.core_id = core_id
+        self.updated = asyncio.Event()
+        self.config_error: str | None = None
+        self.notified: tuple[str, str] | None = None
+
+    @staticmethod
+    def available() -> bool:
+        try:
+            from ss2socks5.gateway import send_gateway_control_request  # noqa: F401
+        except ImportError:
+            return False
+        return True
+
+    async def save_desired(self, payload: Any) -> None:
+        from ss2socks5.config import atomic_write_json, parse_gateway_config
+
+        try:
+            if not isinstance(payload, dict) or payload.get("core_id") != self.core_id:
+                raise ValueError("invalid gateway config target")
+            parse_gateway_config(payload)
+            write = asyncio.create_task(asyncio.to_thread(
+                atomic_write_json, self.data_dir / "desired_config.json", payload, last_good=True,
+            ))
+            # Drain a started write before the next control connection can write a newer version.
+            try:
+                await asyncio.shield(write)
+            except asyncio.CancelledError:
+                await asyncio.gather(write, return_exceptions=True)
+                raise
+        except (OSError, TypeError, ValueError, KeyError) as error:
+            self.config_error = f"gateway configuration could not be saved ({type(error).__name__})"
+        else:
+            self.config_error = None
+            self.notified = None
+        self.updated.set()
+
+    async def status(self, *, notify: bool = True) -> dict:
+        from ss2socks5.config import load_json_object
+        from ss2socks5.gateway import send_gateway_control_request
+
+        try:
+            status = await send_gateway_control_request(self.data_dir, "status.get", timeout=2)
+            if notify:
+                path = self.data_dir / "desired_config.json"
+                try:
+                    desired = await asyncio.to_thread(load_json_object, path)
+                except FileNotFoundError:
+                    desired = {}
+                version = desired.get("config_version")
+                generation = status["instance_id"], version
+                if version and version != status.get("desired_config_version") and generation != self.notified:
+                    status = await send_gateway_control_request(self.data_dir, "config.notify", timeout=2)
+                    self.notified = generation
+        except (OSError, ValueError, TypeError, KeyError, TimeoutError) as error:
+            status = {"state": "offline", "control_error": type(error).__name__}
+        status.pop("ok", None)
+        status["code_update_pending"] = await asyncio.to_thread((self.data_dir / "code_update_pending.json").is_file)
+        status["config_error"] = self.config_error
+        return status
+
+    async def command(self, command: str, payload: dict) -> dict:
+        from ss2socks5.gateway import send_gateway_control_request
+
+        try:
+            response = await send_gateway_control_request(self.data_dir, PROXY_COMMANDS[command], payload, timeout=4)
+        except (OSError, TimeoutError, ValueError, TypeError, KeyError) as error:
+            return {"ok": False, "error": f"gateway unavailable ({type(error).__name__})", "error_code": "gateway_unavailable"}
+        return response

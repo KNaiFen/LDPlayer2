@@ -38,7 +38,8 @@
   .icon-button:not(:disabled):active,
   .node-card:hover .node-preview img,
   .node-card:hover .node-preview.privacy-obscured img,
-  .stuck-preview-tile:not(:disabled):hover {
+  .stuck-preview-tile:not(:disabled):hover,
+  .proxy-source-revoke-btn:not(:disabled):active {
     transform: none !important;
   }
 }
@@ -188,6 +189,18 @@
   .detail-kv-groups {
     grid-template-columns: 1fr;
     gap: 16px;
+  }
+
+  .detail-kv-subgrid {
+    grid-template-columns: 1fr;
+  }
+
+  .detail-kv-subgrid .detail-kv-row:nth-last-child(-n + 2) {
+    border-bottom: 1px solid var(--line);
+  }
+
+  .detail-kv-subgrid .detail-kv-row:last-child {
+    border-bottom: 0;
   }
 
   .runtime-stat-grid {
@@ -589,6 +602,10 @@
     gap: 16px;
   }
 
+  .settings-subtabs {
+    gap: 14px;
+  }
+
   .settings-panel {
     padding: 16px 16px 24px;
   }
@@ -640,6 +657,53 @@
   .backup-row .button-row {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .proxy-direct-row,
+  .proxy-slot-fields,
+  .proxy-override-add-row {
+    grid-template-columns: 1fr;
+  }
+
+  .proxy-slot-row {
+    grid-template-columns: 1fr auto;
+    grid-template-areas:
+      "fields fields"
+      "flags flags"
+      "order remove";
+  }
+
+  .proxy-slot-order-actions {
+    grid-template-columns: repeat(2, 34px);
+    padding-top: 0;
+  }
+
+  .proxy-slot-row > .icon-button.danger {
+    margin-top: 0;
+  }
+
+  .proxy-anomaly-conditions-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .proxy-node-port-row {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+
+  .proxy-node-port-row.is-orphan {
+    grid-template-columns: minmax(0, 1fr) auto 34px;
+    gap: 8px;
+  }
+
+  .proxy-node-port-preview {
+    text-align: left;
+  }
+}
+
+@media (max-width: 767px), (max-height: 600px) and (orientation: landscape) {
+  .live-preview-lightbox .live-preview-stage {
+    min-height: 0;
   }
 }
 

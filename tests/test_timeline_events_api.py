@@ -877,7 +877,7 @@ class TimelineEventRetentionTests(unittest.TestCase):
             next_raw = {"console": {"timeline_event_retention_days": 1}}
             writes: list[dict[str, object]] = []
             remote_commands = SimpleNamespace(config=previous_config, paths=previous_config.paths)
-            core_registry = SimpleNamespace(config=previous_config)
+            core_registry = SimpleNamespace(config=previous_config, proxy_status_listener=None)
             core_registry.update_config = lambda value: setattr(core_registry, "config", value)
             notification_service = SimpleNamespace(update_context=lambda **_kwargs: None)
 

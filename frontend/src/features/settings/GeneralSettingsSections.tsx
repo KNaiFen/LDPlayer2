@@ -31,6 +31,16 @@ export function CommonSettingsSection({
     };
     if ("id" in patch && patch.id !== currentCore.id) {
       nextPatch.nodes = cascadeCoreIdToNodes(draft.nodes, currentCore.id, patch.id ?? "");
+      if (draft.proxy?.cores && Object.prototype.hasOwnProperty.call(draft.proxy.cores, currentCore.id)) {
+        const nextId = (patch.id ?? "").trim();
+        const nextProxyCores = { ...draft.proxy.cores };
+        const moved = nextProxyCores[currentCore.id];
+        delete nextProxyCores[currentCore.id];
+        if (nextId && !Object.prototype.hasOwnProperty.call(nextProxyCores, nextId)) {
+          nextProxyCores[nextId] = moved;
+        }
+        nextPatch.proxy = { ...draft.proxy, cores: nextProxyCores };
+      }
     }
     onPatch(nextPatch);
   }

@@ -55,7 +55,7 @@ set "COPY_MODE=/E"
 if "%MIRROR_MODE%"=="1" set "COPY_MODE=/MIR"
 
 rem Directories excluded from sync. Directory names match at any depth.
-set "EXCLUDE_DIRS=.git .github .venv venv env node_modules dist build __pycache__ .pytest_cache .mypy_cache .ruff_cache .cache .reference .sandbox .migration docs data logs config_backups simulation tests"
+set "EXCLUDE_DIRS=.git .github .venv venv env node_modules dist build __pycache__ .pytest_cache .mypy_cache .ruff_cache .cache .reference .sandbox .migration docs data logs config_backups simulation tests ddns_receiver_configs state"
 
 rem Files excluded from sync. Keep Windows runtime config and local secrets intact.
 set "EXCLUDE_FILES=AGENTS.md config.json core_agent.json *.last-good *.corrupt .config.json.*.tmp .core_agent.json.*.tmp Log.log .DS_Store Thumbs.db desktop.ini core_agent.example.json .gitattributes .gitignore *.pyc *.pyo *.pyd *.log *.sqlite *.sqlite3 *.sqlite3-wal *.sqlite3-shm *.db *.db-shm *.db-wal *.tsbuildinfo *.pem *.crt *.key .env .env.*"

@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import cv2
 from fastapi.testclient import TestClient
+import numpy as np
 
 from backend import api
 from ldplayer2_core.config import (
@@ -18,7 +19,7 @@ from ldplayer2_core.config import (
     ScreenshotDetectionConfig,
     ScreenshotDetectionRule,
 )
-from ldplayer2_core.detection import inspect_screenshot_pair_detailed
+from ldplayer2_core.detection import inspect_screenshot_images_detailed, inspect_screenshot_pair_detailed
 from ldplayer2_core.image_hash import get_phash
 from ldplayer2_core.metrics import DailyMetricsStore
 from ldplayer2_core.task_center import TaskCenter
@@ -67,7 +68,7 @@ class DetectionInspectionTests(unittest.TestCase):
 
     def test_rule_order_prefers_first_stable_match_over_stable_unknown(self) -> None:
         detection = ScreenshotDetectionConfig(
-            regions={"full": (0, 0, 1279, 719)},
+            regions={"full": (0, 0, 32, 32)},
             rules=(
                 ScreenshotDetectionRule(
                     id="stable_qiyuan",
@@ -106,30 +107,13 @@ class DetectionInspectionTests(unittest.TestCase):
             ),
         )
 
-        def fake_phash(path: str, *_coords: int) -> str:
-            return "0" * 64 if path == "before.png" else "1" * 64
-
-        def fake_hanming(left: str, right: str) -> int:
-            if (left, right) == ("0" * 64, "1" * 64):
-                return 4
-            if (left, right) == ("1" * 64, "0" * 64):
-                return 4
-            if left == "1" * 64 and right == "1" * 64:
-                return 0
-            return 64
-
-        with (
-            patch("ldplayer2_core.detection.read_screenshot_image", side_effect=lambda path: path),
-            patch("ldplayer2_core.detection.phash_image", side_effect=fake_phash),
-            patch("ldplayer2_core.detection.get_hanming", side_effect=fake_hanming),
-        ):
-            result = inspect_screenshot_pair_detailed(
-                "before.png",
-                "now.png",
-                detection,
-                {"QiYuan": "1" * 64},
-                {"tili_gift": [770, 650]},
-            )
+        # Give the previous image four low-frequency components a flat frame lacks.
+        frequencies = np.zeros((32, 32), dtype=np.float32)
+        frequencies[0, 0] = 32 * 90
+        frequencies[1, 1:5] = 128
+        before = cv2.idct(frequencies).round().astype(np.uint8)
+        now = np.full((32, 32), 90, dtype=np.uint8)
+        result = inspect_screenshot_images_detailed(before, now, detection, {"QiYuan": "1" + "0" * 63}, {})
 
         self.assertEqual(result["matched_rule_id"], "stable_qiyuan")
         self.assertEqual(result["matched_action"], "ignore")
@@ -181,6 +165,7 @@ class DetectionInspectionTests(unittest.TestCase):
             before.write_bytes(png)
             after.write_bytes(png)
             self.assertIsNotNone(get_phash(str(before)))
+            self.assertIsNone(get_phash(str(before), 0, 0, 33, 18))
             with patch("ldplayer2_core.image_hash.cv2.imdecode", wraps=cv2.imdecode) as decode:
                 result = inspect_screenshot_pair_detailed(str(before), str(after), detection, {}, {})
 

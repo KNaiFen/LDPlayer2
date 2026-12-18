@@ -98,7 +98,7 @@ export function formatBurstAlertSummary(alert: DashboardBurstAlert): {
 } {
   const actionText = burstAlertActionText(alert.result);
   const headline = `${alert.core_id} · ${alert.rule_id}`;
-  const meta = `近 ${alert.window_minutes} 分钟 · ${actionText}`;
+  const meta = `近 ${alert.window_minutes} 分钟 · 最近一次：${actionText}`;
   const previewNodes = alert.node_keys.slice(0, 8);
   const remaining = Math.max(0, alert.node_keys.length - previewNodes.length);
   const nodesText = previewNodes.length > 0

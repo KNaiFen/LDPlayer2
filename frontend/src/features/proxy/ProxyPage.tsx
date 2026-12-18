@@ -1,0 +1,1583 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  Download,
+  RefreshCw,
+  RotateCw,
+  Settings,
+  ShieldAlert,
+  ShieldCheck,
+  ShieldOff,
+} from "lucide-react";
+import {
+  cancelProxyBindingJob,
+  disableProxyEgress,
+  exportProxyReceiverConfig,
+  fetchProxyBindingJob,
+  fetchProxyCoreDetail,
+  fetchProxyOverview,
+  recoverProxyBindingJob,
+  releaseProxyEgress,
+  restartProxyGateway,
+  revokeProxyReceiverSource,
+  triggerProxyDdnsSync,
+  triggerProxyProbe,
+} from "../../api";
+import type {
+  NodeInfo,
+  ProxyBindingJob,
+  ProxyCoreDetailResponse,
+  ProxyCoreOverview,
+  ProxyDisableEgressPayload,
+  ProxyEgressStatus,
+  ProxyReceiverOverview,
+  ProxyReleaseEgressPayload,
+} from "../../types";
+import { formatDuration } from "../../utils";
+import { ConfirmModal } from "../shared/ui";
+import {
+  applyRevokeResultToDetail,
+  applyRevokeResultToReceivers,
+  buildRestartPayload,
+  canPerformProxyWriteActions,
+  collectRuntimeIssues,
+  createRestartModalSnapshot,
+  createRevokeSourceSnapshot,
+  extractProxyErrorMessage,
+  formatBindingErrorMessage,
+  formatEgressAddress,
+  formatProxyClockFromUnix,
+  formatProxyDurationLeft,
+  formatProxyIsoTime,
+  formatProxyLatency,
+  formatProxyRate,
+  formatProxyUnixTime,
+  formatReceiverWanAddress,
+  formatRestartFieldLabel,
+  formatRevokeErrorMessage,
+  formatRevokeSuccessNotice,
+  formatRouteUpdateNotice,
+  getReceiverRevokeCapability,
+  isBindingJobActive,
+  isRestartSnapshotStale,
+  maskIpsInText,
+  maskProxyEndpoint,
+  maskProxyHost,
+  maskProxyIp,
+  PROXY_WINDOW_KEYS,
+  proxyAllocationStrategyLabel,
+  proxyDdnsStateMeta,
+  proxyGatewayStateMeta,
+  proxySnapshotGatewayLabel,
+  resolveReceiverRows,
+  sortedSourceEntries,
+  validateRevokeSourceId,
+  type ProxyReceiverDisplayRow,
+  type ProxyRestartModalSnapshot,
+  type ProxyRevokeModalSnapshot,
+} from "./logic";
+import { BindingSyncModal, RouteAllocationModal } from "./ProxyBindingModals";
+import { ProxyBindingsSection } from "./ProxyBindingsSection";
+import { ProxyLineMetricsSection } from "./ProxyLineMetricsSection";
+import {
+  DisableEgressModal,
+  ExportReceiverConfirmModal,
+  ReleaseEgressModal,
+  RestartGatewayConfirmModal,
+  RevokeSourceConfirmModal,
+} from "./ProxyModals";
+
+type EgressActionModalTarget = {
+  coreId: string;
+  egress: ProxyEgressStatus;
+};
+
+export function ProxyPage({
+  privacyMode,
+  syncKey,
+  requestedCore,
+  nodes = [],
+  onNodesChanged,
+  onOpenProxySettings,
+}: {
+  privacyMode: boolean;
+  syncKey: number;
+  requestedCore?: { coreId: string; nonce: number } | null;
+  nodes?: NodeInfo[];
+  onNodesChanged?: () => void;
+  onOpenProxySettings: () => void;
+}) {
+  const [cores, setCores] = useState<ProxyCoreOverview[]>([]);
+  const [receivers, setReceivers] = useState<ProxyReceiverOverview[]>([]);
+  const [selectedCoreId, setSelectedCoreId] = useState<string>("");
+  const [detail, setDetail] = useState<ProxyCoreDetailResponse | null>(null);
+  const [bindingJob, setBindingJob] = useState<ProxyBindingJob | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [actionError, setActionError] = useState("");
+  const [actionNotice, setActionNotice] = useState("");
+  const [busyAction, setBusyAction] = useState<"" | "probe" | "ddns" | "restart" | "disable" | "release" | "export" | "revoke" | "binding_recover" | "binding_cancel">("");
+  const [restartSnapshot, setRestartSnapshot] = useState<ProxyRestartModalSnapshot | null>(null);
+  const [disableTarget, setDisableTarget] = useState<EgressActionModalTarget | null>(null);
+  const [releaseTarget, setReleaseTarget] = useState<EgressActionModalTarget | null>(null);
+  const [exportTarget, setExportTarget] = useState<ProxyReceiverDisplayRow | null>(null);
+  const [revokeSnapshot, setRevokeSnapshot] = useState<ProxyRevokeModalSnapshot | null>(null);
+  const [revokeModalError, setRevokeModalError] = useState("");
+  const [bindingSyncModalOpen, setBindingSyncModalOpen] = useState(false);
+  const [routeAllocationModalOpen, setRouteAllocationModalOpen] = useState(false);
+  const [bindingCancelConfirmOpen, setBindingCancelConfirmOpen] = useState(false);
+  const [manualRevokeInputs, setManualRevokeInputs] = useState<Record<string, string>>({});
+  const [manualRevokeErrors, setManualRevokeErrors] = useState<Record<string, string>>({});
+
+  const selectedCoreIdRef = useRef(selectedCoreId);
+  selectedCoreIdRef.current = selectedCoreId;
+  const loadRequestIdRef = useRef(0);
+  const actionRequestIdRef = useRef(0);
+  const bindingPollRequestIdRef = useRef(0);
+  const followUpTimerRef = useRef<number | null>(null);
+  const revokeInFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+  const hasLoadedRef = useRef(false);
+  const handledRequestedCoreNonceRef = useRef<number | null>(null);
+  const prevBindingJobRef = useRef<ProxyBindingJob | null>(null);
+
+  const clearFollowUpTimer = useCallback(() => {
+    if (followUpTimerRef.current !== null) {
+      window.clearTimeout(followUpTimerRef.current);
+      followUpTimerRef.current = null;
+    }
+  }, []);
+
+  const closeAllModals = useCallback(() => {
+    setRestartSnapshot(null);
+    setDisableTarget(null);
+    setReleaseTarget(null);
+    setExportTarget(null);
+    setRevokeSnapshot(null);
+    setRevokeModalError("");
+    setBindingSyncModalOpen(false);
+    setRouteAllocationModalOpen(false);
+    setBindingCancelConfirmOpen(false);
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearFollowUpTimer();
+    };
+  }, [clearFollowUpTimer]);
+
+  const loadProxyState = useCallback(async (preferredCoreId?: string, options: { silent?: boolean } = {}) => {
+    const requestId = ++loadRequestIdRef.current;
+    if (!options.silent) {
+      setDetailLoading(true);
+    }
+    try {
+      const overview = await fetchProxyOverview();
+      if (!mountedRef.current || requestId !== loadRequestIdRef.current) return;
+      setCores(overview.cores);
+      setReceivers(overview.receivers ?? []);
+      const prevCoreId = selectedCoreIdRef.current;
+      const nextCoreId = pickCoreId(overview.cores, preferredCoreId ?? prevCoreId);
+      if (nextCoreId !== prevCoreId) {
+        if (prevCoreId) {
+          clearFollowUpTimer();
+          closeAllModals();
+          actionRequestIdRef.current += 1;
+          bindingPollRequestIdRef.current += 1;
+          setBusyAction("");
+          setDetail(null);
+          setBindingJob(null);
+          prevBindingJobRef.current = null;
+          setActionError("");
+          setActionNotice("");
+        }
+        selectedCoreIdRef.current = nextCoreId;
+        setSelectedCoreId(nextCoreId);
+      }
+      if (!nextCoreId) {
+        setDetail(null);
+        setBindingJob(null);
+        prevBindingJobRef.current = null;
+        hasLoadedRef.current = true;
+        setError("");
+        return;
+      }
+      const [detailResult, jobResult] = await Promise.allSettled([
+        fetchProxyCoreDetail(nextCoreId),
+        fetchProxyBindingJob(nextCoreId),
+      ]);
+      if (!mountedRef.current || requestId !== loadRequestIdRef.current) return;
+      if (selectedCoreIdRef.current !== nextCoreId) return;
+      if (detailResult.status === "rejected") throw detailResult.reason;
+      const nextDetail = detailResult.value;
+      setDetail(nextDetail);
+      const nextJob = jobResult.status === "fulfilled"
+        ? jobResult.value.job
+        : (nextDetail.binding_summary?.active_job ?? null);
+      prevBindingJobRef.current = nextJob;
+      setBindingJob(nextJob);
+      hasLoadedRef.current = true;
+      setError("");
+    } catch (err) {
+      if (!mountedRef.current || requestId !== loadRequestIdRef.current) return;
+      setError(extractProxyErrorMessage(err));
+    } finally {
+      if (mountedRef.current && requestId === loadRequestIdRef.current) {
+        setLoading(false);
+        setDetailLoading(false);
+      }
+    }
+  }, [clearFollowUpTimer, closeAllModals]);
+
+  useEffect(() => {
+    const preferredCoreId = requestedCore && requestedCore.nonce !== handledRequestedCoreNonceRef.current
+      ? requestedCore.coreId
+      : undefined;
+    if (requestedCore) {
+      handledRequestedCoreNonceRef.current = requestedCore.nonce;
+    }
+    if (preferredCoreId && preferredCoreId !== selectedCoreIdRef.current) {
+      clearFollowUpTimer();
+      closeAllModals();
+      actionRequestIdRef.current += 1;
+      bindingPollRequestIdRef.current += 1;
+      selectedCoreIdRef.current = preferredCoreId;
+      setSelectedCoreId(preferredCoreId);
+      setDetail(null);
+      setBindingJob(null);
+      prevBindingJobRef.current = null;
+      setBusyAction("");
+      setError("");
+      setActionError("");
+      setActionNotice("");
+    }
+    void loadProxyState(preferredCoreId, { silent: hasLoadedRef.current && !preferredCoreId });
+  }, [clearFollowUpTimer, closeAllModals, loadProxyState, requestedCore?.coreId, requestedCore?.nonce, syncKey]);
+
+  function scheduleFollowUpRefresh(coreId: string) {
+    clearFollowUpTimer();
+    followUpTimerRef.current = window.setTimeout(() => {
+      followUpTimerRef.current = null;
+      if (!mountedRef.current || selectedCoreIdRef.current !== coreId) return;
+      void loadProxyState(coreId, { silent: true });
+    }, 1500);
+  }
+
+  function selectCore(coreId: string) {
+    if (coreId === selectedCoreId) return;
+    clearFollowUpTimer();
+    closeAllModals();
+    actionRequestIdRef.current += 1;
+    bindingPollRequestIdRef.current += 1;
+    selectedCoreIdRef.current = coreId;
+    setSelectedCoreId(coreId);
+    setDetail(null);
+    setBindingJob(null);
+    prevBindingJobRef.current = null;
+    setBusyAction("");
+    setError("");
+    setActionError("");
+    setActionNotice("");
+    void loadProxyState(coreId);
+  }
+
+  const matchedDetail = detail && detail.core_id === selectedCoreId ? detail : null;
+  const matchedBindingJob = bindingJob && bindingJob.core_id === selectedCoreId ? bindingJob : null;
+  const shouldPollBindingJob = Boolean(
+    selectedCoreId && (isBindingJobActive(matchedBindingJob) || bindingSyncModalOpen),
+  );
+
+  useEffect(() => {
+    if (!shouldPollBindingJob || !selectedCoreId) return undefined;
+    const coreId = selectedCoreId;
+    let cancelled = false;
+
+    const pollJob = async () => {
+      const pollId = ++bindingPollRequestIdRef.current;
+      try {
+        const res = await fetchProxyBindingJob(coreId);
+        if (cancelled || !mountedRef.current || selectedCoreIdRef.current !== coreId || pollId !== bindingPollRequestIdRef.current) {
+          return;
+        }
+        const prev = prevBindingJobRef.current;
+        const next = res.job;
+        prevBindingJobRef.current = next;
+        setBindingJob(next);
+        const transitionedToTerminal = Boolean(
+          prev && prev.core_id === coreId && isBindingJobActive(prev) && (!next || !isBindingJobActive(next)),
+        );
+        const progressAdvanced = Boolean(
+          prev && next && prev.job_id === next.job_id && next.results.length !== prev.results.length,
+        );
+        if (transitionedToTerminal || progressAdvanced) {
+          void loadProxyState(coreId, { silent: true });
+          onNodesChanged?.();
+        }
+      } catch {
+        // Transient poll errors do not interrupt live progress modal; main refresh handles persistent outages.
+      }
+    };
+
+    const timer = window.setInterval(() => void pollJob(), 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [loadProxyState, onNodesChanged, selectedCoreId, shouldPollBindingJob]);
+
+  async function runBindingRecover() {
+    if (!matchedDetail || busyAction) return;
+    const targetCoreId = matchedDetail.core_id;
+    const actionId = ++actionRequestIdRef.current;
+    try {
+      setBusyAction("binding_recover");
+      setActionError("");
+      setActionNotice("");
+      const res = await recoverProxyBindingJob(targetCoreId);
+      if (!mountedRef.current || selectedCoreIdRef.current !== targetCoreId) return;
+      prevBindingJobRef.current = res.job;
+      setBindingJob(res.job);
+      setActionNotice(res.recovered ? "已完成维护恢复并解除调度锁定。" : "当前无挂起恢复项，调度锁定已解除。");
+      await loadProxyState(targetCoreId, { silent: true });
+      onNodesChanged?.();
+    } catch (err) {
+      if (!mountedRef.current || selectedCoreIdRef.current !== targetCoreId) return;
+      setActionError(formatBindingErrorMessage(err, privacyMode));
+    } finally {
+      if (mountedRef.current && actionId === actionRequestIdRef.current) setBusyAction("");
+    }
+  }
+
+  async function confirmBindingCancel() {
+    if (!matchedDetail || busyAction) return;
+    const targetCoreId = matchedDetail.core_id;
+    const actionId = ++actionRequestIdRef.current;
+    try {
+      setBusyAction("binding_cancel");
+      setActionError("");
+      setActionNotice("");
+      const res = await cancelProxyBindingJob(targetCoreId);
+      if (!mountedRef.current || selectedCoreIdRef.current !== targetCoreId) return;
+      setBindingCancelConfirmOpen(false);
+      prevBindingJobRef.current = res.job;
+      setBindingJob(res.job);
+      setActionNotice(
+        res.job?.state === "recovery_required"
+          ? "已请求中止维护，当前需执行恢复以确认实例退出及脚本还原。"
+          : "已取消端口绑定维护任务。",
+      );
+      await loadProxyState(targetCoreId, { silent: true });
+      onNodesChanged?.();
+    } catch (err) {
+      if (!mountedRef.current || selectedCoreIdRef.current !== targetCoreId) return;
+      setBindingCancelConfirmOpen(false);
+      setActionError(formatBindingErrorMessage(err, privacyMode));
+    } finally {
+      if (mountedRef.current && actionId === actionRequestIdRef.current) setBusyAction("");
+    }
+  }
+
+  async function runProbe() {
+    if (!matchedDetail || busyAction) return;
+    const targetCoreId = matchedDetail.core_id;
+    const actionId = ++actionRequestIdRef.current;
+    try {
+      setBusyAction("probe");
+      setActionError("");
+      setActionNotice("");
+      await triggerProxyProbe(targetCoreId);
+      if (!mountedRef.current || selectedCoreIdRef.current !== targetCoreId) return;
+      setActionNotice("已下发即时出口探测指令，正在更新探测结果。");
+      await loadProxyState(targetCoreId, { silent: true });
+      if (mountedRef.current && selectedCoreIdRef.current === targetCoreId) {
+        scheduleFollowUpRefresh(targetCoreId);
+      }
+    } catch (err) {
+      if (!mountedRef.current || selectedCoreIdRef.current !== targetCoreId) return;
+      setActionError(extractProxyErrorMessage(err));
+    } finally {
+      if (mountedRef.current && actionId === actionRequestIdRef.current) setBusyAction("");
+    }
+  }
+
+  async function runDdnsSync() {
+    if (!matchedDetail || busyAction) return;
+    const targetCoreId = matchedDetail.core_id;
+    const actionId = ++actionRequestIdRef.current;
+    try {
+      setBusyAction("ddns");
+      setActionError("");
+      setActionNotice("");
+      await triggerProxyDdnsSync(targetCoreId);
+      if (!mountedRef.current || selectedCoreIdRef.current !== targetCoreId) return;
+      setActionNotice("已下发即时 DDNS 公网 IP 同步指令。");
+      await loadProxyState(targetCoreId, { silent: true });
+      if (mountedRef.current && selectedCoreIdRef.current === targetCoreId) {
+        scheduleFollowUpRefresh(targetCoreId);
+      }
+    } catch (err) {
+      if (!mountedRef.current || selectedCoreIdRef.current !== targetCoreId) return;
+      setActionError(extractProxyErrorMessage(err));
+    } finally {
+      if (mountedRef.current && actionId === actionRequestIdRef.current) setBusyAction("");
+    }
+  }
+
+  function openRestartModal() {
+    if (!matchedDetail || !canPerformProxyWriteActions(matchedDetail) || busyAction) return;
+    const snapshot = createRestartModalSnapshot(matchedDetail);
+    if (!snapshot.canSubmit) return;
+    setActionError("");
+    setRestartSnapshot(snapshot);
+  }
+
+  async function confirmRestart() {
+    if (!restartSnapshot || busyAction) return;
+    const payload = buildRestartPayload(restartSnapshot);
+    if (!payload || isRestartSnapshotStale(restartSnapshot, matchedDetail)) return;
+    const targetCoreId = restartSnapshot.coreId;
+    const actionId = ++actionRequestIdRef.current;
+    try {
+      setBusyAction("restart");
+      setActionError("");
+      setActionNotice("");
+      await restartProxyGateway(targetCoreId, payload);
+      if (!mountedRef.current || selectedCoreIdRef.current !== targetCoreId) return;
+      setRestartSnapshot(null);
+      setActionNotice("已发送代理网关重启指令，网关正在热换代。");
+      await loadProxyState(targetCoreId, { silent: true });
+      if (mountedRef.current && selectedCoreIdRef.current === targetCoreId) {
+        scheduleFollowUpRefresh(targetCoreId);
+      }
+    } catch (err) {
+      if (!mountedRef.current || selectedCoreIdRef.current !== targetCoreId) return;
+      setActionError(extractProxyErrorMessage(err));
+      void loadProxyState(targetCoreId, { silent: true });
+    } finally {
+      if (mountedRef.current && actionId === actionRequestIdRef.current) setBusyAction("");
+    }
+  }
+
+  async function confirmDisable(payload: ProxyDisableEgressPayload) {
+    if (!disableTarget || busyAction) return;
+    const { coreId: targetCoreId, egress } = disableTarget;
+    const actionId = ++actionRequestIdRef.current;
+    try {
+      setBusyAction("disable");
+      setActionError("");
+      setActionNotice("");
+      await disableProxyEgress(targetCoreId, egress.egress_id, payload);
+      if (!mountedRef.current || selectedCoreIdRef.current !== targetCoreId) return;
+      setActionNotice(`已手工禁用出口 ${egress.name || egress.egress_id}。`);
+      setDisableTarget(null);
+      await loadProxyState(targetCoreId, { silent: true });
+    } catch (err) {
+      if (!mountedRef.current || selectedCoreIdRef.current !== targetCoreId) return;
+      setActionError(extractProxyErrorMessage(err));
+    } finally {
+      if (mountedRef.current && actionId === actionRequestIdRef.current) setBusyAction("");
+    }
+  }
+
+  async function confirmRelease(payload: ProxyReleaseEgressPayload) {
+    if (!releaseTarget || busyAction) return;
+    const { coreId: targetCoreId, egress } = releaseTarget;
+    const actionId = ++actionRequestIdRef.current;
+    try {
+      setBusyAction("release");
+      setActionError("");
+      setActionNotice("");
+      await releaseProxyEgress(targetCoreId, egress.egress_id, payload);
+      if (!mountedRef.current || selectedCoreIdRef.current !== targetCoreId) return;
+      setActionNotice(`已解除出口 ${egress.name || egress.egress_id} 禁用状态。`);
+      setReleaseTarget(null);
+      await loadProxyState(targetCoreId, { silent: true });
+    } catch (err) {
+      if (!mountedRef.current || selectedCoreIdRef.current !== targetCoreId) return;
+      setActionError(extractProxyErrorMessage(err));
+    } finally {
+      if (mountedRef.current && actionId === actionRequestIdRef.current) setBusyAction("");
+    }
+  }
+
+  async function confirmExport() {
+    if (!exportTarget || busyAction) return;
+    const startCoreId = selectedCoreIdRef.current;
+    const actionId = ++actionRequestIdRef.current;
+    try {
+      setBusyAction("export");
+      setActionError("");
+      setActionNotice("");
+      const result = await exportProxyReceiverConfig(exportTarget.id);
+      if (!mountedRef.current || selectedCoreIdRef.current !== startCoreId) return;
+      setActionNotice(`已下载 ${result.filename}（包含明文 DDNS Token，请直接拷贝至对应 VPS 使用）。`);
+      setExportTarget(null);
+    } catch (err) {
+      if (!mountedRef.current || selectedCoreIdRef.current !== startCoreId) return;
+      setActionError(extractProxyErrorMessage(err));
+    } finally {
+      if (mountedRef.current && actionId === actionRequestIdRef.current) setBusyAction("");
+    }
+  }
+
+  function openRevokeModal(receiverId: string, fallbackName: string, sourceId: string) {
+    if (busyAction) return;
+    const overview = receivers.find((item) => item.id === receiverId);
+    const snapshot = createRevokeSourceSnapshot(
+      overview ?? { id: receiverId, name: fallbackName, bound_ddns_cores: [] },
+      sourceId,
+    );
+    setActionError("");
+    setRevokeModalError("");
+    setRevokeSnapshot(snapshot);
+  }
+
+  function submitManualRevoke(receiver: ProxyReceiverOverview) {
+    if (busyAction) return;
+    const capability = getReceiverRevokeCapability(receiver);
+    if (!capability.canRevoke) return;
+    const validation = validateRevokeSourceId(manualRevokeInputs[receiver.id] ?? "");
+    if (!validation.ok) {
+      setManualRevokeErrors((current) => ({ ...current, [receiver.id]: validation.error }));
+      return;
+    }
+    setManualRevokeErrors((current) => {
+      if (!current[receiver.id]) return current;
+      const next = { ...current };
+      delete next[receiver.id];
+      return next;
+    });
+    openRevokeModal(receiver.id, receiver.name || receiver.id, validation.sourceId);
+  }
+
+  async function confirmRevoke() {
+    if (!revokeSnapshot || busyAction || revokeInFlightRef.current) return;
+    const snapshot = revokeSnapshot;
+    const actionId = ++actionRequestIdRef.current;
+    revokeInFlightRef.current = true;
+    try {
+      setBusyAction("revoke");
+      setRevokeModalError("");
+      setActionError("");
+      setActionNotice("");
+      const result = await revokeProxyReceiverSource(snapshot.receiverId, snapshot.sourceId);
+      if (!mountedRef.current || actionId !== actionRequestIdRef.current) return;
+      const revokedAt = new Date().toISOString();
+      setReceivers((current) => applyRevokeResultToReceivers(current, result, revokedAt));
+      setDetail((current) => applyRevokeResultToDetail(current, result, revokedAt));
+      setManualRevokeInputs((current) => {
+        if ((current[snapshot.receiverId] ?? "").trim() !== snapshot.sourceId) return current;
+        return { ...current, [snapshot.receiverId]: "" };
+      });
+      setManualRevokeErrors((current) => {
+        if (!current[snapshot.receiverId]) return current;
+        const next = { ...current };
+        delete next[snapshot.receiverId];
+        return next;
+      });
+      setRevokeSnapshot(null);
+      setActionNotice(formatRevokeSuccessNotice(snapshot.receiverName, result, false));
+      await loadProxyState(selectedCoreIdRef.current || undefined, { silent: true });
+    } catch (err) {
+      if (!mountedRef.current || actionId !== actionRequestIdRef.current) return;
+      setRevokeModalError(formatRevokeErrorMessage(err, false));
+    } finally {
+      revokeInFlightRef.current = false;
+      if (mountedRef.current && actionId === actionRequestIdRef.current) setBusyAction("");
+    }
+  }
+
+  const v2Receivers = receivers.filter((item) => item.protocol_version === 2);
+
+  if (loading && !matchedDetail && cores.length === 0 && v2Receivers.length === 0) {
+    return <div className="loading-state">加载代理状态...</div>;
+  }
+
+  if (error && cores.length === 0 && v2Receivers.length === 0) {
+    return (
+      <div className="proxy-page">
+        <div className="proxy-empty-state">
+          <div className="banner-error">{maskIpsInText(error, privacyMode)}</div>
+          <button
+            className="secondary-button"
+            type="button"
+            onClick={() => {
+              setError("");
+              void loadProxyState();
+            }}
+          >
+            <RefreshCw size={15} aria-hidden="true" /> 重新加载
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const globalV2Section = v2Receivers.length > 0 ? (
+    <section className="proxy-section" aria-label="多宽带共享 Receiver（v2）">
+      <div className="proxy-section-header">
+        <div className="proxy-section-title">
+          <h2>多宽带共享 Receiver（v2）</h2>
+          <span className="mono tabular-nums">{v2Receivers.length} 个共享节点</span>
+        </div>
+        <span className="proxy-section-note mono">
+          按 source_id 独立登记与撤销，撤销仅移除指定来源
+        </span>
+      </div>
+      <div className="proxy-v2-list">
+        {v2Receivers.map((receiver) => {
+          const capability = getReceiverRevokeCapability(receiver);
+          const maskedName = maskIpsInText(receiver.name || receiver.id, privacyMode);
+          const wanAddress = formatReceiverWanAddress(receiver.host, receiver.ddns_api_port_wan, privacyMode);
+          const manualValue = manualRevokeInputs[receiver.id] ?? "";
+          const manualError = manualRevokeErrors[receiver.id] ?? "";
+          const hasAnySourceRecord = receiver.last_revoked_sources !== null || receiver.last_synced_sources !== null;
+
+          return (
+            <article className="proxy-v2-row" key={receiver.id}>
+              <div className="proxy-v2-head">
+                <div className="proxy-receiver-title">
+                  <span className={`sq ${capability.canRevoke ? "green" : "yellow"}`} aria-hidden="true" />
+                  <strong>{maskedName}</strong>
+                  <span className="proxy-core-tab-id mono">{receiver.id}</span>
+                  <span className="proxy-type-tag mono">v2</span>
+                </div>
+                <div className="proxy-receiver-meta mono tabular-nums">
+                  <span>WAN {wanAddress}</span>
+                  <span>路径 {privacyMode ? "已隐藏" : receiver.api_path}</span>
+                  <span>{receiver.token_configured ? "Token 已配置" : "未配置 Token"}</span>
+                </div>
+              </div>
+
+              <div className="proxy-v2-cores">
+                <span className="proxy-v2-label mono">绑定 DDNS Core</span>
+                {receiver.bound_ddns_cores.length === 0 ? (
+                  <span className="proxy-v2-muted mono">暂无 Core 绑定（仍可按来源 ID 撤销历史残留）</span>
+                ) : (
+                  <div className="proxy-v2-core-chips">
+                    {receiver.bound_ddns_cores.map((core) => (
+                      <span
+                        key={`${core.core_id}-${core.source_id}`}
+                        className={`proxy-v2-core-chip mono ${core.enabled ? "is-active" : "is-inactive"}`}
+                      >
+                        <span className={`sq ${core.enabled ? "green" : "gray"}`} aria-hidden="true" />
+                        <span>{maskIpsInText(core.name || core.core_id, privacyMode)}</span>
+                        <span className="proxy-v2-core-meta">
+                          ({core.core_id} · {core.source_id || "未设"} · {core.enabled ? "已启用" : "未启用"})
+                        </span>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {hasAnySourceRecord ? (
+                <ReceiverV2SourcePanels
+                  lastRevokedSources={receiver.last_revoked_sources}
+                  lastRevokedAt={receiver.last_revoked_at}
+                  syncedSources={receiver.last_synced_sources}
+                  lastSyncedAt={receiver.last_synced_at}
+                  canRevoke={capability.canRevoke}
+                  revokeDisabledReason={capability.reason}
+                  busy={Boolean(busyAction)}
+                  privacyMode={privacyMode}
+                  onRequestRevoke={(sourceId) => openRevokeModal(receiver.id, receiver.name || receiver.id, sourceId)}
+                />
+              ) : (
+                <div className="proxy-v2-muted mono">尚无来源同步或撤销记录</div>
+              )}
+
+              <form
+                className="proxy-v2-manual-form"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  submitManualRevoke(receiver);
+                }}
+              >
+                <label className="proxy-v2-manual-field">
+                  <span className="mono">按来源 ID 撤销</span>
+                  <input
+                    type="text"
+                    value={manualValue}
+                    placeholder="输入历史残留 source_id（如 broadband_a）"
+                    disabled={Boolean(busyAction)}
+                    onChange={(event) => {
+                      const nextValue = event.target.value;
+                      setManualRevokeInputs((current) => ({ ...current, [receiver.id]: nextValue }));
+                      if (manualError) {
+                        setManualRevokeErrors((current) => {
+                          const next = { ...current };
+                          delete next[receiver.id];
+                          return next;
+                        });
+                      }
+                    }}
+                  />
+                </label>
+                <button
+                  className="secondary-button"
+                  type="submit"
+                  disabled={!capability.canRevoke || Boolean(busyAction)}
+                  title={capability.canRevoke ? "校验来源 ID 并打开撤销确认" : capability.reason}
+                >
+                  撤销来源
+                </button>
+              </form>
+              {!capability.canRevoke && (
+                <div className="proxy-v2-inline-hint mono">{capability.reason}</div>
+              )}
+              {manualError && (
+                <div className="proxy-v2-inline-error" role="alert">{manualError}</div>
+              )}
+            </article>
+          );
+        })}
+      </div>
+    </section>
+  ) : null;
+
+  if (cores.length === 0) {
+    return (
+      <div className="proxy-page">
+        {error && (
+          <div className="proxy-banner is-error" role="alert">
+            <AlertTriangle size={15} aria-hidden="true" />
+            <span>{maskIpsInText(error, privacyMode)}</span>
+          </div>
+        )}
+        {actionError && (
+          <div className="proxy-banner is-error" role="alert">
+            <AlertTriangle size={15} aria-hidden="true" />
+            <span>{maskIpsInText(actionError, privacyMode)}</span>
+          </div>
+        )}
+        {actionNotice && (
+          <div className="proxy-banner is-success" role="status">
+            <ShieldCheck size={15} aria-hidden="true" />
+            <span>{maskIpsInText(actionNotice, privacyMode)}</span>
+          </div>
+        )}
+        <div className="proxy-empty-state">
+          <div className="proxy-empty-box">
+            <strong>暂无可管理的 Core</strong>
+            <p>请先在设置中配置 Core 节点与代理网络绑定。</p>
+            <button className="primary-button" type="button" onClick={onOpenProxySettings}>
+              <Settings size={15} aria-hidden="true" /> 前往设置 → 代理网络
+            </button>
+          </div>
+        </div>
+        {globalV2Section}
+        {revokeSnapshot && (
+          <RevokeSourceConfirmModal
+            snapshot={revokeSnapshot}
+            privacyMode={privacyMode}
+            error={revokeModalError}
+            busy={busyAction === "revoke"}
+            onCancel={() => {
+              if (busyAction !== "revoke") {
+                setRevokeSnapshot(null);
+                setRevokeModalError("");
+              }
+            }}
+            onConfirm={() => void confirmRevoke()}
+          />
+        )}
+      </div>
+    );
+  }
+
+  const selectedCoreOverview = cores.find((item) => item.core_id === selectedCoreId) ?? null;
+  const selectedCoreLabel = maskIpsInText(
+    selectedCoreOverview ? (selectedCoreOverview.name || selectedCoreOverview.core_id) : (selectedCoreId || "当前核心"),
+    privacyMode,
+  );
+  const gatewayMeta = matchedDetail ? proxyGatewayStateMeta(matchedDetail) : { label: "加载中", tone: "gray" as const };
+  const canWrite = canPerformProxyWriteActions(matchedDetail);
+  const monitorEnabled = Boolean(matchedDetail?.config_summary?.monitor?.enabled);
+  const ddnsEnabled = Boolean(matchedDetail?.ddns?.enabled);
+  const ddnsMeta = proxyDdnsStateMeta(matchedDetail?.ddns?.state ?? "disabled");
+  const routing = matchedDetail?.runtime?.routing_summary ?? null;
+  const ss = matchedDetail?.config_summary?.shadowsocks ?? null;
+  const restartFields = matchedDetail?.runtime?.restart_required_fields ?? [];
+  const runtimeIssues = matchedDetail ? collectRuntimeIssues(matchedDetail, privacyMode) : [];
+  const receiverRows = matchedDetail ? resolveReceiverRows(matchedDetail, receivers) : [];
+  const restartCandidate = matchedDetail ? createRestartModalSnapshot(matchedDetail) : null;
+
+  const probeDisabledReason = !canWrite
+    ? "Core 离线或不支持代理操作"
+    : !matchedDetail?.enabled
+      ? "代理网关处于停用状态"
+      : !monitorEnabled
+        ? "未启用出口健康监控"
+        : "";
+  const ddnsDisabledReason = !canWrite
+    ? "Core 离线或不支持代理操作"
+    : !matchedDetail?.enabled
+      ? "代理网关处于停用状态"
+      : !ddnsEnabled
+        ? "未启用 DDNS 自动同步"
+        : "";
+  const restartDisabledReason = !canWrite
+    ? "Core 离线或不支持代理操作"
+    : !restartCandidate?.canSubmit
+      ? "缺少网关实例或配置版本，暂无法安全重启"
+      : "";
+
+  return (
+    <div className="proxy-page">
+      {cores.length === 1 ? (
+        <div className="proxy-core-single" aria-label="当前核心">
+          <span className={`sq ${cores[0].core_online ? proxyGatewayStateMeta(cores[0]).tone : "red"}`} aria-hidden="true" />
+          <strong>{maskIpsInText(cores[0].name || cores[0].core_id, privacyMode)}</strong>
+          <span className="proxy-core-tab-id mono">{cores[0].core_id}</span>
+          <span className="proxy-core-tab-state mono">{proxyGatewayStateMeta(cores[0]).label}</span>
+          {cores[0].restart_required && <span className="proxy-restart-chip mono">待重启</span>}
+        </div>
+      ) : (
+        <div className="proxy-core-bar" role="tablist" aria-label="Core 代理列表">
+          {cores.map((core) => {
+            const meta = proxyGatewayStateMeta(core);
+            const active = core.core_id === selectedCoreId;
+            return (
+              <button
+                key={core.core_id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                className={`proxy-core-tab ${active ? "active" : ""}`.trim()}
+                onClick={() => selectCore(core.core_id)}
+              >
+                <span className={`sq ${core.core_online ? meta.tone : "red"}`} aria-hidden="true" />
+                <span className="proxy-core-tab-name">{maskIpsInText(core.name || core.core_id, privacyMode)}</span>
+                <span className="proxy-core-tab-id mono">{core.core_id}</span>
+                <span className="proxy-core-tab-state mono">{meta.label}</span>
+                {core.restart_required && (
+                  <span className="proxy-restart-chip mono">待重启</span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {matchedDetail && error && (
+        <div className="proxy-banner is-error" role="alert">
+          <AlertTriangle size={15} aria-hidden="true" />
+          <span>{maskIpsInText(error, privacyMode)}</span>
+        </div>
+      )}
+      {actionError && (
+        <div className="proxy-banner is-error" role="alert">
+          <AlertTriangle size={15} aria-hidden="true" />
+          <span>{maskIpsInText(actionError, privacyMode)}</span>
+        </div>
+      )}
+      {actionNotice && (
+        <div className="proxy-banner is-success" role="status">
+          <ShieldCheck size={15} aria-hidden="true" />
+          <span>{maskIpsInText(actionNotice, privacyMode)}</span>
+        </div>
+      )}
+
+      {!matchedDetail ? (
+        error && !detailLoading ? (
+          <div className="proxy-empty-state" role="alert">
+            <div className="proxy-empty-box">
+              <strong>加载 {selectedCoreLabel} 代理详情失败</strong>
+              <p>{maskIpsInText(error, privacyMode)}</p>
+              <button
+                className="secondary-button"
+                type="button"
+                onClick={() => {
+                  setError("");
+                  void loadProxyState(selectedCoreId || undefined);
+                }}
+              >
+                <RefreshCw size={15} aria-hidden="true" /> 重试加载
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="loading-state" role="status">
+            正在加载 {selectedCoreLabel} 代理详情...
+          </div>
+        )
+      ) : !matchedDetail.configured ? (
+        <div className="proxy-empty-state">
+          <div className="proxy-empty-box">
+            <strong>{maskIpsInText(matchedDetail.name || matchedDetail.core_id, privacyMode)} 尚未配置代理网络</strong>
+            <p>为该 Core 初始化 Shadowsocks 监听端口、共享出口槽位与监控参数后即可在此集中运维。</p>
+            <button className="primary-button" type="button" onClick={onOpenProxySettings}>
+              <Settings size={15} aria-hidden="true" /> 前往设置 → 代理网络
+            </button>
+          </div>
+        </div>
+      ) : (
+        <>
+          {(matchedDetail.restart_required || matchedDetail.code_update_pending) && (
+            <div className="proxy-banner is-warning" role="status">
+              <div className="proxy-banner-content">
+                <AlertTriangle size={15} aria-hidden="true" />
+                <div>
+                  <strong>需要重启代理网关以生效冷变更</strong>
+                  <span className="mono">
+                    {[
+                      restartFields.length > 0 ? `变更字段：${restartFields.map(formatRestartFieldLabel).join("、")}` : "",
+                      matchedDetail.code_update_pending ? "代理源码已更新" : "",
+                      canWrite && !restartCandidate?.canSubmit ? "缺少网关实例或配置版本，暂无法安全重启" : "",
+                    ].filter(Boolean).join(" · ")}
+                  </span>
+                </div>
+              </div>
+              <button
+                className="primary-button"
+                type="button"
+                disabled={Boolean(restartDisabledReason) || Boolean(busyAction)}
+                title={restartDisabledReason || undefined}
+                onClick={openRestartModal}
+              >
+                <RotateCw size={14} aria-hidden="true" /> 重启代理
+              </button>
+            </div>
+          )}
+
+          {runtimeIssues.length > 0 && (
+            <div className="proxy-banner is-error" role="status">
+              <AlertTriangle size={15} aria-hidden="true" />
+              <div className="proxy-issue-list">
+                {runtimeIssues.map((issue, idx) => (
+                  <span key={`${idx}-${issue}`}>{issue}</span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {!matchedDetail.core_online && (
+            <div className="proxy-banner is-stale" role="status">
+              <AlertTriangle size={15} aria-hidden="true" />
+              <span>
+                Core 当前离线，页面展示为最近缓存快照（上次状态：{proxySnapshotGatewayLabel(matchedDetail.gateway_state)} · 最后上报{" "}
+                {formatProxyIsoTime(matchedDetail.last_seen_at)}），在线写操作已禁用。
+              </span>
+            </div>
+          )}
+
+          <section className="proxy-command-strip" aria-label="代理运行控制栏">
+            <div className="proxy-command-meta">
+              <span className="proxy-gateway-badge mono">
+                <span className={`sq ${gatewayMeta.tone}`} aria-hidden="true" />
+                <strong>{gatewayMeta.label}</strong>
+              </span>
+              {matchedDetail.status_stale && matchedDetail.core_online && (
+                <span className="proxy-stale-tag mono">
+                  快照陈旧 · 上报 {formatProxyIsoTime(matchedDetail.last_seen_at)}
+                </span>
+              )}
+              <span className="proxy-runtime-sub mono tabular-nums">
+                {[
+                  matchedDetail.runtime?.pid ? `PID ${matchedDetail.runtime.pid}` : "",
+                  matchedDetail.runtime?.stats?.uptime_s !== undefined ? `运行时长 ${formatDuration(matchedDetail.runtime.stats.uptime_s)}` : "",
+                  matchedDetail.runtime?.active_config_version ? `生效版本 ${matchedDetail.runtime.active_config_version.slice(0, 8)}` : "",
+                  matchedDetail.last_seen_at ? `上报 ${formatProxyIsoTime(matchedDetail.last_seen_at)}` : "",
+                ].filter(Boolean).join(" · ")}
+              </span>
+            </div>
+            <div className="proxy-command-actions">
+              <button
+                className="secondary-button"
+                type="button"
+                disabled={Boolean(probeDisabledReason) || Boolean(busyAction)}
+                title={probeDisabledReason || "立即触发一次全出口探测"}
+                onClick={() => void runProbe()}
+              >
+                <RefreshCw size={14} className={busyAction === "probe" ? "spin" : ""} aria-hidden="true" />
+                {busyAction === "probe" ? "探测中..." : "立即探测"}
+              </button>
+              <button
+                className="secondary-button"
+                type="button"
+                disabled={Boolean(ddnsDisabledReason) || Boolean(busyAction)}
+                title={ddnsDisabledReason || "立即获取公网 IP 并同步至 Receiver"}
+                onClick={() => void runDdnsSync()}
+              >
+                <RefreshCw size={14} className={busyAction === "ddns" ? "spin" : ""} aria-hidden="true" />
+                {busyAction === "ddns" ? "同步中..." : "立即同步 DDNS"}
+              </button>
+              <button
+                className={matchedDetail.restart_required ? "primary-button" : "secondary-button"}
+                type="button"
+                disabled={Boolean(restartDisabledReason) || Boolean(busyAction)}
+                title={restartDisabledReason || "热重启代理网关进程"}
+                onClick={openRestartModal}
+              >
+                <RotateCw size={14} aria-hidden="true" />
+                {busyAction === "restart" ? "重启中..." : "重启代理"}
+              </button>
+            </div>
+          </section>
+
+          <section className="proxy-kpi-band" aria-label="代理核心指标">
+            <div className="proxy-kpi-cell">
+              <span className="proxy-kpi-label mono">网关与监听</span>
+              <strong className={`proxy-kpi-value ${gatewayMeta.tone === "red" ? "is-alert" : ""}`.trim()}>
+                {gatewayMeta.label}
+              </strong>
+              <span className="proxy-kpi-sub mono tabular-nums">
+                {ss
+                  ? `${maskProxyHost(ss.listen_host, privacyMode)}:${ss.listen_port_start}${ss.listen_port_end !== ss.listen_port_start ? `-${ss.listen_port_end}` : ""} · ${ss.method}`
+                  : "监听参数未上报"}
+              </span>
+              <span className="proxy-kpi-sub mono">
+                策略 {proxyAllocationStrategyLabel(matchedDetail.config_summary?.allocation_strategy)}
+              </span>
+            </div>
+
+            <div className="proxy-kpi-cell">
+              <span className="proxy-kpi-label mono">实时连接与端口</span>
+              <strong className="proxy-kpi-value mono tabular-nums">
+                TCP {matchedDetail.tcp_active} / UDP {matchedDetail.udp_sessions_active}
+              </strong>
+              <span className="proxy-kpi-sub mono tabular-nums">
+                {routing
+                  ? `可用 ${routing.available_ports} / ${routing.port_count} 端口 · 回退 ${routing.fallback_ports} · 不可用 ${routing.unavailable_ports}`
+                  : "等待端口路由快照"}
+              </span>
+            </div>
+
+            <div className="proxy-kpi-cell">
+              <span className="proxy-kpi-label mono">绑定出口健康</span>
+              <strong className={`proxy-kpi-value mono tabular-nums ${matchedDetail.egress_health.unhealthy > 0 ? "is-alert" : ""}`.trim()}>
+                {matchedDetail.egress_health.healthy} / {matchedDetail.egress_health.total}
+              </strong>
+              <span className="proxy-kpi-sub mono tabular-nums">
+                异常 {matchedDetail.egress_health.unhealthy} · 禁用 {matchedDetail.egress_health.disabled} · 未知 {matchedDetail.egress_health.unknown}
+              </span>
+            </div>
+
+            <div className="proxy-kpi-cell">
+              <span className="proxy-kpi-label mono">公网 IP 与 DDNS</span>
+              <strong className="proxy-kpi-value mono tabular-nums">
+                {maskProxyIp(matchedDetail.ddns.current_public_ip, privacyMode)}
+              </strong>
+              <span className="proxy-kpi-sub mono tabular-nums">
+                <span className={`sq ${ddnsMeta.tone}`} aria-hidden="true" />{" "}
+                {ddnsMeta.label} · 检查 {formatProxyClockFromUnix(matchedDetail.ddns.last_checked_at)}
+              </span>
+              {matchedDetail.ddns.last_error && (
+                <span className="proxy-kpi-error mono" title={maskIpsInText(matchedDetail.ddns.last_error, privacyMode)}>
+                  {maskIpsInText(matchedDetail.ddns.last_error, privacyMode)}
+                </span>
+              )}
+            </div>
+          </section>
+
+          <ProxyBindingsSection
+            detail={matchedDetail}
+            bindingJob={matchedBindingJob}
+            privacyMode={privacyMode}
+            busyAction={busyAction}
+            onOpenSyncModal={() => {
+              setActionError("");
+              setBindingSyncModalOpen(true);
+            }}
+            onOpenRoutesModal={() => {
+              setActionError("");
+              setRouteAllocationModalOpen(true);
+            }}
+            onRecover={() => void runBindingRecover()}
+            onCancelJob={() => setBindingCancelConfirmOpen(true)}
+          />
+
+          <ProxyLineMetricsSection
+            coreId={matchedDetail.core_id}
+            privacyMode={privacyMode}
+            syncKey={syncKey}
+          />
+
+          <section className="proxy-section" aria-label="出口健康矩阵">
+            <div className="proxy-section-header">
+              <div className="proxy-section-title">
+                <h2>出口健康矩阵</h2>
+                <span className="mono tabular-nums">{matchedDetail.egresses.length} 个出口</span>
+              </div>
+              <span className="proxy-section-note mono">
+                指标口径：健康率 / 探测失败率（按 10m · 1h · 24h · 7d 窗口统计）
+                {detailLoading ? " · 刷新中" : ""}
+              </span>
+            </div>
+
+            {matchedDetail.egresses.length === 0 ? (
+              <div className="proxy-section-empty">
+                该 Core 尚未配置槽位绑定，请前往「设置 → 代理网络」添加出口槽位。
+              </div>
+            ) : (
+              <div className="proxy-egress-matrix">
+                <div className="proxy-egress-head mono" aria-hidden="true">
+                  <span>出口与槽位</span>
+                  <span>目标地址</span>
+                  <span>承载端口</span>
+                  <span>最近探测</span>
+                  <span>健康率 / 探测失败率 (10m · 1h · 24h · 7d)</span>
+                  <span>禁用状态</span>
+                  <span>操作</span>
+                </div>
+                {matchedDetail.egresses.map((egress) => {
+                  const isDisabled = egress.disabled || egress.manual_disabled || egress.auto_disabled;
+                  const probeTone = egress.last_ok === true ? "green" : egress.last_ok === false ? "red" : "gray";
+                  const probeText = egress.last_ok === true ? "可用" : egress.last_ok === false ? "失败" : "未探测";
+                  return (
+                    <article
+                      key={egress.egress_id}
+                      className={`proxy-egress-row ${isDisabled ? "is-disabled" : egress.last_ok === false ? "is-unhealthy" : ""}`.trim()}
+                    >
+                      <div className="proxy-egress-cell proxy-egress-identity">
+                        <div className="proxy-egress-name-line">
+                          <strong>{maskIpsInText(egress.name || egress.egress_id, privacyMode)}</strong>
+                          <span className="proxy-type-tag mono">
+                            {egress.egress_type === "direct" ? "直连" : "SOCKS5"}
+                          </span>
+                        </div>
+                        <span className="proxy-egress-sub mono">
+                          {egress.egress_id} · 主槽位 {egress.primary_slot_ids.join(", ") || "无"}
+                        </span>
+                      </div>
+
+                      <div className="proxy-egress-cell proxy-egress-address">
+                        <span className="proxy-mobile-label">地址</span>
+                        <span className="mono">{formatEgressAddress(egress, privacyMode)}</span>
+                      </div>
+
+                      <div className="proxy-egress-cell proxy-egress-ports">
+                        <span className="proxy-mobile-label">承载端口</span>
+                        <strong className="mono tabular-nums">{egress.active_port_count}</strong>
+                      </div>
+
+                      <div className="proxy-egress-cell proxy-egress-probe">
+                        <span className="proxy-mobile-label">最近探测</span>
+                        <div className="proxy-probe-line">
+                          <span className={`sq ${probeTone}`} aria-hidden="true" />
+                          <span>{probeText}</span>
+                          <span className="mono tabular-nums">{formatProxyLatency(egress.last_latency_ms)}</span>
+                        </div>
+                        <span className="proxy-egress-sub mono tabular-nums">
+                          {formatProxyClockFromUnix(egress.last_probe_at)}
+                        </span>
+                      </div>
+
+                      <div className="proxy-egress-cell proxy-egress-windows">
+                        <span className="proxy-mobile-label">窗口健康率 / 探测失败率</span>
+                        <div className="proxy-window-grid">
+                          {PROXY_WINDOW_KEYS.map((winKey) => {
+                            const stat = egress.windows?.[winKey];
+                            const hasSamples = Boolean(stat && stat.samples > 0);
+                            const lowHealth = hasSamples && stat.health_rate !== null && stat.health_rate < 80;
+                            return (
+                              <div key={winKey} className={`proxy-window-cell ${lowHealth ? "is-warn" : ""}`.trim()}>
+                                <span className="proxy-window-key mono">{winKey}</span>
+                                <strong className="mono tabular-nums">
+                                  {hasSamples ? `${formatProxyRate(stat.health_rate)} / ${formatProxyRate(stat.failure_rate)}` : "—"}
+                                </strong>
+                                <em className="mono tabular-nums">
+                                  {hasSamples ? `${formatProxyLatency(stat.avg_latency_ms, true)} · n=${stat.samples}` : "0 样本"}
+                                </em>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="proxy-egress-cell proxy-egress-disable-state">
+                        <span className="proxy-mobile-label">禁用状态</span>
+                        {!isDisabled ? (
+                          <span className="proxy-state-normal mono">正常参与路由</span>
+                        ) : (
+                          <div className="proxy-disable-stack">
+                            {egress.manual_disabled && (
+                              <div className="proxy-disable-item is-manual">
+                                <strong className="mono">
+                                  手工禁用 · {formatProxyDurationLeft(egress.manual_disabled_until)}
+                                </strong>
+                                {egress.manual_disabled_until !== null && (
+                                  <span className="mono">到期 {formatProxyUnixTime(egress.manual_disabled_until)}</span>
+                                )}
+                                {egress.manual_reason && <span>原因：{maskIpsInText(egress.manual_reason, privacyMode)}</span>}
+                              </div>
+                            )}
+                            {egress.auto_disabled && (
+                              <div className="proxy-disable-item is-auto">
+                                <strong className="mono">
+                                  自动禁用 · {formatProxyDurationLeft(egress.auto_disabled_until)}
+                                </strong>
+                                {egress.auto_disabled_until !== null && (
+                                  <span className="mono">到期 {formatProxyUnixTime(egress.auto_disabled_until)}</span>
+                                )}
+                                {egress.auto_reason && <span>原因：{maskIpsInText(egress.auto_reason, privacyMode)}</span>}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="proxy-egress-cell proxy-egress-actions">
+                        <button
+                          className="secondary-button"
+                          type="button"
+                          disabled={!canWrite || Boolean(busyAction)}
+                          title={!canWrite ? "Core 离线或不支持代理操作" : "手工禁用此出口"}
+                          onClick={() => {
+                            setActionError("");
+                            setDisableTarget({ coreId: matchedDetail.core_id, egress });
+                          }}
+                        >
+                          <ShieldOff size={14} aria-hidden="true" /> 手工禁用
+                        </button>
+                        {isDisabled && (
+                          <button
+                            className="primary-button"
+                            type="button"
+                            disabled={!canWrite || Boolean(busyAction)}
+                            title={!canWrite ? "Core 离线或不支持代理操作" : "解除当前禁用状态"}
+                            onClick={() => {
+                              setActionError("");
+                              setReleaseTarget({ coreId: matchedDetail.core_id, egress });
+                            }}
+                          >
+                            <ShieldAlert size={14} aria-hidden="true" /> 解除禁用
+                          </button>
+                        )}
+                      </div>
+
+                      {egress.last_error && (
+                        <div className="proxy-egress-error mono">
+                          最近探测异常：{maskIpsInText(egress.last_error, privacyMode)}
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          <section className="proxy-section" aria-label="DDNS 与 VPS Receiver 状态">
+            <div className="proxy-section-header">
+              <div className="proxy-section-title">
+                <h2>DDNS 与 VPS Receiver</h2>
+                <span className="mono tabular-nums">{receiverRows.length} 个关联节点</span>
+              </div>
+              <span className="proxy-section-note mono">
+                导出配置含明文 DDNS Token，前端不缓存或展示凭据
+              </span>
+            </div>
+
+            {receiverRows.length === 0 ? (
+              <div className="proxy-section-empty">
+                当前 Core 绑定的出口未关联任何 VPS Receiver。
+              </div>
+            ) : (
+              <div className="proxy-receiver-list">
+                {receiverRows.map((row) => {
+                  const statusTone = row.status === "synced"
+                    ? "green"
+                    : row.status === "error"
+                      ? "red"
+                      : row.status === "pending"
+                        ? "yellow"
+                        : "gray";
+                  const statusLabel = row.status === "synced"
+                    ? "已同步"
+                    : row.status === "error"
+                      ? "同步失败"
+                      : row.status === "pending"
+                        ? "等待同步"
+                        : row.status === "unreferenced"
+                          ? "未开启槽位 DDNS"
+                          : "DDNS 已关闭";
+                  return (
+                    <article className="proxy-receiver-row" key={row.id}>
+                      <div className="proxy-receiver-main">
+                        <div className="proxy-receiver-title">
+                          <span className={`sq ${statusTone}`} aria-hidden="true" />
+                          <strong>{maskIpsInText(row.name, privacyMode)}</strong>
+                          <span className="proxy-core-tab-id mono">{row.id}</span>
+                          <span className="proxy-type-tag mono">v{row.protocolVersion}</span>
+                          <span className="proxy-type-tag mono">{statusLabel}</span>
+                        </div>
+                        <div className="proxy-receiver-meta mono tabular-nums">
+                          <span>LAN 端口 {row.config?.ddns_api_port_lan ?? "—"}</span>
+                          <span>WAN 端口 {row.config?.ddns_api_port_wan ?? "—"}</span>
+                          <span>同步 IP {row.syncedIp ? maskProxyIp(row.syncedIp, privacyMode) : "未同步"}</span>
+                          <span>上次同步 {formatProxyUnixTime(row.lastSyncedAt)}</span>
+                          {row.endpoint && <span>接口 {maskProxyEndpoint(row.endpoint, privacyMode)}</span>}
+                        </div>
+                        {row.protocolVersion === 2 && (row.activeSources !== null || row.lastRevokedSources !== null) && (
+                          <div className="proxy-receiver-sources">
+                            <ReceiverV2SourcePanels
+                              lastRevokedSources={row.lastRevokedSources}
+                              lastRevokedAt={row.lastRevokedAt}
+                              syncedSources={row.activeSources}
+                              lastSyncedAt={row.lastSyncedAt}
+                              canRevoke={row.canRevoke}
+                              revokeDisabledReason={row.revokeDisabledReason}
+                              busy={Boolean(busyAction)}
+                              privacyMode={privacyMode}
+                              onRequestRevoke={(sourceId) => openRevokeModal(row.id, row.name, sourceId)}
+                            />
+                            {!row.canRevoke && row.revokeDisabledReason && (
+                              <div className="proxy-v2-inline-hint mono">{row.revokeDisabledReason}</div>
+                            )}
+                          </div>
+                        )}
+                        {row.lastError && (
+                          <div className="proxy-receiver-error mono">
+                            同步错误：{maskIpsInText(row.lastError, privacyMode)}
+                          </div>
+                        )}
+                      </div>
+                      <div className="proxy-receiver-actions">
+                        <button
+                          className="secondary-button"
+                          type="button"
+                          disabled={!row.canExport || Boolean(busyAction)}
+                          title={row.canExport ? "下载该 VPS Receiver 的兼容配置 JSON" : row.exportDisabledReason}
+                          onClick={() => {
+                            setActionError("");
+                            setExportTarget(row);
+                          }}
+                        >
+                          <Download size={14} aria-hidden="true" /> 下载 VPS 配置
+                        </button>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        </>
+      )}
+
+      {globalV2Section}
+
+      {restartSnapshot && restartSnapshot.coreId === selectedCoreId && (
+        <RestartGatewayConfirmModal
+          snapshot={restartSnapshot}
+          stale={isRestartSnapshotStale(restartSnapshot, matchedDetail)}
+          privacyMode={privacyMode}
+          error={actionError ? maskIpsInText(actionError, privacyMode) : ""}
+          busy={busyAction === "restart"}
+          onCancel={() => { if (busyAction !== "restart") setRestartSnapshot(null); }}
+          onConfirm={() => void confirmRestart()}
+        />
+      )}
+
+      {disableTarget && disableTarget.coreId === selectedCoreId && (
+        <DisableEgressModal
+          egress={disableTarget.egress}
+          privacyMode={privacyMode}
+          busy={busyAction === "disable"}
+          onCancel={() => { if (busyAction !== "disable") setDisableTarget(null); }}
+          onConfirm={(payload) => void confirmDisable(payload)}
+        />
+      )}
+
+      {releaseTarget && releaseTarget.coreId === selectedCoreId && (
+        <ReleaseEgressModal
+          egress={releaseTarget.egress}
+          privacyMode={privacyMode}
+          busy={busyAction === "release"}
+          onCancel={() => { if (busyAction !== "release") setReleaseTarget(null); }}
+          onConfirm={(payload) => void confirmRelease(payload)}
+        />
+      )}
+
+      {exportTarget && (
+        <ExportReceiverConfirmModal
+          receiver={exportTarget}
+          privacyMode={privacyMode}
+          busy={busyAction === "export"}
+          onCancel={() => { if (busyAction !== "export") setExportTarget(null); }}
+          onConfirm={() => void confirmExport()}
+        />
+      )}
+
+      {revokeSnapshot && (
+        <RevokeSourceConfirmModal
+          snapshot={revokeSnapshot}
+          privacyMode={privacyMode}
+          error={revokeModalError}
+          busy={busyAction === "revoke"}
+          onCancel={() => {
+            if (busyAction !== "revoke") {
+              setRevokeSnapshot(null);
+              setRevokeModalError("");
+            }
+          }}
+          onConfirm={() => void confirmRevoke()}
+        />
+      )}
+
+      {bindingSyncModalOpen && matchedDetail && matchedDetail.configured && (
+        <BindingSyncModal
+          coreId={matchedDetail.core_id}
+          coreName={matchedDetail.name || matchedDetail.core_id}
+          slots={matchedDetail.config_summary?.slots ?? []}
+          initialSsClientHost={matchedDetail.config_summary?.ss_client_host ?? ""}
+          initialStrategy={matchedDetail.config_summary?.allocation_strategy ?? "fixed_slot_with_fallback"}
+          gatewayEnabled={matchedDetail.enabled}
+          ssProvisionSupported={Boolean(matchedDetail.ss_provision_supported)}
+          job={matchedBindingJob}
+          nodes={nodes}
+          privacyMode={privacyMode}
+          onJobChange={(nextJob) => {
+            if (selectedCoreIdRef.current !== matchedDetail.core_id) return;
+            prevBindingJobRef.current = nextJob;
+            setBindingJob(nextJob);
+          }}
+          onRefreshCore={async () => {
+            await loadProxyState(matchedDetail.core_id, { silent: true });
+            onNodesChanged?.();
+          }}
+          onClose={() => setBindingSyncModalOpen(false)}
+        />
+      )}
+
+      {routeAllocationModalOpen && matchedDetail && matchedDetail.configured && (
+        <RouteAllocationModal
+          coreId={matchedDetail.core_id}
+          coreName={matchedDetail.name || matchedDetail.core_id}
+          slots={matchedDetail.config_summary?.slots ?? []}
+          initialStrategy={matchedDetail.config_summary?.allocation_strategy ?? "fixed_slot_with_fallback"}
+          privacyMode={privacyMode}
+          onApplied={async (result) => {
+            setRouteAllocationModalOpen(false);
+            const targetSummary = result.route_change_count > 0
+              ? `${result.route_change_count} 处线路映射（涉及 ${result.updated_ports.length} 个端口）`
+              : "线路策略配置";
+            setActionNotice(formatRouteUpdateNotice(result, targetSummary));
+            await loadProxyState(matchedDetail.core_id, { silent: true });
+            onNodesChanged?.();
+          }}
+          onClose={() => setRouteAllocationModalOpen(false)}
+        />
+      )}
+
+      {bindingCancelConfirmOpen && matchedBindingJob && (
+        <ConfirmModal
+          title="确认取消端口绑定维护？"
+          description={`核心：${selectedCoreLabel} (${matchedBindingJob.core_id})`}
+          body={matchedBindingJob.state === "provisioning"
+            ? "当前正在写入模拟器配置，取消维护将中止当前操作并进入「需要恢复」状态。"
+            : "取消维护后将停止后续节点的写入任务，并恢复调度中心原运行状态。"}
+          confirmText="确认取消维护"
+          busy={busyAction === "binding_cancel"}
+          onCancel={() => { if (busyAction !== "binding_cancel") setBindingCancelConfirmOpen(false); }}
+          onConfirm={() => void confirmBindingCancel()}
+        />
+      )}
+    </div>
+  );
+}
+
+function ReceiverV2SourcePanels({
+  lastRevokedSources,
+  lastRevokedAt,
+  syncedSources,
+  lastSyncedAt,
+  canRevoke,
+  revokeDisabledReason,
+  busy,
+  privacyMode,
+  onRequestRevoke,
+}: {
+  lastRevokedSources: Record<string, string> | null;
+  lastRevokedAt: string | null;
+  syncedSources: Record<string, string> | null;
+  lastSyncedAt: number | null;
+  canRevoke: boolean;
+  revokeDisabledReason: string;
+  busy: boolean;
+  privacyMode: boolean;
+  onRequestRevoke: (sourceId: string) => void;
+}) {
+  const revokedEntries = sortedSourceEntries(lastRevokedSources);
+  const syncedEntries = sortedSourceEntries(syncedSources);
+
+  return (
+    <div className="proxy-v2-sources-wrap">
+      {revokedEntries !== null && (
+        <div className="proxy-source-group is-revoked">
+          <div className="proxy-source-group-head">
+            <span className="proxy-source-kind-tag is-revoked mono">最新撤销回执</span>
+            <span className="proxy-source-time mono tabular-nums">
+              {lastRevokedAt ? formatProxyIsoTime(lastRevokedAt) : "时间未知"}
+            </span>
+          </div>
+          {revokedEntries.length === 0 ? (
+            <span className="proxy-v2-muted mono">来源表为空</span>
+          ) : (
+            <div className="proxy-source-items">
+              {revokedEntries.map(([sourceId, ip]) => (
+                <div className="proxy-source-item" key={`revoked-${sourceId}`}>
+                  <span className="proxy-source-item-id mono">{sourceId}</span>
+                  <span className="proxy-source-item-ip mono tabular-nums">{maskProxyIp(ip, privacyMode)}</span>
+                  <button
+                    className="secondary-button proxy-source-revoke-btn"
+                    type="button"
+                    disabled={!canRevoke || busy}
+                    title={canRevoke ? `撤销来源 ${sourceId}` : revokeDisabledReason}
+                    onClick={() => onRequestRevoke(sourceId)}
+                  >
+                    撤销
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {syncedEntries !== null && (
+        <div className="proxy-source-group is-synced">
+          <div className="proxy-source-group-head">
+            <span className="proxy-source-kind-tag mono">上次同步</span>
+            <span className="proxy-source-time mono tabular-nums">
+              {formatProxyUnixTime(lastSyncedAt)}
+            </span>
+          </div>
+          {syncedEntries.length === 0 ? (
+            <span className="proxy-v2-muted mono">来源表为空</span>
+          ) : (
+            <div className="proxy-source-items">
+              {syncedEntries.map(([sourceId, ip]) => (
+                <div className="proxy-source-item" key={`synced-${sourceId}`}>
+                  <span className="proxy-source-item-id mono">{sourceId}</span>
+                  <span className="proxy-source-item-ip mono tabular-nums">{maskProxyIp(ip, privacyMode)}</span>
+                  <button
+                    className="secondary-button proxy-source-revoke-btn"
+                    type="button"
+                    disabled={!canRevoke || busy}
+                    title={canRevoke ? `撤销来源 ${sourceId}` : revokeDisabledReason}
+                    onClick={() => onRequestRevoke(sourceId)}
+                  >
+                    撤销
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function pickCoreId(cores: ProxyCoreOverview[], current: string): string {
+  if (current && cores.some((item) => item.core_id === current)) {
+    return current;
+  }
+  return cores.find((item) => item.configured)?.core_id ?? cores[0]?.core_id ?? "";
+}

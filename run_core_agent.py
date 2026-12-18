@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import re
+import signal
 import ssl
 import sys
 from collections import OrderedDict
@@ -58,13 +59,17 @@ from ldplayer2_core.live_capture import (
     resolve_live_input_dimensions,
     resize_image_to_max_edge,
 )
+from ldplayer2_core.proxy_bridge import PROXY_COMMANDS, ProxyBridge
 from ldplayer2_core.safe_command_api import LDPlayerCommandAPI
 from ldplayer2_core.screenshot_paths import resolve_screenshot_path, validate_screenshot_name
+from ldplayer2_core.shadowsocks_provision import PROVISION_COMMANDS, ShadowsocksProvision
 from ldplayer2_core.utils import CommandExecutionError
 
 
 READ_ONLY_TEST_COMMANDS = ("get_running_list",)
 SKIPPED_TEST_COMMANDS = {
+    *PROXY_COMMANDS,
+    *PROVISION_COMMANDS,
     "globalsetting",
     "launch",
     "quit",
@@ -95,13 +100,19 @@ COMMAND_PRIORITY_INSPECTION = 0
 COMMAND_PRIORITY_NORMAL = 1
 COMMAND_PRIORITY_LIVE = 2
 CORE_COMMAND_QUEUE_LIMIT = 128
+PROXY_COMMAND_QUEUE_LIMIT = 32
 IDEMPOTENCY_RESULT_CACHE_LIMIT = 256
 MAX_COMMAND_DEADLINE_SECONDS = 300.0
 COMMAND_DEADLINE_CLOCK_SKEW_SECONDS = 30.0
 IDEMPOTENCY_KEY_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
-INSPECT_FRAME_CACHE_LIMIT = 32
+INSPECT_FRAME_CACHE_MIN_LIMIT = 32
+INSPECT_FRAME_CACHE_MAX_LIMIT = 256
+INSPECT_FRAME_CACHE_LIMIT = INSPECT_FRAME_CACHE_MIN_LIMIT
+LIVE_STREAM_STOP_TIMEOUT_SECONDS = 0.5
 T = TypeVar("T")
 COMMAND_NAME_PATTERN = re.compile(r"[a-z][a-z0-9_]{0,63}")
+CONTROL_WS_LOGGER = logging.getLogger("ldplayer2.core_agent.control_transport")
+CONTROL_WS_LOGGER.setLevel(logging.INFO)  # DEBUG transport frames can contain Core and gateway credentials.
 
 
 class CoreAgentLogFilter(logging.Filter):
@@ -448,6 +459,13 @@ def load_core_agent_config(path: str | Path) -> CoreAgentConfig:
     return load_core_agent_config_result(path).value
 
 
+@dataclass
+class PendingCommand:
+    proxy: bool
+    cancellation: asyncio.Event
+    count: int = 1
+
+
 class CoreAgent:
     def __init__(
         self,
@@ -462,16 +480,20 @@ class CoreAgent:
         self.config = config
         self.config_path = Path(config_path)
         self.test_mode = test_mode
+        self.proxy_bridge = None if test_mode or not ProxyBridge.available() else ProxyBridge(
+            self.config_path.parent / "data" / "proxy" / config.core_id, config.core_id,
+        )
         self.logger = logger or logging.getLogger(f"{CORE_AGENT_LOGGER_NAME}.{config.core_id}")
         if not self.logger.handlers:
             self.logger.addHandler(logging.NullHandler())
         self.commands = LDPlayerCommandAPI(paths=config.paths, global_settings=config.global_settings)
+        self._adb_coordinator = AdbServerCoordinator()
         self._raw_live_commands = None
         self.raw_live_capturer = raw_live_capturer
         self.h264_live_capturer = h264_live_capturer
         # A mock with an LDPlayerCommandAPI spec passes isinstance without using real commands.
         if raw_live_capturer is None and not self.test_mode and issubclass(type(self.commands), safe_command_api.LDPlayerCommandAPI):
-            server_coordinator = AdbServerCoordinator()
+            server_coordinator = self._adb_coordinator
             self.raw_live_capturer = AdbRawScreencapCapturer(
                 adb_executable=lambda: getattr(self.commands.paths, "adb", None),
                 server_coordinator=server_coordinator,
@@ -484,7 +506,8 @@ class CoreAgent:
             self._raw_live_commands = self.commands
         self._live_stream_task: asyncio.Task | None = None
         self._live_stream_session_id: str | None = None
-        self._live_stream_keyframe_event = asyncio.Event()
+        self._live_stream_keyframe_event: asyncio.Event | None = None
+        self._retiring_live_tasks: set[asyncio.Task] = set()
         self.cpu_affinity = CPUAffinityController()
         self.config_applied = True
         self.config_updated_at: str | None = None
@@ -494,9 +517,10 @@ class CoreAgent:
         self.last_preview_status: dict[str, Any] | None = None
         self._send_lock: asyncio.Lock | None = None
         self._command_sequence = count()
-        self._command_cancellations: dict[str, asyncio.Event] = {}
+        self._pending_commands: dict[str, PendingCommand] = {}
         self._idempotency_results: OrderedDict[str, tuple[str, dict[str, Any]]] = OrderedDict()
         self._inspect_frame_cache: OrderedDict[int, tuple[str, np.ndarray, int, str]] = OrderedDict()
+        self._online_node_count = 0
         self._preview_http_client: httpx.Client | None = None
         self._preview_http_lock = Lock()
         self._closed = False
@@ -505,6 +529,10 @@ class CoreAgent:
 
     async def run_forever(self) -> None:
         try:
+            if self.proxy_bridge is not None:
+                result = await ShadowsocksProvision(self.commands, self.proxy_bridge).recover()
+                if not result["ok"]:
+                    self.logger.warning("Shadowsocks binding recovery pending: %s", result["error"])
             while True:
                 try:
                     await self._run_once()
@@ -515,8 +543,13 @@ class CoreAgent:
                     await asyncio.sleep(5)
         finally:
             try:
-                self.close()
+                await self._stop_live_stream()
+                if self._retiring_live_tasks:
+                    _, pending = await asyncio.wait(self._retiring_live_tasks, timeout=LIVE_STREAM_STOP_TIMEOUT_SECONDS)
+                    if pending:
+                        self.logger.warning("%s live capture tasks still cleaning up at shutdown", len(pending))
             finally:
+                self.close()
                 self._status("核心已退出")
 
     def close(self) -> None:
@@ -532,7 +565,9 @@ class CoreAgent:
             self.config.backend_ws_url,
             self.test_mode,
         )
-        async with websockets.connect(self.config.backend_ws_url, ssl=self._ssl_context("ws")) as websocket:
+        async with websockets.connect(
+            self.config.backend_ws_url, ssl=self._ssl_context("ws"), logger=CONTROL_WS_LOGGER,
+        ) as websocket:
             self._send_lock = asyncio.Lock()
             await websocket.send(json.dumps({
                 "type": "core.hello",
@@ -544,7 +579,7 @@ class CoreAgent:
             }, ensure_ascii=False))
             hello = json.loads(await websocket.recv())
             if hello.get("type") != "core.hello.ok":
-                raise RuntimeError(f"unexpected backend hello: {hello}")
+                raise RuntimeError("unexpected backend hello")
             self.logger.info("backend hello accepted")
             await self._apply_config_message(websocket, hello)
             self.logger.info("core connected to backend")
@@ -553,12 +588,17 @@ class CoreAgent:
             command_queue: asyncio.PriorityQueue[tuple[int, int, dict[str, Any] | None]] = asyncio.PriorityQueue(
                 maxsize=CORE_COMMAND_QUEUE_LIMIT
             )
+            proxy_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=PROXY_COMMAND_QUEUE_LIMIT)
             heartbeat_task = asyncio.create_task(self._heartbeat_loop(websocket))
             worker_task = asyncio.create_task(self._command_worker(websocket, command_queue))
-            reader_task = asyncio.create_task(self._websocket_reader(websocket, command_queue))
+            proxy_worker_task = asyncio.create_task(self._command_worker(websocket, proxy_queue))
+            reader_task = asyncio.create_task(self._websocket_reader(websocket, command_queue, proxy_queue))
+            tasks = {reader_task, heartbeat_task, worker_task, proxy_worker_task}
+            if self.proxy_bridge is not None:
+                tasks.add(asyncio.create_task(self._proxy_status_loop(websocket, self.proxy_bridge)))
             try:
-                done, pending = await asyncio.wait(
-                    {reader_task, heartbeat_task, worker_task},
+                done, _ = await asyncio.wait(
+                    tasks,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 for task in done:
@@ -567,29 +607,25 @@ class CoreAgent:
                         raise exception
                 if worker_task in done:
                     raise RuntimeError("core command worker exited unexpectedly")
+                if proxy_worker_task in done:
+                    raise RuntimeError("core proxy command worker exited unexpectedly")
                 if heartbeat_task in done:
                     raise RuntimeError("core heartbeat loop exited unexpectedly")
-                for task in pending:
-                    task.cancel()
             finally:
                 self.logger.info("core websocket loop ending")
-                try:
-                    await self._enqueue_command(command_queue, None)
-                except asyncio.QueueFull:
-                    pass
-                reader_task.cancel()
-                heartbeat_task.cancel()
-                worker_task.cancel()
-                await asyncio.gather(reader_task, heartbeat_task, worker_task, return_exceptions=True)
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
                 self._inspect_frame_cache.clear()
                 await self._stop_live_stream()
-                self._command_cancellations.clear()
+                self._pending_commands.clear()
                 self._send_lock = None
 
     async def _websocket_reader(
         self,
         websocket: Any,
         command_queue: Any,
+        proxy_queue: asyncio.Queue[dict[str, Any]] | None = None,
     ) -> None:
         async for raw_message in websocket:
             message = json.loads(raw_message)
@@ -599,16 +635,19 @@ class CoreAgent:
             if message_type == "command.request":
                 try:
                     self._validate_command_request(message)
-                    await self._enqueue_command(command_queue, message)
+                    queue = proxy_queue if proxy_queue is not None and message["command"] in PROXY_COMMANDS else command_queue
+                    await self._enqueue_command(queue, message)
                 except asyncio.QueueFull:
                     await self._send_json(websocket, self._rejected_command_result(message, "command queue is full"))
-                except (TypeError, ValueError) as error:
+                except (TypeError, ValueError, IdempotencyConflictError) as error:
                     await self._send_json(websocket, self._rejected_command_result(message, str(error)))
             elif message_type == "command.cancel":
                 self._cancel_command(message)
             elif message_type == "core.config.update":
                 self.logger.info("core config update message received")
                 await self._apply_config_message(websocket, message)
+            elif message_type == "core.proxy.config.update" and self.proxy_bridge is not None:
+                await self.proxy_bridge.save_desired(message.get("payload"))
             elif message_type == "live.start" and not self.test_mode:
                 payload = message.get("payload")
                 if isinstance(payload, dict):
@@ -622,6 +661,7 @@ class CoreAgent:
                 if (
                     isinstance(payload, dict) and isinstance(payload.get("session_id"), str)
                     and payload["session_id"] == self._live_stream_session_id
+                    and self._live_stream_keyframe_event is not None
                 ):
                     self._live_stream_keyframe_event.set()
 
@@ -647,26 +687,31 @@ class CoreAgent:
         await self._stop_live_stream()
         fps_limit = 8.0 if compression_mode == "core" else 3.0
         self._live_stream_session_id = session_id
-        self._live_stream_keyframe_event.clear()
+        keyframe_event = self._live_stream_keyframe_event = asyncio.Event()
         self._live_stream_task = asyncio.create_task(self._run_live_stream(
-            session_id, node_id, max_edge, quality, compression_mode, min(fps_limit, max_fps or fps_limit), codec=codec,
+            session_id, node_id, max_edge, quality, compression_mode, min(fps_limit, max_fps or fps_limit),
+            codec=codec, keyframe_event=keyframe_event,
         ))
 
     async def _stop_live_stream(self, session_id: str | None = None) -> None:
         task = self._live_stream_task
         if task is None or (session_id is not None and session_id != self._live_stream_session_id):
             return
+        self._live_stream_task = self._live_stream_session_id = self._live_stream_keyframe_event = None
+        self._retiring_live_tasks.add(task)
+        task.add_done_callback(self._retire_live_stream)
         if not task.cancelling():
             task.cancel()
-        await asyncio.shield(asyncio.gather(task, return_exceptions=True))
-        if self._live_stream_task is task:
-            # A task cancelled before its first step never enters its finally block.
-            self._live_stream_task = None
-            self._live_stream_session_id = None
+        await asyncio.wait((task,), timeout=LIVE_STREAM_STOP_TIMEOUT_SECONDS)
+
+    def _retire_live_stream(self, task: asyncio.Task) -> None:
+        self._retiring_live_tasks.discard(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            self.logger.warning("live stream cleanup failed: %s", error, exc_info=error)
 
     async def _run_live_stream(
         self, session_id: str, node_id: int, max_edge: int, quality: int, compression_mode: str, fps: float,
-        *, codec: str = "jpeg",
+        *, codec: str = "jpeg", keyframe_event: asyncio.Event,
     ) -> None:
         backend_url = urlsplit(self.config.backend_ws_url)
         stream_url = backend_url._replace(
@@ -692,7 +737,8 @@ class CoreAgent:
 
                 send_lock = asyncio.Lock()
                 inputs: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=2)
-                display_state: dict[str, tuple[int, int] | None] = {"display": None, "frame": None}
+                display_state: dict[str, tuple[int, int] | None] = {"display": None, "sent_frame": None}
+                force_next_frame = asyncio.Event()
 
                 async def send(data: str | bytes) -> None:
                     async with send_lock:
@@ -727,6 +773,8 @@ class CoreAgent:
                         payload = await inputs.get()
                         try:
                             ack = await self._execute_live_input(node_id, payload, display_state)
+                            if ack["ok"]:
+                                force_next_frame.set()
                         except Exception as error:
                             self.logger.warning("live input failed node_id=%s: %s", node_id, error)
                             ack = self._live_input_ack(payload, ok=False, error=str(error)[:256])
@@ -736,13 +784,14 @@ class CoreAgent:
                     if codec == "h264":
                         capturer = self._active_h264_capturer()
                         if capturer is not None:
-                            if await self._send_live_h264_frames(send, capturer, node_id, max_edge, display_state):
+                            if await self._send_live_h264_frames(send, capturer, node_id, max_edge, display_state, keyframe_event):
                                 return
                         else:
                             self.logger.warning("live H.264 unavailable node_id=%s, switching to JPEG", node_id)
                     await self._send_live_frames(
                         send, node_id, max_edge, quality, compression_mode, fps, display_state, session_id=session_id,
                         force_codec_meta="jpeg" if codec == "h264" else None,
+                        force_next_frame=force_next_frame,
                     )
 
                 recv_task = asyncio.create_task(receive_until_closed())
@@ -762,8 +811,7 @@ class CoreAgent:
             self.logger.warning("live stream ended node_id=%s error=%s", node_id, error)
         finally:
             if self._live_stream_task is asyncio.current_task():
-                self._live_stream_task = None
-                self._live_stream_session_id = None
+                self._live_stream_task = self._live_stream_session_id = self._live_stream_keyframe_event = None
 
     @staticmethod
     def _live_input_ack(payload: dict[str, Any], **result: Any) -> dict[str, Any]:
@@ -790,6 +838,8 @@ class CoreAgent:
                 await method(node_id, key)
                 return self._live_input_ack(payload, ok=True, key=key)
 
+            if display_state["sent_frame"] is None:
+                return self._live_input_ack(payload, ok=False, error="画面切换中，请稍候")
             if display_state["display"] is None:
                 probe = getattr(capturer, "probe_display_size", None)
                 if callable(probe):
@@ -797,7 +847,19 @@ class CoreAgent:
                     # A full-resolution JPEG frame may have supplied dimensions during the probe.
                     if display_state["display"] is None:
                         display_state["display"] = probed
-            dimensions = resolve_live_input_dimensions(display_state["display"], display_state["frame"])
+            sent_frame = display_state["sent_frame"]
+            if sent_frame is None:
+                return self._live_input_ack(payload, ok=False, error="画面切换中，请稍候")
+            if "frame_width" in payload or "frame_height" in payload:
+                fw, fh = payload.get("frame_width"), payload.get("frame_height")
+                sw, sh = sent_frame
+                if not (
+                    type(fw) is int and 1 <= fw <= 4096 and type(fh) is int and 1 <= fh <= 4096
+                    and (fw > fh) == (sw > sh) and (fw == fh) == (sw == sh)
+                    and abs(fw / fh - sw / sh) <= 0.03
+                ):
+                    return self._live_input_ack(payload, ok=False, error="画面方向或分辨率已变化，请重试")
+            dimensions = resolve_live_input_dimensions(display_state["display"], sent_frame)
             if dimensions is None:
                 return self._live_input_ack(payload, ok=False, error="无法确认模拟器分辨率")
             if action == "tap":
@@ -835,14 +897,9 @@ class CoreAgent:
 
     async def _send_live_h264_frames(
         self, send: Callable[[str | bytes], Awaitable[None]], capturer: AdbH264StreamCapturer, node_id: int,
-        max_edge: int, display_state: dict[str, tuple[int, int] | None],
+        max_edge: int, display_state: dict[str, tuple[int, int] | None], keyframe_event: asyncio.Event,
     ) -> bool:
         """Return False only when JPEG should take over before the first media packet."""
-        keyframe_event = self._live_stream_keyframe_event
-        probed = await capturer.probe_display_size(node_id)
-        if probed is not None:
-            display_state["display"] = probed
-        width, height = compute_h264_dimensions(*(probed or (1280, 720)), max_edge)
         bitrate = h264_target_bitrate(max_edge)
         muxer = Fmp4Muxer()
         sent_media = False
@@ -852,8 +909,12 @@ class CoreAgent:
         stat_send_ms = 0.0
         while True:
             keyframe_event.clear()
+            display_state["sent_frame"] = None
             segment_sent = False
             try:
+                probed = await capturer.probe_display_size(node_id)
+                display_state["display"] = probed
+                width, height = compute_h264_dimensions(*(probed or (1280, 720)), max_edge)
                 async with aclosing(capturer.stream_segment(
                     node_id, width, height, bitrate, cancel_event=keyframe_event,
                 )) as stream:
@@ -874,7 +935,7 @@ class CoreAgent:
                                 continue
                             if (init := muxer.update_init(au.sps, au.pps)) is not None:
                                 generation, mime, display_width, display_height, init_bytes = init
-                                display_state["frame"] = (display_width, display_height)
+                                display_state["sent_frame"] = None
                                 await send(json.dumps({
                                     "type": "live.meta", "capture_mode": "h264", "codec": "h264",
                                     "codec_mime": mime, "width": display_width, "height": display_height,
@@ -888,6 +949,8 @@ class CoreAgent:
                             )
                             sending = perf_counter()
                             await send(packet)
+                            if au.is_keyframe:
+                                display_state["sent_frame"] = (display_width, display_height)
                             stat_send_ms += (perf_counter() - sending) * 1000.0
                             stat_frames += 1
                             stat_bytes += len(packet)
@@ -923,6 +986,7 @@ class CoreAgent:
         self, send: Callable[[str | bytes], Awaitable[None]], node_id: int, max_edge: int, quality: int,
         compression_mode: str, fps: float, display_state: dict[str, tuple[int, int] | None],
         *, session_id: str | None = None, force_codec_meta: str | None = None,
+        force_next_frame: asyncio.Event | None = None,
     ) -> None:
         capturer = self._active_raw_capturer()
         previous_thumb = None
@@ -930,6 +994,9 @@ class CoreAgent:
         width = height = 0
         static_since = None
         last_sent_at = 0.0
+        last_frame_sent_at = 0.0
+        if force_next_frame is None:
+            force_next_frame = asyncio.Event()
         reported_capture_mode: str | None = None
         first_raw_succeeded = False
         failures = 0
@@ -952,13 +1019,17 @@ class CoreAgent:
         ) -> None:
             nonlocal previous_thumb, previous_size, width, height
             nonlocal static_since, last_sent_at, reported_capture_mode
+            nonlocal last_frame_sent_at, failures
             nonlocal stats_window_started, stat_captured, stat_sent, stat_skipped
             nonlocal stat_capture_ms, stat_encode_ms, stat_send_ms, stat_bytes
+
+            forced = force_next_frame.is_set() or frame_tick - last_frame_sent_at >= 10.0
+            force_next_frame.clear()
 
             def _prepare_frame() -> tuple[bool, np.ndarray, tuple[int, int], bytes | None, int, int]:
                 thumb = compute_motion_thumb(frame_view, channels_order=frame_order)
                 source_size = frame_view.shape[:2]
-                if source_size == previous_size and is_frame_static(previous_thumb, thumb):
+                if not forced and source_size == previous_size and is_frame_static(previous_thumb, thumb):
                     return True, thumb, source_size, None, 0, 0
                 if frame_pixel_format is not None:
                     resized = resize_image_to_max_edge(frame_view, max_edge)
@@ -999,9 +1070,13 @@ class CoreAgent:
                 t_send0 = perf_counter()
                 assert data is not None
                 await send(data)
+                raw_h, raw_w = source_size
+                display_state["display"] = (raw_w, raw_h)
+                display_state["sent_frame"] = (out_w, out_h)
+                failures = 0
                 send_ms = (perf_counter() - t_send0) * 1000.0
                 previous_thumb, previous_size = thumb, source_size
-                last_sent_at = perf_counter()
+                last_sent_at = last_frame_sent_at = perf_counter()
                 stat_sent += 1
                 stat_encode_ms += encode_ms
                 stat_send_ms += send_ms
@@ -1064,8 +1139,6 @@ class CoreAgent:
                         view = await self._capture_live_fallback(node_id, session_id=session_id)
                         pixel_format = None
                         order = "bgr"
-                    raw_h, raw_w = view.shape[:2]
-                    display_state["display"] = display_state["frame"] = (raw_w, raw_h)
                     capture_ms = (perf_counter() - t_cap0) * 1000.0
                     if in_flight is not None:
                         await in_flight
@@ -1076,7 +1149,6 @@ class CoreAgent:
                         in_flight = asyncio.create_task(
                             process_and_send(view, pixel_format, order, capture_mode, capture_ms, tick)
                         )
-                    failures = 0
                 except (CommandExecutionError, OSError, TimeoutError, ValueError, RuntimeError, cv2.error) as error:
                     if in_flight is not None:
                         in_flight.cancel()
@@ -1102,34 +1174,47 @@ class CoreAgent:
             if clean:
                 suffix = f"_{clean}"
         screenshot_name, _ = self._resolve_screenshot_target(f"{self.config.core_id}_{node_id}_livestream{suffix}")
+        png_bytes = await self._capture_temporary_png(node_id, screenshot_name)
+        if png_bytes is None:
+            raise ValueError("live screenshot was not moved to temp")
+        image = await asyncio.to_thread(cv2.imdecode, np.frombuffer(png_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if image is None:
+            raise ValueError("live screenshot could not be decoded")
+        return image
+
+    async def _capture_temporary_png(
+        self, node_id: int, screenshot_name: str, *, status: dict[str, Any] | None = None,
+    ) -> bytes | None:
         paths = self.commands.paths
 
-        async def move_and_read() -> bytes:
+        async def move_and_read() -> bytes | None:
             if not await self.commands.move_shared_screenshot_to_temp(screenshot_name):
-                raise ValueError("live screenshot was not moved to temp")
-            _, png_path = self._resolve_existing_screenshot(screenshot_name)
+                return None
+            if status is not None:
+                status["moved_to_host"] = True
+            png_path = resolve_screenshot_path(paths.temp_folder, screenshot_name)
             return await asyncio.to_thread(png_path.read_bytes)
 
         try:
             await self.commands.screencap_to_shared_pictures(node_id, screenshot_name)
             read = asyncio.create_task(move_and_read())
             try:
-                png_bytes = await asyncio.shield(read)
+                return await asyncio.shield(read)
             except asyncio.CancelledError:
                 try:
                     await read
                 except (OSError, ValueError, RuntimeError) as error:
-                    self.logger.warning("cancelled live preview file operation failed: %s", error)
+                    self.logger.warning("cancelled preview file operation failed screenshot_name=%s: %s", screenshot_name, error)
                 raise
         finally:
             await asyncio.to_thread(self._remove_capture_pngs, paths, screenshot_name)
-        image = await asyncio.to_thread(cv2.imdecode, np.frombuffer(png_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
-        if image is None:
-            raise ValueError("live screenshot could not be decoded")
-        return image
 
     async def _enqueue_command(self, command_queue: Any, message: dict[str, Any] | None) -> None:
         operation_key = self._command_operation_key(message) if message is not None else None
+        pending = self._pending_commands.get(operation_key) if operation_key is not None else None
+        proxy = message is not None and str(message.get("command") or "") in PROXY_COMMANDS
+        if pending is not None and pending.proxy != proxy:
+            raise IdempotencyConflictError("idempotency key reused with different command or payload")
         if isinstance(command_queue, asyncio.PriorityQueue):
             if message is not None and str(message.get("command") or "") == "capture_live_preview":
                 payload = message.get("payload") if isinstance(message.get("payload"), dict) else {}
@@ -1147,7 +1232,10 @@ class CoreAgent:
         else:
             command_queue.put_nowait(message)
         if operation_key is not None:
-            self._command_cancellations.setdefault(operation_key, asyncio.Event())
+            if pending is None:
+                self._pending_commands[operation_key] = PendingCommand(proxy, asyncio.Event())
+            else:
+                pending.count += 1
 
     @staticmethod
     def _rejected_command_result(message: dict[str, Any], error: str) -> dict[str, Any]:
@@ -1207,9 +1295,9 @@ class CoreAgent:
         except ValueError as error:
             self.logger.warning("ignored invalid command cancellation error=%s", error)
             return
-        cancellation = self._command_cancellations.get(operation_key)
-        if cancellation is not None:
-            cancellation.set()
+        pending = self._pending_commands.get(operation_key)
+        if pending is not None:
+            pending.cancellation.set()
 
     @staticmethod
     def _command_priority(message: dict[str, Any]) -> int:
@@ -1235,7 +1323,7 @@ class CoreAgent:
         started_at = self._timestamp()
         started_monotonic = perf_counter()
         success_log = self.logger.debug if command in HIGH_FREQUENCY_SUCCESS_COMMANDS else self.logger.info
-        self.last_command_status = {
+        command_status = {
             "request_id": request_id,
             "command": command,
             "started_at": started_at,
@@ -1243,11 +1331,13 @@ class CoreAgent:
             "ok": None,
             "error": None,
         }
+        self.last_command_status = command_status
         success_log(
             "command received request_id=%s command=%s payload=%s",
             request_id,
             command,
-            _summarize_command_payload(payload),
+            "[proxy operation]" if command in PROXY_COMMANDS or command in PROVISION_COMMANDS
+            else _summarize_command_payload(payload),
         )
 
         operation_key: str | None = None
@@ -1330,22 +1420,24 @@ class CoreAgent:
             ):
                 self._cache_command_result(message, fingerprint, result_message)
         finally:
-            if operation_key is not None:
-                self._command_cancellations.pop(operation_key, None)
+            if operation_key is not None and (pending := self._pending_commands.get(operation_key)) is not None:
+                pending.count -= 1
+                if pending.count == 0:
+                    del self._pending_commands[operation_key]
 
-        self.last_command_status.update({
+        command_status.update({
             "finished_at": self._timestamp(),
             "ok": bool(result_message.get("ok")),
             "error": None if result_message.get("ok") else str(result_message.get("error") or "command failed"),
         })
         result_payload = result_message.get("payload")
         if isinstance(result_payload, dict) and isinstance(result_payload.get("cpu_affinity"), dict):
-            self.last_command_status["cpu_affinity"] = dict(result_payload["cpu_affinity"])
+            command_status["cpu_affinity"] = dict(result_payload["cpu_affinity"])
         try:
             await self._send_json(websocket, result_message)
         except Exception as send_error:
             error = CommandResultSendError(f"command.result send failed: {send_error}")
-            self.last_command_status.update({
+            command_status.update({
                 "finished_at": self._timestamp(),
                 "ok": False,
                 "error": str(error),
@@ -1376,7 +1468,8 @@ class CoreAgent:
         operation_key: str,
         dispatch: Callable[[], Awaitable[dict[str, Any]]],
     ) -> dict[str, Any]:
-        cancellation = self._command_cancellations.setdefault(operation_key, asyncio.Event())
+        pending = self._pending_commands.get(operation_key)
+        cancellation = pending.cancellation if pending is not None else asyncio.Event()
         if cancellation.is_set():
             raise CommandCancelledError("command cancelled by backend")
         remaining_seconds = self._deadline_remaining_seconds(message)
@@ -1483,6 +1576,15 @@ class CoreAgent:
                 raise
             await asyncio.sleep(30)
 
+    async def _proxy_status_loop(self, websocket: Any, bridge: ProxyBridge) -> None:
+        while True:
+            bridge.updated.clear()
+            await self._send_json(websocket, {"type": "core.proxy.status", "payload": await bridge.status()})
+            try:
+                await asyncio.wait_for(bridge.updated.wait(), timeout=5)
+            except TimeoutError:
+                continue
+
     async def _send_heartbeat(self, websocket: Any) -> None:
         await self._send_json(websocket, {
             "type": "core.heartbeat",
@@ -1508,6 +1610,7 @@ class CoreAgent:
                 "skipped_commands": sorted(SKIPPED_TEST_COMMANDS),
             }
         return {
+            **({"proxy_gateway": True, "ss_provision_v1": True} if self.proxy_bridge is not None else {}),
             "preview_upload": "http",
             "local_detection": True,
             "live_stream": "ws",
@@ -1724,6 +1827,19 @@ class CoreAgent:
     async def _handle_command(self, command: str, payload: dict[str, Any]) -> dict[str, Any]:
         if self.test_mode:
             return await self._handle_test_command(command, payload)
+        if command in PROVISION_COMMANDS:
+            if self.proxy_bridge is None:
+                return {"ok": False, "error": "Shadowsocks provisioning is unsupported"}
+            provision = ShadowsocksProvision(self.commands, self.proxy_bridge, coordinator=self._adb_coordinator)
+            if command == "ss_provision_preflight":
+                return await provision.preflight()
+            if command == "ss_provision_recover":
+                return await provision.recover()
+            return await provision.provision(payload)
+        if command in PROXY_COMMANDS:
+            if self.proxy_bridge is None:
+                return {"ok": False, "error": "proxy gateway is unsupported", "error_code": "gateway_unavailable"}
+            return await self.proxy_bridge.command(command, payload)
         node_id = int(payload.get("node_id", 0) or 0)
         payload = self._prepare_screenshot_payload(command, payload, node_id)
         if command in {"launch", "quit", "reboot"}:
@@ -1915,7 +2031,11 @@ class CoreAgent:
             return {"ok": True}
         if command == "get_running_list":
             self.logger.info("executing read-only command get_running_list")
-            return {"running": await self.commands.get_running_list()}
+            running = await self.commands.get_running_list()
+            if isinstance(running, list) and all(type(node_id) is int and node_id >= 0 for node_id in running):
+                self._online_node_count = len(running)
+                self._trim_inspect_frame_cache()
+            return {"running": running}
         if command == "delete_all_temp_files":
             self.logger.info("executing command delete_all_temp_files")
             await self.commands.delete_all_temp_files()
@@ -1948,10 +2068,12 @@ class CoreAgent:
                 "skipped_execution": False,
             }
         if command in SKIPPED_TEST_COMMANDS:
-            self.logger.info("test-mode skipped command command=%s payload=%s", command, _summarize_command_payload(payload))
+            self.logger.info("test-mode skipped command command=%s payload=%s", command,
+                             "[proxy operation]" if command in PROXY_COMMANDS or command in PROVISION_COMMANDS
+                             else _summarize_command_payload(payload))
             return {
                 "command": command,
-                "payload": payload,
+                "payload": {} if command in PROVISION_COMMANDS else payload,
                 "test_mode": True,
                 "executed": False,
                 "skipped_execution": True,
@@ -2025,14 +2147,15 @@ class CoreAgent:
                 )
                 return result
             previous_frame = self._inspect_frame_cache.get(node_id)
-            if previous_frame is not None and previous_frame[0] == previous_name:
+            previous_is_raw = previous_frame is not None and previous_frame[0] == previous_name
+            if previous_is_raw:
                 _, before, previous_size, _ = previous_frame
                 previous_exists = True
             else:
                 _, previous_path = self._resolve_existing_screenshot(previous_name)
                 previous_exists = previous_path.exists()
                 previous_size = previous_path.stat().st_size if previous_exists else 0
-                before = lambda: read_screenshot_image(str(previous_path))
+                before = (lambda: read_screenshot_image(str(previous_path))) if previous_exists else None
             if now_image is None:
                 _, now_path = self._resolve_existing_screenshot(screenshot_name)
                 now_exists = now_path.exists()
@@ -2047,7 +2170,11 @@ class CoreAgent:
                 previous_exists=previous_exists, now_exists=now_exists, previous_size=previous_size,
                 now_size=now_size, min_screenshot_bytes=min_bytes,
             )
-            if not previous_exists or not now_exists or previous_size <= min_bytes or now_size <= min_bytes:
+            valid_sizes = (
+                now_exists and (now_image is not None or now_size > min_bytes)
+                and (not previous_exists or previous_is_raw or previous_size > min_bytes)
+            )
+            if not valid_sizes or (not previous_exists and payload.get("detection") is None):
                 result["inspection"]["skipped_reason"] = "invalid_screenshot"
                 self.logger.warning(
                     "screenshot_inspect invalid screenshot node_id=%s screenshot_name=%s previous_name=%s details=%s",
@@ -2062,6 +2189,13 @@ class CoreAgent:
                 hash_list=hash_list,
                 click_targets={str(key): tuple(value) for key, value in click_targets.items()},
             )
+            if not previous_exists and not any(
+                rule.enabled and all(c.type == "hash_match" and c.image != "before" for c in rule.conditions)
+                for rule in detection.rules
+            ):
+                result["inspection"]["skipped_reason"] = "invalid_screenshot"
+                self.logger.warning("screenshot_inspect missing baseline node_id=%s previous_name=%s", node_id, previous_name)
+                return result
             inspection = await asyncio.to_thread(
                 inspect_screenshot_images_detailed, before, now, detection, hash_list, click_targets,
             )
@@ -2080,8 +2214,12 @@ class CoreAgent:
                 else:
                     self._inspect_frame_cache[node_id] = (screenshot_name, now_image, now_size, captured_at)
                     self._inspect_frame_cache.move_to_end(node_id)
-                    if len(self._inspect_frame_cache) > INSPECT_FRAME_CACHE_LIMIT:
-                        self._inspect_frame_cache.popitem(last=False)
+                    self._trim_inspect_frame_cache()
+
+    def _trim_inspect_frame_cache(self) -> None:
+        limit = min(INSPECT_FRAME_CACHE_MAX_LIMIT, max(INSPECT_FRAME_CACHE_MIN_LIMIT, self._online_node_count))
+        while len(self._inspect_frame_cache) > limit:
+            self._inspect_frame_cache.popitem(last=False)
 
     def _record_screenshot_status(
         self,
@@ -2165,33 +2303,12 @@ class CoreAgent:
         if image_bytes is not None:
             status.update(moved_to_host=True, capture_mode="raw")
         else:
-            paths = self.commands.paths
-
-            async def move_and_read() -> bytes | None:
-                if not await self.commands.move_shared_screenshot_to_temp(screenshot_name):
-                    return None
-                status["moved_to_host"] = True
-                _, png_path = self._resolve_existing_screenshot(screenshot_name)
-                return await asyncio.to_thread(png_path.read_bytes)
-
             try:
-                await self.commands.screencap_to_shared_pictures(node_id, screenshot_name)
-                read = asyncio.create_task(move_and_read())
-                try:
-                    png_bytes = await asyncio.shield(read)
-                except asyncio.CancelledError:
-                    # The threaded move/read must finish before cleanup can remove the PNG on Windows.
-                    try:
-                        await read
-                    except (OSError, ValueError) as error:
-                        self.logger.warning("cancelled preview file operation failed screenshot_name=%s: %s", screenshot_name, error)
+                png_bytes = await self._capture_temporary_png(node_id, screenshot_name, status=status)
+            except OSError as error:
+                if not status["moved_to_host"]:
                     raise
-                except OSError as error:
-                    if not status["moved_to_host"]:
-                        raise
-                    return {**status, "encoded": False, "error": str(error)}
-            finally:
-                await asyncio.to_thread(self._remove_capture_pngs, paths, screenshot_name)
+                return {**status, "encoded": False, "error": str(error)}
 
             if png_bytes is None:
                 return {**status, "error": "screenshot was not moved from shared pictures to temp"}
@@ -2448,8 +2565,33 @@ def main() -> None:
         args.test_mode,
     )
     agent = CoreAgent(config, config_path=args.config, test_mode=args.test_mode, logger=logger)
+
+    async def serve() -> None:
+        loop = asyncio.get_running_loop()
+        task = asyncio.create_task(agent.run_forever())
+        stopping = False
+
+        def request_stop() -> None:
+            nonlocal stopping
+            if not stopping:
+                stopping = True
+                task.cancel()
+
+        signals = (signal.SIGTERM, signal.SIGBREAK) if sys.platform == "win32" else (signal.SIGTERM,)
+        previous = {sig: signal.getsignal(sig) for sig in signals}
+        for sig in signals:
+            signal.signal(sig, lambda *_: loop.call_soon_threadsafe(request_stop))
+        try:
+            await task
+        except asyncio.CancelledError:
+            if not stopping:
+                raise
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+
     try:
-        asyncio.run(agent.run_forever())
+        asyncio.run(serve())
     except KeyboardInterrupt:
         agent._status("收到 Ctrl+C，正在退出")
         agent._status("核心已退出")

@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from backend import api
 from ldplayer2_core.actor import NodeActor
@@ -14,8 +15,9 @@ from ldplayer2_core.config import AppConfig
 from ldplayer2_core.events import NodeEventType, NodeState
 from ldplayer2_core.metrics import DailyMetricsStore
 from ldplayer2_core.node import EmulatorNode
-from ldplayer2_core.task_center import TaskCenter, TaskCenterStoppingError
-from tests.helpers import FakeCommands, make_config
+from ldplayer2_core.sqlite_helpers import flush_sqlite_background_writes
+from ldplayer2_core.task_center import NodeTombstone, TaskCenter, TaskCenterStoppingError
+from tests.helpers import FakeCommands, fast_node_sleep, make_config
 
 
 class BlockingQuitAllCommands(FakeCommands):
@@ -120,7 +122,7 @@ class TaskCenterLifecycleConcurrencyTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(task_center.nodes["default:1"].status)
         self.assertIsNone(task_center.actors["default:1"].worker_task)
-        self.assertIn(("quitall", None, None), commands.calls)
+        self.assertIn(("quitall", "default", None), commands.calls)
 
     async def test_hard_stop_rejects_manual_commands_and_actor_start_until_quitall_finishes(self) -> None:
         commands = BlockingQuitAllCommands(self.config)
@@ -181,6 +183,101 @@ class TaskCenterLifecycleConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(task_center.reconciler_task)
         self.assertTrue(all(actor.worker_task is None for actor in task_center.actors.values()))
         self.assertEqual(task_center.lifecycle_state, "stopped")
+
+    async def test_hard_stop_records_each_core_and_keeps_unconfirmed_tombstone_across_restart(self) -> None:
+        first, second = self.config.nodes[:2]
+        config = replace(self.config, cores=(*self.config.cores, replace(self.config.cores[0], id="other")),
+                         nodes=(first, replace(second, core_id="other")))
+        commands = BlockingLaunchCommands(config)
+        center = TaskCenter(commands=commands, config=config)
+        center.lifecycle_state = "running"
+        center.nodes[first.key].status = True
+        commands.running.add(("default", 1))
+        key = "other:2"
+        launch = asyncio.create_task(center.launch_node(2, core_id="other"))
+        async with asyncio.timeout(5):
+            await commands.launch_started.wait()
+            removal = replace(config, nodes=())
+            center.commit_config_update(center.prepare_config_update(removal))
+            self.assertTrue(center.actors[key].launch_in_flight)
+            original_quitall = commands.quitall
+
+            async def quitall(*, core_id: str) -> None:
+                if core_id == "default":
+                    await original_quitall(core_id=core_id)
+                else:
+                    raise RuntimeError("no stop confirmation")
+
+            with (
+                patch.object(commands, "quitall", side_effect=quitall) as quit,
+                patch.object(center.runtime_store, "clear", wraps=center.runtime_store.clear) as clear,
+            ):
+                await center.stop()
+                self.assertEqual([call.kwargs["core_id"] for call in quit.await_args_list], ["default", "other"])
+                clear.assert_not_called()
+            with self.assertRaises(asyncio.CancelledError):
+                await launch
+        self.assertFalse(center.nodes[first.key].status)
+        self.assertFalse(center.node_tombstones[first.key].requires_quit)
+        self.assertTrue(center.nodes[key].status)
+        self.assertTrue(center.node_tombstones[key].requires_quit)
+        restored = TaskCenter(commands=FakeCommands(removal), config=removal)
+        self.assertEqual(restored.lifecycle_state, "stopped")
+        self.assertTrue(restored.nodes[key].status)
+        self.assertFalse(restored.nodes[first.key].status)
+
+    async def test_stopped_maintenance_retries_after_actor_cancel_and_propagates_outer_cancel(self) -> None:
+        self.addAsyncCleanup(asyncio.to_thread, flush_sqlite_background_writes)
+        commands = FakeCommands(self.config)
+        center = TaskCenter(commands=commands, config=self.config)
+        key = "default:1"
+        center.node_tombstones[key] = NodeTombstone(key, requires_quit=True)
+        center.nodes[key].status = True
+        first_quit, third_tick = asyncio.Event(), asyncio.Event()
+        original_quit = commands.quit
+        original_sleep = asyncio.sleep
+        attempts = 0
+        ticks = 0
+
+        async def quit(*args, **kwargs) -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                first_quit.set()
+                await asyncio.Event().wait()
+            await original_quit(*args, **kwargs)
+
+        async def tick(seconds: float) -> None:
+            nonlocal ticks
+            if seconds == 0:
+                await original_sleep(0)
+                return
+            self.assertEqual(seconds, api.RUNTIME_WINDOW_CLEANUP_INTERVAL_SECONDS)
+            ticks += 1
+            if ticks == 3:
+                third_tick.set()
+                await asyncio.Event().wait()
+
+        with (
+            patch.object(api, "task_center", center),
+            patch.object(api, "_cleanup_expired_runtime_windows", new_callable=AsyncMock) as cleanup,
+            patch.object(api.asyncio, "sleep", side_effect=tick),
+            patch.object(commands, "quit", side_effect=quit),
+            fast_node_sleep(),
+        ):
+            task = asyncio.create_task(api._runtime_window_cleanup_loop())
+            try:
+                async with asyncio.timeout(5):
+                    await first_quit.wait()
+                    await center.actors[key].stop()
+                    await third_tick.wait()
+                self.assertEqual(attempts, 2)
+                self.assertNotIn(key, center.node_tombstones)
+                self.assertEqual(cleanup.await_count, 2)
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
 
 
 class BlockingLaunchCommands(FakeCommands):

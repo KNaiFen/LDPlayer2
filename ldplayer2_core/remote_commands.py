@@ -18,7 +18,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from secrets import compare_digest
-from typing import Any, Callable, Iterable, Iterator, TypeVar
+from typing import Any, Callable, Iterable, Iterator, Protocol, TypeVar
 
 from fastapi import WebSocket
 import cv2
@@ -882,6 +882,29 @@ class PreviewHistoryStore:
             return [str(row[0]) for row in normal_rows + event_rows]
         return self._read("list preview prune candidates", _prune_candidates)
 
+    def expired_event_previews(
+        self, cutoff: datetime, limit: int, after: tuple[str, str, int, str] | None,
+    ) -> list[tuple[str, str, int, str]]:
+        where = "event_preview = 1 AND captured_at < ?"
+        params: list[Any] = [_as_local_naive_datetime(cutoff).isoformat()]
+        if after is not None:
+            where += " AND (captured_at, core_id, node_id, image_id) > (?, ?, ?, ?)"
+            params.extend(after)
+
+        def select(conn: sqlite3.Connection) -> list[tuple[str, str, int, str]]:
+            return [tuple(row) for row in conn.execute(
+                f"""
+                SELECT captured_at, core_id, node_id, image_id
+                FROM preview_history
+                WHERE {where}
+                ORDER BY captured_at, core_id, node_id, image_id
+                LIMIT ?
+                """,
+                (*params, limit),
+            )]
+
+        return self._read("list expired event previews", select)
+
     def delete(self, core_id: str, node_id: int, image_ids: list[str]) -> None:
         if not image_ids:
             return
@@ -1003,6 +1026,12 @@ class PreviewHistoryStore:
                 """
                 CREATE INDEX IF NOT EXISTS idx_preview_history_event_time
                 ON preview_history(core_id, node_id, event_preview, captured_at, image_id)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_preview_history_event_expiry
+                ON preview_history(captured_at, core_id, node_id, image_id) WHERE event_preview = 1
                 """
             )
             conn.execute(
@@ -1184,6 +1213,9 @@ class CoreConnection:
     config_status: str = "pending"
     last_error: str | None = None
     revoked_reason: str | None = None
+    authenticated_token: str | None = field(default=None, repr=False)
+    proxy_status: dict[str, Any] | None = None
+    proxy_config_version: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1192,10 +1224,17 @@ class CoreCredentialInvalidation:
     connection: CoreConnection | None
 
 
+class ProxyStatusListener(Protocol):
+    def observe(self, config: AppConfig, core_id: str, status: dict | None) -> None: ...
+    def prune(self, config: AppConfig) -> None: ...
+
+
 class RemoteCoreRegistry:
     def __init__(self, config: AppConfig | None = None) -> None:
         self.config = config or load_config()
         self.connections: dict[str, CoreConnection] = {}
+        self.last_proxy_status_by_core: dict[str, dict[str, Any]] = {}
+        self.proxy_status_listener: ProxyStatusListener | None = None
         self._published_generations: dict[str, int] = {}
         self.preview_dir = PROJECT_ROOT / "data" / "previews"
         self.preview_dir.mkdir(parents=True, exist_ok=True)
@@ -1246,6 +1285,8 @@ class RemoteCoreRegistry:
                     continue
                 if self.connections.get(core_id) is connection:
                     self.connections.pop(core_id, None)
+                    if self.proxy_status_listener is not None:
+                        self.proxy_status_listener.observe(self.config, core_id, None)
                 connection.revoked_reason = CORE_CREDENTIALS_CHANGED_REASON
                 await self._fail_pending(
                     connection,
@@ -1253,16 +1294,17 @@ class RemoteCoreRegistry:
                 )
                 connections_to_close.append(connection)
 
-        for connection in connections_to_close:
+        async def close(connection: CoreConnection) -> None:
             try:
-                await connection.websocket.close(
-                    code=1008,
-                    reason=CORE_CREDENTIALS_CHANGED_REASON,
-                )
+                async with asyncio.timeout(2.0):
+                    await connection.websocket.close(code=1008, reason=CORE_CREDENTIALS_CHANGED_REASON)
+            except TimeoutError:
+                log.warning(f"timed out closing invalidated core connection {connection.core_id}")
             except Exception as error:
                 log.warning(
                     f"failed to close invalidated core connection {connection.core_id}: {error}"
                 )
+        await asyncio.gather(*(close(connection) for connection in connections_to_close))
         return tuple(connection.core_id for connection in connections_to_close)
 
     def core_config_payload(self, core_id: str) -> dict[str, Any]:
@@ -1286,15 +1328,46 @@ class RemoteCoreRegistry:
         try:
             connection.config_status = "sending"
             connection.last_error = None
-            async with connection.send_lock:
+            async with asyncio.timeout(5.0), connection.send_lock:
+                if not self.is_current_connection(connection):
+                    return
                 await connection.websocket.send_text(json.dumps({
                     "type": "core.config.update",
                     "payload": self.core_config_payload(connection.core_id),
                 }, ensure_ascii=False))
         except Exception as error:
             connection.config_status = "error"
-            connection.last_error = str(error)
-            log.warning(f"failed to send config update to core {connection.core_id}: {error}")
+            connection.last_error = "core config update timed out" if isinstance(error, TimeoutError) else str(error)
+            log.warning(f"failed to send config update to core {connection.core_id}: {connection.last_error}")
+
+    def is_current_connection(self, connection: CoreConnection) -> bool:
+        return (
+            connection.revoked_reason is None
+            and self.connections.get(connection.core_id) is connection
+            and (connection.authenticated_token is None
+                 or self.authenticate(connection.core_id, connection.authenticated_token))
+        )
+
+    async def send_proxy_config_update(self, connection: CoreConnection) -> None:
+        if connection.capabilities.get("test_mode") or connection.capabilities.get("proxy_gateway") is not True:
+            return
+        from .proxy_config import build_core_gateway_payload, gateway_config_version
+
+        try:
+            async with asyncio.timeout(5.0), connection.send_lock:
+                if not self.is_current_connection(connection) or connection.core_id not in self.config.proxy.cores:
+                    return
+                payload = build_core_gateway_payload(self.config, connection.core_id, "pending")
+                version = gateway_config_version(payload)
+                if version == connection.proxy_config_version:
+                    return
+                payload["config_version"] = version
+                await connection.websocket.send_text(json.dumps({
+                    "type": "core.proxy.config.update", "payload": payload,
+                }, ensure_ascii=False))
+                connection.proxy_config_version = version
+        except Exception as error:
+            log.warning(f"failed to send proxy config update to core {connection.core_id}: {type(error).__name__}")
 
     def authenticate(self, core_id: str, token: str) -> bool:
         core = next((item for item in self.config.cores if item.id == core_id), None)
@@ -1323,6 +1396,9 @@ class RemoteCoreRegistry:
                 old.revoked_reason = "core reconnected"
                 await self._fail_pending(old, RemoteCoreError("core reconnected"))
             self._published_generations[core_id] = connection.generation
+            connection.authenticated_token = token if token is not None else next(
+                (core.token for core in self.config.cores if core.id == core_id), None,
+            )
             self.connections[core_id] = connection
             log.info(f"core {core_id} connected")
         if old is not None:
@@ -1339,6 +1415,8 @@ class RemoteCoreRegistry:
             if current is None or (connection is not None and current is not connection):
                 return False
             self.connections.pop(core_id, None)
+            if self.proxy_status_listener is not None:
+                self.proxy_status_listener.observe(self.config, core_id, None)
             current.revoked_reason = "core disconnected"
             await self._fail_pending(current, RemoteCoreError("core disconnected"))
             log.warning(f"core {core_id} disconnected")
@@ -1349,6 +1427,18 @@ class RemoteCoreRegistry:
             return
         connection.last_seen_at = datetime.now()
         message_type = message.get("type")
+        if message_type == "core.proxy.status":
+            status = message.get("payload")
+            if (self.is_current_connection(connection) and isinstance(status, dict)
+                    and connection.capabilities.get("proxy_gateway") is True
+                    and not connection.capabilities.get("test_mode")):
+                connection.proxy_status = {**status, "last_seen_at": connection.last_seen_at.isoformat()}
+                self.last_proxy_status_by_core[connection.core_id] = connection.proxy_status
+                if status.get("config_error"):
+                    connection.proxy_config_version = None
+                if self.proxy_status_listener is not None:
+                    self.proxy_status_listener.observe(self.config, connection.core_id, connection.proxy_status)
+            return
         if message_type == "command.result":
             request_id = str(message.get("request_id", ""))
             future = connection.pending.pop(request_id, None)
@@ -1659,14 +1749,7 @@ class RemoteCoreRegistry:
     ) -> Path:
         normalized_type = (content_type or "").split(";", 1)[0].strip().lower()
         event_png = event_preview and normalized_type == "image/png"
-        if event_png:
-            validate_png_ihdr_dimensions(data)
-            try:
-                preview_data, image = self._prepare_preview_jpeg(data, content_type, preserve_original=True)
-            except cv2.error as error:
-                raise ValueError("preview PNG could not be decoded") from error
-        else:
-            preview_data, image = self._prepare_preview_jpeg(data, content_type)
+        preview_data, image = self._prepare_preview_jpeg(data, normalized_type, preserve_original=event_png)
         path = self.preview_path(core_id, node_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         self._write_bytes_atomically(path, preview_data)
@@ -1698,8 +1781,13 @@ class RemoteCoreRegistry:
         preserve_original: bool = False,
     ) -> tuple[bytes, np.ndarray]:
         normalized_type = (content_type or "").split(";", 1)[0].strip().lower()
+        if normalized_type == "image/png" or data.startswith(b"\x89PNG\r\n\x1a\n"):
+            validate_png_ihdr_dimensions(data)
         encoded = np.frombuffer(data, dtype=np.uint8)
-        image = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+        try:
+            image = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+        except cv2.error as error:
+            raise ValueError("preview image could not be decoded") from error
         if image is None:
             raise ValueError("preview image could not be decoded")
         configured_quality = (
@@ -1960,18 +2048,39 @@ class RemoteCoreRegistry:
             normal_limit=limit,
             event_cutoff=event_cutoff,
         )
+        self._delete_preview_history_files(core_id, node_id, expired_image_ids)
+
+    def _delete_preview_history_files(self, core_id: str, node_id: int, image_ids: list[str]) -> None:
         expired_ids: list[str] = []
         history_dir = self.preview_history_dir(core_id, node_id)
-        for image_id in expired_image_ids:
+        for image_id in image_ids:
             try:
                 safe_id = self._validate_preview_history_id(image_id)
             except ValueError:
                 expired_ids.append(image_id)
                 continue
-            for suffix in (".jpg", ".png", ".thumb.jpg", ".timeline.thumb.jpg"):
-                (history_dir / f"{safe_id}{suffix}").unlink(missing_ok=True)
+            try:
+                for suffix in (".thumb.jpg", ".timeline.thumb.jpg", ".jpg", ".png"):
+                    (history_dir / f"{safe_id}{suffix}").unlink(missing_ok=True)
+            except OSError as error:
+                log.warning(f"failed to delete expired preview {core_id}:{node_id}/{safe_id}: {error}")
+                continue
             expired_ids.append(image_id)
         self.preview_history_store.delete(validate_core_id(core_id), int(node_id), expired_ids)
+
+    async def prune_expired_event_previews(
+        self, after: tuple[str, str, int, str] | None = None, *, limit: int = 200,
+    ) -> tuple[str, str, int, str] | None:
+        retention = self.config.console.preview_event_retention_days
+        cutoff = datetime.now() - timedelta(days=retention)
+        rows = await asyncio.to_thread(self.preview_history_store.expired_event_previews, cutoff, limit, after)
+        by_node: dict[tuple[str, int], list[str]] = {}
+        for _, core_id, node_id, image_id in rows:
+            by_node.setdefault((core_id, node_id), []).append(image_id)
+        for (core_id, node_id), image_ids in by_node.items():
+            async with self._preview_save_lock(core_id, node_id):
+                await asyncio.to_thread(self._delete_preview_history_files, core_id, node_id, image_ids)
+        return rows[-1] if len(rows) == limit else None
 
     def _filter_existing_preview_history_items(self, core_id: str, node_id: int, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         stale_ids: list[str] = []
@@ -2429,8 +2538,15 @@ class RemoteCoreRegistry:
         await self.send_config_update(connection)
 
     async def broadcast_core_configs(self) -> None:
-        for core_id in list(self.connections):
-            await self.send_core_config(core_id)
+        connections = tuple(self.connections.values())
+        results = await asyncio.gather(
+            *(self.send_config_update(connection) for connection in connections),
+            return_exceptions=True,
+        )
+        for connection, result in zip(connections, results):
+            if isinstance(result, BaseException):
+                log.warning(f"core config update ended unexpectedly for {connection.core_id}: {result}")
+        await asyncio.gather(*(self.send_proxy_config_update(connection) for connection in connections))
 
     async def _fail_pending(self, connection: CoreConnection, error: Exception) -> None:
         for future in connection.pending.values():

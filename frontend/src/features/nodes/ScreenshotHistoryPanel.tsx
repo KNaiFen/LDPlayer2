@@ -1,35 +1,26 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ChevronLeft, ChevronRight, Maximize2, X } from "lucide-react";
+import { Maximize2, X } from "lucide-react";
 import {
   fetchNearestScreenshotHistory,
-  fetchNodeTimelineEventsPage,
   fetchNodeTimelineEventSummary,
-  fetchScreenshotHistory,
   fetchScreenshotHistoryContext,
-  fetchScreenshotHistoryImageObjectUrl,
   fetchScreenshotHistorySummary,
   fetchScreenshotHistoryThumbnailObjectUrl,
-  isHttpStatusError,
   type ScreenshotHistorySummaryQuery,
 } from "../../api";
 import type {
   NodeInfo,
-  NodeTimelineEventsPageResponse,
   NodeTimelineEvent,
   NodeTimelineEventSummaryResponse,
-  ScreenshotHistoryContextResponse,
   ScreenshotHistoryItem,
-  ScreenshotHistoryPageResponse,
   ScreenshotHistorySummaryResponse,
 } from "../../types";
 import { formatDateTime } from "../../utils";
 import { nodeTimelineEventDisplayText, payloadBoolean, payloadString } from "../events/formatters";
 import { datetimeLocalInputToMs, toDatetimeLocalInputValue } from "../shared/date";
-import { useLightboxCloseButton } from "../shared/useLightboxCloseButton";
+import { useModalLayer } from "../shared/modalStack";
 import {
-  aggregateScreenshotHistoryItems,
-  aggregateTimelineEvents,
   createTimelineSelectionIndex,
   defaultTimelineFilters,
   filterScreenshotHistoryItems,
@@ -40,10 +31,7 @@ import {
   historyEventClass,
   hitTimelineEventBucket,
   isDefaultTimelineFilters,
-  mergeTimelineEventPages,
-  mergeScreenshotHistoryPages,
   nearestTimelineSelectionTargetFromIndex,
-  nodeTimelineEventTitle,
   nodeTimelinePointLabel,
   ObjectUrlLruCache,
   pointIsInsideRect,
@@ -54,13 +42,13 @@ import {
   SCREENSHOT_HISTORY_REFRESH_MS,
   screenshotHistoryPosition,
   timelineBucketCountForWidth,
+  timelineEventScreenshotId,
   timelineEventSummaryCountForFilters,
   timelineEventVisualBucketsFromSummary,
   timelineNaturalDayRange,
   timelineTimeFromClientX,
   timelineWindowIncludingLatestTimestamp,
   type TimelineEventFilterKey,
-  type TimelineEventVisualBucket,
   type TimelineFilters,
   type TimelineFixedRange,
   type TimelineNaturalRange,
@@ -70,6 +58,10 @@ import {
   type TimelineSelectionTarget,
 } from "./logic";
 import { nodeIdentity } from "./utils";
+import { PrecisionTimelineOverlay, type PrecisionTimelineOverlayState } from "./PrecisionTimelineOverlay";
+import { TimelineBucketLayer } from "./TimelineBucketLayer";
+import { TimelineScreenshotLightbox, type LargeItemNavigation } from "./TimelineScreenshotLightbox";
+import { loadPrecisionHistorySnapshot } from "./precisionTimelineFetch";
 
 const PRECISION_ACTIVATION_DISTANCE_PX = 24;
 const PRECISION_CLICK_TOLERANCE_PX = 8;
@@ -78,8 +70,6 @@ const PRECISION_OVERLAY_VIEWPORT_GAP_PX = 12;
 const PRECISION_OVERLAY_PADDING_X_PX = 14;
 const PRECISION_OVERLAY_ESTIMATED_HEIGHT_PX = 224;
 const PRECISION_THUMBNAIL_DEBOUNCE_MS = 80;
-const PRECISION_PAGE_SIZE = 2000;
-const PRECISION_CURSOR_RETRY_LIMIT = 1;
 const MAIN_EVENT_ROW_TOP_PX = 30;
 const CUSTOM_POPOVER_SHORTCUTS = [
   { kind: "relative_12h", label: "12h" },
@@ -95,14 +85,7 @@ const TIMELINE_LEGEND_ITEMS = [
   { swatchClass: "event-reboot", label: "卡死重启" },
 ] as const;
 
-class PrecisionCursorInvalidError extends Error {
-  constructor(error: unknown) {
-    super(error instanceof Error ? error.message : "精细时间线分页游标已失效");
-    this.name = "PrecisionCursorInvalidError";
-  }
-}
-
-type PrecisionScrubSession = {
+type PrecisionScrubSession = PrecisionTimelineOverlayState & {
   pointerId: number;
   captureElement: HTMLElement;
   requestToken: number;
@@ -111,22 +94,10 @@ type PrecisionScrubSession = {
   activated: boolean;
   movedBeyondClickTolerance: boolean;
   released: boolean;
-  loading: boolean;
-  loadError: string;
-  startMs: number;
-  endMs: number;
-  overlayLeft: number;
-  overlayTop: number;
-  overlayWidth: number;
   overlayTrackLeft: number;
-  overlayTrackWidth: number;
-  visibleItems: ScreenshotHistoryItem[];
-  visibleEvents: NodeTimelineEvent[];
   navigationItems: ScreenshotHistoryItem[];
   targetIndex: TimelineSelectionIndex;
-  cursorMs: number;
   preferredKind: TimelineSelectionTarget["kind"] | undefined;
-  selectedTarget: TimelineSelectionTarget | null;
   filterSnapshot: TimelineFilters;
 };
 
@@ -143,12 +114,7 @@ type PendingPointerMove = {
   clientY: number;
 };
 
-type LargeItemNavigation =
-  | { kind: "local"; items: ScreenshotHistoryItem[] }
-  | { kind: "remote"; startMs: number; endMs: number; eventPreview?: boolean }
-  | { kind: "single" };
-
-export function ScreenshotHistoryPanel({ node }: { node: NodeInfo }) {
+export function ScreenshotHistoryPanel({ node, escapeRef }: { node: NodeInfo; escapeRef: React.RefObject<(() => boolean) | null> }) {
   const nodeKey = nodeIdentity(node);
   const nodeRef = useRef(node);
   nodeRef.current = node;
@@ -184,13 +150,6 @@ export function ScreenshotHistoryPanel({ node }: { node: NodeInfo }) {
   const expandButtonRef = useRef<HTMLButtonElement | null>(null);
   const expandedDialogRef = useRef<HTMLElement | null>(null);
   const expandedCloseButtonRef = useRef<HTMLButtonElement | null>(null);
-  const shouldRestoreExpandFocusRef = useRef(false);
-  const largeItemRef = useRef<ScreenshotHistoryItem | null>(largeItem);
-  largeItemRef.current = largeItem;
-  const filtersOpenRef = useRef(filtersOpen);
-  filtersOpenRef.current = filtersOpen;
-  const customRangeOpenRef = useRef(customRangeOpen);
-  customRangeOpenRef.current = customRangeOpen;
   const precisionOverlayRef = useRef<HTMLDivElement | null>(null);
   const precisionTrackRef = useRef<HTMLDivElement | null>(null);
   const timelineRectRef = useRef<DOMRect | null>(null);
@@ -238,7 +197,6 @@ export function ScreenshotHistoryPanel({ node }: { node: NodeInfo }) {
     setFiltersOpen(false);
     setCustomRangeOpen(false);
     setCustomRangeError("");
-    shouldRestoreExpandFocusRef.current = false;
     setExpanded(false);
     setFollowLatest(false);
     setAnchoredWindow(null);
@@ -403,13 +361,6 @@ export function ScreenshotHistoryPanel({ node }: { node: NodeInfo }) {
       if (precisionSessionRef.current?.activated) cancelPrecisionScrub();
     }
 
-    function handleWindowKeyDown(event: KeyboardEvent) {
-      if (event.key !== "Escape" || !precisionSessionRef.current) return;
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      cancelPrecisionScrub();
-    }
-
     function handleWindowPointerUp(event: PointerEvent) {
       if (event.pointerId !== cancelledPrecisionPointerIdRef.current) return;
       cancelledPrecisionPointerIdRef.current = null;
@@ -419,13 +370,11 @@ export function ScreenshotHistoryPanel({ node }: { node: NodeInfo }) {
     window.addEventListener("blur", handleWindowBlur);
     window.addEventListener("resize", handleWindowResize);
     window.addEventListener("scroll", handleWindowScroll, true);
-    window.addEventListener("keydown", handleWindowKeyDown, true);
     window.addEventListener("pointerup", handleWindowPointerUp, true);
     return () => {
       window.removeEventListener("blur", handleWindowBlur);
       window.removeEventListener("resize", handleWindowResize);
       window.removeEventListener("scroll", handleWindowScroll, true);
-      window.removeEventListener("keydown", handleWindowKeyDown, true);
       window.removeEventListener("pointerup", handleWindowPointerUp, true);
       cancelPrecisionScrub(false);
       cancelledPrecisionPointerIdRef.current = null;
@@ -436,59 +385,31 @@ export function ScreenshotHistoryPanel({ node }: { node: NodeInfo }) {
     };
   }, [nodeKey]);
 
+  function dismissTimelineInteraction() {
+    if (precisionSessionRef.current) {
+      cancelPrecisionScrub();
+      return true;
+    }
+    if (filtersOpen || customRangeOpen) {
+      setFiltersOpen(false);
+      setCustomRangeOpen(false);
+      setCustomRangeError("");
+      return true;
+    }
+    return false;
+  }
+
   useLayoutEffect(() => {
-    if (expanded) {
-      (expandedCloseButtonRef.current ?? expandedDialogRef.current)?.focus({ preventScroll: true });
-      return;
-    }
-    if (shouldRestoreExpandFocusRef.current) {
-      shouldRestoreExpandFocusRef.current = false;
-      expandButtonRef.current?.focus({ preventScroll: true });
-    }
-  }, [expanded]);
-
-  useEffect(() => {
-    if (!expanded) return undefined;
-
-    function handleExpandedKeyDown(event: KeyboardEvent) {
-      if (event.key === "Escape") {
-        if (precisionSessionRef.current || largeItemRef.current) return;
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        if (filtersOpenRef.current || customRangeOpenRef.current) {
-          setFiltersOpen(false);
-          setCustomRangeOpen(false);
-          setCustomRangeError("");
-          return;
-        }
-        setTimelineExpanded(false);
-        return;
-      }
-      if (event.key !== "Tab" || largeItemRef.current) return;
-      const dialog = expandedDialogRef.current;
-      if (!dialog) return;
-      const focusables = getFocusableElements(dialog);
-      if (focusables.length === 0) {
-        event.preventDefault();
-        dialog.focus({ preventScroll: true });
-        return;
-      }
-      const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      const currentIndex = active ? focusables.indexOf(active) : -1;
-      if (event.shiftKey) {
-        if (currentIndex <= 0) {
-          event.preventDefault();
-          focusables[focusables.length - 1].focus({ preventScroll: true });
-        }
-      } else if (currentIndex === -1 || currentIndex >= focusables.length - 1) {
-        event.preventDefault();
-        focusables[0].focus({ preventScroll: true });
-      }
-    }
-
-    window.addEventListener("keydown", handleExpandedKeyDown, true);
-    return () => window.removeEventListener("keydown", handleExpandedKeyDown, true);
-  }, [expanded]);
+    escapeRef.current = dismissTimelineInteraction;
+    return () => { escapeRef.current = null; };
+  });
+  useModalLayer(expandedDialogRef, () => {
+    if (!dismissTimelineInteraction()) setTimelineExpanded(false);
+  }, {
+    open: expanded,
+    initialFocus: () => expandedCloseButtonRef.current,
+    restoreFocus: () => expandButtonRef.current,
+  });
 
   const windowStartMs = summary?.window_start_ms ?? anchoredWindow?.startMs ?? Date.now() - 6 * 60 * 60 * 1000;
   const windowEndMs = summary?.window_end_ms ?? anchoredWindow?.endMs ?? Date.now();
@@ -599,51 +520,7 @@ export function ScreenshotHistoryPanel({ node }: { node: NodeInfo }) {
   }, [precisionSession?.activated, precisionSession?.loading, precisionSession?.loadError]);
 
   const activePrecisionSession = rangeReady && precisionSession?.activated ? precisionSession : null;
-  const precisionSelection = activePrecisionSession?.selectedTarget ?? null;
-  const precisionSelectionItem = precisionSelection?.previewItem ?? null;
-  const precisionBucketCount = activePrecisionSession
-    ? timelineBucketCountForWidth(activePrecisionSession.overlayTrackWidth)
-    : timelineBucketCountForWidth(0);
-  const precisionScreenshotBuckets = useMemo(
-    () => activePrecisionSession
-      ? aggregateScreenshotHistoryItems(
-        activePrecisionSession.visibleItems,
-        activePrecisionSession.startMs,
-        activePrecisionSession.endMs,
-        precisionBucketCount,
-      )
-      : [],
-    [
-      activePrecisionSession?.endMs,
-      activePrecisionSession?.startMs,
-      activePrecisionSession?.visibleItems,
-      precisionBucketCount,
-    ],
-  );
-  const precisionEventBuckets = useMemo(
-    () => activePrecisionSession
-      ? aggregateTimelineEvents(
-        activePrecisionSession.visibleEvents,
-        activePrecisionSession.startMs,
-        activePrecisionSession.endMs,
-        precisionBucketCount,
-      )
-      : [],
-    [
-      activePrecisionSession?.endMs,
-      activePrecisionSession?.startMs,
-      activePrecisionSession?.visibleEvents,
-      precisionBucketCount,
-    ],
-  );
-  const precisionCursorPosition = activePrecisionSession
-    ? clamp(
-      ((activePrecisionSession.cursorMs - activePrecisionSession.startMs)
-        / Math.max(1, activePrecisionSession.endMs - activePrecisionSession.startMs)) * 100,
-      0,
-      100,
-    )
-    : 0;
+  const precisionSelectionItem = activePrecisionSession?.selectedTarget?.previewItem ?? null;
 
   useEffect(() => {
     clearThumbnailTimer();
@@ -683,6 +560,14 @@ export function ScreenshotHistoryPanel({ node }: { node: NodeInfo }) {
         if (!retry) setRetryableThumbnail({ rangeKey: requestedRangeKey, item });
         setThumbnailVersion((version) => version + 1);
       });
+  }
+
+  function markThumbnailBroken(item: ScreenshotHistoryItem, url: string) {
+    const key = thumbnailCacheKey(nodeKey, item.id);
+    if (thumbnailCacheRef.current.get(key) !== url) return;
+    thumbnailCacheRef.current.set(key, null);
+    setRetryableThumbnail({ rangeKey: requestedRangeKey, item });
+    setThumbnailVersion((version) => version + 1);
   }
 
   function clearThumbnailTimer() {
@@ -832,7 +717,6 @@ export function ScreenshotHistoryPanel({ node }: { node: NodeInfo }) {
     setCustomRangeOpen(false);
     setCustomRangeError("");
     if (nextExpanded === expanded) return;
-    if (!nextExpanded) shouldRestoreExpandFocusRef.current = true;
     setExpanded(nextExpanded);
   }
 
@@ -887,25 +771,25 @@ export function ScreenshotHistoryPanel({ node }: { node: NodeInfo }) {
     const currentSummary = summaryRef.current;
     if (!currentSummary || payloadBoolean(timelineEvent.payload, "preview_uploaded") === false) return;
     const targetMs = timelineEventPreviewTargetMs(timelineEvent);
-    if (targetMs === null) return;
+    const screenshotId = timelineEventScreenshotId(timelineEvent);
     const requestToken = ++mainOpenRequestTokenRef.current;
     const requestNodeKey = nodeKey;
     const eventPreview = selectedEventPreviewFilter(timelineFiltersRef.current);
+    const window = { startMs: currentSummary.window_start_ms, endMs: currentSummary.window_end_ms };
     try {
-      const response = await fetchNearestScreenshotHistory(nodeRef.current, {
-        targetMs,
-        startMs: currentSummary.window_start_ms,
-        endMs: currentSummary.window_end_ms,
-      });
+      const response = screenshotId
+        ? await fetchScreenshotHistoryContext(nodeRef.current, screenshotId, window)
+        : targetMs === null ? null : await fetchNearestScreenshotHistory(nodeRef.current, { ...window, targetMs, eventPreview: true });
       if (requestToken !== mainOpenRequestTokenRef.current || requestNodeKey !== thumbnailNodeKeyRef.current) return;
-      const item = response.item ? previewItemForTimelineEvent(timelineEvent, [response.item]) : null;
+      const item = previewItemForTimelineEvent(timelineEvent, response?.item
+        ? [...representativeItems, response.item]
+        : representativeItems);
       if (!item) return;
       setPreviewItem(item);
       const included = eventPreview === undefined || eventPreview === Boolean(item.event_preview);
       openLargeItem(item, included ? {
         kind: "remote",
-        startMs: currentSummary.window_start_ms,
-        endMs: currentSummary.window_end_ms,
+        ...window,
         eventPreview: eventPreview ?? undefined,
       } : { kind: "single" });
     } catch {
@@ -955,96 +839,6 @@ export function ScreenshotHistoryPanel({ node }: { node: NodeInfo }) {
     };
   }
 
-  async function loadPrecisionScreenshotPages(
-    initialSession: PrecisionScrubSession,
-    signal: AbortSignal,
-    requestIsCurrent: () => boolean,
-  ): Promise<ScreenshotHistoryItem[]> {
-    let cursor: string | null = null;
-    let items: ScreenshotHistoryItem[] = [];
-    const seenCursors = new Set<string>();
-    while (true) {
-      if (!requestIsCurrent()) throw new DOMException("Aborted", "AbortError");
-      let response: ScreenshotHistoryPageResponse;
-      try {
-        response = await fetchScreenshotHistory(nodeRef.current, {
-          startMs: initialSession.startMs,
-          endMs: initialSession.endMs,
-          cursor,
-          limit: PRECISION_PAGE_SIZE,
-        }, signal);
-      } catch (error) {
-        if (cursor && isHttpStatusError(error, 422)) throw new PrecisionCursorInvalidError(error);
-        throw error;
-      }
-      if (!requestIsCurrent()) throw new DOMException("Aborted", "AbortError");
-      items = mergeScreenshotHistoryPages(items, response.items);
-      if (!response.has_more) return items;
-      const nextCursor = response.next_cursor;
-      if (!nextCursor) throw new Error("截图分页缺少下一页游标");
-      if (seenCursors.has(nextCursor)) throw new Error("截图分页游标重复");
-      seenCursors.add(nextCursor);
-      cursor = nextCursor;
-    }
-  }
-
-  async function loadPrecisionEventPages(
-    initialSession: PrecisionScrubSession,
-    signal: AbortSignal,
-    requestIsCurrent: () => boolean,
-  ): Promise<NodeTimelineEvent[]> {
-    let cursor: string | null = null;
-    let events: NodeTimelineEvent[] = [];
-    const seenCursors = new Set<string>();
-    while (true) {
-      if (!requestIsCurrent()) throw new DOMException("Aborted", "AbortError");
-      let response: NodeTimelineEventsPageResponse;
-      try {
-        response = await fetchNodeTimelineEventsPage(nodeRef.current, {
-          startMs: initialSession.startMs,
-          endMs: initialSession.endMs,
-          cursor,
-          limit: PRECISION_PAGE_SIZE,
-        }, signal);
-      } catch (error) {
-        if (cursor && isHttpStatusError(error, 422)) throw new PrecisionCursorInvalidError(error);
-        throw error;
-      }
-      if (!requestIsCurrent()) throw new DOMException("Aborted", "AbortError");
-      events = mergeTimelineEventPages(events, response.events);
-      if (!response.has_more) return events;
-      const nextCursor = response.next_cursor;
-      if (!nextCursor) throw new Error("事件分页缺少下一页游标");
-      if (seenCursors.has(nextCursor)) throw new Error("事件分页游标重复");
-      seenCursors.add(nextCursor);
-      cursor = nextCursor;
-    }
-  }
-
-  async function loadPrecisionHistorySnapshot(
-    initialSession: PrecisionScrubSession,
-    signal: AbortSignal,
-    requestIsCurrent: () => boolean,
-  ): Promise<{ items: ScreenshotHistoryItem[]; events: NodeTimelineEvent[] }> {
-    for (let attempt = 0; attempt <= PRECISION_CURSOR_RETRY_LIMIT; attempt += 1) {
-      const [screenshotResult, eventResult] = await Promise.allSettled([
-        loadPrecisionScreenshotPages(initialSession, signal, requestIsCurrent),
-        loadPrecisionEventPages(initialSession, signal, requestIsCurrent),
-      ]);
-      if (screenshotResult.status === "fulfilled" && eventResult.status === "fulfilled") {
-        return { items: screenshotResult.value, events: eventResult.value };
-      }
-      const errors = [screenshotResult, eventResult]
-        .filter((result): result is PromiseRejectedResult => result.status === "rejected")
-        .map((result) => result.reason);
-      const nonRetryableError = errors.find((error) => !(error instanceof PrecisionCursorInvalidError));
-      if (nonRetryableError !== undefined) throw nonRetryableError;
-      if (attempt >= PRECISION_CURSOR_RETRY_LIMIT) throw errors[0];
-      if (!requestIsCurrent()) throw new DOMException("Aborted", "AbortError");
-    }
-    throw new Error("精细时间线分页重试失败");
-  }
-
   async function loadPrecisionHistory(initialSession: PrecisionScrubSession, controller: AbortController) {
     const requestIsCurrent = () => (
       !controller.signal.aborted
@@ -1053,6 +847,7 @@ export function ScreenshotHistoryPanel({ node }: { node: NodeInfo }) {
     );
     try {
       const { items, events } = await loadPrecisionHistorySnapshot(
+        () => nodeRef.current,
         initialSession,
         controller.signal,
         requestIsCurrent,
@@ -1114,7 +909,9 @@ export function ScreenshotHistoryPanel({ node }: { node: NodeInfo }) {
     const selectedItem = session.selectedTarget?.previewItem ?? null;
     if (!selectedItem) return;
     setPreviewItem(selectedItem);
-    openLargeItem(selectedItem, { kind: "local", items: session.navigationItems });
+    openLargeItem(selectedItem, session.navigationItems.some((item) => item.id === selectedItem.id)
+      ? { kind: "local", items: session.navigationItems }
+      : { kind: "single" });
   }
 
   function handleTimelinePointerDown(event: React.PointerEvent<HTMLDivElement>) {
@@ -1141,10 +938,10 @@ export function ScreenshotHistoryPanel({ node }: { node: NodeInfo }) {
       currentSummary.window_start_ms,
       currentSummary.window_end_ms,
     );
-    const precisionWindow = precisionTimelineWindow(
-      centerMs,
-      currentSummary.window_end_ms - currentSummary.window_start_ms,
-    );
+    const precisionWindow = precisionTimelineWindow(centerMs, {
+      startMs: currentSummary.window_start_ms,
+      endMs: currentSummary.window_end_ms,
+    });
     const filterSnapshot = cloneTimelineFilters(timelineFiltersRef.current);
     const overlayWidth = Math.min(
       PRECISION_OVERLAY_MAX_WIDTH_PX,
@@ -1736,6 +1533,7 @@ export function ScreenshotHistoryPanel({ node }: { node: NodeInfo }) {
                       src={activeThumbnailUrl}
                       alt={`时间线截图 ${formatDateTime(activePreviewItem.captured_at)}`}
                       draggable={false}
+                      onError={() => markThumbnailBroken(activePreviewItem, activeThumbnailUrl)}
                     />
                   ) : (
                     <div className="history-preview-loading">{activeThumbnailUrl === null ? "缩略图不可用" : "加载中"}</div>
@@ -1771,7 +1569,7 @@ export function ScreenshotHistoryPanel({ node }: { node: NodeInfo }) {
   );
 
   return (
-    <section className={`history-panel ${expanded ? "is-expanded" : ""}`.trim()}>
+    <section className="history-panel">
       {expanded ? (
         <div className="history-expanded-placeholder">
           <div className="history-expanded-placeholder-copy">
@@ -1870,108 +1668,17 @@ export function ScreenshotHistoryPanel({ node }: { node: NodeInfo }) {
         </div>,
         document.body,
       )}
-      {activePrecisionSession && createPortal(
-        <div
-          ref={precisionOverlayRef}
-          className="history-precision-overlay"
-          aria-hidden="true"
-          data-loading={activePrecisionSession.loading}
-          style={{
-            left: `${activePrecisionSession.overlayLeft}px`,
-            top: `${activePrecisionSession.overlayTop}px`,
-            width: `${activePrecisionSession.overlayWidth}px`,
-          }}
-        >
-          <div className="history-precision-header">
-            <strong>精细时间线</strong>
-            <span className="history-precision-range">
-              {formatTimelineTick(activePrecisionSession.startMs)} 至 {formatTimelineTick(activePrecisionSession.endMs)}
-            </span>
-          </div>
-          {activePrecisionSession.loading ? (
-            <div className="history-precision-loading">正在加载精确节点...</div>
-          ) : activePrecisionSession.loadError ? (
-            <div className="history-precision-loading error">精细时间线加载失败</div>
-          ) : precisionSelection ? (
-            <div className="history-precision-preview">
-              {precisionSelectionItem ? (
-                precisionThumbnailUrl ? (
-                  <img src={precisionThumbnailUrl} alt="" />
-                ) : (
-                  <div className="history-precision-preview-loading">{precisionThumbnailUrl === null ? "缩略图不可用" : "加载中"}</div>
-                )
-              ) : (
-                <div className="history-precision-preview-loading">无关联截图</div>
-              )}
-              <div className="history-precision-preview-copy">
-                <strong>
-                  {precisionSelection.kind === "screenshot"
-                    ? precisionSelection.item.event_preview ? "事件截图" : "时间线截图"
-                    : nodeTimelinePointLabel(precisionSelection.event)}
-                </strong>
-                <span>
-                  {formatDateTime(
-                    precisionSelection.kind === "screenshot"
-                      ? precisionSelection.item.captured_at
-                      : precisionSelection.event.created_at,
-                  )}
-                </span>
-                {precisionSelection.kind === "event" && (
-                  <>
-                    <span>{formatTimelineEventDailyOccurrence(precisionSelection.event)}</span>
-                    <span>
-                      {precisionSelection.previewItem
-                        ? `关联截图 ${formatDateTime(precisionSelection.previewItem.captured_at)}`
-                        : "无关联截图"}
-                    </span>
-                  </>
-                )}
-              </div>
-            </div>
-          ) : (
-            <div className="history-precision-empty">此时段无截图</div>
-          )}
-          <div className="history-precision-track" ref={precisionTrackRef}>
-            <div className="history-precision-rail" />
-            <TimelineBucketLayer
-              screenshotBuckets={precisionScreenshotBuckets}
-              eventBuckets={precisionEventBuckets}
-              bucketCount={precisionBucketCount}
-              precision
-            />
-            {precisionSelection && (
-              <span
-                className={`history-active-marker ${precisionSelection.kind === "event" ? "event" : ""}`}
-                style={{
-                  "--history-active-left": `${clamp(
-                    ((precisionSelection.timeMs - activePrecisionSession.startMs)
-                      / Math.max(1, activePrecisionSession.endMs - activePrecisionSession.startMs)) * 100,
-                    0,
-                    100,
-                  )}%`,
-                } as React.CSSProperties}
-              />
-            )}
-            <div
-              className="history-precision-cursor"
-              style={{ "--history-precision-cursor-left": `${precisionCursorPosition}%` } as React.CSSProperties}
-            />
-          </div>
-          <div className="history-precision-status">
-            <span>
-              {activePrecisionSession.loading
-                ? "加载精确节点"
-                : activePrecisionSession.visibleItems.length === 0
-                  ? "此时段无截图"
-                  : `截图 ${activePrecisionSession.visibleItems.length} · 事件 ${activePrecisionSession.visibleEvents.length}`}
-            </span>
-            <span>{formatDateTime(new Date(activePrecisionSession.cursorMs).toISOString())}</span>
-          </div>
-        </div>,
-        document.body,
+      {activePrecisionSession && (
+        <PrecisionTimelineOverlay
+          session={activePrecisionSession}
+          overlayRef={precisionOverlayRef}
+          trackRef={precisionTrackRef}
+          thumbnailUrl={precisionThumbnailUrl}
+          onThumbnailError={markThumbnailBroken}
+        />
       )}
       {largeItem && largeItemNavigation && (
-        <ScreenshotHistoryLightbox
+        <TimelineScreenshotLightbox
           node={node}
           item={largeItem}
           navigation={largeItemNavigation}
@@ -1980,182 +1687,6 @@ export function ScreenshotHistoryPanel({ node }: { node: NodeInfo }) {
         />
       )}
     </section>
-  );
-}
-
-const TimelineBucketLayer = React.memo(function TimelineBucketLayer({
-  screenshotBuckets,
-  eventBuckets,
-  bucketCount,
-  precision = false,
-}: {
-  screenshotBuckets: TimelineScreenshotVisualBucket[];
-  eventBuckets: TimelineEventVisualBucket[];
-  bucketCount: number;
-  precision?: boolean;
-}) {
-  const visibleScreenshotBuckets = screenshotBuckets.filter((bucket) => bucket.regularCount + bucket.eventPreviewCount > 0);
-  const visibleEventBuckets = eventBuckets.filter((bucket) => bucket.count > 0 && bucket.event);
-  const maxScreenshotCount = Math.max(1, ...visibleScreenshotBuckets.map((bucket) => bucket.regularCount + bucket.eventPreviewCount));
-  const maxEventCount = Math.max(1, ...visibleEventBuckets.map((bucket) => bucket.count));
-  const bucketWidth = `${100 / Math.max(1, bucketCount)}%`;
-  return (
-    <div className={precision ? "history-precision-buckets" : "history-timeline-buckets"} aria-hidden="true">
-      {visibleScreenshotBuckets.map((bucket) => {
-        const total = bucket.regularCount + bucket.eventPreviewCount;
-        const density = Math.log1p(total) / Math.log1p(maxScreenshotCount);
-        const eventOnly = bucket.regularCount === 0 && bucket.eventPreviewCount > 0;
-        const mixed = bucket.regularCount > 0 && bucket.eventPreviewCount > 0;
-        return (
-          <span
-            key={`screenshot:${bucket.index}`}
-            className={`history-density-bucket ${total === 1 ? "single" : "dense"} ${eventOnly ? "event-only" : ""} ${mixed ? "mixed" : ""}`}
-            data-history-bucket-kind="regular"
-            data-history-count={total}
-            style={{
-              "--history-bucket-left": `${((bucket.index + 0.5) / Math.max(1, bucketCount)) * 100}%`,
-              "--history-bucket-width": bucketWidth,
-              "--history-bucket-density": density,
-            } as React.CSSProperties}
-          />
-        );
-      })}
-      {visibleEventBuckets.map((bucket) => (
-        <span
-          key={`event:${bucket.index}`}
-          className={`history-event-bucket ${bucket.count > 1 ? "dense" : ""} ${historyEventClass(bucket.event?.timeline_kind ?? null)}`}
-          data-history-bucket-kind="event"
-          data-history-count={bucket.count}
-          title={bucket.event ? nodeTimelineEventTitle(bucket.event) : undefined}
-          style={{
-            "--history-event-left": `${((bucket.index + 0.5) / Math.max(1, bucketCount)) * 100}%`,
-            "--history-bucket-width": bucketWidth,
-            "--history-event-density": Math.log1p(bucket.count) / Math.log1p(maxEventCount),
-          } as React.CSSProperties}
-        />
-      ))}
-    </div>
-  );
-});
-
-function ScreenshotHistoryLightbox({
-  node,
-  item,
-  navigation,
-  onSelect,
-  onClose,
-}: {
-  node: NodeInfo;
-  item: ScreenshotHistoryItem;
-  navigation: LargeItemNavigation;
-  onSelect: (item: ScreenshotHistoryItem) => void;
-  onClose: () => void;
-}) {
-  const closeButton = useLightboxCloseButton();
-  const nodeKey = nodeIdentity(node);
-  const nodeRef = useRef(node);
-  nodeRef.current = node;
-  const [imageUrl, setImageUrl] = useState<string | null>(null);
-  const [error, setError] = useState("");
-  const [context, setContext] = useState<ScreenshotHistoryContextResponse | null>(null);
-  const [contextError, setContextError] = useState("");
-
-  const localItems = navigation.kind === "local" ? navigation.items : null;
-  const matchedIndex = localItems?.findIndex((candidate) => candidate.id === item.id) ?? -1;
-  const previousItem = navigation.kind === "local"
-    ? matchedIndex > 0 ? navigation.items[matchedIndex - 1] : null
-    : context?.previous ?? null;
-  const nextItem = navigation.kind === "local"
-    ? matchedIndex >= 0 && matchedIndex < navigation.items.length - 1 ? navigation.items[matchedIndex + 1] : null
-    : context?.next ?? null;
-  const currentIndex = navigation.kind === "local" ? matchedIndex : context?.index ?? -1;
-  const total = navigation.kind === "local" ? navigation.items.length : context?.total ?? 0;
-
-  useEffect(() => {
-    let cancelled = false;
-    let objectUrl: string | null = null;
-    setImageUrl(null);
-    setError("");
-    void fetchScreenshotHistoryImageObjectUrl(nodeRef.current, item.id)
-      .then((url) => {
-        if (cancelled) {
-          if (url) URL.revokeObjectURL(url);
-          return;
-        }
-        objectUrl = url;
-        setImageUrl(url);
-        if (!url) setError("时间线截图不存在");
-      })
-      .catch((err) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : "时间线截图加载失败");
-      });
-    return () => {
-      cancelled = true;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-    };
-  }, [nodeKey, item.id]);
-
-  useEffect(() => {
-    if (navigation.kind !== "remote") {
-      setContext(null);
-      setContextError("");
-      return undefined;
-    }
-    let cancelled = false;
-    setContext(null);
-    setContextError("");
-    void fetchScreenshotHistoryContext(nodeRef.current, item.id, {
-      startMs: navigation.startMs,
-      endMs: navigation.endMs,
-      eventPreview: navigation.eventPreview,
-    })
-      .then((response) => {
-        if (!cancelled) setContext(response);
-      })
-      .catch((err) => {
-        if (!cancelled) setContextError(err instanceof Error ? err.message : "导航上下文加载失败");
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [item.id, navigation, nodeKey]);
-
-  return createPortal(
-    <div
-      className="history-lightbox-backdrop"
-      onMouseDown={(event) => {
-        if (event.target !== event.currentTarget) return;
-        event.stopPropagation();
-        onClose();
-      }}
-    >
-      <section className="history-lightbox" role="dialog" aria-modal="true" aria-label="时间线截图" onMouseDown={(event) => event.stopPropagation()}>
-        <div className="history-lightbox-header">
-          <div>
-            <strong>时间线截图</strong>
-            <span>{formatDateTime(item.captured_at)}</span>
-          </div>
-          <button ref={closeButton} className="icon-button" type="button" title="关闭大图" aria-label="关闭大图" onClick={onClose}><X size={18} /></button>
-        </div>
-        <div className="history-lightbox-stage">
-          {imageUrl ? (
-            <img src={imageUrl} alt={`时间线截图 ${formatDateTime(item.captured_at)}`} />
-          ) : (
-            <div className={`history-lightbox-empty ${error ? "error" : ""}`}>{error || "加载中"}</div>
-          )}
-        </div>
-        <div className="history-lightbox-actions">
-          <button type="button" disabled={!previousItem} onClick={() => previousItem && onSelect(previousItem)}>
-            <ChevronLeft size={16} />上一张
-          </button>
-          <span>{contextError ? "导航加载失败" : total > 0 && currentIndex >= 0 ? `${currentIndex + 1}/${total}` : navigation.kind === "remote" ? "..." : "仅显示关联截图"}</span>
-          <button type="button" disabled={!nextItem} onClick={() => nextItem && onSelect(nextItem)}>
-            下一张<ChevronRight size={16} />
-          </button>
-        </div>
-      </section>
-    </div>,
-    document.body,
   );
 }
 
@@ -2258,14 +1789,4 @@ function thumbnailCacheKey(nodeKey: string, imageId: string): string {
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
-}
-
-function getFocusableElements(container: HTMLElement): HTMLElement[] {
-  const selector = 'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
-  return Array.from(container.querySelectorAll<HTMLElement>(selector)).filter((element) => (
-    element !== container
-    && element.getAttribute("aria-hidden") !== "true"
-    && getComputedStyle(element).visibility !== "hidden"
-    && element.getClientRects().length > 0
-  ));
 }

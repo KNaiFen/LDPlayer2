@@ -17,7 +17,11 @@ import {
   TextField,
 } from "../shared/ui";
 import { draftRowKey, keepDraftRowKey } from "./draftRowKey";
-import { uniqueId } from "./logic";
+import {
+  DEFAULT_PROXY_ANOMALY_CONDITIONS,
+  PROXY_ANOMALY_CONDITION_OPTIONS,
+  uniqueId,
+} from "./logic";
 import { TokenListField } from "./TokenListField";
 
 type Props = {
@@ -277,6 +281,7 @@ function AlertPolicyEditor({
             <option value="rolling_total_reboots">rolling_total_reboots</option>
             <option value="rolling_node_reboots">rolling_node_reboots</option>
             <option value="rolling_abnormal_nodes">rolling_abnormal_nodes</option>
+            <option value="proxy_anomaly">代理网关异常 (proxy_anomaly)</option>
           </select>
         </label>
         <label className="field-line compact-field">
@@ -294,18 +299,22 @@ function AlertPolicyEditor({
           min={0}
           onChange={(value) => onChange({ ...policy, cooldown_minutes: value })}
         />
-        <NumberField
-          label="窗口（分钟）"
-          value={policy.trigger.window_minutes}
-          min={1}
-          onChange={(value) => onChange({ ...policy, trigger: { ...policy.trigger, window_minutes: value } as NotificationAlertTrigger })}
-        />
-        <NumberField
-          label="阈值"
-          value={policy.trigger.threshold}
-          min={1}
-          onChange={(value) => onChange({ ...policy, trigger: { ...policy.trigger, threshold: value } as NotificationAlertTrigger })}
-        />
+        {trigger.type !== "proxy_anomaly" && (
+          <>
+            <NumberField
+              label="窗口（分钟）"
+              value={trigger.window_minutes}
+              min={1}
+              onChange={(value) => onChange({ ...policy, trigger: { ...trigger, window_minutes: value } as NotificationAlertTrigger })}
+            />
+            <NumberField
+              label="阈值"
+              value={trigger.threshold}
+              min={1}
+              onChange={(value) => onChange({ ...policy, trigger: { ...trigger, threshold: value } as NotificationAlertTrigger })}
+            />
+          </>
+        )}
         {trigger.type === "rolling_abnormal_nodes" && (
           <div role="group" aria-label="异常级别">
             <span>异常级别</span>
@@ -330,6 +339,39 @@ function AlertPolicyEditor({
           </div>
         )}
       </div>
+      {trigger.type === "proxy_anomaly" && (
+        <div className="proxy-anomaly-conditions" role="group" aria-label="代理异常条件">
+          <div className="proxy-anomaly-conditions-head">
+            <span>触发条件</span>
+            {trigger.conditions.length === 0 && (
+              <em className="proxy-anomaly-conditions-error">至少勾选 1 项</em>
+            )}
+          </div>
+          <div className="proxy-anomaly-conditions-grid">
+            {PROXY_ANOMALY_CONDITION_OPTIONS.map((option) => (
+              <label className="inline-check" key={option.value}>
+                <input
+                  type="checkbox"
+                  checked={trigger.conditions.includes(option.value)}
+                  onChange={(event) => {
+                    const nextConditions = event.target.checked
+                      ? Array.from(new Set([...trigger.conditions, option.value]))
+                      : trigger.conditions.filter((item) => item !== option.value);
+                    onChange({
+                      ...policy,
+                      trigger: {
+                        type: "proxy_anomaly",
+                        conditions: nextConditions,
+                      },
+                    });
+                  }}
+                />
+                {option.label}
+              </label>
+            ))}
+          </div>
+        </div>
+      )}
       <ScopeFields
         scope={policy.scope}
         cores={cores}
@@ -497,6 +539,18 @@ function defaultReportPolicy(policies: NotificationPolicy[], cores: CoreConfig[]
 }
 
 function setAlertTriggerType(policy: NotificationAlertPolicy, triggerType: string, nodes: NodeConfig[]): NotificationAlertPolicy {
+  if (triggerType === "proxy_anomaly") {
+    return {
+      ...policy,
+      scope: policy.scope.type === "core" ? policy.scope : { type: "global" },
+      trigger: {
+        type: "proxy_anomaly",
+        conditions: [...DEFAULT_PROXY_ANOMALY_CONDITIONS],
+      },
+    };
+  }
+  const windowMinutes = "window_minutes" in policy.trigger ? policy.trigger.window_minutes : 1440;
+  const threshold = "threshold" in policy.trigger ? policy.trigger.threshold : 1;
   if (triggerType === "rolling_node_reboots") {
     const firstNode = nodes[0];
     return {
@@ -504,8 +558,8 @@ function setAlertTriggerType(policy: NotificationAlertPolicy, triggerType: strin
       scope: firstNode ? { type: "node", core_id: firstNode.core_id, node_id: firstNode.node_id } : { type: "node", core_id: "default", node_id: 1 },
       trigger: {
         type: "rolling_node_reboots",
-        window_minutes: policy.trigger.window_minutes,
-        threshold: policy.trigger.threshold,
+        window_minutes: windowMinutes,
+        threshold,
       },
     };
   }
@@ -515,8 +569,8 @@ function setAlertTriggerType(policy: NotificationAlertPolicy, triggerType: strin
       scope: policy.scope.type === "core" ? policy.scope : { type: "global" },
       trigger: {
         type: "rolling_abnormal_nodes",
-        window_minutes: policy.trigger.window_minutes,
-        threshold: policy.trigger.threshold,
+        window_minutes: windowMinutes,
+        threshold,
         severities: ["warning", "critical"],
       },
     };
@@ -526,8 +580,8 @@ function setAlertTriggerType(policy: NotificationAlertPolicy, triggerType: strin
     scope: policy.scope.type === "core" ? policy.scope : { type: "global" },
     trigger: {
       type: "rolling_total_reboots",
-      window_minutes: policy.trigger.window_minutes,
-      threshold: policy.trigger.threshold,
+      window_minutes: windowMinutes,
+      threshold,
     },
   };
 }

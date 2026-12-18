@@ -296,7 +296,10 @@ class SQLiteQueryPlanTests(unittest.TestCase):
             with metrics._connect() as conn, patch.object(metrics, "_read", side_effect=explain_read):
                 for day in (None, "2026-07-27"):
                     self.assertFalse(metrics.has_runtime_outcome(**filters, day=day))
-                    self.assertFalse(metrics.has_completed_runtime_cycle(**filters, require_success=True, day=day))
+                self.assertFalse(metrics.has_completed_runtime_cycle(
+                    **filters, require_success=True,
+                    window_start_dt=datetime(2026, 7, 27, 9), window_end_dt=datetime(2026, 7, 27, 12),
+                ))
             for plan in plans[:2]:
                 self.assertIn("SEARCH runtime_mode_metrics USING INDEX idx_runtime_mode_metrics_node_cycle_day", plan)
                 self.assertIn("node_key=? AND plan_id=? AND mode_id=? AND cycle=?", plan)

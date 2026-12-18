@@ -13,8 +13,12 @@ from typing import Any, Callable, Protocol
 from ldplayer2_core.config import AppConfig, NotificationEmailConfig, NotificationPolicy, NotificationScope
 from ldplayer2_core.identity import node_key
 from ldplayer2_core.operational_events import OperationalEventStore
+from ldplayer2_core.remote_commands import RemoteCoreRegistry
 from ldplayer2_core.sqlite_helpers import SQLiteAccess
 from ldplayer2_core.task_center import TaskCenter
+from backend.proxy_service import (
+    bound_egress_names, gateway_has_error, live_proxy_status, proxy_ddns_state, proxy_egress_statuses,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -209,10 +213,12 @@ class NotificationService:
         evaluator_registry: PolicyEvaluatorRegistry | None = None,
         event_recorder: Callable[..., None] | None = None,
         poll_interval_seconds: int = NOTIFICATION_POLL_INTERVAL_SECONDS,
+        core_registry: RemoteCoreRegistry | None = None,
     ) -> None:
         self.config = config
         self.task_center = task_center
         self.operational_events = operational_events
+        self.core_registry = core_registry
         self.state_store = state_store or NotificationStateStore()
         self.adapter_factory = adapter_factory or (lambda channel, email_config: SmtpEmailAdapter(email_config))
         self.evaluator_registry = evaluator_registry or PolicyEvaluatorRegistry()
@@ -231,6 +237,7 @@ class NotificationService:
         task_center: TaskCenter | None = None,
         operational_events: OperationalEventStore | None = None,
         event_recorder: Callable[..., None] | None = None,
+        core_registry: RemoteCoreRegistry | None = None,
     ) -> None:
         self.config = config
         if task_center is not None:
@@ -239,6 +246,8 @@ class NotificationService:
             self.operational_events = operational_events
         if event_recorder is not None:
             self.event_recorder = event_recorder
+        if core_registry is not None:
+            self.core_registry = core_registry
         self._context_version += 1
 
     async def start(self) -> None:
@@ -409,6 +418,7 @@ class NotificationService:
             ("rolling_total_reboots", self._evaluate_rolling_total_reboots),
             ("rolling_node_reboots", self._evaluate_rolling_node_reboots),
             ("rolling_abnormal_nodes", self._evaluate_rolling_abnormal_nodes),
+            ("proxy_anomaly", self._evaluate_proxy_anomaly),
             ("daily_report", self._evaluate_daily_report),
         ):
             if trigger_type not in self.evaluator_registry._evaluators:
@@ -466,6 +476,53 @@ class NotificationService:
             scope_key=scope_key,
             trigger_key=f"{trigger.type}:{count}:{now.isoformat()}",
             detail={"count": count},
+        )
+
+    def _evaluate_proxy_anomaly(self, policy: NotificationPolicy, now: datetime) -> NotificationDecision:
+        scope_key = _scope_key(policy.scope)
+        if self.core_registry is None:
+            return NotificationDecision(triggered=False, status="not_triggered", scope_key=scope_key)
+        conditions = set(policy.trigger.conditions)
+        matches = []
+        for core in self.config.cores:
+            if policy.scope.type == "core" and core.id != policy.scope.core_id:
+                continue
+            core_proxy = self.config.proxy.cores.get(core.id)
+            if core_proxy is None or not core_proxy.enabled:
+                continue
+            state, status, _ = live_proxy_status(core.id, self.core_registry)
+            label = f"Core {core.name} ({core.id})"
+            for condition, matched, description in (
+                ("gateway_offline", state == "offline", "代理网关离线"),
+                ("gateway_error", gateway_has_error(state, status), "代理网关或配置应用异常"),
+                ("monitor_degraded", status.get("monitor_degraded") is True, "代理监控降级"),
+                ("ddns_failed", proxy_ddns_state(core_proxy, status.get("ddns")) == "error", "DDNS 同步失败"),
+            ):
+                if matched and condition in conditions:
+                    matches.append(f"{label}：{description}")
+            names = bound_egress_names(self.config, core_proxy)
+            for egress_id, egress in proxy_egress_statuses(status).items():
+                if egress_id not in names:
+                    continue
+                egress_label = f"{label}，出口 {names[egress_id]} ({egress_id})"
+                if "egress_auto_disabled" in conditions and egress.get("auto_disabled") is True:
+                    matches.append(f"{egress_label}：出口被自动禁用")
+                if (
+                    "egress_unhealthy" in conditions and egress.get("last_ok") is False
+                    and not (egress.get("disabled") or egress.get("manual_disabled") or egress.get("auto_disabled"))
+                ):
+                    matches.append(f"{egress_label}：出口健康检查失败")
+
+        if not matches:
+            return NotificationDecision(triggered=False, status="not_triggered", scope_key=scope_key)
+        return NotificationDecision(
+            triggered=True, status="triggered",
+            subject=self._prefixed_subject(self.config.notifications.defaults.subject_prefix, f"[LDPlayer2][告警] {policy.name}"),
+            body="代理异常：\n" + "\n".join(matches),
+            recipients=policy.recipients or self.config.notifications.defaults.recipients,
+            scope_key=scope_key,
+            trigger_key=f"proxy_anomaly:{now.isoformat()}",
+            detail={"count": len(matches)},
         )
 
     def _evaluate_daily_report(self, policy: NotificationPolicy, now: datetime) -> NotificationDecision:

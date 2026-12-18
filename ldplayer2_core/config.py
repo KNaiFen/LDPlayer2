@@ -13,6 +13,7 @@ from typing import Any
 
 from .config_recovery import load_json_config, write_json_with_last_good
 from .identity import node_key, validate_core_id
+from .proxy_config import ProxySettings, parse_proxy_settings
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -320,6 +321,13 @@ class NotificationTrigger:
     severities: tuple[str, ...] = ()
     send_time: str | None = None
     range: str | None = None
+    conditions: tuple[str, ...] = ()
+
+
+PROXY_ANOMALY_CONDITIONS = (
+    "gateway_offline", "gateway_error", "egress_auto_disabled", "egress_unhealthy",
+    "ddns_failed", "monitor_degraded",
+)
 
 
 @dataclass(frozen=True)
@@ -388,6 +396,7 @@ class AppConfig:
     hash_list: dict[str, str]
     screenshot_detection: ScreenshotDetectionConfig
     notifications: NotificationSettings = field(default_factory=NotificationSettings)
+    proxy: ProxySettings = field(default_factory=ProxySettings)
 
     @property
     def indexes(self) -> tuple[int, ...]:
@@ -446,6 +455,7 @@ def parse_config(raw: dict[str, Any]) -> AppConfig:
         hash_list=hash_list,
         screenshot_detection=screenshot_detection,
         notifications=notifications,
+        proxy=parse_proxy_settings(raw.get("proxy", {}), core_ids),
     )
 
 
@@ -1129,6 +1139,17 @@ def _parse_notification_trigger(raw: Any, policy_id: str, kind: str, scope: Noti
         raise ValueError(f"notification policy {policy_id!r} trigger must be an object")
     trigger_type = str(raw.get("type", "")).strip()
     if kind == "alert":
+        if trigger_type == "proxy_anomaly":
+            _ensure_known_keys(raw, {"type", "conditions"}, f"notification policy {policy_id!r} trigger")
+            if scope.type not in {"global", "core"}:
+                raise ValueError(f"notification policy {policy_id!r} proxy_anomaly only supports global/core scope")
+            conditions = raw.get("conditions")
+            if (
+                not isinstance(conditions, list) or not conditions
+                or any(item not in PROXY_ANOMALY_CONDITIONS for item in conditions)
+            ):
+                raise ValueError(f"notification policy {policy_id!r} trigger.conditions must be a non-empty list of proxy anomalies")
+            return NotificationTrigger(type=trigger_type, conditions=tuple(dict.fromkeys(conditions)))
         allowed = {"type", "window_minutes", "threshold", "severities"}
         _ensure_known_keys(raw, allowed, f"notification policy {policy_id!r} trigger")
         window_minutes = _required_positive_int(raw.get("window_minutes"), f"notification policy {policy_id}.trigger.window_minutes")
@@ -1225,6 +1246,8 @@ def _notification_trigger_to_raw(trigger: NotificationTrigger) -> dict[str, Any]
         raw["send_time"] = trigger.send_time
     if trigger.range is not None:
         raw["range"] = trigger.range
+    if trigger.conditions:
+        raw["conditions"] = list(trigger.conditions)
     return raw
 
 

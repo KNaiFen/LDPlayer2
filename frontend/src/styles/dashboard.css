@@ -193,6 +193,73 @@
   background: var(--accent);
 }
 
+/* 2.5. Compact Proxy Health Summary Strip */
+.proxy-summary-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 20px;
+  flex-wrap: wrap;
+  padding: 10px 28px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-secondary);
+  min-width: 0;
+}
+
+.proxy-summary-lead {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.proxy-summary-title {
+  color: var(--foreground);
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.proxy-summary-metrics {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  flex: 1 1 320px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.proxy-summary-item {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.proxy-summary-item strong {
+  color: var(--foreground);
+  font-weight: 700;
+}
+
+.proxy-summary-item.is-alert,
+.proxy-summary-item.is-alert strong {
+  color: var(--accent-text);
+  font-weight: 700;
+}
+
+.proxy-summary-item.is-warn,
+.proxy-summary-item.is-warn strong {
+  color: var(--warning-text);
+  font-weight: 700;
+}
+
+.proxy-summary-link {
+  margin-left: auto;
+}
+
 /* 3. Asymmetric Full-Width Split Columns */
 .dashboard-split {
   flex: 1 1 auto;
@@ -489,26 +556,6 @@
   font-size: 11.5px;
   white-space: nowrap;
   flex-shrink: 0;
-}
-
-.scheduler-preview-block {
-  display: grid;
-  gap: 12px;
-  min-width: 0;
-}
-
-.scheduler-preview-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 16px;
-  flex-wrap: wrap;
-}
-
-.scheduler-preview-top h3 {
-  margin: 0;
-  font-size: 14px;
-  font-weight: 700;
 }
 
 .scheduler-candidate-block {
@@ -1154,6 +1201,21 @@
 
   .command-strip {
     padding: 14px 16px;
+  }
+
+  .proxy-summary-strip {
+    padding: 10px 16px;
+    gap: 8px 14px;
+  }
+
+  .proxy-summary-metrics {
+    flex: 1 1 100%;
+    order: 3;
+    gap: 5px 12px;
+  }
+
+  .proxy-summary-link {
+    order: 2;
   }
 
   .kpi-cell {

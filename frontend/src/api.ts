@@ -13,6 +13,22 @@ import type {
   OperationalEventsResponse,
   NotificationEmailConfig,
   PreviewHealthResponse,
+  ProxyBindingCommit,
+  ProxyBindingJobResponse,
+  ProxyBindingPreflightResponse,
+  ProxyBindingPreviewResponse,
+  ProxyBindingRecoverResponse,
+  ProxyBindingRequest,
+  ProxyBindingRoutesResponse,
+  ProxyBindingSyncResponse,
+  ProxyCoreDetailResponse,
+  ProxyDisableEgressPayload,
+  ProxyLineMetricsResponse,
+  ProxyOperationResponse,
+  ProxyOverviewResponse,
+  ProxyReleaseEgressPayload,
+  ProxyRestartPayload,
+  ProxyRevokeSourceResponse,
   RuntimeMetricsRange,
   RuntimeMetricsRequestParams,
   RuntimeMetricsResponse,
@@ -35,11 +51,24 @@ export const LEGACY_AUTH_KEY = "ldp-auth-token";
 export const AUTH_EXPIRED_EVENT = "ldplayer2-auth-expired";
 const READ_TIMEOUT_MS = 15000;
 const VIEWER_TIMEOUT_MS = 8000;
+const LIVE_START_TIMEOUT_MS = 15000;
 
-class HttpStatusError extends Error {
+function parseHttpErrorDetail(text: string): unknown {
+  if (!text) return undefined;
+  try {
+    const parsed = JSON.parse(text) as { detail?: unknown };
+    return parsed && typeof parsed === "object" && "detail" in parsed ? parsed.detail : parsed;
+  } catch {
+    return undefined;
+  }
+}
+
+export class HttpStatusError extends Error {
+  readonly detail?: unknown;
   constructor(readonly status: number, message: string) {
     super(message);
     this.name = "HttpStatusError";
+    this.detail = parseHttpErrorDetail(message);
   }
 }
 
@@ -223,14 +252,16 @@ export function fetchDashboardEvents(query: DashboardEventsQuery = {}, signal?: 
 
 export type NodeEventsQuery = {
   limit?: number;
+  cursor?: string | null;
   before?: string | null;
 };
 
-export function fetchNodeEvents(node: NodeInfo, query: NodeEventsQuery = {}): Promise<NodeEventsResponse> {
+export function fetchNodeEvents(node: NodeInfo, query: NodeEventsQuery = {}, signal?: AbortSignal): Promise<NodeEventsResponse> {
   const params = new URLSearchParams();
   params.set("limit", String(query.limit ?? 100));
+  if (query.cursor) params.set("cursor", query.cursor);
   if (query.before) params.set("before", query.before);
-  return request<NodeEventsResponse>(nodePath(node, `/events?${params.toString()}`));
+  return request<NodeEventsResponse>(nodePath(node, `/events?${params.toString()}`), { signal });
 }
 
 export type NodeTimelineEventSummaryQuery = {
@@ -368,28 +399,26 @@ export async function startLivePreview(
   if (options?.preferred_codec === "h264") {
     payload.preferred_codec = "h264";
   }
-  try {
-    return await request<LivePreviewStatus>("/viewer/live", {
+  return withRequestTimeout(LIVE_START_TIMEOUT_MS, undefined, async (signal) => {
+    const post = () => request<LivePreviewStatus>("/viewer/live", {
       method: "POST",
       body: JSON.stringify(payload),
+      signal,
     });
-  } catch (error) {
-    // Rolling-upgrade compatibility: older backends enforce extra="forbid" on LivePreviewRequest.
-    if (
-      payload.preferred_codec === "h264"
-      && isHttpStatusError(error, 422)
-      && error instanceof Error
-      && error.message.includes("preferred_codec")
-    ) {
-      const legacyPayload = { ...payload };
-      delete legacyPayload.preferred_codec;
-      return request<LivePreviewStatus>("/viewer/live", {
-        method: "POST",
-        body: JSON.stringify(legacyPayload),
-      });
+    try {
+      return await post();
+    } catch (error) {
+      // Older backends reject the preferred_codec field.
+      if (
+        payload.preferred_codec !== "h264"
+        || !isHttpStatusError(error, 422)
+        || !(error instanceof Error)
+        || !error.message.includes("preferred_codec")
+      ) throw error;
+      delete payload.preferred_codec;
+      return post();
     }
-    throw error;
-  }
+  });
 }
 
 export function pingLivePreview(sessionId: string, signal?: AbortSignal): Promise<LivePreviewStatus> {
@@ -402,7 +431,7 @@ export function pingLivePreview(sessionId: string, signal?: AbortSignal): Promis
 export function stopLivePreview(sessionId: string): Promise<LivePreviewStatus> {
   return request<LivePreviewStatus>(`/viewer/live/${encodeURIComponent(sessionId)}`, {
     method: "DELETE",
-  });
+  }, VIEWER_TIMEOUT_MS);
 }
 
 export function fetchLivePreviewFrameBlob(sessionId: string, signal?: AbortSignal): Promise<Blob | null> {
@@ -449,7 +478,7 @@ export function fetchNode(node: NodeTarget): Promise<NodeInfo> {
   return request<NodeInfo>(nodePath(node));
 }
 
-export function quitNode(node: NodeInfo): Promise<NodeInfo> {
+export function quitNode(node: NodeTarget): Promise<NodeInfo> {
   return request<NodeInfo>(nodePath(node, "/quit"), { method: "POST", body: "{}" });
 }
 
@@ -457,7 +486,7 @@ export function rebootNode(node: NodeInfo): Promise<NodeInfo> {
   return request<NodeInfo>(nodePath(node, "/reboot"), { method: "POST", body: "{}" });
 }
 
-export function fetchNodeActionImpact(node: NodeInfo, action: "launch" | "quit" | "reboot"): Promise<NodeActionImpact> {
+export function fetchNodeActionImpact(node: NodeTarget, action: "launch" | "quit" | "reboot"): Promise<NodeActionImpact> {
   return request<NodeActionImpact>(nodePath(node, `/action-impact?action=${encodeURIComponent(action)}`));
 }
 
@@ -642,5 +671,235 @@ function fetchScreenshotHistoryObjectUrl(path: string, requestSignal?: AbortSign
       throw new Error(text || `HTTP ${response.status}`);
     }
     return URL.createObjectURL(await response.blob());
+  });
+}
+
+function parseContentDispositionFilename(header: string | null, fallback: string): string {
+  if (!header) return fallback;
+  const utf8Match = header.match(/filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\r\n]+)/i);
+  if (utf8Match?.[1]) {
+    try {
+      const decoded = decodeURIComponent(utf8Match[1].trim().replace(/^["']|["']$/g, ""));
+      const base = decoded.split(/[/\\]/).pop()?.trim();
+      if (base) return base;
+    } catch {
+      // Fall through to plain filename parsing.
+    }
+  }
+  const plainMatch = header.match(/filename\s*=\s*(?:"([^"]+)"|'([^']+)'|([^;\r\n]+))/i);
+  const raw = plainMatch?.[1] ?? plainMatch?.[2] ?? plainMatch?.[3];
+  const base = raw?.trim().split(/[/\\]/).pop()?.trim();
+  return base || fallback;
+}
+
+export function fetchProxyOverview(signal?: AbortSignal): Promise<ProxyOverviewResponse> {
+  return request<ProxyOverviewResponse>("/proxy/overview", { signal });
+}
+
+export function fetchProxyCoreDetail(coreId: string, signal?: AbortSignal): Promise<ProxyCoreDetailResponse> {
+  return request<ProxyCoreDetailResponse>(`/proxy/cores/${encodeURIComponent(coreId)}`, { signal });
+}
+
+export function fetchProxyBindingPreflight(
+  coreId: string,
+  signal?: AbortSignal,
+): Promise<ProxyBindingPreflightResponse> {
+  return request<ProxyBindingPreflightResponse>(
+    `/proxy/cores/${encodeURIComponent(coreId)}/bindings/preflight`,
+    { signal },
+  );
+}
+
+export function previewProxyBindings(
+  coreId: string,
+  payload: ProxyBindingRequest = {},
+  signal?: AbortSignal,
+): Promise<ProxyBindingPreviewResponse> {
+  return request<ProxyBindingPreviewResponse>(
+    `/proxy/cores/${encodeURIComponent(coreId)}/bindings/preview`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal,
+    },
+  );
+}
+
+export function startProxyBindingSync(
+  coreId: string,
+  payload: ProxyBindingCommit,
+): Promise<ProxyBindingSyncResponse> {
+  return request<ProxyBindingSyncResponse>(
+    `/proxy/cores/${encodeURIComponent(coreId)}/bindings/sync`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export function updateProxyBindingRoutes(
+  coreId: string,
+  payload: ProxyBindingCommit,
+): Promise<ProxyBindingRoutesResponse> {
+  const { ss_client_host: _ignored, ...rest } = payload;
+  return request<ProxyBindingRoutesResponse>(
+    `/proxy/cores/${encodeURIComponent(coreId)}/bindings/routes`,
+    {
+      method: "PUT",
+      body: JSON.stringify({ ...rest, mode: "routes_only" }),
+    },
+  );
+}
+
+export function fetchProxyBindingJob(
+  coreId: string,
+  signal?: AbortSignal,
+): Promise<ProxyBindingJobResponse> {
+  return request<ProxyBindingJobResponse>(
+    `/proxy/cores/${encodeURIComponent(coreId)}/bindings/job`,
+    { signal },
+  );
+}
+
+export function resumeProxyBindingJob(coreId: string): Promise<ProxyBindingSyncResponse> {
+  return request<ProxyBindingSyncResponse>(
+    `/proxy/cores/${encodeURIComponent(coreId)}/bindings/resume`,
+    { method: "POST" },
+  );
+}
+
+export function cancelProxyBindingJob(coreId: string): Promise<ProxyBindingJobResponse> {
+  return request<ProxyBindingJobResponse>(
+    `/proxy/cores/${encodeURIComponent(coreId)}/bindings/cancel`,
+    { method: "POST" },
+  );
+}
+
+export function recoverProxyBindingJob(coreId: string): Promise<ProxyBindingRecoverResponse> {
+  return request<ProxyBindingRecoverResponse>(
+    `/proxy/cores/${encodeURIComponent(coreId)}/bindings/recover`,
+    { method: "POST" },
+  );
+}
+
+export function fetchProxyLineMetrics(
+  coreId: string,
+  days = 7,
+  signal?: AbortSignal,
+): Promise<ProxyLineMetricsResponse> {
+  const query = new URLSearchParams({ days: String(days) });
+  return request<ProxyLineMetricsResponse>(
+    `/proxy/cores/${encodeURIComponent(coreId)}/line-metrics?${query.toString()}`,
+    { signal },
+  );
+}
+
+export function triggerProxyProbe(coreId: string): Promise<ProxyOperationResponse> {
+  return request<ProxyOperationResponse>(`/proxy/cores/${encodeURIComponent(coreId)}/probe`, {
+    method: "POST",
+  });
+}
+
+export function triggerProxyDdnsSync(coreId: string): Promise<ProxyOperationResponse> {
+  return request<ProxyOperationResponse>(`/proxy/cores/${encodeURIComponent(coreId)}/ddns/sync`, {
+    method: "POST",
+  });
+}
+
+export function restartProxyGateway(
+  coreId: string,
+  payload: ProxyRestartPayload,
+): Promise<ProxyOperationResponse> {
+  const expectedInstanceId = payload?.expected_instance_id?.trim();
+  const targetConfigVersion = payload?.target_config_version?.trim();
+  if (!expectedInstanceId || !targetConfigVersion) {
+    return Promise.reject(new Error("缺少网关实例或配置版本，暂无法安全重启"));
+  }
+  return request<ProxyOperationResponse>(`/proxy/cores/${encodeURIComponent(coreId)}/restart`, {
+    method: "POST",
+    body: JSON.stringify({
+      expected_instance_id: expectedInstanceId,
+      target_config_version: targetConfigVersion,
+    }),
+  });
+}
+
+export function disableProxyEgress(
+  coreId: string,
+  egressId: string,
+  payload?: ProxyDisableEgressPayload,
+): Promise<ProxyOperationResponse> {
+  return request<ProxyOperationResponse>(
+    `/proxy/cores/${encodeURIComponent(coreId)}/egresses/${encodeURIComponent(egressId)}/disable`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload ?? {}),
+    },
+  );
+}
+
+export function releaseProxyEgress(
+  coreId: string,
+  egressId: string,
+  payload?: ProxyReleaseEgressPayload,
+): Promise<ProxyOperationResponse> {
+  return request<ProxyOperationResponse>(
+    `/proxy/cores/${encodeURIComponent(coreId)}/egresses/${encodeURIComponent(egressId)}/release`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload ?? {}),
+    },
+  );
+}
+
+export function revokeProxyReceiverSource(
+  receiverId: string,
+  sourceId: string,
+): Promise<ProxyRevokeSourceResponse> {
+  return request<ProxyRevokeSourceResponse>(
+    `/proxy/receivers/${encodeURIComponent(receiverId)}/revoke-source`,
+    {
+      method: "POST",
+      body: JSON.stringify({ source_id: sourceId }),
+    },
+  );
+}
+
+export async function exportProxyReceiverConfig(
+  receiverId: string,
+  downloadHandler?: (blob: Blob, filename: string) => void,
+): Promise<{ filename: string }> {
+  const fallback = `receiver-${receiverId}.json`;
+  return withRequestTimeout(READ_TIMEOUT_MS, undefined, async (signal) => {
+    const response = await authedFetch(`/proxy/receivers/${encodeURIComponent(receiverId)}/export-config`, {
+      method: "POST",
+      cache: "no-store",
+      signal,
+    });
+    if (!response.ok) {
+      const text = await response.text();
+      throw new HttpStatusError(response.status, text || `HTTP ${response.status}`);
+    }
+    const filename = parseContentDispositionFilename(response.headers.get("Content-Disposition"), fallback);
+    const blob = await response.blob();
+    if (downloadHandler) {
+      downloadHandler(blob, filename);
+    } else {
+      const objectUrl = URL.createObjectURL(blob);
+      try {
+        const link = document.createElement("a");
+        link.href = objectUrl;
+        link.download = filename;
+        link.rel = "noopener";
+        link.style.display = "none";
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+      } finally {
+        window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+      }
+    }
+    return { filename };
   });
 }

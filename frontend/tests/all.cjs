@@ -2,3 +2,8 @@
 require("./logic.test.cjs");
 require("./async_api.test.cjs");
 require("./gates.test.cjs");
+require("./frontend_regressions.test.cjs");
+require("./proxy.test.cjs");
+require("./proxy_phase2.test.cjs");
+require("./proxy_phase3.test.cjs");
+require("./proxy_phase4.test.cjs");

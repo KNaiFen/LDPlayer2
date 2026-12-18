@@ -1163,6 +1163,53 @@ class OperationalDashboardApiTests(unittest.TestCase):
         self.assertIsNone(detection_reboot["timeline_kind"])
         self.assertEqual(detection_reboot["payload"]["screenshot_name"], "1_100")
 
+    def test_node_events_cursor_keeps_timestamp_ties_and_searches_past_regular_inspections(self) -> None:
+        from ldplayer2_core.operational_events import OperationalEventStore
+
+        with tempfile.TemporaryDirectory() as root:
+            config = make_config(str(Path(root) / "metrics.sqlite3"))
+            center = TaskCenter(commands=FakeCommands(config), config=config)
+            store = OperationalEventStore(Path(root) / "events.sqlite3")
+            tied = datetime.now() - timedelta(minutes=10)
+
+            def detection(result, *, when=tied, skip=None, status="no_match"):
+                center.metrics.record_detection_event(
+                    core_id="default", node_id=1, node_key="default:1", screenshot_name="first",
+                    previous_screenshot_name="previous", result=result, matched_rule_id=None, matched_action=None,
+                    warning_before=0, warning_after=0, need_quit=False, need_reboot=False, need_click=None,
+                    skipped_reason=skip, details={"inspection_status": status}, when=when,
+                )
+
+            detection("reboot")
+            detection("skipped", skip="not_moved")
+            detection("no_match", status="InspectionError")
+            for _ in range(270):
+                detection("no_match", when=tied + timedelta(seconds=1))
+            for action in ("scheduler_reboot", "scheduler_launch"):
+                store.record(category="node", action=action, message=action, core_id="default", node_id=1, when=tied)
+
+            with patch.object(api, "task_center", center), patch.object(api, "operational_events", store):
+                client = TestClient(api.app)
+                headers = auth_headers(client)
+                new_path, legacy_path = "/cores/default/nodes/1/events", "/nodes/1/events"
+                response = client.get(new_path, params={"limit": 2}, headers=headers)
+                self.assertEqual(response.status_code, 200, response.text)
+                first = response.json()
+                self.assertEqual([item["id"] for item in first["events"]], ["detection:3", "detection:2"])
+                self.assertTrue(first["has_more"])
+                self.assertEqual(first["next_before"], tied.isoformat())
+                second = client.get(legacy_path, params={"limit": 2, "cursor": first["next_cursor"]}, headers=headers).json()
+                self.assertEqual([item["id"] for item in second["events"]], ["detection:1", "operational:2"])
+                self.assertIsNone(second["events"][0]["timeline_kind"])
+                self.assertTrue(second["has_more"])
+                third = client.get(new_path, params={"limit": 2, "cursor": second["next_cursor"]}, headers=headers).json()
+                self.assertEqual([item["id"] for item in third["events"]], ["operational:1"])
+                self.assertEqual(third["events"][0]["payload"]["screenshot_name"], "first")
+                self.assertFalse(third["has_more"])
+                self.assertIsNone(third["next_cursor"])
+                for invalid in ("", "not!a!cursor", api._stuck_preview_encode_cursor("invalid", {"id": 1, "created_at": tied.isoformat()})):
+                    self.assertEqual(client.get(new_path, params={"cursor": invalid}, headers=headers).status_code, 422)
+
 
 class TaskCenterOperationalEventTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:

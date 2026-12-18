@@ -4,7 +4,7 @@ import argparse
 import json
 import random
 from dataclasses import asdict, dataclass
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -106,9 +106,9 @@ def sequence_step_for_cycle(mode: dict[str, Any], cycle: int) -> dict[str, Any] 
         return None
     steps = sorted(mode.get("sequence", []), key=lambda item: item["cycle"])
     for step in steps:
-        if step["cycle"] == cycle:
+        if step["cycle"] >= cycle:
             return step
-    if cycle > steps[-1]["cycle"]:
+    if mode.get("repeat_last_cycle"):
         return steps[-1]
     return None
 
@@ -133,7 +133,7 @@ class SchedulerSim:
         self.nodes = [SimNode(index) for index in self.indexes]
         self.by_index = {node.index: node for node in self.nodes}
         self.now = now
-        self.window_started: str | None = None
+        self.window_occurrences: dict[str, tuple[str, date]] = {}
         self.current_times = 0
         self.group_current_times: dict[str, int] = {plan["id"]: 0 for plan in self.scheduler["plans"]}
         self.window_node_attempts: dict[str, dict[int, int]] = {}
@@ -148,17 +148,14 @@ class SchedulerSim:
         end = self.now + timedelta(minutes=minutes)
         while self.now < end:
             active = self.active_windows()
+            occurrences = {item["plan"]["id"]: (self.active_key(item), self.now.date()) for item in active}
+            if occurrences != self.window_occurrences:
+                self.start_window(occurrences)
             if active:
-                keys = [self.active_key(item) for item in active]
-                key = "|".join(keys)
-                if self.window_started != key:
-                    self.start_window(active, keys)
-                    self.window_started = key
                 self.status_check(active)
                 self.launch(active)
                 self.events.append({"time": self.now.isoformat(), "action": "sortWnd"})
             else:
-                self.window_started = None
                 for node in self.nodes:
                     node.init_all()
             self.now += timedelta(seconds=step_seconds)
@@ -193,19 +190,34 @@ class SchedulerSim:
     def active_key(self, active_item: dict[str, Any]) -> str:
         return f'{active_item["plan"]["id"]}:{self.window_key(active_item["window"])}'
 
-    def start_window(self, active: list[dict[str, Any]], keys: list[str]) -> None:
-        self.current_times = 0
-        self.group_current_times = {item["plan"]["id"]: 0 for item in active}
-        self.window_node_attempts = {key: {} for key in keys}
-        self.window_node_next_cycles = {key: {} for key in keys}
-        self.window_node_retry_positions = {key: {} for key in keys}
-        self.window_node_success_cycles = {key: {} for key in keys}
-        self.window_node_completed = {key: set() for key in keys}
-        self.retry_sequence = 0
-        self.events.append({"time": self.now.isoformat(), "action": "quitall"})
-        for node in self.nodes:
-            node.quitall()
-        self.events.append({"time": self.now.isoformat(), "action": "adb_restart"})
+    def start_window(self, occurrences: dict[str, tuple[str, date]]) -> None:
+        previous = self.window_occurrences
+        retained = {plan for plan, identity in occurrences.items() if previous.get(plan) == identity}
+        retained_keys = {occurrences[plan][0] for plan in retained}
+        self.window_occurrences = occurrences
+        self.group_current_times = {
+            plan: self.group_current_times.get(plan, 0) if plan in retained else 0 for plan in occurrences
+        }
+        self.current_times = sum(self.group_current_times.values())
+        for progress in (
+            self.window_node_attempts, self.window_node_next_cycles, self.window_node_retry_positions,
+            self.window_node_success_cycles, self.window_node_completed,
+        ):
+            for key in progress.keys() - retained_keys:
+                del progress[key]
+        if not retained:
+            self.retry_sequence = 0
+        plans = plan_by_index_map(self.config)
+        if occurrences and not any(node.status and plans.get(node.index) in retained for node in self.nodes):
+            self.events.append({"time": self.now.isoformat(), "action": "quitall"})
+            for node in self.nodes:
+                node.quitall()
+            self.events.append({"time": self.now.isoformat(), "action": "adb_restart"})
+        else:
+            for node in self.nodes:
+                plan = plans.get(node.index)
+                if node.status and plan in previous and plan not in retained:
+                    self.quit_node(node, "Quit")
 
     def status_check(self, active: list[dict[str, Any]]) -> None:
         running_list = [node.index for node in self.nodes if node.status]
@@ -341,8 +353,10 @@ class SchedulerSim:
         key = self.active_key(active_item)
         next_cycles = self.window_node_next_cycles.setdefault(key, {})
         if index in next_cycles:
-            return max(1, int(next_cycles[index]))
-        return self.window_node_attempts.setdefault(key, {}).get(index, 0) + 1
+            cycle = next_cycles[index]
+            step = sequence_step_for_cycle(active_item["mode"], max(1, cycle))
+            return step["cycle"] if step is not None else cycle
+        return self.cycle_after(active_item["mode"], self.window_node_attempts.get(key, {}).get(index, 0))
 
     def record_attempt(self, index: int, active_item: dict[str, Any], plan: dict[str, Any]) -> None:
         key = self.active_key(active_item)
@@ -382,6 +396,9 @@ class SchedulerSim:
         self.window_node_retry_positions.setdefault(key, {})[index] = self.retry_sequence
 
     def cycle_after(self, mode: dict[str, Any], cycle: int) -> int:
+        following = [step["cycle"] for step in mode["sequence"] if step["cycle"] > cycle]
+        if following:
+            return min(following)
         last_step = last_sequence_step(mode)
         if last_step and mode.get("repeat_last_cycle") and cycle >= last_step["cycle"]:
             return int(last_step["cycle"])
@@ -632,7 +649,7 @@ def run_once_check(config: dict[str, Any]) -> dict[str, Any]:
     test_config["nodes"] = [test_node(1, "single_pass"), test_node(2, "single_pass")]
     test_config["runtime"]["max_running_nodes"] = 2
     test_config["scheduler"] = {
-        "modes": {"Run_Once": {"repeat_last_cycle": False, "sequence": [normal_step(1)]}},
+        "modes": {"Run_Once": {"repeat_last_cycle": False, "sequence": [normal_step(3)]}},
         "plans": [
             {
                 "id": "single_pass",
@@ -651,7 +668,10 @@ def run_once_check(config: dict[str, Any]) -> dict[str, Any]:
     for launch in launches:
         counts[launch["index"]] = counts.get(launch["index"], 0) + 1
     violations = {index: count for index, count in counts.items() if count > 1}
-    return {"passed": not violations, "checked_indexes": 2, "launches": len(launches), "violations": violations}
+    return {
+        "passed": not violations and [(item["index"], item["cycle"]) for item in launches] == [(1, 3), (2, 3)],
+        "checked_indexes": 2, "launches": len(launches), "violations": violations,
+    }
 
 
 def special_once_priority_check(config: dict[str, Any]) -> dict[str, Any]:
@@ -717,7 +737,7 @@ def require_success_false_check(config: dict[str, Any]) -> dict[str, Any]:
     test_config["nodes"] = [test_node(1, "single_pass")]
     test_config["runtime"]["max_running_nodes"] = 1
     test_config["scheduler"] = {
-        "modes": {"Quick_Then_Normal": {"repeat_last_cycle": False, "sequence": [quick_step(1), normal_step(2)]}},
+        "modes": {"Quick_Then_Normal": {"repeat_last_cycle": False, "sequence": [quick_step(1), normal_step(3)]}},
         "plans": [
             {"id": "single_pass", "name": "不要求成功测试计划", "schedule": [{"start": "00:00", "end": "23:59", "mode": "Quick_Then_Normal"}]}
         ],
@@ -732,7 +752,7 @@ def require_success_false_check(config: dict[str, Any]) -> dict[str, Any]:
         event for event in result["events"]
         if event.get("index") == 1 and event.get("action") == "quit" and event.get("mode") == "Quit_Good"
     ]
-    return {"passed": launches[:2] == [(1, "quick", 1), (1, "normal", 2)] and not quick_success_quits, "launches": launches, "quick_success_quits": quick_success_quits}
+    return {"passed": launches[:2] == [(1, "quick", 1), (1, "normal", 3)] and not quick_success_quits, "launches": launches, "quick_success_quits": quick_success_quits}
 
 
 def repeat_last_cycle_repeats_last_cycle_check(config: dict[str, Any]) -> dict[str, Any]:
@@ -741,7 +761,7 @@ def repeat_last_cycle_repeats_last_cycle_check(config: dict[str, Any]) -> dict[s
     test_config["runtime"]["max_running_nodes"] = 1
     test_config["runtime"]["cooldown_minutes"] = 0
     test_config["scheduler"] = {
-        "modes": {"Loop_Two_Cycles": {"repeat_last_cycle": True, "sequence": [normal_step(1), normal_step(2)]}},
+        "modes": {"Loop_Two_Cycles": {"repeat_last_cycle": True, "sequence": [normal_step(1), normal_step(3)]}},
         "plans": [
             {"id": "normal_cycle", "name": "循环最后轮测试计划", "schedule": [{"start": "00:00", "end": "23:59", "mode": "Loop_Two_Cycles"}]}
         ],
@@ -752,7 +772,7 @@ def repeat_last_cycle_repeats_last_cycle_check(config: dict[str, Any]) -> dict[s
         sim.by_index[1].need_quit = True
         sim.run_for(1)
     launches = [(item["index"], item["priority"], item["cycle"]) for item in sim.snapshot()["launches"]]
-    return {"passed": [item[2] for item in launches[:4]] == [1, 2, 2, 2], "launches": launches}
+    return {"passed": [item[2] for item in launches[:4]] == [1, 3, 3, 3], "launches": launches}
 
 
 if __name__ == "__main__":

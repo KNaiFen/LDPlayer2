@@ -297,38 +297,25 @@ class AdbRawScreencapCapturer:
                     await asyncio.sleep(0.15)
         raise AdbRawCaptureError("target emulator adb serial not found")
 
-    async def _capture_raw_once(self, node_id: int) -> bytes:
-        async with asyncio.timeout(self.timeout_seconds):
-            serial = self._serial_cache.get(node_id) or await self._find_serial(node_id)
-            reader, writer = await asyncio.open_connection(self.host, self.port)
-            self._configure_socket(writer)
-            try:
-                await self._request(reader, writer, f"host:transport:{serial}")
-                await self._request(reader, writer, "exec:/system/bin/screencap")
-                chunks: list[bytes] = []
-                size = 0
-                while chunk := await reader.read(262144):
-                    size += len(chunk)
-                    if size > self.max_bytes:
-                        raise AdbRawCaptureError("raw screencap exceeds the byte limit")
-                    chunks.append(chunk)
-            finally:
-                with suppress(OSError, RuntimeError):
-                    writer.close()
-            return b"".join(chunks)
-
     async def capture_raw(self, node_id: int) -> bytes:
         success = False
         try:
-            try:
-                result = await self._capture_raw_once(node_id)
-            except ConnectionRefusedError:
-                self.clear_serial_cache(node_id)
-                if not await self._ensure_adb_server():
-                    raise
-                result = await self._capture_raw_once(node_id)
+            async with asyncio.timeout(self.timeout_seconds) as deadline:
+                reader, writer = await self._open_device_service(
+                    node_id, "exec:/system/bin/screencap", retry_on_refused=True, capture_deadline=deadline,
+                )
+                try:
+                    chunks: list[bytes] = []
+                    size = 0
+                    while chunk := await reader.read(262144):
+                        size += len(chunk)
+                        if size > self.max_bytes:
+                            raise AdbRawCaptureError("raw screencap exceeds the byte limit")
+                        chunks.append(chunk)
+                finally:
+                    writer.close()
             success = True
-            return result
+            return b"".join(chunks)
         except TimeoutError as error:
             raise AdbRawCaptureError("ADB raw screencap timed out") from error
         except (OSError, EOFError, ValueError) as error:
@@ -340,7 +327,10 @@ class AdbRawScreencapCapturer:
 
     async def _open_device_service(
         self, node_id: int, service: str, *, retry_on_refused: bool = False,
+        capture_deadline: asyncio.Timeout | None = None,
     ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        loop = asyncio.get_running_loop()
+        capture_budget = capture_deadline.when() - loop.time() if capture_deadline is not None else None
         while True:
             writer = None
             submitted = False
@@ -359,8 +349,13 @@ class AdbRawScreencapCapturer:
                 if submitted or not retry_on_refused or not isinstance(error, ConnectionRefusedError):
                     raise
                 self.clear_serial_cache(node_id)
+                if capture_deadline is not None:
+                    # Server startup is separate from the raw read / first IDR budget.
+                    capture_deadline.reschedule(None)
                 if not await self._ensure_adb_server():
                     raise
+                if capture_deadline is not None:
+                    capture_deadline.reschedule(loop.time() + capture_budget)
                 retry_on_refused = False
 
     async def probe_display_size(self, node_id: int) -> tuple[int, int] | None:
@@ -380,9 +375,6 @@ class AdbRawScreencapCapturer:
         if size is None:
             self.clear_serial_cache(node_id)
         return size
-
-    async def query_display_size(self, node_id: int) -> tuple[int, int]:
-        return await self.probe_display_size(node_id) or (1280, 720)
 
     async def _run_input(self, node_id: int, arguments: str, timeout: float) -> None:
         success = False
@@ -444,17 +436,11 @@ class AdbH264StreamCapturer(AdbRawScreencapCapturer):
         try:
             if cancel_event is not None and cancel_event.is_set():
                 return
-            first_deadline = loop.time() + first_frame_timeout
-            try:
-                async with asyncio.timeout_at(first_deadline):
-                    reader, writer = await self._open_device_service(node_id, service)
-            except ConnectionRefusedError:
-                self._serial_cache.clear()
-                if not await self._ensure_adb_server():
-                    raise
-                first_deadline = loop.time() + first_frame_timeout
-                async with asyncio.timeout_at(first_deadline):
-                    reader, writer = await self._open_device_service(node_id, service)
+            async with asyncio.timeout(first_frame_timeout) as deadline:
+                reader, writer = await self._open_device_service(
+                    node_id, service, retry_on_refused=True, capture_deadline=deadline,
+                )
+                first_deadline = deadline.when()
 
             parser = AnnexBStreamParser()
             started = False

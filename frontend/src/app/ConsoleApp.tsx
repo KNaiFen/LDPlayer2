@@ -2,6 +2,12 @@ import React, { Suspense, lazy, useMemo, useRef, useState } from "react";
 import { Eye, EyeOff, LogOut, MoonStar, RefreshCw, Sun } from "lucide-react";
 import { pauseTaskCenter, resumeTaskCenter, startTaskCenter, stopTaskCenter } from "../api";
 import { DashboardPage } from "../features/dashboard/DashboardPage";
+import {
+  collectNodeProxyEgressNames,
+  filterNodes,
+  resolveNodeProxyFilter,
+  type NodeProxyFilterValue,
+} from "../features/nodes/logic";
 import { nodeIdentity } from "../features/nodes/utils";
 import { BrandMark, ConfirmModal, ModalShell } from "../features/shared/ui";
 import { TASK_CENTER_CONFIRMATION, UNSAVED_SETTINGS_CONFIRMATION, STALE_SYNC_MS } from "./constants";
@@ -9,9 +15,11 @@ import { Sidebar } from "./Sidebar";
 import { useConsoleData } from "./useConsoleData";
 import type { Page, SettingsDiscardAction, TaskCenterLifecycleAction, Theme } from "./types";
 import type { NodeSortMode } from "../features/nodes/NodesPage";
+import type { SettingsTab } from "../features/settings/constants";
 import type { NodeInfo } from "../types";
 
 const LazyNodesPage = lazy(async () => ({ default: (await import("../features/nodes/NodesPage")).NodesPage }));
+const LazyProxyPage = lazy(async () => ({ default: (await import("../features/proxy/ProxyPage")).ProxyPage }));
 const LazySettingsPage = lazy(async () => ({ default: (await import("../features/settings/SettingsPage")).SettingsPage }));
 const LazyNodeModal = lazy(async () => ({ default: (await import("../features/nodes/NodeModal")).NodeModal }));
 const LazyBatchModal = lazy(async () => ({ default: (await import("../features/nodes/BatchModal")).BatchModal }));
@@ -31,8 +39,11 @@ export function ConsoleApp({
   const [batchOpen, setBatchOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [nodeSortMode, setNodeSortMode] = useState<NodeSortMode>("attention");
+  const [nodeProxyFilter, setNodeProxyFilter] = useState<NodeProxyFilterValue>("all");
   const [privacyMode, setPrivacyMode] = useState(false);
   const [settingsDirty, setSettingsDirty] = useState(false);
+  const [requestedSettingsTab, setRequestedSettingsTab] = useState<{ tab: SettingsTab; nonce: number } | null>(null);
+  const [requestedProxyCore, setRequestedProxyCore] = useState<{ coreId: string; nonce: number } | null>(null);
   const [pendingLifecycleAction, setPendingLifecycleAction] = useState<TaskCenterLifecycleAction | null>(null);
   const [pendingSettingsDiscard, setPendingSettingsDiscard] = useState<SettingsDiscardAction | null>(null);
   const [lifecycleBusy, setLifecycleBusy] = useState(false);
@@ -76,6 +87,16 @@ export function ConsoleApp({
       return;
     }
     applyPageChange(nextPage);
+  }
+
+  function openSettingsTab(tab: SettingsTab) {
+    setRequestedSettingsTab((current) => ({ tab, nonce: (current?.nonce ?? 0) + 1 }));
+    changePage("settings");
+  }
+
+  function openProxyCore(coreId: string) {
+    setRequestedProxyCore((current) => ({ coreId, nonce: (current?.nonce ?? 0) + 1 }));
+    changePage("proxy");
   }
 
   function handleLogout() {
@@ -132,21 +153,22 @@ export function ConsoleApp({
     await runLifecycleRequest(action);
   }
 
-  const filteredNodes = useMemo(() => {
-    const text = query.trim();
-    if (!text) return nodes;
-    const normalizedText = text.toLowerCase();
-    const identityQuery = normalizedText.includes(":");
-    return nodes.filter((node) => {
-      const identity = nodeIdentity(node).toLowerCase();
-      if (identityQuery) return identity === normalizedText;
-      return node.index.toString().includes(normalizedText)
-        || identity.includes(normalizedText)
-        || node.name.toLowerCase().includes(normalizedText)
-        || (node.plan_name ?? node.group_name ?? "").toLowerCase().includes(normalizedText)
-        || (node.plan_id ?? node.group_id ?? "").toLowerCase().includes(normalizedText);
-    });
-  }, [nodes, query]);
+  const hasProxyNodes = useMemo(
+    () => nodes.some((node) => node.proxy != null),
+    [nodes],
+  );
+  const proxyEgressOptions = useMemo(
+    () => collectNodeProxyEgressNames(nodes),
+    [nodes],
+  );
+  const effectiveNodeProxyFilter = useMemo(
+    () => (hasProxyNodes ? resolveNodeProxyFilter(nodeProxyFilter, proxyEgressOptions) : "all"),
+    [hasProxyNodes, nodeProxyFilter, proxyEgressOptions],
+  );
+  const filteredNodes = useMemo(
+    () => filterNodes(nodes, query, effectiveNodeProxyFilter),
+    [effectiveNodeProxyFilter, nodes, query],
+  );
 
   const selectedNode = useMemo(
     () => selectedNodeSnapshot && selectedNodeKey ? selectedNodeSnapshot : null,
@@ -269,6 +291,7 @@ export function ConsoleApp({
               lifecycleBusy={lifecycleBusy}
               privacyMode={privacyMode}
               onOpenNode={openNodeModal}
+              onOpenProxy={() => changePage("proxy")}
             />
           ) : page === "nodes" ? (
             <Suspense fallback={<div className="loading-state">加载节点...</div>}>
@@ -277,18 +300,38 @@ export function ConsoleApp({
                 previewHealth={previewHealth}
                 query={query}
                 sortMode={nodeSortMode}
+                hasProxyNodes={hasProxyNodes}
+                proxyFilter={effectiveNodeProxyFilter}
+                proxyEgressOptions={proxyEgressOptions}
                 privacyMode={privacyMode}
                 cardPreviewPaused={cardPreviewPaused}
                 cardPreviewIntervalSeconds={cardPreviewIntervalSeconds}
                 onQuery={setQuery}
                 onSortModeChange={setNodeSortMode}
+                onProxyFilterChange={setNodeProxyFilter}
                 onOpenNode={openNodeModal}
                 onBatch={() => setBatchOpen(true)}
               />
             </Suspense>
+          ) : page === "proxy" ? (
+            <Suspense fallback={<div className="loading-state">加载代理状态...</div>}>
+              <LazyProxyPage
+                privacyMode={privacyMode}
+                syncKey={lastSyncedAt?.getTime() ?? 0}
+                requestedCore={requestedProxyCore}
+                nodes={nodes}
+                onNodesChanged={() => void refresh({ force: true })}
+                onOpenProxySettings={() => openSettingsTab("proxy")}
+              />
+            </Suspense>
           ) : (
             <Suspense fallback={<div className="loading-state">加载设置...</div>}>
-              <LazySettingsPage onChanged={() => void refresh({ force: true })} onDirtyChange={setSettingsDirty} />
+              <LazySettingsPage
+                requestedTab={requestedSettingsTab}
+                onChanged={() => void refresh({ force: true })}
+                onDirtyChange={setSettingsDirty}
+                onOpenProxyCore={openProxyCore}
+              />
             </Suspense>
           )}
         </div>
@@ -324,6 +367,10 @@ export function ConsoleApp({
             onLivePreviewActiveChange={setLivePreviewActive}
             onClose={closeNodeModal}
             onChanged={() => void refresh({ force: true })}
+            onOpenProxyCore={(coreId) => {
+              closeNodeModal();
+              openProxyCore(coreId);
+            }}
           />
         </Suspense>
       )}

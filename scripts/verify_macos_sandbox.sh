@@ -41,7 +41,7 @@ if [[ -z "$NODE" ]]; then
 fi
 
 echo "Python compile check..."
-"$PYTHON" -m compileall -q backend ldplayer2_core scripts tests run_core_agent.py
+"$PYTHON" -m compileall -q backend ldplayer2_core scripts tests ss2socks5 run_core_agent.py run_proxy_gateway.py
 
 echo "Full isolated Python test suite..."
 "$PYTHON" -m tests.run_isolated_suite

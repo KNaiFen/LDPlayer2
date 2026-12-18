@@ -1,21 +1,9 @@
-import { useLayoutEffect, useRef } from "react";
+import { useRef } from "react";
+import { useModalLayer } from "./modalStack";
 
-export function useLightboxCloseButton() {
+export function useLightboxCloseButton(onClose: () => void) {
+  const dialog = useRef<HTMLElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
-  useLayoutEffect(() => {
-    const previouslyFocused = document.activeElement;
-    closeButton.current?.focus();
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      closeButton.current?.click();
-    };
-    window.addEventListener("keydown", handleKeyDown, true);
-    return () => {
-      window.removeEventListener("keydown", handleKeyDown, true);
-      if (previouslyFocused instanceof HTMLElement) previouslyFocused.focus({ preventScroll: true });
-    };
-  }, []);
-  return closeButton;
+  useModalLayer(dialog, onClose, { initialFocus: () => closeButton.current });
+  return { dialog, closeButton };
 }

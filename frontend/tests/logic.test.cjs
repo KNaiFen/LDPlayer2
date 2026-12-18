@@ -308,7 +308,8 @@ test("history logic exposes precision timeline helpers", () => {
     { hours: 1, halfMinutes: 5 },
   ];
   for (const range of ranges) {
-    const precisionWindow = precisionTimelineWindow(centerMs, range.hours * hourMs);
+    const span = range.hours * hourMs;
+    const precisionWindow = precisionTimelineWindow(centerMs, { startMs: centerMs - span / 2, endMs: centerMs + span / 2 });
     assert.strictEqual(precisionTimelineHalfWindowMs(range.hours * hourMs), range.halfMinutes * minuteMs);
     assert.deepStrictEqual(precisionWindow, {
       startMs: centerMs - range.halfMinutes * minuteMs,
@@ -316,14 +317,14 @@ test("history logic exposes precision timeline helpers", () => {
     });
   }
 
-  const window = precisionTimelineWindow(centerMs, 12 * hourMs);
+  const window = precisionTimelineWindow(centerMs, { startMs: centerMs - 6 * hourMs, endMs: centerMs + 6 * hourMs });
   assert.deepStrictEqual(window, {
     startMs: Date.parse("2026-06-30T09:30:00Z"),
     endMs: Date.parse("2026-06-30T10:30:00Z"),
   });
   assert.strictEqual(window.endMs - window.startMs, 60 * 60 * 1000);
 
-  const nearEpoch = precisionTimelineWindow(10 * minuteMs, hourMs);
+  const nearEpoch = precisionTimelineWindow(10 * minuteMs, { startMs: 0, endMs: hourMs });
   assert.strictEqual(nearEpoch.startMs, 5 * minuteMs);
   assert.strictEqual(nearEpoch.endMs, 15 * minuteMs);
   assert.strictEqual(precisionTimelineHalfWindowMs(Number.NaN), 30 * minuteMs);
@@ -1024,7 +1025,7 @@ test("collective burst alert formatter summarizes core, rule, action, and affect
     ],
   });
   assert.strictEqual(summary.headline, "Core_1 · stable_wangluo");
-  assert.strictEqual(summary.meta, "近 20 分钟 · 规则触发重启");
+  assert.strictEqual(summary.meta, "近 20 分钟 · 最近一次：规则触发重启");
   assert.ok(summary.tooltip.includes("10 节点 / 56 次"));
   assert.ok(summary.tooltip.includes("Core_1:1、Core_1:2"));
   assert.ok(summary.tooltip.includes("等 10 个"));

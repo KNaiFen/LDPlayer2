@@ -1,3 +1,31 @@
+import type { LiveInputCommand, LiveInputKey, LivePreviewStatus } from "../../types";
+
+let liveSessionQueue = Promise.resolve();
+
+export function queueLiveSessionOperation(operation: () => Promise<void>): Promise<void> {
+  const result = liveSessionQueue.then(operation);
+  liveSessionQueue = result.then(() => undefined, () => undefined);
+  return result;
+}
+
+export function startQueuedLiveSession({
+  start, stop, cancelled, onStarted, previousSessionId,
+}: {
+  start: () => Promise<LivePreviewStatus>;
+  stop: (sessionId: string) => Promise<void>;
+  cancelled: () => boolean;
+  onStarted: (status: LivePreviewStatus) => void;
+  previousSessionId?: string | null;
+}): Promise<void> {
+  return queueLiveSessionOperation(async () => {
+    if (previousSessionId) await stop(previousSessionId);
+    if (cancelled()) return;
+    const status = await start();
+    if (cancelled()) await stop(status.session_id);
+    else onStarted(status);
+  });
+}
+
 export type LiveQualityPresetId = "eco" | "hd" | "source";
 
 export type LiveQualityPreset = {
@@ -335,13 +363,6 @@ export function formatLiveStreamPipelineStats(
 export const LIVE_SWIPE_MIN_DISTANCE_PX = 8;
 export const LIVE_LONG_PRESS_MS = 450;
 
-export type LiveInputKey = "back" | "home";
-
-export type LiveInputCommand =
-  | { action: "tap"; x: number; y: number }
-  | { action: "swipe"; x1: number; y1: number; x2: number; y2: number; duration_ms: number }
-  | { action: "key"; key: LiveInputKey };
-
 export type LiveInputAck = {
   id?: number;
   action?: "tap" | "swipe" | "key" | string;
@@ -421,10 +442,12 @@ export function classifyLivePointerGesture(params: {
   endClientY: number;
   startX: number;
   startY: number;
-  endX: number;
-  endY: number;
+  endX: number | null;
+  endY: number | null;
   elapsedMs: number;
-}): LiveInputCommand {
+  moved?: boolean;
+}): LiveInputCommand | null {
+  if (params.endX === null || params.endY === null) return null;
   const distance = Math.hypot(params.endClientX - params.startClientX, params.endClientY - params.startClientY);
   const elapsed = Number.isFinite(params.elapsedMs) ? Math.round(params.elapsedMs) : 0;
   if (distance >= LIVE_SWIPE_MIN_DISTANCE_PX) {
@@ -438,6 +461,7 @@ export function classifyLivePointerGesture(params: {
       duration_ms,
     };
   }
+  if (params.moved) return null;
   if (elapsed >= LIVE_LONG_PRESS_MS) {
     const duration_ms = Math.max(LIVE_LONG_PRESS_MS, Math.min(2000, elapsed));
     const x = roundNormalizedCoord(params.startX);

@@ -20,18 +20,25 @@ def read_screenshot_image(path: str | Path) -> np.ndarray | None:
     return image
 
 
-def get_phash(s_img_url: str, x0: int = 0, y0: int = 0, x1: int = 1279, y1: int = 719) -> str | None:
-    return phash_image(read_screenshot_image(s_img_url), x0, y0, x1, y1)
+def get_phash(
+    s_img_url: str, x0: int = 0, y0: int = 0, x1: int | None = None, y1: int | None = None,
+) -> str | None:
+    image = read_screenshot_image(s_img_url)
+    if image is None:
+        return None
+    height, width = image.shape[:2]
+    return phash_image(image, x0, y0, min(1279, width) if x1 is None else x1, min(719, height) if y1 is None else y1)
 
 
 def phash_image(image: np.ndarray | None, x0: int, y0: int, x1: int, y1: int) -> str | None:
-    if image is None:
+    if image is None or image.ndim < 2:
+        return None
+    height, width = image.shape[:2]
+    if not (0 <= x0 < x1 <= width and 0 <= y0 < y1 <= height):
         return None
     region = image[y0:y1, x0:x1]
-    if not region.size:
-        return None
     resized = cv2.resize(region, (32, 32), cv2.INTER_AREA)
-    gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)
+    gray = resized if resized.ndim == 2 else cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)
     low_frequencies = cv2.dct(np.float32(gray))[:8, :8]
     diff = low_frequencies > np.mean(low_frequencies)
     return "".join(str(b) for b in 1 * diff.flatten())

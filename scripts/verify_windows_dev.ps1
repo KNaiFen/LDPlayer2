@@ -74,7 +74,7 @@ try {
     Assert-ProtectedFilesClean
 
     Write-Host "Python compile check..."
-    & $python -m compileall -q backend ldplayer2_core scripts tests run_core_agent.py
+    & $python -m compileall -q backend ldplayer2_core scripts tests ss2socks5 run_core_agent.py run_proxy_gateway.py
     if ($LASTEXITCODE -ne 0) {
         throw "Python compileall failed with exit code $LASTEXITCODE"
     }

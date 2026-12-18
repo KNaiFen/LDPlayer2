@@ -27,6 +27,7 @@ type QueuedChunk = {
 
 export type LiveMseCallbacks = {
   onFrameReady: (dims: { width: number; height: number }) => void;
+  onInitGenerationChange: () => void;
   onError: (message: string) => void;
 };
 
@@ -51,8 +52,8 @@ export class LiveMsePlayer {
   private appendedKeyframeTimes: number[] = [];
 
   private readonly handleVideoReady = () => {
-    if (this.disposed) return;
-    if (this.video.videoWidth > 0 && this.video.videoHeight > 0) {
+    if (this.disposed || !this.mediaSource || this.waitingForKeyframe) return;
+    if (this.video.readyState >= 2 && this.video.videoWidth > 0 && this.video.videoHeight > 0) {
       this.hasReportedFrame = true;
       this.callbacks.onFrameReady({
         width: this.video.videoWidth,
@@ -84,8 +85,10 @@ export class LiveMsePlayer {
   pushPacket(kind: 1 | 2 | 3, initGen: number, payload: Uint8Array): void {
     if (this.disposed) return;
     if (kind === LDMP_KIND_INIT) {
-      if (this.activeInitGen !== 0 && this.activeInitGen !== initGen) {
-        this.teardownMediaSource();
+      if (this.activeInitGen !== initGen) {
+        if (this.activeInitGen !== 0) this.teardownMediaSource();
+        this.hasReportedFrame = false;
+        this.callbacks.onInitGenerationChange();
       }
       this.activeInitGen = initGen;
       this.initPayload = payload;

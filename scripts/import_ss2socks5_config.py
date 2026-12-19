@@ -53,7 +53,10 @@ def convert(source: dict, target: dict, core_id: str, *, enabled: bool = True) -
     proxy_defaults_raw = source.get("proxy_defaults") or {}
     proxy_defaults = {item.name: proxy_defaults_raw[item.name] for item in fields(ProxyDefaults) if item.name in proxy_defaults_raw}
     request_filter_raw = source.get("request_filter") or {}
-    request_filter = {item.name: request_filter_raw[item.name] for item in fields(RequestFilterConfig) if item.name in request_filter_raw}
+    request_filter = {
+        item.name: request_filter_raw[item.name]
+        for item in fields(RequestFilterConfig) if item.init and item.name in request_filter_raw
+    }
     receiver_settings = {
         item.name: ddns_raw[item.name] for item in fields(ReceiverEndpointConfig)
         if item.name in ddns_raw and item.name in (

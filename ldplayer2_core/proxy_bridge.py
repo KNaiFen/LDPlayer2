@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 PROXY_COMMANDS = {
@@ -20,6 +21,10 @@ class ProxyBridge:
         self.updated = asyncio.Event()
         self.config_error: str | None = None
         self.notified: tuple[str, str] | None = None
+        self.notify_retry_delays = (10.0, 30.0, 60.0)
+        self._notify_generation: tuple[str, str] | None = None
+        self._notify_retry_step = 0
+        self._notify_retry_at = 0.0
 
     @staticmethod
     def available() -> bool:
@@ -53,27 +58,75 @@ class ProxyBridge:
         self.updated.set()
 
     async def status(self, *, notify: bool = True) -> dict:
-        from ss2socks5.config import load_json_object
         from ss2socks5.gateway import send_gateway_control_request
 
         try:
             status = await send_gateway_control_request(self.data_dir, "status.get", timeout=2)
-            if notify:
-                path = self.data_dir / "desired_config.json"
-                try:
-                    desired = await asyncio.to_thread(load_json_object, path)
-                except FileNotFoundError:
-                    desired = {}
-                version = desired.get("config_version")
-                generation = status["instance_id"], version
-                if version and version != status.get("desired_config_version") and generation != self.notified:
-                    status = await send_gateway_control_request(self.data_dir, "config.notify", timeout=2)
-                    self.notified = generation
+            if status.get("ok") is not True or not status.get("instance_id"):
+                raise ValueError("invalid gateway status receipt")
         except (OSError, ValueError, TypeError, KeyError, TimeoutError) as error:
             status = {"state": "offline", "control_error": type(error).__name__}
+        else:
+            if notify:
+                status = await self._notify_desired(status)
         status.pop("ok", None)
         status["code_update_pending"] = await asyncio.to_thread((self.data_dir / "code_update_pending.json").is_file)
         status["config_error"] = self.config_error
+        return status
+
+    @staticmethod
+    def _config_converged(status: dict, version: str) -> bool:
+        return not status.get("last_apply_error") and (
+            status.get("active_config_version") == version
+            or (status.get("desired_config_version") == version and status.get("restart_required") is True)
+        )
+
+    async def _notify_desired(self, status: dict) -> dict:
+        from ss2socks5.config import load_json_object
+        from ss2socks5.gateway import send_gateway_control_request
+
+        try:
+            desired = await asyncio.to_thread(load_json_object, self.data_dir / "desired_config.json")
+        except FileNotFoundError:
+            return status
+        except (OSError, ValueError) as error:
+            return {**status, "control_error": type(error).__name__}
+        version = desired.get("config_version")
+        if not isinstance(version, str) or not version:
+            return status
+        generation = status["instance_id"], version
+        if generation != self._notify_generation:
+            self.notified = None
+            self._notify_generation = generation
+            self._notify_retry_step = 0
+            self._notify_retry_at = 0.0
+        # A cold pending configuration may have already changed hot fields while
+        # reporting an older active version. A disk rollback still needs notice.
+        if status.get("desired_config_version") == version and self._config_converged(status, version):
+            self._notify_retry_step = 0
+            self._notify_retry_at = 0.0
+            return status
+        self.notified = None
+        if monotonic() < self._notify_retry_at:
+            return status
+
+        try:
+            receipt = await send_gateway_control_request(self.data_dir, "config.notify", timeout=2)
+        except (OSError, ValueError, TypeError, KeyError, TimeoutError) as error:
+            status = {**status, "control_error": type(error).__name__}
+        else:
+            if receipt.get("instance_id"):
+                status = receipt
+                if receipt.get("ok") is True and self._config_converged(receipt, version):
+                    self.notified = self._notify_generation = (receipt["instance_id"], version)
+                    self._notify_retry_step = 0
+                    self._notify_retry_at = 0.0
+                    return status
+            else:
+                status = {**status, "control_error": "config.notify rejected"}
+        last_step = len(self.notify_retry_delays) - 1
+        self._notify_retry_at = monotonic() + self.notify_retry_delays[self._notify_retry_step]
+        self._notify_retry_step = min(last_step, self._notify_retry_step + 1)
         return status
 
     async def command(self, command: str, payload: dict) -> dict:

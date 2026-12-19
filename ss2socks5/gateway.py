@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from functools import partial
 import hmac
 import json
 import logging
@@ -17,6 +19,7 @@ from .config import (
     merge_hot_config, parse_gateway_config, recover_json,
 )
 from .ddns_sender import ProxyDDNSService
+from .dns_resolver import AsyncDNSResolver
 from .monitor import ProxyMonitorService
 from .routing import PortRouteSnapshot, build_port_route_snapshot
 from .runtime_stats import RuntimeStats
@@ -42,15 +45,18 @@ class ProxyGateway:
         self.state = "starting"
         self.last_error: str | None = None
         self.last_apply_error: str | None = None
+        self._cold_apply_error: tuple[str, str] | None = None
         self.active: GatewayRuntimeConfig | None = None
         self.desired: GatewayRuntimeConfig | None = None
         self.server: SS2Socks5Server | None = None
         self.ddns = ProxyDDNSService()
-        self.monitor = ProxyMonitorService(self.data_dir / "monitor.sqlite3", self._refresh_routes)
+        self.resolver = AsyncDNSResolver()
+        self.monitor = ProxyMonitorService(self.data_dir / "monitor.sqlite3", self._refresh_routes, resolver=self.resolver)
         self._idle_stats = RuntimeStats()
         self._control: asyncio.Server | None = None
         self._clients: set[asyncio.Task] = set()
         self._apply_lock = asyncio.Lock()
+        self._io_executor: ThreadPoolExecutor | None = None
 
     async def run(self) -> int:
         signals = StopSignalHandlers(self.stop)
@@ -68,12 +74,28 @@ class ProxyGateway:
     async def start(self) -> None:
         async with self._apply_lock:
             self._control = await asyncio.start_server(self._handle_control, CONTROL_HOST, 0)
-            atomic_write_json(self.data_dir / "control.json", {
+            await self._config_io(atomic_write_json, self.data_dir / "control.json", {
                 "instance_id": self.instance_id, "pid": os.getpid(), "host": CONTROL_HOST,
                 "port": self._control.sockets[0].getsockname()[1], "token": self.token,
                 "started_at": self.started_at,
             })
             await self._startup_config()
+
+    async def _config_io(self, operation, *args, **kwargs):
+        if self._io_executor is None:
+            self._io_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="proxy-config-io")
+        write = asyncio.get_running_loop().run_in_executor(self._io_executor, partial(operation, *args, **kwargs))
+        # Recovery may also write. Keep the apply lock until any submitted I/O finishes.
+        try:
+            return await asyncio.shield(write)
+        except asyncio.CancelledError:
+            drained = asyncio.gather(write, return_exceptions=True)
+            while not drained.done():
+                try:
+                    await asyncio.shield(drained)
+                except asyncio.CancelledError:
+                    continue
+            raise
 
     def _read_config(self, filename: str) -> GatewayRuntimeConfig | None:
         def parse(raw: dict) -> GatewayRuntimeConfig:
@@ -84,12 +106,23 @@ class ProxyGateway:
 
         return recover_json(self.data_dir / filename, parse)
 
+    def _consume_restart_marker(self) -> tuple[dict | None, str | None]:
+        path = self.data_dir / "apply_desired_restart.json"
+        try:
+            return load_json_object(path), None
+        except FileNotFoundError:
+            return None, None
+        except (ValueError, OSError) as exc:
+            return None, f"restart marker: {exc}"
+        finally:
+            path.unlink(missing_ok=True)
+
     async def _startup_config(self) -> None:
         active = desired = None
         read_error = None
         for filename in ("active_config.json", "desired_config.json"):
             try:
-                config = self._read_config(filename)
+                config = await self._config_io(self._read_config, filename)
                 if filename == "active_config.json":
                     active = config
                 else:
@@ -99,26 +132,12 @@ class ProxyGateway:
                 LOG.warning("%s", read_error)
         self.desired = desired
 
-        marker_path = self.data_dir / "apply_desired_restart.json"
-        marker = None
-        try:
-            marker = load_json_object(marker_path)
-        except FileNotFoundError:
-            pass
-        except (ValueError, OSError) as exc:
-            read_error = f"restart marker: {exc}"
-        finally:
-            marker_path.unlink(missing_ok=True)
+        marker, marker_error = await self._config_io(self._consume_restart_marker)
+        read_error = marker_error or read_error
 
         if marker is not None:
             if desired is not None and desired.config_version == marker.get("target_config_version"):
-                if await self._try_apply(desired, persist=True):
-                    return
-                failure = self.last_apply_error
-                if active is not None and await self._try_apply(active, persist=False):
-                    self.last_error = self.last_apply_error = failure
-                elif active is not None:
-                    self.last_error = self.last_apply_error = f"{failure}; fallback failed: {self.last_apply_error}"
+                await self._apply_with_fallback(desired, persist=True, fallback=active, cold_restart=True)
                 return
             read_error = "restart target does not match desired_config.json"
 
@@ -126,19 +145,31 @@ class ProxyGateway:
             candidate = active
             if desired is not None and marker is None:
                 candidate = self._candidate(active, desired)
-            if await self._try_apply(candidate, persist=candidate != active):
+            changed = candidate != active
+            if await self._apply_with_fallback(candidate, persist=changed, fallback=active if changed else None):
                 self.last_error = read_error
-            elif candidate != active:
-                failure = self.last_apply_error
-                if await self._try_apply(active, persist=False):
-                    self.last_error = self.last_apply_error = failure
-                else:
-                    self.last_error = self.last_apply_error = f"{failure}; fallback failed: {self.last_apply_error}"
         elif desired is not None and marker is None:
-            await self._try_apply(desired, persist=True)
+            if await self._try_apply(desired, persist=True):
+                self.last_error = read_error
         else:
             self.last_error = read_error
             self.state = "error" if read_error else "disabled"
+
+    async def _apply_with_fallback(
+        self, candidate: GatewayRuntimeConfig, *, persist: bool, fallback: GatewayRuntimeConfig | None,
+        cold_restart: bool = False,
+    ) -> bool:
+        if await self._try_apply(candidate, persist=persist):
+            return True
+        if fallback is not None:
+            failure = self.last_apply_error
+            if await self._try_apply(fallback, persist=False):
+                if cold_restart:
+                    self._cold_apply_error = candidate.config_version, failure
+            else:
+                failure = f"{failure}; fallback failed: {self.last_apply_error}"
+            self.last_error = self.last_apply_error = failure
+        return False
 
     @staticmethod
     def _candidate(active: GatewayRuntimeConfig, desired: GatewayRuntimeConfig) -> GatewayRuntimeConfig:
@@ -161,12 +192,12 @@ class ProxyGateway:
     async def _apply(self, config: GatewayRuntimeConfig, *, persist: bool) -> None:
         if config.enabled and self.server is None:
             await self.monitor.configure(config)
-            candidate = SS2Socks5Server(config, self._routes(config))
+            candidate = SS2Socks5Server(config, self._routes(config), resolver=self.resolver)
             try:
                 await candidate.start()
                 await candidate.update_runtime_state(config, self._routes(config, candidate.snapshot))
                 if persist:
-                    atomic_write_json(self.data_dir / "active_config.json", config, last_good=True)
+                    await self._config_io(atomic_write_json, self.data_dir / "active_config.json", config, last_good=True)
             except (Exception, asyncio.CancelledError):
                 await candidate.close()
                 if self.active is None:
@@ -177,7 +208,7 @@ class ProxyGateway:
             self.server = candidate
         else:
             if persist:
-                atomic_write_json(self.data_dir / "active_config.json", config, last_good=True)
+                await self._config_io(atomic_write_json, self.data_dir / "active_config.json", config, last_good=True)
             if not config.enabled and self.server is not None:
                 server, self.server = self.server, None
                 await server.close()
@@ -201,7 +232,12 @@ class ProxyGateway:
             diff_restart_required_fields(self.active, self.desired)
             if self.active and self.desired and self.desired.enabled else []
         )
-        routes = self.server.snapshot.routes if self.server else {}
+        server = self.server
+        routes = server.snapshot.routes if server else {}
+        stats = {**server.stats.snapshot(), **server.runtime_gauges()} if server else {
+            **self._idle_stats.snapshot(),
+            "tcp_connecting": 0, "udp_in_flight": 0, "udp_creations_active": 0, "dns": self.resolver.snapshot(),
+        }
         by_egress: dict[str, int] = {}
         available = fallback = 0
         for route in routes.values():
@@ -217,7 +253,7 @@ class ProxyGateway:
             "desired_config_version": self.desired.config_version if self.desired else None,
             "restart_required": bool(cold_fields), "restart_required_fields": cold_fields,
             "last_error": self.last_error, "last_apply_error": self.last_apply_error,
-            "stats": (self.server.stats if self.server else self._idle_stats).snapshot(),
+            "stats": stats,
             "routing_summary": {
                 "port_count": len(routes), "available_ports": available, "fallback_ports": fallback,
                 "unavailable_ports": len(routes) - available, "active_ports_by_egress": by_egress,
@@ -249,12 +285,18 @@ class ProxyGateway:
             if self.exit_code == RESTART_EXIT_CODE:
                 return {"ok": False, "error": "gateway is restarting"}
             if action == "config.notify":
-                desired = self._read_config("desired_config.json")
+                desired = await self._config_io(self._read_config, "desired_config.json")
                 if desired is None:
                     raise ValueError("desired_config.json is missing")
-                self.desired = desired
                 candidate = self._candidate(self.active, desired) if self.active else desired
                 ok = await self._try_apply(candidate, persist=candidate != self.active)
+                self.desired = desired
+                if self._cold_apply_error is not None:
+                    version, error = self._cold_apply_error
+                    if version != desired.config_version or (ok and candidate == desired):
+                        self._cold_apply_error = None
+                    elif ok:
+                        self.last_error = self.last_apply_error = error
                 return {"ok": ok, **self.status()}
             if action == "gateway.restart":
                 expected = payload.get("expected_instance_id")
@@ -265,10 +307,10 @@ class ProxyGateway:
                     raise ValueError("target_config_version must be a non-empty string")
                 if expected != self.instance_id:
                     raise ValueError("expected_instance_id does not match")
-                desired = self._read_config("desired_config.json")
+                desired = await self._config_io(self._read_config, "desired_config.json")
                 if desired is None or target != desired.config_version:
                     raise ValueError("target_config_version does not match desired config")
-                atomic_write_json(self.data_dir / "apply_desired_restart.json", {
+                await self._config_io(atomic_write_json, self.data_dir / "apply_desired_restart.json", {
                     "target_config_version": desired.config_version, "requested_at": time.time(),
                 })
                 self.exit_code = RESTART_EXIT_CODE
@@ -308,7 +350,10 @@ class ProxyGateway:
         task = asyncio.current_task()
         self._clients.add(task)
         try:
-            while line := await asyncio.wait_for(reader.readline(), CONTROL_READ_TIMEOUT):
+            while self._control is not None and self._control.is_serving():
+                line = await asyncio.wait_for(reader.readline(), CONTROL_READ_TIMEOUT)
+                if not line:
+                    return
                 restart = False
                 try:
                     request = json.loads(line)
@@ -345,26 +390,43 @@ class ProxyGateway:
             finally:
                 self._clients.discard(task)
 
+    def _remove_control_file(self) -> None:
+        path = self.data_dir / "control.json"
+        with suppress(FileNotFoundError):
+            if load_json_object(path).get("instance_id") == self.instance_id:
+                path.unlink()
+
     async def close(self) -> None:
         if self._control is not None:
             self._control.close()
-            await self._control.wait_closed()
-            self._control = None
         # Let any accepted configuration mutation finish before shutting down services.
         async with self._apply_lock:
-            clients = tuple(self._clients)
-            for task in clients:
-                task.cancel()
-            await asyncio.gather(*clients, return_exceptions=True)
-            await self.ddns.configure(None)
-            await self.monitor.stop()
-            if self.server is not None:
-                await self.server.close()
-                self.server = None
-            path = self.data_dir / "control.json"
-            with suppress(FileNotFoundError):
-                if load_json_object(path).get("instance_id") == self.instance_id:
-                    path.unlink()
+            try:
+                clients = tuple(self._clients)
+                for task in clients:
+                    task.cancel()
+                try:
+                    await asyncio.wait_for(asyncio.gather(*clients, return_exceptions=True), timeout=2.0)
+                except TimeoutError:
+                    LOG.warning("timed out closing gateway control clients")
+                if self._control is not None:
+                    try:
+                        await asyncio.wait_for(self._control.wait_closed(), timeout=2.0)
+                    except TimeoutError:
+                        LOG.warning("timed out closing gateway control listener")
+                    self._control = None
+                await self.ddns.configure(None)
+                await self.monitor.close()
+                if self.server is not None:
+                    await self.server.close()
+                    self.server = None
+                if self._io_executor is not None:
+                    await self._config_io(self._remove_control_file)
+            finally:
+                self.resolver.close()
+                if self._io_executor is not None:
+                    self._io_executor.shutdown(wait=False)
+                    self._io_executor = None
 
 
 async def send_gateway_control_request(data_dir, action, payload=None, timeout=5.0) -> dict:

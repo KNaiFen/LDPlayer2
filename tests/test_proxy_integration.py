@@ -22,6 +22,7 @@ from backend import api
 from backend.proxy_service import _status
 from ldplayer2_core.auto_restart import ProcessSupervisor
 from ldplayer2_core.config import load_raw_config, parse_config, write_raw_config
+from ldplayer2_core.proxy_bridge import ProxyBridge
 from ldplayer2_core.proxy_config import ProxySettings, build_core_gateway_payload, gateway_config_version, parse_proxy_settings
 from ldplayer2_core.remote_commands import RemoteCoreRegistry
 from ldplayer2_core.sqlite_helpers import flush_sqlite_background_writes
@@ -499,6 +500,105 @@ class ProxySettingsIntegrationTests(unittest.TestCase):
 
 
 class ProxyWSIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bridge_retries_hot_persist_failure_and_new_version_bypasses_backoff(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        config = gateway_config(free_port())
+        desired = root / "desired_config.json"
+        atomic_write_json(desired, config)
+        gateway = ProxyGateway(config.core_id, root)
+        self.addAsyncCleanup(gateway.close)
+        await gateway.start()
+        bridge = ProxyBridge(root, config.core_id)
+        bridge.notify_retry_delays = (0.1, 0.3, 0.6)
+        attempts = []
+
+        def flaky_write(path, payload, **kwargs):
+            if path.name == "active_config.json":
+                version = payload.config_version
+                attempts.append(version)
+                if attempts.count(version) == 1 and version in ("v2", "v3"):
+                    raise OSError("temporary active write failure")
+            return atomic_write_json(path, payload, **kwargs)
+
+        with (
+            patch("ss2socks5.gateway.atomic_write_json", side_effect=flaky_write),
+            patch("ldplayer2_core.proxy_bridge.monotonic", return_value=100) as clock,
+        ):
+            atomic_write_json(desired, replace(config, config_version="v2"))
+            failed = await bridge.status()
+            self.assertEqual((failed["state"], failed["active_config_version"], failed["desired_config_version"]),
+                             ("running", "v1", "v2"))
+            self.assertIn("temporary active write failure", failed["last_apply_error"])
+            self.assertIsNone(bridge.notified)
+            self.assertEqual((await bridge.status())["active_config_version"], "v1")
+            self.assertEqual(attempts, ["v2"])
+            clock.return_value = 100.11
+            recovered = await bridge.status()
+            self.assertEqual(recovered["active_config_version"], "v2")
+            self.assertIsNone(recovered["last_apply_error"])
+            self.assertEqual(bridge.notified, (gateway.instance_id, "v2"))
+            atomic_write_json(desired, replace(config, config_version="v3"))
+            self.assertEqual((await bridge.status())["active_config_version"], "v2")
+            atomic_write_json(desired, replace(config, config_version="v4"))
+            self.assertEqual((await bridge.status())["active_config_version"], "v4")
+            self.assertEqual(attempts, ["v2", "v2", "v3", "v4"])
+            atomic_write_json(desired, replace(
+                config, config_version="v5", shadowsocks=replace(config.shadowsocks, password="pending"),
+                proxy_defaults=replace(config.proxy_defaults, idle_timeout_seconds=8),
+            ))
+            pending = await bridge.status()
+            self.assertTrue(pending["restart_required"])
+            self.assertEqual(bridge.notified, (gateway.instance_id, "v5"))
+            self.assertEqual(gateway.active.proxy_defaults.idle_timeout_seconds, 8)
+            await bridge.status()
+            self.assertEqual(attempts, ["v2", "v2", "v3", "v4", "v4"])
+            atomic_write_json(desired, replace(config, config_version="v4"))
+            rolled_back = await bridge.status()
+            self.assertFalse(rolled_back["restart_required"])
+            self.assertEqual(gateway.active.proxy_defaults, config.proxy_defaults)
+
+    async def test_bridge_keeps_live_status_on_notify_timeout_and_confirms_late_apply(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        config = gateway_config(free_port())
+        desired = root / "desired_config.json"
+        atomic_write_json(desired, config)
+        gateway = ProxyGateway(config.core_id, root)
+        self.addAsyncCleanup(gateway.close)
+        await gateway.start()
+        atomic_write_json(desired, replace(config, config_version="v2"))
+        bridge = ProxyBridge(root, config.core_id)
+        calls = []
+        release = asyncio.Event()
+        apply = gateway._apply
+
+        async def delayed_apply(*args, **kwargs):
+            await release.wait()
+            await apply(*args, **kwargs)
+
+        async def control(path, action, **kwargs):
+            if action == "config.notify":
+                calls.append(action)
+                kwargs["timeout"] = 0.2
+            return await send_gateway_control_request(path, action, **kwargs)
+
+        with (
+            patch.object(gateway, "_apply", side_effect=delayed_apply),
+            patch("ss2socks5.gateway.send_gateway_control_request", side_effect=control),
+        ):
+            try:
+                timed_out = await bridge.status()
+                self.assertEqual((timed_out["state"], timed_out["active_config_version"], timed_out["control_error"]),
+                                 ("running", "v1", "TimeoutError"))
+                self.assertIsNone(bridge.notified)
+                self.assertEqual((await bridge.status())["active_config_version"], "v1")
+            finally:
+                release.set()
+            await until(lambda: gateway.active.config_version == "v2")
+            confirmed = await bridge.status()
+            self.assertEqual((confirmed["state"], confirmed["active_config_version"]), ("running", "v2"))
+            self.assertNotIn("control_error", confirmed)
+            self.assertEqual(calls, ["config.notify"])
+
     async def test_rotation_reconnect_rejects_waiting_sends_and_late_status(self):
         core = api.config.cores[0]
         raw = {**load_raw_config(), "proxy": proxy_config(core.id)}
@@ -585,10 +685,10 @@ class ProxyWSIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 async with listener:
                     started, release = asyncio.Event(), asyncio.Event()
 
-                    async def gated_probe(*args):
+                    async def gated_probe(*args, **kwargs):
                         started.set()
                         await release.wait()
-                        return await probe_upstream(*args)
+                        return await probe_upstream(*args, **kwargs)
 
                     active = replace(
                         config, enabled=True, config_version="third",

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 import hashlib
 import ipaddress
@@ -13,6 +13,8 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
 from cryptography.hazmat.primitives.hashes import SHA1
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+from .stream import wait_closed
 
 
 MAX_CHUNK_SIZE = 0x3FFF
@@ -58,29 +60,45 @@ class ShadowsocksError(Exception):
     pass
 
 
+@dataclass(frozen=True)
+class ShadowsocksKey:
+    method: str
+    spec: CipherSpec
+    master_key: bytes = field(repr=False)
+
+
+def derive_shadowsocks_key(method: str, password: str) -> ShadowsocksKey:
+    spec = cipher_spec(method)
+    return ShadowsocksKey(method, spec, cached_evp_bytes_to_key(password.encode("utf-8"), spec.key_size))
+
+
+def _resolve_key(method: str | ShadowsocksKey, password: str | None) -> ShadowsocksKey:
+    if isinstance(method, ShadowsocksKey):
+        return method
+    if password is None:
+        raise TypeError("password is required with a Shadowsocks method name")
+    return derive_shadowsocks_key(method, password)
+
+
 class ShadowsocksAEAD:
-    def __init__(self, method: str, password: str, salt: bytes):
-        try:
-            self.spec = CIPHER_SPECS[method]
-        except KeyError as exc:
-            supported = ", ".join(sorted(CIPHER_SPECS))
-            raise ShadowsocksError(f"unsupported Shadowsocks method: {method}; supported: {supported}") from exc
+    def __init__(self, method: str | ShadowsocksKey, password: str | None = None, salt: bytes = b""):
+        key = _resolve_key(method, password)
+        self.spec = key.spec
         if len(salt) != self.spec.salt_size:
             raise ShadowsocksError(
-                f"invalid salt length for {method}: {len(salt)} != {self.spec.salt_size}"
+                f"invalid salt length for {key.method}: {len(salt)} != {self.spec.salt_size}"
             )
 
-        master_key = cached_evp_bytes_to_key(password.encode("utf-8"), self.spec.key_size)
         subkey = HKDF(
             algorithm=SHA1(),
             length=self.spec.key_size,
             salt=salt,
             info=SUBKEY_INFO,
-        ).derive(master_key)
+        ).derive(key.master_key)
         self._aead = self.spec.aead(subkey)
         self._nonce = 0
 
-    def encrypt(self, data: bytes) -> bytes:
+    def encrypt(self, data: bytes | memoryview) -> bytes:
         encrypted = self._aead.encrypt(self._next_nonce(), data, None)
         return encrypted
 
@@ -100,12 +118,11 @@ class ShadowsocksStreamReader:
     def __init__(
         self,
         reader: asyncio.StreamReader,
-        method: str,
-        password: str,
+        method: str | ShadowsocksKey,
+        password: str | None = None,
     ):
         self._reader = reader
-        self._method = method
-        self._password = password
+        self._key = _resolve_key(method, password)
         self._decryptor: ShadowsocksAEAD | None = None
         self._buffer = bytearray()
 
@@ -122,11 +139,12 @@ class ShadowsocksStreamReader:
                 chunks.append(chunk)
             return b"".join(chunks)
 
-        while not self._buffer:
+        if not self._buffer:
             chunk = await self._read_chunk()
-            if not chunk:
-                return b""
-            self._buffer.extend(chunk)
+            if len(chunk) <= n:
+                return chunk
+            self._buffer.extend(chunk[n:])
+            return chunk[:n]
 
         data = bytes(self._buffer[:n])
         del self._buffer[:n]
@@ -154,6 +172,8 @@ class ShadowsocksStreamReader:
         if len(length_bytes) != 2:
             raise ShadowsocksError("invalid encrypted Shadowsocks chunk length")
         length = int.from_bytes(length_bytes, "big")
+        if length == 0:
+            raise ShadowsocksError("invalid empty Shadowsocks chunk")
         if length > MAX_CHUNK_SIZE:
             raise ShadowsocksError(f"Shadowsocks chunk too large: {length}")
         encrypted_payload = await self._reader.readexactly(length + TAG_SIZE)
@@ -162,9 +182,8 @@ class ShadowsocksStreamReader:
     async def _ensure_decryptor(self) -> ShadowsocksAEAD:
         if self._decryptor is not None:
             return self._decryptor
-        spec = cipher_spec(self._method)
-        salt = await self._reader.readexactly(spec.salt_size)
-        self._decryptor = ShadowsocksAEAD(self._method, self._password, salt)
+        salt = await self._reader.readexactly(self._key.spec.salt_size)
+        self._decryptor = ShadowsocksAEAD(self._key, salt=salt)
         return self._decryptor
 
 
@@ -172,22 +191,28 @@ class ShadowsocksStreamWriter:
     def __init__(
         self,
         writer: asyncio.StreamWriter,
-        method: str,
-        password: str,
+        method: str | ShadowsocksKey,
+        password: str | None = None,
     ):
         self._writer = writer
-        self._method = method
-        self._password = password
+        self._key = _resolve_key(method, password)
         self._encryptor: ShadowsocksAEAD | None = None
 
     def write(self, data: bytes) -> None:
         if not data:
             return
-        encryptor = self._ensure_encryptor()
-        for offset in range(0, len(data), MAX_CHUNK_SIZE):
-            chunk = data[offset : offset + MAX_CHUNK_SIZE]
-            self._writer.write(encryptor.encrypt(len(chunk).to_bytes(2, "big")))
-            self._writer.write(encryptor.encrypt(chunk))
+        parts = []
+        encryptor = self._encryptor
+        if encryptor is None:
+            salt = os.urandom(self._key.spec.salt_size)
+            self._encryptor = encryptor = ShadowsocksAEAD(self._key, salt=salt)
+            parts.append(salt)
+        view = memoryview(data)
+        for offset in range(0, len(view), MAX_CHUNK_SIZE):
+            chunk = view[offset : offset + MAX_CHUNK_SIZE]
+            parts.append(encryptor.encrypt(len(chunk).to_bytes(2, "big")))
+            parts.append(encryptor.encrypt(chunk))
+        self._writer.write(b"".join(parts))
 
     async def drain(self) -> None:
         await self._writer.drain()
@@ -201,20 +226,8 @@ class ShadowsocksStreamWriter:
     def close(self) -> None:
         self._writer.close()
 
-    async def wait_closed(self) -> None:
-        try:
-            await self._writer.wait_closed()
-        except OSError:
-            pass
-
-    def _ensure_encryptor(self) -> ShadowsocksAEAD:
-        if self._encryptor is not None:
-            return self._encryptor
-        spec = cipher_spec(self._method)
-        salt = os.urandom(spec.salt_size)
-        self._writer.write(salt)
-        self._encryptor = ShadowsocksAEAD(self._method, self._password, salt)
-        return self._encryptor
+    async def wait_closed(self, timeout: float = 1.0, *, abort_on_timeout: bool = True) -> None:
+        await wait_closed(self._writer, timeout, abort_on_timeout=abort_on_timeout)
 
 
 def cipher_spec(method: str) -> CipherSpec:
@@ -239,20 +252,21 @@ def cached_evp_bytes_to_key(password: bytes, key_size: int) -> bytes:
     return evp_bytes_to_key(password, key_size)
 
 
-def encrypt_udp_packet(plaintext: bytes, method: str, password: str) -> bytes:
-    spec = cipher_spec(method)
-    salt = os.urandom(spec.salt_size)
-    encryptor = ShadowsocksAEAD(method, password, salt)
+def encrypt_udp_packet(plaintext: bytes, method: str | ShadowsocksKey, password: str | None = None) -> bytes:
+    key = _resolve_key(method, password)
+    salt = os.urandom(key.spec.salt_size)
+    encryptor = ShadowsocksAEAD(key, salt=salt)
     return salt + encryptor.encrypt(plaintext)
 
 
-def decrypt_udp_packet(packet: bytes, method: str, password: str) -> bytes:
-    spec = cipher_spec(method)
-    if len(packet) < spec.salt_size + TAG_SIZE:
+def decrypt_udp_packet(packet: bytes, method: str | ShadowsocksKey, password: str | None = None) -> bytes:
+    key = _resolve_key(method, password)
+    salt_size = key.spec.salt_size
+    if len(packet) < salt_size + TAG_SIZE:
         raise ShadowsocksError("Shadowsocks UDP packet is too short")
-    salt = packet[: spec.salt_size]
-    encrypted_payload = packet[spec.salt_size :]
-    decryptor = ShadowsocksAEAD(method, password, salt)
+    salt = packet[:salt_size]
+    encrypted_payload = packet[salt_size:]
+    decryptor = ShadowsocksAEAD(key, salt=salt)
     return decryptor.decrypt(encrypted_payload)
 
 

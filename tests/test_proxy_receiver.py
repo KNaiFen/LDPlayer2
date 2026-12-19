@@ -3,9 +3,11 @@ from dataclasses import replace
 import json
 from pathlib import Path
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -22,7 +24,9 @@ from ss2socks5.ddns_receiver import (
     MANAGED_BEGIN, MANAGED_END, MonitorUDPProbeProtocol, create_app, monitor_probe_body,
     monitor_udp_probe_request, select_receiver_api_port, verify_ddns_request_auth, verify_monitor_udp_probe_response,
 )
-from ss2socks5.ddns_sender import ProxyDDNSService, ddns_auth_headers, ddns_request_body, ddns_v2_request_body
+from ss2socks5.ddns_sender import (
+    ProxyDDNSService, ddns_auth_headers, ddns_request_body, ddns_v2_request_body, parse_ddns_v2_response,
+)
 from ss2socks5.monitor import ProxyMonitorService, probe_upstream
 from tests.test_proxy_gateway import FakeSocks, HOST, UDPQueue, free_port, gateway_config, until
 
@@ -46,6 +50,52 @@ class ReceiverTests(unittest.IsolatedAsyncioTestCase):
         path = self.path / "Socks5_fixture.json"
         atomic_write_json(path, content)
         return load_ddns_receiver_config(path)
+
+    def test_legacy_imports_still_expose_receiver_config_and_danted_helpers(self):
+        from ss2socks5 import danted_config
+        from ss2socks5.config import DDNSReceiverConfig, DDNSReceiverTargetConfig, ReceiverDDNSConfig
+        from ss2socks5.ddns_receiver import (
+            CLIENT_PASS_LINE_RE, ManagedSourcesConflict, find_client_pass_blocks, update_danted_client_pass_source,
+        )
+
+        config = self.config()
+        self.assertIsInstance(config, DDNSReceiverConfig)
+        self.assertIsInstance(config.ddns, ReceiverDDNSConfig)
+        self.assertIsInstance(config.upstream_socks5[0], DDNSReceiverTargetConfig)
+        self.assertIs(CLIENT_PASS_LINE_RE, danted_config.CLIENT_PASS_LINE_RE)
+        self.assertIs(ManagedSourcesConflict, danted_config.ManagedSourcesConflict)
+        self.assertEqual(find_client_pass_blocks(self.original.decode("utf-8").splitlines()), [(0, 5)])
+        candidate, changed = update_danted_client_pass_source(self.original.decode("utf-8"), "192.0.2.9")
+        self.assertTrue(changed)
+        self.assertEqual(candidate.encode("utf-8"), self.original.replace(b"192.0.2.8", b"192.0.2.9"))
+
+    async def test_all_post_routes_stop_oversized_streams_before_authentication(self):
+        config = self.config()
+        paths = (config.ddns.api_path, config.ddns.monitor_probe_path, ddns_v2_api_path(config.ddns.api_path))
+        seen = []
+
+        async def chunks(oversized):
+            for chunk in (b"x" * 32768, b"y" * 32768, *([b"z", b"unread"] if oversized else [])):
+                seen.append(len(chunk))
+                yield chunk
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=create_app(config)), base_url="http://receiver",
+        ) as client:
+            with patch("ss2socks5.ddns_receiver.verify_ddns_request_auth", return_value=False) as auth:
+                for path in paths:
+                    with self.subTest(path=path):
+                        seen.clear()
+                        response = await client.post(path, content=chunks(True), headers={"Content-Length": "65537"})
+                        self.assertEqual(response.status_code, 413)
+                        self.assertEqual(seen, [])
+                        response = await client.post(path, content=chunks(True))
+                        self.assertEqual(response.status_code, 413)
+                        self.assertEqual(seen, [32768, 32768, 1])
+                        auth.assert_not_called()
+                response = await client.post(paths[0], content=chunks(False))
+                self.assertEqual(response.status_code, 404)
+                self.assertEqual(len(auth.call_args.args[2]), 65536)
 
     async def test_export_minimal_legacy_config_preserves_protocol_and_safe_defaults(self):
         exported = build_receiver_export_payload(self.receiver)
@@ -395,7 +445,7 @@ class ReceiverTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(socks.associations, 3)
             finally:
                 if monitor is not None:
-                    await monitor.stop()
+                    await monitor.close()
                 await socks.close()
                 udp.close()
                 uv.should_exit = True
@@ -592,3 +642,139 @@ class ReceiverTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(recovered["receivers"][self.receiver.id]["status"], "synced")
             finally:
                 await service.configure(None)
+
+    async def test_ddns_caches_verified_tls_context_across_concurrent_clients_and_reconfiguration(self):
+        create_context = httpx.create_ssl_context
+        client_class = httpx.AsyncClient
+        loop_thread = threading.get_ident()
+        creation_threads = []
+
+        def create(**kwargs):
+            creation_threads.append(threading.get_ident())
+            return create_context(**kwargs)
+
+        def handle(request):
+            if request.method == "GET":
+                return httpx.Response(200, text="8.8.4.4")
+            source = json.loads(request.content)["source_id"]
+            return httpx.Response(200, json={
+                "ok": True, "protocol_version": 2, "action": "upsert", "source_id": source,
+                "changed": True, "sources": {source: "8.8.4.4"},
+            })
+
+        def client(**kwargs):
+            return client_class(transport=httpx.MockTransport(handle), **kwargs)
+
+        one, two = ProxyDDNSService(), ProxyDDNSService()
+        config = self.v2_gateway()
+        with (
+            patch("ss2socks5.ddns_sender._ssl_context", None),
+            patch("ss2socks5.ddns_sender.httpx.create_ssl_context", side_effect=create) as build,
+            patch("ss2socks5.ddns_sender.httpx.AsyncClient", side_effect=client) as clients,
+        ):
+            try:
+                await asyncio.gather(one.configure(config), two.configure(config))
+                await until(lambda: one.snapshot()["last_checked_at"] and two.snapshot()["last_checked_at"])
+                await one.configure(replace(config, source_id="CoreB"))
+                await until(lambda: one.snapshot()["receivers"][self.receiver.id]["status"] == "synced")
+            finally:
+                await asyncio.gather(one.configure(None), two.configure(None))
+        build.assert_called_once_with(verify=True, trust_env=False)
+        self.assertNotEqual(creation_threads[0], loop_thread)
+        contexts = [call.kwargs["verify"] for call in clients.call_args_list]
+        self.assertEqual(len(contexts), 3)
+        self.assertTrue(all(context is contexts[0] for context in contexts))
+        self.assertEqual(contexts[0].verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(contexts[0].check_hostname)
+
+    async def test_ddns_public_ip_timeout_falls_back_and_slow_receiver_recovers_next_round(self):
+        config = self.v2_gateway()
+        config = replace(config, ddns=replace(
+            config.ddns, request_timeout_seconds=0.15,
+            public_ip_urls=("http://ip.test/slow", "http://ip.test/ok"),
+        ))
+        valid = {
+            "ok": True, "protocol_version": 2, "action": "upsert", "source_id": "CoreA",
+            "changed": True, "sources": {"CoreA": "8.8.4.4"},
+        }
+        paths, closed = [], []
+
+        class SlowStream(httpx.AsyncByteStream):
+            def __init__(self, path):
+                self.path = path
+
+            async def __aiter__(self):
+                for _ in range(12):
+                    await asyncio.sleep(0.03)
+                    yield b" "
+                yield json.dumps(valid).encode()
+
+            async def aclose(self):
+                closed.append(self.path)
+
+        def handle(request):
+            path = request.url.path
+            paths.append(path)
+            if path == "/slow" or (request.method == "POST" and paths.count(path) == 1):
+                return httpx.Response(200, stream=SlowStream(path))
+            return httpx.Response(200, text="8.8.4.4") if request.method == "GET" else httpx.Response(200, json=valid)
+
+        service = ProxyDDNSService()
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+        self.addAsyncCleanup(service.configure, None)
+        with patch("ss2socks5.ddns_sender.httpx.AsyncClient", return_value=client):
+            await service.configure(config)
+            await until(lambda: service.snapshot()["last_error"] is not None)
+            endpoint = ddns_v2_api_path(self.receiver.api_path)
+            failed = service.snapshot()
+            self.assertEqual(paths, ["/slow", "/ok", endpoint])
+            self.assertEqual(closed, ["/slow", endpoint])
+            self.assertEqual(failed["last_error"], "one or more receiver updates failed")
+            receiver = failed["receivers"][self.receiver.id]
+            self.assertEqual((receiver["status"], receiver["last_error"]), ("error", "TimeoutError"))
+            service.trigger_sync_now()
+            await until(lambda: service.snapshot()["receivers"][self.receiver.id]["status"] == "synced")
+        self.assertIsNone(service.snapshot()["last_error"])
+
+    async def test_ddns_v2_stream_accepts_64_kib_and_stops_reading_above_the_limit(self):
+        response_body = json.dumps({
+            "ok": True, "protocol_version": 2, "action": "upsert", "source_id": "CoreA",
+            "changed": True, "sources": {"CoreA": "8.8.4.4"},
+        }).encode().ljust(65536)
+        sent, attempts = [], 0
+
+        class ReceiverStream(httpx.AsyncByteStream):
+            def __init__(self, oversized):
+                self.oversized = oversized
+
+            async def __aiter__(self):
+                yield response_body[:32768]
+                yield response_body[32768:]
+                if self.oversized:
+                    sent.append("over limit")
+                    yield b" "
+                    sent.append("unread")
+                    yield b" "
+
+        def handle(request):
+            nonlocal attempts
+            if request.method == "GET":
+                return httpx.Response(200, text="8.8.4.4")
+            attempts += 1
+            return httpx.Response(200, stream=ReceiverStream(attempts == 2))
+
+        service = ProxyDDNSService()
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+        self.addAsyncCleanup(service.configure, None)
+        with patch("ss2socks5.ddns_sender.httpx.AsyncClient", return_value=client):
+            await service.configure(self.v2_gateway())
+            await until(lambda: service.snapshot()["receivers"][self.receiver.id]["status"] == "synced")
+            service.trigger_sync_now()
+            await until(lambda: service.snapshot()["receivers"][self.receiver.id]["status"] == "error")
+            self.assertEqual(service.snapshot()["receivers"][self.receiver.id]["last_error"], "invalid v2 receiver response")
+        self.assertEqual(sent, ["over limit"])
+        kwargs = {"expected_action": "upsert", "expected_source_id": "CoreA", "expected_ip": "8.8.4.4"}
+        self.assertEqual(parse_ddns_v2_response(httpx.Response(200, content=response_body), **kwargs),
+                         (True, {"CoreA": "8.8.4.4"}))
+        with self.assertRaisesRegex(ValueError, "invalid v2 receiver response"):
+            parse_ddns_v2_response(httpx.Response(200, content=response_body + b" "), **kwargs)

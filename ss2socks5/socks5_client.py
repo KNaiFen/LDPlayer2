@@ -6,6 +6,8 @@ import ipaddress
 import struct
 
 from .config import UpstreamSocks5Config
+from .dns_resolver import AsyncDNSResolver, open_resolved_connection
+from .stream import wait_closed as _wait_closed
 
 
 SOCKS_VERSION = 5
@@ -34,9 +36,13 @@ async def connect_via_socks5(
     target_host: str,
     target_port: int,
     timeout_seconds: float,
+    *,
+    resolver: AsyncDNSResolver | None = None,
+    scope: object = None,
 ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
     reader, writer, _ = await connect_via_socks5_timed(
         upstream, target_host, target_port, deadline=asyncio.get_running_loop().time() + timeout_seconds,
+        resolver=resolver, scope=scope,
     )
     return reader, writer
 
@@ -47,16 +53,17 @@ async def connect_via_socks5_timed(
     target_port: int,
     *,
     deadline: float,
+    resolver: AsyncDNSResolver | None = None,
+    scope: object = None,
 ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, float]:
     """Return the CONNECT request/reply time, excluding transport setup and authentication."""
     loop = asyncio.get_running_loop()
-    reader, writer = await _open_authenticated_socks5(upstream, deadline)
+    reader, writer = await _open_authenticated_socks5(upstream, deadline, resolver=resolver, scope=scope)
     try:
         async with asyncio.timeout_at(deadline):
             started_at = loop.time()
             await request_socks5(reader, writer, SOCKS_CMD_CONNECT, target_host, target_port)
     except (Exception, asyncio.CancelledError):
-        writer.close()
         await _wait_closed(writer)
         raise
     return reader, writer, (loop.time() - started_at) * 1000
@@ -65,16 +72,21 @@ async def connect_via_socks5_timed(
 async def udp_associate_via_socks5(
     upstream: UpstreamSocks5Config,
     timeout_seconds: float,
+    *,
+    resolver: AsyncDNSResolver | None = None,
+    scope: object = None,
 ) -> Socks5UDPAssociation:
     return await udp_associate_via_socks5_until(
         upstream, asyncio.get_running_loop().time() + timeout_seconds,
+        resolver=resolver, scope=scope,
     )
 
 
 async def udp_associate_via_socks5_until(
-    upstream: UpstreamSocks5Config, deadline: float,
+    upstream: UpstreamSocks5Config, deadline: float, *,
+    resolver: AsyncDNSResolver | None = None, scope: object = None,
 ) -> Socks5UDPAssociation:
-    reader, writer = await _open_authenticated_socks5(upstream, deadline)
+    reader, writer = await _open_authenticated_socks5(upstream, deadline, resolver=resolver, scope=scope)
     try:
         async with asyncio.timeout_at(deadline):
             relay_host, relay_port = await request_socks5(
@@ -84,12 +96,14 @@ async def udp_associate_via_socks5_until(
                 "0.0.0.0",
                 0,
             )
+        if relay_port <= 0:
+            raise Socks5UpstreamError("upstream SOCKS5 UDP relay port is invalid")
     except (Exception, asyncio.CancelledError):
-        writer.close()
         await _wait_closed(writer)
         raise
     if relay_host in {"0.0.0.0", "::"}:
-        relay_host = upstream.host
+        peer = writer.get_extra_info("peername")
+        relay_host = peer[0] if peer else upstream.host
     return Socks5UDPAssociation(
         reader=reader,
         writer=writer,
@@ -101,18 +115,26 @@ async def udp_associate_via_socks5_until(
 async def open_authenticated_socks5(
     upstream: UpstreamSocks5Config,
     timeout_seconds: float,
+    *,
+    resolver: AsyncDNSResolver | None = None,
+    scope: object = None,
 ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
     return await _open_authenticated_socks5(
         upstream, asyncio.get_running_loop().time() + timeout_seconds,
+        resolver=resolver, scope=scope,
     )
 
 
 async def _open_authenticated_socks5(
     upstream: UpstreamSocks5Config,
     deadline: float,
+    *,
+    resolver: AsyncDNSResolver | None = None,
+    scope: object = None,
 ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-    async with asyncio.timeout_at(deadline):
-        reader, writer = await asyncio.open_connection(upstream.host, upstream.port)
+    reader, writer = await open_resolved_connection(
+        upstream.host, upstream.port, deadline=deadline, resolver=resolver, scope=scope,
+    )
     try:
         async with asyncio.timeout_at(deadline):
             try:
@@ -120,7 +142,6 @@ async def _open_authenticated_socks5(
             except (OSError, asyncio.IncompleteReadError, Socks5UpstreamError) as exc:
                 raise Socks5AuthError(str(exc)) from exc
     except (Exception, asyncio.CancelledError):
-        writer.close()
         await _wait_closed(writer)
         raise
     return reader, writer
@@ -228,10 +249,3 @@ def unwrap_socks5_udp_payload(packet: bytes) -> bytes:
     if packet[2] != 0x00:
         raise Socks5UpstreamError("upstream SOCKS5 UDP fragmentation is not supported")
     return packet[3:]
-
-
-async def _wait_closed(writer: asyncio.StreamWriter) -> None:
-    try:
-        await asyncio.wait_for(writer.wait_closed(), 1.0)
-    except (OSError, TimeoutError):
-        pass

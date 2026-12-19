@@ -5,6 +5,8 @@ from copy import deepcopy
 import ipaddress
 import json
 import logging
+import ssl
+from threading import Lock
 import time
 from typing import Literal
 
@@ -15,6 +17,17 @@ from .ddns_receiver import ddns_signature, normalize_ipv4
 
 
 LOG = logging.getLogger(__name__)
+_V2_RESPONSE_LIMIT = 65536
+_ssl_context_lock = Lock()
+_ssl_context: ssl.SSLContext | None = None
+
+
+def _get_ssl_context() -> ssl.SSLContext:
+    global _ssl_context
+    with _ssl_context_lock:
+        if _ssl_context is None:
+            _ssl_context = httpx.create_ssl_context(verify=True, trust_env=False)
+        return _ssl_context
 
 
 def ddns_auth_headers(receiver: ReceiverEndpointConfig, body: bytes, *, timestamp: int | None = None) -> dict[str, str]:
@@ -37,11 +50,14 @@ def ddns_v2_request_body(source_id: str, *, ip: str | None = None) -> bytes:
 
 
 def parse_ddns_v2_response(
-    response: httpx.Response, *, expected_action: Literal["upsert", "remove"],
+    response: httpx.Response | bytes | bytearray, *, expected_action: Literal["upsert", "remove"],
     expected_source_id: str, expected_ip: str | None = None,
 ) -> tuple[bool, dict[str, str]]:
+    data = response.content if isinstance(response, httpx.Response) else response
+    if len(data) > _V2_RESPONSE_LIMIT:
+        raise ValueError("invalid v2 receiver response")
     try:
-        body = response.json()
+        body = json.loads(data)
         if (
             isinstance(body, dict) and type(body.get("protocol_version")) is int
             and body["protocol_version"] == 2 and body.get("ok") is True
@@ -55,7 +71,7 @@ def parse_ddns_v2_response(
             )
         ):
             return body["changed"], dict(sorted(sources.items()))
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise ValueError("invalid v2 receiver response") from exc
     raise ValueError("invalid v2 receiver response")
 
@@ -70,11 +86,11 @@ def normalize_public_ipv4(text: str) -> str:
     return str(ip)
 
 
-async def get_public_ipv4(urls: tuple[str, ...], client: httpx.AsyncClient) -> str:
+async def get_public_ipv4(urls: tuple[str, ...], client: httpx.AsyncClient, *, timeout: float | None = None) -> str:
     errors = []
     for url in urls:
         try:
-            async with client.stream("GET", url) as response:
+            async with asyncio.timeout(timeout), client.stream("GET", url) as response:
                 response.raise_for_status()
                 data = bytearray()
                 async for chunk in response.aiter_bytes():
@@ -82,7 +98,7 @@ async def get_public_ipv4(urls: tuple[str, ...], client: httpx.AsyncClient) -> s
                     if len(data) > 128:
                         raise ValueError("public IP response is too large")
                 return normalize_public_ipv4(data.decode("ascii"))
-        except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError, TimeoutError) as exc:
             errors.append(type(exc).__name__)
     raise RuntimeError("public IPv4 lookup failed: " + ", ".join(errors))
 
@@ -145,7 +161,8 @@ class ProxyDDNSService:
 
     async def _run(self) -> None:
         settings = self._settings
-        async with httpx.AsyncClient(timeout=settings.request_timeout_seconds, trust_env=False) as client:
+        ssl_ctx = await asyncio.to_thread(_get_ssl_context)
+        async with httpx.AsyncClient(timeout=settings.request_timeout_seconds, trust_env=False, verify=ssl_ctx) as client:
             while True:
                 self._trigger.clear()
                 self._busy = True
@@ -159,13 +176,20 @@ class ProxyDDNSService:
                     continue
 
     async def _sync(self, client: httpx.AsyncClient, urls: tuple[str, ...]) -> None:
+        timeout = self._settings.request_timeout_seconds
         try:
-            ip = await get_public_ipv4(urls, client)
+            ip = await get_public_ipv4(urls, client, timeout=timeout)
         except RuntimeError as exc:
             self._state.update(last_checked_at=time.time(), last_error=str(exc))
             LOG.warning("%s", exc)
             return
-        await asyncio.gather(*(self._send(client, target, ip) for target in self._targets.values()))
+        slots = asyncio.Semaphore(8)
+
+        async def send(target):
+            async with slots:
+                await self._send(client, target, ip)
+
+        await asyncio.gather(*(send(target) for target in self._targets.values()))
         failed = any(item["status"] == "error" for item in self._state["receivers"].values())
         self._state.update(
             current_public_ip=ip, last_checked_at=time.time(),
@@ -180,19 +204,29 @@ class ProxyDDNSService:
         try:
             if target.ddns_api_port_wan is None or not target.token:
                 raise ValueError("receiver WAN port and token are required")
-            async with client.stream(
-                "POST", state["endpoint"], content=body,
-                headers={"Content-Type": "application/json", **ddns_auth_headers(target, body)},
-            ) as response:
+            headers = {"Content-Type": "application/json", **ddns_auth_headers(target, body)}
+            if v2:
+                headers["Accept-Encoding"] = "identity"
+            async with (
+                asyncio.timeout(self._settings.request_timeout_seconds),
+                client.stream("POST", state["endpoint"], content=body, headers=headers) as response,
+            ):
                 response.raise_for_status()
                 if v2:
                     if response.status_code != 200:
                         raise ValueError(f"HTTP {response.status_code}")
-                    await response.aread()
+                    data = bytearray()
+                    # Read raw JSON so a compressed chunk cannot expand before the limit is checked.
+                    if response.headers.get("Content-Encoding", "identity").strip().lower() != "identity":
+                        raise ValueError("invalid v2 receiver response")
+                    async for chunk in response.aiter_bytes():
+                        if len(data) + len(chunk) > _V2_RESPONSE_LIMIT:
+                            raise ValueError("invalid v2 receiver response")
+                        data.extend(chunk)
                     _, sources = parse_ddns_v2_response(
-                        response, expected_action="upsert", expected_source_id=self._source_id, expected_ip=ip,
+                        data, expected_action="upsert", expected_source_id=self._source_id, expected_ip=ip,
                     )
-        except (httpx.HTTPStatusError, httpx.RequestError, httpx.InvalidURL, ValueError) as exc:
+        except (httpx.HTTPStatusError, httpx.RequestError, httpx.InvalidURL, ValueError, TimeoutError) as exc:
             if isinstance(exc, httpx.HTTPStatusError):
                 error = f"HTTP {exc.response.status_code}"
             else:

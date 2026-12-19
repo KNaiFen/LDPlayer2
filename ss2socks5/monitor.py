@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import closing, contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import dataclass
+from functools import partial
 from itertools import takewhile
 import json
 import logging
 from pathlib import Path
 import random
 import secrets
+import socket
 import sqlite3
 from statistics import median
 import threading
@@ -24,8 +27,9 @@ from .ddns_receiver import (
     monitor_udp_probe_request, verify_monitor_udp_probe_response,
 )
 from .ddns_sender import ddns_auth_headers
+from .dns_resolver import AsyncDNSResolver, open_resolved_connection
 from .runtime_stats import percentile
-from .server import direct_tcp_local_addr
+from .server import _env_int, direct_tcp_local_addr
 from .shadowsocks import ShadowsocksError, encode_target_address, parse_target_from_bytes
 from .socks5_client import (
     Socks5AuthError, Socks5UpstreamError, connect_via_socks5_timed,
@@ -35,6 +39,9 @@ from .socks5_client import (
 
 LOG = logging.getLogger(__name__)
 WINDOWS = {"10m": 600, "1h": 3600, "24h": 86400, "7d": 604800}
+_SHORT_WINDOWS = ("10m", "1h")
+_LONG_WINDOWS = ("24h", "7d")
+_LONG_WINDOW_BATCH_SIZE = 2
 DisableTarget = Literal["manual", "auto", "all"]
 PROBE_ERRORS = (OSError, asyncio.IncompleteReadError, Socks5UpstreamError, ValueError, ShadowsocksError)
 _SAMPLE_SCOPE = "core_id = ? AND egress_id = ? AND endpoint_fingerprint = ? AND probe_profile = ?"
@@ -115,19 +122,26 @@ def _probe_error(stage: str, exc: Exception) -> _ProbeResult:
     return _ProbeResult(error=f"{type(exc).__name__}: {exc}", stage=stage)
 
 
-async def probe_upstream(config: GatewayRuntimeConfig, upstream: EgressConfig) -> ProbeSample:
+async def probe_upstream(
+    config: GatewayRuntimeConfig, upstream: EgressConfig, *, resolver: AsyncDNSResolver | None = None,
+) -> ProbeSample:
     deadline = asyncio.get_running_loop().time() + config.monitor.timeout_seconds
     timestamp = time.time()
     try:
         target = _probe_target(config, upstream)
     except ValueError as exc:
         return ProbeSample(timestamp, False, error=str(exc), error_stage="config_missing")
-    tcp_probe = _probe_tcp(upstream, target, deadline)
-    udp = None
-    if config.monitor.probe_mode == "receiver_tcp_udp":
-        tcp, udp = await asyncio.gather(tcp_probe, _probe_udp(upstream, target, deadline))
-    else:
-        tcp = await tcp_probe
+    dns = resolver if resolver is not None else AsyncDNSResolver()
+    try:
+        tcp_probe = _probe_tcp(upstream, target, deadline, dns)
+        udp = None
+        if config.monitor.probe_mode == "receiver_tcp_udp":
+            tcp, udp = await asyncio.gather(tcp_probe, _probe_udp(upstream, target, deadline, dns))
+        else:
+            tcp = await tcp_probe
+    finally:
+        if resolver is None:
+            dns.close()
     errors = [f"tcp: {tcp.error}"] if not tcp.ok else []
     if udp is not None and not udp.ok:
         errors.append(f"udp: {udp.error}")
@@ -141,20 +155,23 @@ async def probe_upstream(config: GatewayRuntimeConfig, upstream: EgressConfig) -
     )
 
 
-async def _probe_tcp(egress: EgressConfig, target: ProbeTarget, deadline: float) -> _ProbeResult:
+async def _probe_tcp(
+    egress: EgressConfig, target: ProbeTarget, deadline: float, resolver: AsyncDNSResolver,
+) -> _ProbeResult:
     loop = asyncio.get_running_loop()
     stage = "connect"
     writer = None
     try:
         if isinstance(egress, DirectEgressConfig):
-            async with asyncio.timeout_at(deadline):
-                started_at = loop.time()
-                _reader, writer = await asyncio.open_connection(
-                    target.host, target.port, local_addr=direct_tcp_local_addr(egress.local_host),
-                )
-                return _ProbeResult((loop.time() - started_at) * 1000)
+            started_at = loop.time()
+            _reader, writer = await open_resolved_connection(
+                target.host, target.port, local_addr=direct_tcp_local_addr(egress.local_host),
+                deadline=deadline, resolver=resolver, scope="monitor",
+            )
+            return _ProbeResult((loop.time() - started_at) * 1000)
         reader, writer, connect_ms = await connect_via_socks5_timed(
             egress, target.host, target.port, deadline=deadline,
+            resolver=resolver, scope="monitor",
         )
         if target.receiver is None:
             return _ProbeResult(connect_ms)
@@ -223,7 +240,11 @@ async def read_http_response_body(reader: asyncio.StreamReader) -> bytes:
     content_length_text = headers.get("content-length")
     if content_length_text is None:
         return body
+    if not content_length_text.isascii() or not content_length_text.isdecimal():
+        raise ValueError("monitor TCP response Content-Length is invalid")
     content_length = int(content_length_text)
+    if not 0 <= content_length <= 65536:
+        raise ValueError("monitor TCP response body is too large")
     if len(body) < content_length:
         body += await reader.readexactly(content_length - len(body))
     return body[:content_length]
@@ -240,18 +261,30 @@ class UDPProbeClientProtocol(asyncio.DatagramProtocol):
         self.queue.put_nowait(exc)
 
 
-async def _probe_udp(upstream: UpstreamSocks5Config, target: ProbeTarget, deadline: float) -> _ProbeResult:
+async def _probe_udp(
+    upstream: UpstreamSocks5Config, target: ProbeTarget, deadline: float, resolver: AsyncDNSResolver,
+) -> _ProbeResult:
     loop = asyncio.get_running_loop()
     stage = "udp_associate"
     association = None
     transport = None
     try:
-        association = await udp_associate_via_socks5_until(upstream, deadline)
+        association = await udp_associate_via_socks5_until(upstream, deadline, resolver=resolver, scope="monitor")
         nonce = secrets.token_urlsafe(24)
         async with asyncio.timeout_at(deadline):
-            transport, protocol = await loop.create_datagram_endpoint(
-                UDPProbeClientProtocol, remote_addr=(association.relay_host, association.relay_port),
+            addrs = await resolver.resolve(
+                association.relay_host, association.relay_port, socket.SOCK_DGRAM,
+                timeout=deadline - loop.time(), scope="monitor",
             )
+            for index, (family, _, _, _, addr) in enumerate(addrs):
+                try:
+                    transport, protocol = await loop.create_datagram_endpoint(
+                        UDPProbeClientProtocol, remote_addr=addr[:2], family=family,
+                    )
+                    break
+                except OSError:
+                    if index == len(addrs) - 1:
+                        raise
             request = wrap_socks5_udp_payload(
                 encode_target_address(target.host, target.port) + monitor_udp_probe_request(target.receiver, nonce)
             )
@@ -327,13 +360,16 @@ class SQLiteHealthStore:
                     CREATE INDEX IF NOT EXISTS probe_sample_profile
                     ON probe_samples (core_id, egress_id, endpoint_fingerprint, probe_profile, timestamp)
                 """)
+                db.execute("""
+                    CREATE INDEX IF NOT EXISTS probe_sample_prune ON probe_samples (core_id, timestamp)
+                """)
                 db.commit()
                 self._initialized = True
             yield db
 
     def add_batch(
         self, core_id: str, items: list[tuple[str, str, ProbeSample]],
-        *, config: GatewayRuntimeConfig | None = None,
+        *, config: GatewayRuntimeConfig | None = None, include_long_windows: bool = True,
     ) -> tuple[set[str], list[dict]] | None:
         now = time.time()
         with self._transaction() as db:
@@ -355,7 +391,7 @@ class SQLiteHealthStore:
             )
             self.prune(db, core_id, now - retention)
             if config is not None:
-                return self._summarize(db, config, now, evaluate=True)
+                return self._summarize(db, config, now, evaluate=True, include_long_windows=include_long_windows)
         return None
 
     def prune(self, db: sqlite3.Connection, core_id: str, before: float) -> None:
@@ -392,13 +428,28 @@ class SQLiteHealthStore:
                 """, (now, reason, core_id, egress_id))
 
     def effective_disabled_egress_ids(self, config: GatewayRuntimeConfig) -> set[str]:
-        return self.summary(config)[0]
+        return self.summary(config, include_long_windows=False)[0]
 
-    def summary(self, config: GatewayRuntimeConfig) -> tuple[set[str], list[dict]]:
+    def summary(
+        self, config: GatewayRuntimeConfig, *, include_long_windows: bool = True,
+    ) -> tuple[set[str], list[dict]]:
         with self._transaction() as db:
-            return self._summarize(db, config, time.time(), evaluate=False)
+            return self._summarize(db, config, time.time(), evaluate=False, include_long_windows=include_long_windows)
 
-    def _summarize(self, db, config, now, *, evaluate) -> tuple[set[str], list[dict]]:
+    def long_windows(self, config: GatewayRuntimeConfig, egress_ids: list[str]) -> dict[str, dict]:
+        now = time.time()
+        candidates = _monitor_candidates(config)
+        include_udp = config.monitor.probe_mode == "receiver_tcp_udp"
+        windows = {}
+        with self._transaction() as db:
+            for id_ in egress_ids:
+                egress = candidates[id_]
+                profile = _probe_target(config, egress).profile
+                params = (config.core_id, id_, endpoint_fingerprint(egress), profile)
+                windows[id_] = self._long_stats(db, params, now, include_udp)
+        return windows
+
+    def _summarize(self, db, config, now, *, evaluate, include_long_windows) -> tuple[set[str], list[dict]]:
         disabled = set()
         summaries = []
         settings = config.monitor
@@ -426,10 +477,10 @@ class SQLiteHealthStore:
             params = (config.core_id, id_, fingerprint, profile)
             if profile is not None:
                 include_udp = settings.probe_mode == "receiver_tcp_udp"
-                windows = {
-                    name: self._stats(db, params, now - seconds, now, name, include_udp)
-                    for name, seconds in WINDOWS.items()
-                }
+                for name in _SHORT_WINDOWS:
+                    windows[name] = self._stats(db, params, now - WINDOWS[name], now, name, include_udp)
+                if include_long_windows:
+                    windows.update(self._long_stats(db, params, now, include_udp))
                 latest = db.execute(f"""
                     SELECT *, coalesce(tcp_ok, ok) AS critical_ok
                     FROM probe_samples WHERE {_SAMPLE_SCOPE} AND timestamp <= ?
@@ -516,18 +567,37 @@ class SQLiteHealthStore:
             count, success or 0, latency, tcp_rate, udp_rate if include_udp else None,
             udp_latency if include_udp else None,
         )
-        if window in ("10m", "1h"):
-            condition = "AND tcp_ok = 1" if window == "1h" else ""
-            ordered = [
-                row[0] for row in db.execute(f"""
-                    SELECT tcp_rtt_ms FROM probe_samples {scope}
-                    AND tcp_rtt_ms IS NOT NULL {condition} ORDER BY tcp_rtt_ms
-                """, args)
-            ]
-            if window == "10m" and ordered:
-                result["p50_latency_ms"] = median(ordered)
-            elif window == "1h" and len(ordered) >= 5:
-                result["p95_latency_ms"] = percentile(ordered, 0.95)
+        condition = "AND tcp_ok = 1" if window == "1h" else ""
+        ordered = [
+            row[0] for row in db.execute(f"""
+                SELECT tcp_rtt_ms FROM probe_samples {scope}
+                AND tcp_rtt_ms IS NOT NULL {condition} ORDER BY tcp_rtt_ms
+            """, args)
+        ]
+        if window == "10m" and ordered:
+            result["p50_latency_ms"] = median(ordered)
+        elif window == "1h" and len(ordered) >= 5:
+            result["p95_latency_ms"] = percentile(ordered, 0.95)
+        return result
+
+    def _long_stats(self, db, params, now, include_udp) -> dict:
+        row = db.execute(f"""
+            SELECT count(CASE WHEN in_day THEN 1 END), sum(CASE WHEN in_day THEN ok END),
+                   avg(CASE WHEN in_day THEN tcp_rtt_ms END), 100 * avg(CASE WHEN in_day THEN tcp_ok END),
+                   100 * avg(CASE WHEN in_day THEN udp_ok END), avg(CASE WHEN in_day THEN udp_rtt_ms END),
+                   count(*), sum(ok), avg(tcp_rtt_ms), 100 * avg(tcp_ok), 100 * avg(udp_ok), avg(udp_rtt_ms)
+            FROM (
+                SELECT timestamp >= ? AS in_day, ok, tcp_rtt_ms, tcp_ok, udp_ok, udp_rtt_ms
+                FROM probe_samples WHERE {_SAMPLE_SCOPE} AND timestamp BETWEEN ? AND ?
+            )
+        """, (now - WINDOWS["24h"], *params, now - WINDOWS["7d"], now)).fetchone()
+        result = {}
+        for name, values in (("24h", row[:6]), ("7d", row[6:])):
+            count, success, latency, tcp_rate, udp_rate, udp_latency = values
+            result[name] = _window(
+                count, success or 0, latency, tcp_rate, udp_rate if include_udp else None,
+                udp_latency if include_udp else None,
+            )
         return result
 
     def _tcp_health(self, db, params, since, now) -> tuple[int, float]:
@@ -543,6 +613,18 @@ def _bool_or_none(value) -> bool | None:
 
 def _stable_health(db, params, latest: list[sqlite3.Row], include_udp: bool) -> tuple[str, str | None, int]:
     fail_streak = sum(1 for _ in takewhile(lambda sample: not sample["critical_ok"], latest))
+    if fail_streak == _HEALTH_PAGE_SIZE:
+        oldest = latest[-1]["timestamp"], latest[-1]["id"]
+        previous_success = db.execute(f"""
+            SELECT timestamp, id FROM probe_samples WHERE {_SAMPLE_SCOPE}
+            AND (timestamp, id) < (?, ?) AND coalesce(tcp_ok, ok) = 1
+            ORDER BY timestamp DESC, id DESC LIMIT 1
+        """, (*params, *oldest)).fetchone()
+        lower_bound = "AND (timestamp, id) > (?, ?)" if previous_success else ""
+        fail_streak += db.execute(f"""
+            SELECT count(*) FROM probe_samples WHERE {_SAMPLE_SCOPE}
+            AND (timestamp, id) < (?, ?) {lower_bound}
+        """, (*params, *oldest, *(previous_success or ()))).fetchone()[0]
     udp_failing = include_udp and len(latest) >= 2 and all(sample["udp_ok"] == 0 for sample in latest[:2])
     # The newest decisive TCP streak determines whether the egress is still unhealthy.
     streak = 0
@@ -583,15 +665,26 @@ def _window(samples=0, success=0, latency=None, tcp_rate=None, udp_rate=None, ud
 
 
 class ProxyMonitorService:
-    def __init__(self, path: Path, on_state_change) -> None:
+    def __init__(self, path: Path, on_state_change, *, resolver: AsyncDNSResolver | None = None) -> None:
         self.store = SQLiteHealthStore(path)
+        self.resolver = resolver if resolver is not None else AsyncDNSResolver()
+        self._owns_resolver = resolver is None
         self.on_state_change = on_state_change
         self.config: GatewayRuntimeConfig | None = None
         self.disabled_egress_ids: set[str] = set()
         self.egresses: list[dict] = []
         self.error: str | None = None
         self._lock = asyncio.Lock()
+        self._high_waiters = 0
+        self._high_idle = asyncio.Event()
+        self._high_idle.set()
+        self._executor: ThreadPoolExecutor | None = None
+        self._window_scopes: dict[str, tuple[str, str, str]] = {}
+        self._long_pending = False
+        self._long_task: asyncio.Task | None = None
+        self._db_retry_step = 0
         self._probe_event = asyncio.Event()
+        self._probe_concurrency = _env_int("SS2SOCKS5_MONITOR_MAX_CONCURRENCY", 16)
         self._task: asyncio.Task | None = None
         self._probing = False
         self.probe_round = 0
@@ -601,10 +694,10 @@ class ProxyMonitorService:
     async def configure(self, config: GatewayRuntimeConfig) -> None:
         if not config.enabled:
             await self.stop()
-        async with self._lock:
+        async with self._high_priority():
             previous = self.config
             self.config = config
-            await self._refresh(notify=False)
+            await self._refresh(notify=False, refresh_long=True)
         if config.enabled:
             if self._task is None:
                 self._task = asyncio.create_task(self._run())
@@ -612,11 +705,50 @@ class ProxyMonitorService:
                 self._probe_event.set()
 
     async def stop(self) -> None:
-        if self._task is not None:
-            self._task.cancel()
-            await asyncio.gather(self._task, return_exceptions=True)
-            self._task = None
-        self._probe_event.clear()
+        tasks = [task for task in (self._task, self._long_task) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        async with self._lock:
+            self._task = self._long_task = None
+            self._long_pending = False
+            self._probe_event.clear()
+        if self._owns_resolver:
+            self.resolver.close()
+
+    async def close(self) -> None:
+        await self.stop()
+        if self._executor is not None:
+            self._executor.shutdown()
+            self._executor = None
+
+    @asynccontextmanager
+    async def _high_priority(self):
+        self._high_waiters += 1
+        self._high_idle.clear()
+        try:
+            async with self._lock:
+                yield
+        finally:
+            self._high_waiters -= 1
+            if not self._high_waiters:
+                self._high_idle.set()
+
+    async def _sqlite(self, operation, *args, **kwargs):
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="proxy-sqlite")
+        result = asyncio.get_running_loop().run_in_executor(self._executor, partial(operation, *args, **kwargs))
+        try:
+            return await asyncio.shield(result)
+        except asyncio.CancelledError:
+            # A running SQLite transaction still owns the worker after cancellation.
+            drained = asyncio.gather(result, return_exceptions=True)
+            while not drained.done():
+                try:
+                    await asyncio.shield(drained)
+                except asyncio.CancelledError:
+                    continue
+            raise
 
     def trigger_probe_now(self) -> dict:
         if self._task is None or not self._probe_plan(self.config)[1]:
@@ -627,41 +759,84 @@ class ProxyMonitorService:
         return {"accepted": True, "probe_round": self.probe_round}
 
     async def set_manual_disable(self, egress_id: str, duration_seconds: float | None, reason: str) -> None:
-        async with self._lock:
+        async with self._high_priority():
             await self._modify(self.store.set_manual_disable, egress_id, duration_seconds, reason)
 
     async def release_disable(self, egress_id: str, target: DisableTarget, reason: str) -> None:
-        async with self._lock:
+        async with self._high_priority():
             await self._modify(self.store.release_disable, egress_id, target, reason)
 
     async def _modify(self, operation, egress_id, *args) -> None:
         try:
-            await asyncio.to_thread(operation, self.config.core_id, egress_id, *args)
+            await self._sqlite(operation, self.config.core_id, egress_id, *args)
         except sqlite3.Error as exc:
             self._degrade(exc)
             raise
         await self._refresh(raise_on_error=True)
         self._probe_event.set()
 
-    async def _refresh(self, *, notify=True, raise_on_error=False, samples=None) -> None:
+    async def _refresh(self, *, notify=True, raise_on_error=False, samples=None, refresh_long=False) -> None:
+        config = self.config
         try:
             if samples is None:
-                result = await asyncio.to_thread(self.store.summary, self.config)
+                result = await self._sqlite(self.store.summary, config, include_long_windows=False)
             else:
-                result = await asyncio.to_thread(
-                    self.store.add_batch, self.config.core_id, samples, config=self.config,
+                result = await self._sqlite(
+                    self.store.add_batch, config.core_id, samples, config=config, include_long_windows=False,
                 )
         except sqlite3.Error as exc:
             self._degrade(exc)
             if raise_on_error:
                 raise
             return
-        disabled, self.egresses = result
+        disabled, rows = result
+        cached = {row["egress_id"]: row["windows"] for row in self.egresses}
+        egresses = config.direct_egresses | config.socks5_egresses
+        scopes = {}
+        for row in rows:
+            id_, profile = row["egress_id"], row["probe_profile"]
+            if profile is not None:
+                scope = scopes[id_] = (config.core_id, endpoint_fingerprint(egresses[id_]), profile)
+                if self._window_scopes.get(id_) == scope:
+                    row["windows"].update({name: cached[id_][name] for name in _LONG_WINDOWS})
+        self._window_scopes, self.egresses = scopes, rows
         changed = disabled != self.disabled_egress_ids
         self.disabled_egress_ids = disabled
         self.error = None
-        if notify and changed:
+        self._db_retry_step = 0
+        if notify and (changed or samples is not None):
             await self.on_state_change()
+        if scopes and (refresh_long or samples is not None):
+            self._long_pending = True
+            if self._long_task is None or self._long_task.done():
+                self._long_task = asyncio.create_task(self._refresh_long())
+
+    async def _refresh_long(self) -> None:
+        while self._long_pending:
+            while self._high_waiters:
+                await self._high_idle.wait()
+            self._long_pending = False
+            config, scopes = self.config, self._window_scopes
+            ids = list(scopes)
+            for start in range(0, len(ids), _LONG_WINDOW_BATCH_SIZE):
+                # Submit only one slice at a time, after all queued control work.
+                while self._high_waiters:
+                    await self._high_idle.wait()
+                if self.config is not config or self.error is not None:
+                    break
+                try:
+                    result = await self._sqlite(self.store.long_windows, config, ids[start:start + _LONG_WINDOW_BATCH_SIZE])
+                except sqlite3.Error as exc:
+                    self._degrade(exc)
+                    break
+                while self._high_waiters:
+                    await self._high_idle.wait()
+                if self.config.config_version != config.config_version or self.error is not None:
+                    break
+                for row in self.egresses:
+                    id_ = row["egress_id"]
+                    if id_ in result and scopes[id_] == self._window_scopes.get(id_):
+                        row["windows"].update({name: result[id_][name] for name in _LONG_WINDOWS})
 
     def _degrade(self, exc: sqlite3.Error) -> None:
         self.error = f"{type(exc).__name__}: {exc}"
@@ -679,6 +854,12 @@ class ProxyMonitorService:
         return config.monitor, targets, config.receivers
 
     async def _run(self) -> None:
+        semaphore = asyncio.Semaphore(self._probe_concurrency)
+
+        async def probe(config: GatewayRuntimeConfig, upstream: EgressConfig) -> ProbeSample:
+            async with semaphore:
+                return await probe_upstream(config, upstream, resolver=self.resolver)
+
         while True:
             self._probe_event.clear()
             config = self.config
@@ -687,12 +868,12 @@ class ProxyMonitorService:
                 current_round = self.probe_round = self.completed_probe_round + 1
                 self._probing = True
                 try:
-                    results = await asyncio.gather(*(probe_upstream(config, upstream) for upstream in targets.values()))
+                    results = await asyncio.gather(*(probe(config, upstream) for upstream in targets.values()))
                     items = [
                         (upstream.id, endpoint_fingerprint(upstream), sample)
                         for upstream, sample in zip(targets.values(), results, strict=True)
                     ]
-                    async with self._lock:
+                    async with self._high_priority():
                         if (settings, targets, receivers) == self._probe_plan(self.config):
                             await self._refresh(samples=items)
                             if self.error is None:
@@ -701,14 +882,21 @@ class ProxyMonitorService:
                 finally:
                     self._probing = False
             else:
-                async with self._lock:
+                async with self._high_priority():
                     await self._refresh()
+            interval = self.config.monitor.interval_seconds
+            if self.error is not None:
+                cap = min(30.0, max(0.25, interval))
+                delay = min(cap, 5.0 * 2 ** self._db_retry_step)
+                self._db_retry_step = min(3, self._db_retry_step + 1)
+                await asyncio.sleep(delay)
+                continue
             now = time.time()
             expires = [
                 end - now for egress in self.egresses
                 if egress["manual_disabled"] and (end := egress["manual_disabled_until"]) is not None
             ]
-            delay = random.uniform(0.8, 1.2) * self.config.monitor.interval_seconds
+            delay = random.uniform(0.8, 1.2) * interval
             if expires:
                 delay = max(0.01, min(delay, min(expires)))
             try:

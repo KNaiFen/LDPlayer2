@@ -99,7 +99,7 @@ class ProxySettings:
 def _object(raw: Any, label: str, model: type | None = None) -> dict:
     if not isinstance(raw, dict):
         raise ValueError(f"{label} must be an object")
-    if model and raw.keys() - {item.name for item in fields(model)}:
+    if model and raw.keys() - {item.name for item in fields(model) if item.init}:
         raise ValueError(f"{label} contains unsupported fields")
     return raw
 
@@ -251,13 +251,9 @@ def parse_proxy_settings(raw: Any, core_ids: set[str]) -> ProxySettings:
 
 
 def _core_raw(core: CoreProxyConfig) -> dict:
-    raw = asdict(core)
-    raw["request_filter"]["blocked_ip_cidrs"] = [str(network) for network in core.request_filter.blocked_ip_cidrs]
-    raw["request_filter"]["blocked_domains"] = list(core.request_filter.blocked_domains)
-    raw["ddns"]["public_ip_urls"] = list(core.ddns.public_ip_urls)
-    raw["direct_egresses"] = list(raw["direct_egresses"])
-    raw["slots"] = list(raw["slots"])
-    return raw
+    from ss2socks5.config import _json_value
+
+    return _json_value(core)
 
 
 def proxy_config_to_raw(proxy: ProxySettings) -> dict:

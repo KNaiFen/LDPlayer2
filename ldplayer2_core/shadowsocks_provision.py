@@ -39,7 +39,9 @@ class DatabaseRollbackError(DatabaseReplacementError):
 
 
 def _running(record: LDPlayerProcessRecord | None) -> bool:
-    return record is not None and (record.android_started or record.dnplayer_pid is not None or record.vbox_pid is not None)
+    return record is not None and (
+        record.android_started or record.starting or record.dnplayer_pid is not None or record.vbox_pid is not None
+    )
 
 
 def _profile_settings(host: str, port: int, method: str, password: str) -> dict[str, tuple[int, bytes]]:

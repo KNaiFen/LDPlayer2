@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import unittest
 from typing import Any
 
@@ -184,10 +185,33 @@ class List2ParserTests(unittest.TestCase):
         self.assertEqual(records[2].title, "标题,包含,逗号")
         self.assertEqual(records[2].vbox_pid, 3180)
 
+    def test_parses_starting_state_two_with_and_without_vbox_pid(self) -> None:
+        output = "\n".join([
+            "0,000白板,62718420,28049592,2,35560,-1,1280,720,240",
+            "1,001启动中,62718420,28049592,2,35561,23496,1280,720,240",
+            "2,LegacyStarting,2032678,1704928,2,7456,3500",
+        ])
+
+        records = parse_ldplayer_list2(output)
+
+        self.assertEqual(sorted(records), [0, 1, 2])
+        self.assertFalse(records[0].android_started)
+        self.assertTrue(records[0].starting)
+        self.assertEqual(records[0].dnplayer_pid, 35560)
+        self.assertIsNone(records[0].vbox_pid)
+        self.assertFalse(records[1].android_started)
+        self.assertTrue(records[1].starting)
+        self.assertEqual(records[1].dnplayer_pid, 35561)
+        self.assertEqual(records[1].vbox_pid, 23496)
+        self.assertFalse(records[2].android_started)
+        self.assertTrue(records[2].starting)
+        self.assertEqual(records[2].dnplayer_pid, 7456)
+        self.assertEqual(records[2].vbox_pid, 3500)
+
     def test_ignores_malformed_rows_without_falling_back_to_legacy_shape(self) -> None:
         records = parse_ldplayer_list2(
             "1,target,invalid,1,1,200,100,1280,720,240\n"
-            "2,target,1,1,2,200,101,1280,720,240"
+            "2,target,1,1,3,200,101,1280,720,240"
         )
 
         self.assertEqual(records, {})
@@ -434,6 +458,67 @@ class CpuAffinityControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["mask"], "0x2")
         self.assertEqual(result["logical_processor_count"], 4)
         self.assertEqual(result["available_processor_count"], 4)
+
+    async def test_binds_immediately_during_starting_state_two(self) -> None:
+        process_api = FakeProcessAPI()
+        process_api.snapshots = {
+            100: snapshot(100, 0xF),
+        }
+        outputs = [
+            "1,target,10,20,2,200,-1,1280,720,240",
+            "1,target,10,20,2,200,100,1280,720,240",
+        ]
+
+        async def run_list2(_path: str, _timeout: float) -> str:
+            return outputs.pop(0)
+
+        clock = FakeClock()
+        controller = CPUAffinityController(
+            process_api,
+            clock=clock,
+            sleep=clock.sleep,
+            list2_runner=run_list2,
+        )
+
+        result = await controller.apply_after_start(1, "ldconsole.exe")
+
+        self.assertEqual(result["status"], "applied")
+        self.assertEqual(result["pid"], 100)
+        self.assertEqual(result["cpu_index"], 0)
+        self.assertEqual(result["mask"], "0x1")
+        self.assertEqual(process_api.set_calls, [(100, 0)])
+
+    async def test_concurrent_apply_after_start_assigns_distinct_cpus(self) -> None:
+        process_api = FakeProcessAPI()
+        process_api.snapshots = {
+            100: snapshot(100, 0xF),
+            101: snapshot(101, 0xF),
+        }
+        both_polled = asyncio.Event()
+        polled_count = 0
+        snapshots_by_call = [
+            "1,node-1,10,20,2,200,100,1280,720,240\n2,node-2,0,0,0,-1,-1,1280,720,240",
+            "1,node-1,0,0,0,-1,-1,1280,720,240\n2,node-2,10,20,2,201,101,1280,720,240",
+        ]
+
+        async def run_list2(_path: str, _timeout: float) -> str:
+            nonlocal polled_count
+            index = polled_count
+            polled_count += 1
+            if polled_count == 2:
+                both_polled.set()
+            await both_polled.wait()
+            return snapshots_by_call[index]
+
+        controller = CPUAffinityController(process_api, list2_runner=run_list2)
+        first, second = await asyncio.gather(
+            controller.apply_after_start(1, "ldconsole.exe"),
+            controller.apply_after_start(2, "ldconsole.exe"),
+        )
+
+        self.assertEqual(first["status"], "applied")
+        self.assertEqual(second["status"], "applied")
+        self.assertEqual({first["cpu_index"], second["cpu_index"]}, {0, 1})
 
     async def test_more_than_sixty_four_processors_is_reported_before_list2(self) -> None:
         process_api = FakeProcessAPI(logical_processors=65)

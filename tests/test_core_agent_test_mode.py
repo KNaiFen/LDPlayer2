@@ -174,6 +174,14 @@ class LaunchFakeCommands:
         self.calls.append(("launch", node_id))
         return "launch-output"
 
+    async def quit(self, node_id: int) -> str:
+        self.calls.append(("quit", node_id))
+        return "quit-output"
+
+    async def quitall(self) -> str:
+        self.calls.append(("quitall", -1))
+        return "quitall-output"
+
     async def reboot(self, node_id: int) -> str:
         self.calls.append(("reboot", node_id))
         return "reboot-output"
@@ -551,20 +559,49 @@ class CoreAgentTestModeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(last_good_config_path(config_path).read_bytes(), original)
                 self.assertFalse(corrupt_config_path(config_path).exists())
 
-    async def test_launch_and_reboot_apply_cpu_affinity_when_enabled(self) -> None:
+    async def test_launch_and_reboot_apply_cpu_affinity_in_background_when_enabled(self) -> None:
         agent = CoreAgent(replace(test_config(), cpu_affinity_enabled=True))
         commands = LaunchFakeCommands()
-        affinity = FakeAffinityController()
+        gate = asyncio.Event()
+        started = asyncio.Event()
+
+        class GatedAffinityController(FakeAffinityController):
+            async def apply_after_start(
+                self,
+                node_id: int,
+                ldconsole_path: str,
+                *,
+                previous_pid: int | None = None,
+            ) -> dict[str, Any]:
+                started.set()
+                await gate.wait()
+                return await super().apply_after_start(
+                    node_id,
+                    ldconsole_path,
+                    previous_pid=previous_pid,
+                )
+
+        affinity = GatedAffinityController()
         agent.commands = commands  # type: ignore[assignment]
         agent.cpu_affinity = affinity  # type: ignore[assignment]
 
-        launch = await agent._handle_command("launch", {"node_id": 1})
-        reboot = await agent._handle_command("reboot", {"node_id": 2})
+        launch = await asyncio.wait_for(agent._handle_command("launch", {"node_id": 1}), timeout=0.2)
+        reboot = await asyncio.wait_for(agent._handle_command("reboot", {"node_id": 2}), timeout=0.2)
 
         self.assertEqual(launch["output"], "launch-output")
-        self.assertEqual(launch["cpu_affinity"]["status"], "applied")
+        self.assertEqual(launch["cpu_affinity"]["status"], "scheduled")
         self.assertEqual(reboot["output"], "reboot-output")
+        self.assertEqual(reboot["cpu_affinity"]["status"], "scheduled")
         self.assertEqual(commands.calls, [("launch", 1), ("reboot", 2)])
+        self.assertEqual(affinity.pid_calls, [(2, test_paths().ldconsole)])
+
+        await asyncio.wait_for(started.wait(), timeout=0.5)
+        self.assertEqual(sorted(agent._cpu_affinity_tasks), [1, 2])
+        tasks = list(agent._cpu_affinity_tasks.values())
+        gate.set()
+        results = await asyncio.gather(*tasks)
+
+        self.assertEqual([item["status"] for item in results], ["applied", "applied"])
         self.assertEqual(
             affinity.calls,
             [
@@ -572,7 +609,63 @@ class CoreAgentTestModeTests(unittest.IsolatedAsyncioTestCase):
                 (2, test_paths().ldconsole, affinity.current_pid),
             ],
         )
-        self.assertEqual(affinity.pid_calls, [(2, test_paths().ldconsole)])
+        self.assertEqual(agent._cpu_affinity_tasks, {})
+        self.assertIsNotNone(agent.last_cpu_affinity_status)
+        self.assertEqual(agent.last_cpu_affinity_status["status"], "applied")
+
+    async def test_quit_quitall_and_disable_cancel_pending_background_affinity(self) -> None:
+        started = asyncio.Event()
+        cancelled_nodes: list[int] = []
+
+        class BlockingAffinityController(FakeAffinityController):
+            async def apply_after_start(
+                self,
+                node_id: int,
+                ldconsole_path: str,
+                *,
+                previous_pid: int | None = None,
+            ) -> dict[str, Any]:
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    cancelled_nodes.append(node_id)
+                    raise
+
+        agent = CoreAgent(replace(test_config(), cpu_affinity_enabled=True))
+        agent.commands = LaunchFakeCommands()  # type: ignore[assignment]
+        agent.cpu_affinity = BlockingAffinityController()  # type: ignore[assignment]
+
+        await agent._handle_command("launch", {"node_id": 1})
+        await asyncio.wait_for(started.wait(), timeout=0.5)
+        task1 = agent._cpu_affinity_tasks[1]
+        await agent._handle_command("quit", {"node_id": 1})
+        await asyncio.gather(task1, return_exceptions=True)
+        self.assertTrue(task1.cancelled())
+        self.assertEqual(cancelled_nodes, [1])
+
+        started.clear()
+        await agent._handle_command("launch", {"node_id": 2})
+        await asyncio.wait_for(started.wait(), timeout=0.5)
+        task2 = agent._cpu_affinity_tasks[2]
+        await agent._handle_command("quitall", {})
+        await asyncio.gather(task2, return_exceptions=True)
+        self.assertTrue(task2.cancelled())
+        self.assertEqual(cancelled_nodes, [1, 2])
+
+        started.clear()
+        await agent._handle_command("launch", {"node_id": 3})
+        await asyncio.wait_for(started.wait(), timeout=0.5)
+        task3 = agent._cpu_affinity_tasks[3]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = Path(temp_dir) / "core_agent.json"
+            config_path.write_bytes(serialize_json({**valid_core_agent_raw(), "cpu_affinity_enabled": True}))
+            agent.config_path = config_path
+            self.assertTrue(agent._handle_config_message({"payload": {"config": {"cpu_affinity_enabled": False}}}))
+        await asyncio.gather(task3, return_exceptions=True)
+        self.assertTrue(task3.cancelled())
+        self.assertEqual(cancelled_nodes, [1, 2, 3])
+        self.assertEqual(agent._cpu_affinity_tasks, {})
 
     async def test_affinity_warning_and_unexpected_error_do_not_fail_launch(self) -> None:
         warning = {
@@ -596,10 +689,16 @@ class CoreAgentTestModeTests(unittest.IsolatedAsyncioTestCase):
                 agent.cpu_affinity = controller  # type: ignore[assignment]
 
                 result = await agent._handle_command("launch", {"node_id": 1})
+                tasks = list(agent._cpu_affinity_tasks.values())
+                self.assertEqual(len(tasks), 1)
+                bg_result = await tasks[0]
 
                 self.assertEqual(result["output"], "launch-output")
-                self.assertEqual(result["cpu_affinity"]["status"], "warning")
-                self.assertEqual(result["cpu_affinity"]["warning_code"], expected_code)
+                self.assertEqual(result["cpu_affinity"]["status"], "scheduled")
+                self.assertEqual(bg_result["status"], "warning")
+                self.assertEqual(bg_result["warning_code"], expected_code)
+                self.assertEqual(agent.last_cpu_affinity_status["status"], "warning")
+                self.assertEqual(agent.last_cpu_affinity_status["warning_code"], expected_code)
 
     async def test_disabled_and_test_mode_never_apply_cpu_affinity(self) -> None:
         disabled_agent = CoreAgent(test_config())

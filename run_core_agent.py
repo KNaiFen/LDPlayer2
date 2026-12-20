@@ -509,10 +509,12 @@ class CoreAgent:
         self._live_stream_keyframe_event: asyncio.Event | None = None
         self._retiring_live_tasks: set[asyncio.Task] = set()
         self.cpu_affinity = CPUAffinityController()
+        self._cpu_affinity_tasks: dict[int, asyncio.Task[dict[str, Any]]] = {}
         self.config_applied = True
         self.config_updated_at: str | None = None
         self.last_config_error: str | None = None
         self.last_command_status: dict[str, Any] | None = None
+        self.last_cpu_affinity_status: dict[str, Any] | None = None
         self.last_screenshot_status: dict[str, Any] | None = None
         self.last_preview_status: dict[str, Any] | None = None
         self._send_lock: asyncio.Lock | None = None
@@ -543,16 +545,20 @@ class CoreAgent:
                     await asyncio.sleep(5)
         finally:
             try:
-                await self._stop_live_stream()
-                if self._retiring_live_tasks:
-                    _, pending = await asyncio.wait(self._retiring_live_tasks, timeout=LIVE_STREAM_STOP_TIMEOUT_SECONDS)
-                    if pending:
-                        self.logger.warning("%s live capture tasks still cleaning up at shutdown", len(pending))
+                try:
+                    await self._stop_live_stream()
+                    if self._retiring_live_tasks:
+                        _, pending = await asyncio.wait(self._retiring_live_tasks, timeout=LIVE_STREAM_STOP_TIMEOUT_SECONDS)
+                        if pending:
+                            self.logger.warning("%s live capture tasks still cleaning up at shutdown", len(pending))
+                finally:
+                    await self._stop_cpu_affinity_tasks()
             finally:
                 self.close()
                 self._status("核心已退出")
 
     def close(self) -> None:
+        self._cancel_all_cpu_affinity_tasks()
         with self._preview_http_lock:
             self._closed = True
             if self._preview_http_client is not None:
@@ -1431,7 +1437,11 @@ class CoreAgent:
             "error": None if result_message.get("ok") else str(result_message.get("error") or "command failed"),
         })
         result_payload = result_message.get("payload")
-        if isinstance(result_payload, dict) and isinstance(result_payload.get("cpu_affinity"), dict):
+        if (
+            isinstance(result_payload, dict)
+            and isinstance(result_payload.get("cpu_affinity"), dict)
+            and "cpu_affinity" not in command_status
+        ):
             command_status["cpu_affinity"] = dict(result_payload["cpu_affinity"])
         try:
             await self._send_json(websocket, result_message)
@@ -1595,6 +1605,7 @@ class CoreAgent:
                 "config_updated_at": self.config_updated_at,
                 "last_config_error": self.last_config_error,
                 "last_command": self.last_command_status,
+                "last_cpu_affinity": self.last_cpu_affinity_status,
                 "last_screenshot": self.last_screenshot_status,
                 "last_preview": self.last_preview_status,
                 "test_mode": self.test_mode,
@@ -1680,6 +1691,8 @@ class CoreAgent:
             self.config = next_config
             self.commands.paths = next_config.paths
             self.commands.global_settings = next_config.global_settings
+            if not next_config.cpu_affinity_enabled:
+                self._cancel_all_cpu_affinity_tasks()
             self.config_applied = True
             self.config_updated_at = self._timestamp()
             self.last_config_error = None
@@ -1766,6 +1779,83 @@ class CoreAgent:
             normalized["previous_screenshot_name"] = previous_name
         return normalized
 
+    def _cancel_cpu_affinity_task(self, node_id: int) -> None:
+        task = self._cpu_affinity_tasks.pop(int(node_id), None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _cancel_all_cpu_affinity_tasks(self) -> None:
+        tasks = list(self._cpu_affinity_tasks.values())
+        self._cpu_affinity_tasks.clear()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+
+    async def _stop_cpu_affinity_tasks(self) -> None:
+        tasks = list(self._cpu_affinity_tasks.values())
+        self._cpu_affinity_tasks.clear()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _schedule_cpu_affinity(
+        self,
+        node_id: int,
+        command: str,
+        *,
+        previous_pid: int | None = None,
+    ) -> dict[str, Any]:
+        node_key = int(node_id)
+        self._cancel_cpu_affinity_task(node_key)
+        if not self.config.cpu_affinity_enabled:
+            return CPUAffinityController.disabled_result(node_key)
+        target_command_status = (
+            self.last_command_status
+            if isinstance(self.last_command_status, dict)
+            and self.last_command_status.get("command") == command
+            else None
+        )
+        scheduled = CPUAffinityController.scheduled_result(node_key)
+
+        async def run_affinity() -> dict[str, Any]:
+            current = asyncio.current_task()
+            try:
+                result = await self._apply_cpu_affinity(
+                    node_key,
+                    command,
+                    previous_pid=previous_pid,
+                )
+                if current is None or self._cpu_affinity_tasks.get(node_key) is current:
+                    self.last_cpu_affinity_status = {
+                        **result,
+                        "command": command,
+                        "timestamp": self._timestamp(),
+                    }
+                    if target_command_status is not None and target_command_status is self.last_command_status:
+                        target_command_status["cpu_affinity"] = dict(result)
+                return result
+            except asyncio.CancelledError:
+                self.logger.debug(
+                    "cpu affinity background task cancelled command=%s node_id=%s",
+                    command,
+                    node_key,
+                )
+                raise
+            finally:
+                if current is not None and self._cpu_affinity_tasks.get(node_key) is current:
+                    self._cpu_affinity_tasks.pop(node_key, None)
+
+        self._cpu_affinity_tasks[node_key] = asyncio.create_task(run_affinity())
+        self.logger.info(
+            "cpu affinity scheduled in background command=%s node_id=%s previous_pid=%s",
+            command,
+            node_key,
+            previous_pid,
+        )
+        return scheduled
+
     async def _apply_cpu_affinity(
         self,
         node_id: int,
@@ -1845,9 +1935,11 @@ class CoreAgent:
         if command in {"launch", "quit", "reboot"}:
             self._inspect_frame_cache.pop(node_id, None)
             self._clear_adb_serial_caches(node_id)
+            self._cancel_cpu_affinity_task(node_id)
         elif command == "quitall":
             self._inspect_frame_cache.clear()
             self._clear_adb_serial_caches()
+            self._cancel_all_cpu_affinity_tasks()
         if command == "globalsetting":
             self.logger.info("executing command globalsetting")
             return {"output": await self.commands.globalsetting()}
@@ -1856,7 +1948,7 @@ class CoreAgent:
             output = await self.commands.launch(node_id)
             return {
                 "output": output,
-                "cpu_affinity": await self._apply_cpu_affinity(node_id, command),
+                "cpu_affinity": self._schedule_cpu_affinity(node_id, command),
             }
         if command == "quit":
             self.logger.info("executing command quit node_id=%s", node_id)
@@ -1884,7 +1976,7 @@ class CoreAgent:
             output = await self.commands.reboot(node_id)
             return {
                 "output": output,
-                "cpu_affinity": await self._apply_cpu_affinity(
+                "cpu_affinity": self._schedule_cpu_affinity(
                     node_id,
                     command,
                     previous_pid=previous_pid,

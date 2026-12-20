@@ -14,6 +14,7 @@ ALL_PROCESSOR_GROUPS = 0xFFFF
 MAX_SUPPORTED_LOGICAL_PROCESSORS = 64
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 PROCESS_SET_INFORMATION = 0x0200
+VALID_LIST2_ANDROID_STATES = frozenset({0, 1, 2})
 SUPPORTED_VBOX_PROCESS_NAMES = frozenset({
     "ldvboxheadless.exe",
     "ld9boxheadless.exe",
@@ -33,6 +34,7 @@ class LDPlayerProcessRecord:
     android_started: bool
     dnplayer_pid: int | None
     vbox_pid: int | None
+    starting: bool = False
 
 
 @dataclass(frozen=True)
@@ -244,7 +246,7 @@ def parse_ldplayer_list2(output: str) -> dict[int, LDPlayerProcessRecord]:
                 candidate = [int(value) for value in fields[-tail_size:]]
             except ValueError:
                 continue
-            if candidate[2] not in (0, 1):
+            if candidate[2] not in VALID_LIST2_ANDROID_STATES:
                 continue
             parsed_tail = candidate
             title = ",".join(fields[1:-tail_size]).strip()
@@ -260,6 +262,7 @@ def parse_ldplayer_list2(output: str) -> dict[int, LDPlayerProcessRecord]:
             android_started=parsed_tail[2] == 1,
             dnplayer_pid=dnplayer_pid,
             vbox_pid=vbox_pid,
+            starting=parsed_tail[2] == 2,
         )
     return records
 
@@ -305,6 +308,8 @@ class CPUAffinityController:
         self._clock = clock
         self._sleep = sleep
         self._list2_runner = list2_runner or self._run_list2
+        self._assign_lock = asyncio.Lock()
+        self._tracked_pids: dict[int, int] = {}
 
     async def _run_list2(self, ldconsole_path: str, timeout: float) -> str:
         return await async_run_exec(
@@ -330,6 +335,20 @@ class CPUAffinityController:
     def disabled_result(node_id: int) -> dict[str, Any]:
         return {
             "status": "disabled",
+            "node_id": int(node_id),
+            "pid": None,
+            "cpu_index": None,
+            "mask": None,
+            "logical_processor_count": None,
+            "available_processor_count": None,
+            "warning_code": None,
+            "message": None,
+        }
+
+    @staticmethod
+    def scheduled_result(node_id: int) -> dict[str, Any]:
+        return {
+            "status": "scheduled",
             "node_id": int(node_id),
             "pid": None,
             "cpu_index": None,
@@ -441,43 +460,63 @@ class CPUAffinityController:
                     message=message,
                 )
 
-            target = api.read_process(target_pid)
-            result_mask = target.process_mask
-            available_count = target.system_mask.bit_count()
-            if target.process_mask > 0 and target.process_mask & (target.process_mask - 1) == 0:
-                cpu_index = target.process_mask.bit_length() - 1
+            async with self._assign_lock:
+                target = api.read_process(target_pid)
+                result_mask = target.process_mask
+                available_count = target.system_mask.bit_count()
+                if target.process_mask > 0 and target.process_mask & (target.process_mask - 1) == 0:
+                    cpu_index = target.process_mask.bit_length() - 1
+                    self._tracked_pids[int(node_id)] = target_pid
+                    return self._result(
+                        "already_bound",
+                        node_id,
+                        pid=target_pid,
+                        cpu_index=cpu_index,
+                        mask=target.process_mask,
+                        logical_processor_count=logical_count,
+                        available_processor_count=available_count,
+                    )
+
+                candidate_pids: list[int] = []
+                seen_pids: set[int] = {target_pid}
+                for record in records.values():
+                    if record.vbox_pid is not None and record.vbox_pid not in seen_pids:
+                        seen_pids.add(record.vbox_pid)
+                        candidate_pids.append(record.vbox_pid)
+                for tracked_node, tracked_pid in self._tracked_pids.items():
+                    if tracked_node == int(node_id):
+                        continue
+                    if tracked_pid not in seen_pids:
+                        seen_pids.add(tracked_pid)
+                        candidate_pids.append(tracked_pid)
+
+                bound_masks: list[int] = []
+                dead_pids: set[int] = set()
+                for pid in candidate_pids:
+                    try:
+                        snapshot = api.read_process(pid)
+                    except CpuAffinityError:
+                        dead_pids.add(pid)
+                        continue
+                    bound_masks.append(snapshot.process_mask)
+
+                for tracked_node, tracked_pid in list(self._tracked_pids.items()):
+                    if tracked_pid in dead_pids:
+                        self._tracked_pids.pop(tracked_node, None)
+
+                cpu_index = select_cpu_index(target.system_mask, bound_masks)
+                result_mask = 1 << cpu_index
+                applied = api.set_single_cpu(target_pid, cpu_index)
+                self._tracked_pids[int(node_id)] = target_pid
                 return self._result(
-                    "already_bound",
+                    "applied",
                     node_id,
                     pid=target_pid,
                     cpu_index=cpu_index,
-                    mask=target.process_mask,
+                    mask=applied.process_mask,
                     logical_processor_count=logical_count,
-                    available_processor_count=available_count,
+                    available_processor_count=applied.system_mask.bit_count(),
                 )
-
-            bound_masks: list[int] = []
-            for record in records.values():
-                if record.vbox_pid is None or record.vbox_pid == target_pid:
-                    continue
-                try:
-                    snapshot = api.read_process(record.vbox_pid)
-                except CpuAffinityError:
-                    continue
-                bound_masks.append(snapshot.process_mask)
-
-            cpu_index = select_cpu_index(target.system_mask, bound_masks)
-            result_mask = 1 << cpu_index
-            applied = api.set_single_cpu(target_pid, cpu_index)
-            return self._result(
-                "applied",
-                node_id,
-                pid=target_pid,
-                cpu_index=cpu_index,
-                mask=applied.process_mask,
-                logical_processor_count=logical_count,
-                available_processor_count=applied.system_mask.bit_count(),
-            )
         except asyncio.CancelledError:
             raise
         except CpuAffinityError as error:

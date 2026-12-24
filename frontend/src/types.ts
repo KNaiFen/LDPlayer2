@@ -152,6 +152,87 @@ export type GlobalSettingsConfig = {
   cleanmode: number;
 };
 
+export type DownsampleFormat = "32f" | "16f" | "r11g11b10f" | "8" | "singlepass";
+
+export type AffinityMode = "none" | "ccd" | "pcore";
+
+export type PerformanceModeConfig = {
+  enabled: boolean;
+  etc_to_bc: boolean;
+  downsample_format: DownsampleFormat;
+  skip_minimized_present: boolean;
+  tune_running: boolean;
+  allow_third_party_layers: boolean;
+  affinity_mode: AffinityMode;
+  hidden_active_fps: number;
+  hidden_idle_fps: number;
+  hidden_idle_delay_ms: number;
+};
+
+export type DiskCompactScheduleConfig = {
+  enabled: boolean;
+  interval_days: number;
+  window_start: string;
+  window_end: string;
+  drain_timeout_minutes: number;
+  target_node_ids: number[] | null;
+  min_savings_mib: number;
+  repair_duplicate_gte: boolean;
+  repair_ext4: boolean;
+  keep_backup: boolean;
+  compress_system: boolean;
+};
+
+export type LaunchMode = "standard" | "hidden" | "headless";
+
+export type BootFlowMode = "record" | "managed";
+export type BootFlowProxyConnectMode = "quick_toggle" | "tap";
+export type BootFlowGameWaitMode = "delay" | "screen_match";
+export type BootFlowScriptTriggerMode = "executor_intent" | "tap_sequence";
+
+export interface BootFlowTapStep {
+  x: number;
+  y: number;
+  delay_ms: number;
+}
+
+export interface BootFlowConfig {
+  mode: BootFlowMode;
+  proxy_enabled: boolean;
+  proxy_package: string;
+  proxy_connect_mode: BootFlowProxyConnectMode;
+  proxy_tap_x: number;
+  proxy_tap_y: number;
+  proxy_verify_vpn: boolean;
+  proxy_timeout_seconds: number;
+  executor_enabled: boolean;
+  executor_package: string;
+  executor_ready_delay_seconds: number;
+  game_package: string;
+  game_activity: string;
+  game_wait_mode: BootFlowGameWaitMode;
+  game_wait_seconds: number;
+  game_ready_region: string;
+  game_ready_hashes: string[];
+  game_ready_max_distance: number;
+  game_ready_timeout_seconds: number;
+  game_ready_fallback_start: boolean;
+  script_trigger_mode: BootFlowScriptTriggerMode;
+  script_auto_confirm_ui: boolean;
+  script_tap_steps: BootFlowTapStep[];
+}
+
+export type CoreOpsConfig = {
+  toolkit_dir: string;
+  launch_mode: LaunchMode;
+  hide_window_enabled: boolean;
+  graceful_shutdown_enabled: boolean;
+  maintenance_concurrency: number;
+  performance_mode: PerformanceModeConfig;
+  disk_compact_schedule: DiskCompactScheduleConfig;
+  boot_flow: BootFlowConfig;
+};
+
 export type CoreConfig = {
   id: string;
   name: string;
@@ -161,7 +242,31 @@ export type CoreConfig = {
   paths: EmulatorPathsConfig;
   global_settings: GlobalSettingsConfig;
   cpu_affinity_enabled: boolean;
+  ops?: CoreOpsConfig;
 };
+
+export type PendingRuntimeSwitchInstance =
+  | number
+  | {
+    node_id: number;
+    node_key?: string;
+    core_id?: string;
+    android_started?: boolean;
+    dnplayer_pid?: number | null;
+    vbox_pid?: number | null;
+  };
+
+export type PendingRuntimeSwitchItem = {
+  core_id: string;
+  running_instances: PendingRuntimeSwitchInstance[];
+  target_enabled: boolean;
+  options: Omit<PerformanceModeConfig, "enabled">;
+};
+
+export type SettingsSaveResult =
+  | SettingsConfigResponse
+  | { pending_runtime_switch: PendingRuntimeSwitchItem[] }
+  | { runtime_switch_jobs: string[] };
 
 export type RuntimeSettingsConfig = {
   max_running_nodes: number;

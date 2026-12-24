@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import PureWindowsPath
 from time import monotonic
 from typing import Any, Awaitable, Callable, Protocol
+from weakref import WeakValueDictionary
 
 from .utils import async_run_exec
 
@@ -15,6 +16,7 @@ MAX_SUPPORTED_LOGICAL_PROCESSORS = 64
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 PROCESS_SET_INFORMATION = 0x0200
 VALID_LIST2_ANDROID_STATES = frozenset({0, 1, 2})
+_list2_locks: WeakValueDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakValueDictionary()
 SUPPORTED_VBOX_PROCESS_NAMES = frozenset({
     "ldvboxheadless.exe",
     "ld9boxheadless.exe",
@@ -223,9 +225,12 @@ class WindowsProcessAffinityAPI:
             self._gateway.close_handle(handle)
 
 
-def parse_ldplayer_list2(output: str) -> dict[int, LDPlayerProcessRecord]:
+def parse_ldplayer_list2(output: str, *, strict: bool = False) -> dict[int, LDPlayerProcessRecord]:
+    output = str(output or "")
+    if strict and "\ufffd" in output:
+        raise ValueError("empty LDPlayer list2 output")
     records: dict[int, LDPlayerProcessRecord] = {}
-    for raw_line in str(output or "").splitlines():
+    for raw_line in output.splitlines():
         line = raw_line.strip()
         if not line:
             continue
@@ -233,8 +238,12 @@ def parse_ldplayer_list2(output: str) -> dict[int, LDPlayerProcessRecord]:
         try:
             index = int(fields[0])
         except (IndexError, ValueError):
+            if strict:
+                raise ValueError("invalid LDPlayer list2 index") from None
             continue
         if index < 0:
+            if strict:
+                raise ValueError("negative LDPlayer list2 index")
             continue
 
         parsed_tail: list[int] | None = None
@@ -252,7 +261,11 @@ def parse_ldplayer_list2(output: str) -> dict[int, LDPlayerProcessRecord]:
             title = ",".join(fields[1:-tail_size]).strip()
             break
         if parsed_tail is None:
+            if strict:
+                raise ValueError(f"incomplete LDPlayer list2 record for index {index}")
             continue
+        if strict and index in records:
+            raise ValueError(f"duplicate LDPlayer list2 record for index {index}")
 
         dnplayer_pid = parsed_tail[3] if parsed_tail[3] > 0 else None
         vbox_pid = parsed_tail[4] if parsed_tail[4] > 0 else None
@@ -264,7 +277,24 @@ def parse_ldplayer_list2(output: str) -> dict[int, LDPlayerProcessRecord]:
             vbox_pid=vbox_pid,
             starting=parsed_tail[2] == 2,
         )
+    if strict and not records:
+        raise ValueError("empty LDPlayer list2 output")
     return records
+
+
+async def read_list2(command, run, *, timeout):
+    async with _list2_locks.setdefault(asyncio.get_running_loop(), asyncio.Lock()):
+        output = await run(command, timeout=timeout, encoding="gbk", log_output=False)
+        try:
+            return parse_ldplayer_list2(output, strict=True)
+        except ValueError:
+            await asyncio.sleep(0.15)
+        output = await run(command, timeout=timeout, encoding="gbk", log_output=False)
+        return parse_ldplayer_list2(output, strict=True)
+
+
+def is_non_idle(record: LDPlayerProcessRecord) -> bool:
+    return record.android_started or record.starting or record.dnplayer_pid is not None or record.vbox_pid is not None
 
 
 def select_cpu_index(system_mask: int, bound_masks: list[int]) -> int:
@@ -300,6 +330,7 @@ class CPUAffinityController:
         clock: Callable[[], float] = monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         list2_runner: Callable[[str, float], Awaitable[str]] | None = None,
+        records_provider: Callable[[float], Awaitable[dict[int, LDPlayerProcessRecord]]] | None = None,
     ) -> None:
         self._process_api = process_api
         self.poll_timeout_seconds = poll_timeout_seconds
@@ -308,6 +339,7 @@ class CPUAffinityController:
         self._clock = clock
         self._sleep = sleep
         self._list2_runner = list2_runner or self._run_list2
+        self._records_provider = records_provider
         self._assign_lock = asyncio.Lock()
         self._tracked_pids: dict[int, int] = {}
 
@@ -324,6 +356,9 @@ class CPUAffinityController:
         return self._process_api
 
     async def current_vbox_pid(self, node_id: int, ldconsole_path: str) -> int | None:
+        if self._records_provider is not None:
+            record = (await self._records_provider(self.list2_timeout_seconds)).get(int(node_id))
+            return record.vbox_pid if record is not None else None
         output = await self._list2_runner(
             str(ldconsole_path),
             self.list2_timeout_seconds,
@@ -418,11 +453,14 @@ class CPUAffinityController:
             while self._clock() < deadline:
                 remaining = max(0.01, deadline - self._clock())
                 try:
-                    output = await self._list2_runner(
-                        str(ldconsole_path),
-                        min(self.list2_timeout_seconds, remaining),
-                    )
-                    records = parse_ldplayer_list2(output)
+                    if self._records_provider is not None:
+                        records = await self._records_provider(min(self.list2_timeout_seconds, remaining))
+                    else:
+                        output = await self._list2_runner(
+                            str(ldconsole_path),
+                            min(self.list2_timeout_seconds, remaining),
+                        )
+                        records = parse_ldplayer_list2(output)
                     record = records.get(int(node_id))
                     observed_pid = record.vbox_pid if record is not None else None
                     if observed_pid is not None and observed_pid != previous_pid:

@@ -39,7 +39,9 @@
   .node-card:hover .node-preview img,
   .node-card:hover .node-preview.privacy-obscured img,
   .stuck-preview-tile:not(:disabled):hover,
-  .proxy-source-revoke-btn:not(:disabled):active {
+  .proxy-source-revoke-btn:not(:disabled):active,
+  .emulator-seg-option:active,
+  .boot-flow-hash-pill:active {
     transform: none !important;
   }
 }

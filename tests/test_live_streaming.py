@@ -41,6 +41,7 @@ from ldplayer2_core.live_capture import (
     AdbRawCaptureError,
     AdbRawScreencapCapturer,
     AdbServerCoordinator,
+    HostShmCaptureError,
     compute_h264_dimensions,
     decode_raw_screencap_view,
     normalized_to_pixel,
@@ -669,6 +670,39 @@ class AdbScreencapTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CoreLiveStreamingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_host_shm_frame_preserves_display_dimensions_and_falls_back_to_adb(self):
+        def make_frame(width, height, value=0):
+            return struct.pack("<III", width, height, 3) + bytes([value]) * (width * height * 3)
+
+        for host_error in (None, HostShmCaptureError("host writer timeout")):
+            with self.subTest(host_error=host_error):
+                agent = CoreAgent(agent_config())
+                host_frame = make_frame(510, 287)
+                adb_frame = make_frame(8, 4, 12)
+                host = SimpleNamespace(
+                    timeout_seconds=0.4,
+                    capture_raw=AsyncMock(return_value=host_frame) if host_error is None
+                    else AsyncMock(side_effect=host_error),
+                )
+                adb = SimpleNamespace(capture_raw=AsyncMock(return_value=adb_frame))
+                agent._active_host_shm_capturer = Mock(return_value=host)
+                agent._active_raw_capturer = Mock(return_value=adb)
+                state = {"display": (1280, 720)}
+                sent_frame = asyncio.Event()
+                send = AsyncMock(side_effect=lambda item: sent_frame.set() if isinstance(item, bytes) else None)
+                task = asyncio.create_task(agent._send_live_frames(send, 1, 480, 65, "core", 8.0, state))
+                try:
+                    await asyncio.wait_for(sent_frame.wait(), 1)
+                    metadata = json.loads(send.await_args_list[0].args[0])
+                    self.assertEqual(metadata["capture_mode"], "host_shm" if host_error is None else "raw")
+                    self.assertEqual(state["display"], (1280, 720) if host_error is None else (8, 4))
+                    self.assertEqual(host.capture_raw.await_count, 1)
+                    self.assertEqual(adb.capture_raw.await_count, 0 if host_error is None else 1)
+                finally:
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+
     async def test_node_lifecycle_and_adb_restart_clear_both_serial_caches(self):
         agent = CoreAgent(agent_config())
         raw, h264 = agent.raw_live_capturer, agent.h264_live_capturer
@@ -677,6 +711,7 @@ class CoreLiveStreamingTests(unittest.IsolatedAsyncioTestCase):
         agent.commands = SimpleNamespace(**{
             name: AsyncMock() for name in ("launch", "quit", "reboot", "quitall", "adb_restart")
         })
+        agent.ops.gate.list2 = AsyncMock(return_value={})
         for command in ("launch", "quit", "reboot", "quitall", "adb_restart"):
             with self.subTest(command=command):
                 coordinator._last_start_server_attempt = 10.0
@@ -689,6 +724,11 @@ class CoreLiveStreamingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(h264._serial_cache, expected)
                 self.assertEqual(coordinator._last_start_server_attempt, None if command == "adb_restart" else 10.0)
                 self.assertEqual(coordinator._last_start_server_succeeded_at, None if command == "adb_restart" else 11.0)
+                if command in {"launch", "reboot"}:
+                    watchers = tuple(agent.ops.gate._watchers)
+                    for task in watchers:
+                        task.cancel()
+                    await asyncio.gather(*watchers, return_exceptions=True)
 
     @staticmethod
     def payload(session_id="session"):
@@ -1876,12 +1916,12 @@ class BackendLiveRaceTests(unittest.IsolatedAsyncioTestCase):
             session["last_activity_at"] = near_timeout
             session["frame_event"].clear()
             incoming.put_nowait({"type": "websocket.receive", "text": json.dumps({
-                "type": "live.heartbeat", "capture_mode": "raw", "width": 8, "height": 4, "skipped_static": True,
+                "type": "live.heartbeat", "capture_mode": "host_shm", "width": 8, "height": 4, "skipped_static": True,
             })})
             await asyncio.wait_for(session["frame_event"].wait(), 1)
             self.assertEqual(session["frame_version"], 1)
             self.assertGreater(session["last_activity_at"], near_timeout)
-            self.assertEqual(api._live_session_status()["capture_mode"], "raw")
+            self.assertEqual(api._live_session_status()["capture_mode"], "host_shm")
             activity = session["last_activity_at"]
             session["frame_event"].clear()
             incoming.put_nowait({"type": "websocket.receive", "text": '{"type":"live.error","error":"failed"}'})
@@ -2020,9 +2060,10 @@ class BackendLiveRaceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(tuple(chunk[0] for chunk in session["fmp4_chunks"]), (5,))
 
                 jpg = preview_jpeg(10)
-                await self.push_live(session, incoming, {"type": "live.meta", "codec": "jpeg", "capture_mode": "raw"}, jpg)
+                await self.push_live(session, incoming, {"type": "live.meta", "codec": "jpeg", "capture_mode": "host_shm"}, jpg)
                 status, packet = await receive_media(received_late)
                 self.assertEqual((status["codec"], status["codec_mime"], packet), ("jpeg", None, jpg))
+                self.assertEqual(session["capture_mode"], "host_shm")
                 self.assertEqual((session["fmp4_init"], session["fmp4_init_gen"], session["fmp4_bytes"]), (None, 0, 0))
                 self.assertFalse(session["fmp4_chunks"])
                 self.assertEqual((await api.get_live_preview_frame(session_id)).body, jpg)

@@ -1,13 +1,131 @@
 from __future__ import annotations
 
 import asyncio
+import os
 
 from .command_api import LDPlayerCommandAPI as _BaseLDPlayerCommandAPI
+from .cpu_affinity import is_non_idle, read_list2
 from .temp_cleanup import delete_all_managed_temp_files, delete_managed_temp_files_for_node
+from .utils import async_run_exec
 
 
 class LDPlayerCommandAPI(_BaseLDPlayerCommandAPI):
     """LDPlayer command API with fail-closed temp cleanup boundaries."""
+
+    runtime = None
+
+    def _hidden(self):
+        return self.runtime is not None and (
+            self.runtime.ops().launch_mode in ("hidden", "headless")
+            or self.runtime.ops().hide_window_enabled
+            or self.runtime.hidden()
+        )
+
+    async def _headless_adb(self, index, *args):
+        adb = self.paths.adb.strip('"')
+        serial = f"127.0.0.1:{5555 + 2 * int(index)}"
+        await self.runtime.run([adb, "connect", serial], timeout=5, log_output=False)
+        return await self.runtime.run([adb, "-s", serial, *args], timeout=10, log_output=False)
+
+    async def launch(self, index, core_id=None):
+        if self.runtime is not None and os.name == "nt":
+            return await self.runtime.launch(index)
+        return await super().launch(index, core_id)
+
+    async def quit(self, index, core_id=None):
+        headless = self.runtime is not None and (
+            self.runtime.ops().launch_mode == "headless" or await self.runtime.is_headless_instance(index)
+        )
+        if headless or self.runtime is not None and self.runtime.ops().graceful_shutdown_enabled:
+            output = await self.runtime.shutdown(index)
+        else:
+            output = await super().quit(index, core_id)
+        if self.runtime is not None and self.runtime.ops().performance_mode.enabled:
+            kit = self.runtime.kit()
+            if kit.root is not None and not any(is_non_idle(r) for r in (await self.runtime.list2()).values()):
+                await self.runtime.wait_idle_service(kit)
+        return output
+
+    async def quitall(self, core_id=None):
+        if self.runtime is not None:
+            rows = await self.runtime.list2()
+            if self.runtime.ops().launch_mode == "headless":
+                await asyncio.gather(*(self.runtime.shutdown(index) for index, row in rows.items()
+                                       if is_non_idle(row)))
+                if self.runtime.ops().performance_mode.enabled:
+                    kit = self.runtime.kit()
+                    if kit.root is not None and not any(is_non_idle(r) for r in (await self.runtime.list2()).values()):
+                        await self.runtime.wait_idle_service(kit)
+                return None
+            headless = [index for index, row in rows.items()
+                        if is_non_idle(row) and await self.runtime.is_headless_instance(index)]
+            if headless:
+                await asyncio.gather(*(self.quit(index, core_id) for index in headless))
+                rows = {index: row for index, row in rows.items() if index not in set(headless)}
+                if not any(is_non_idle(row) for row in rows.values()):
+                    return None
+        if self.runtime is not None and self.runtime.ops().graceful_shutdown_enabled:
+            rows = await self.runtime.list2()
+            await asyncio.gather(*(self.quit(i, core_id) for i, row in rows.items() if is_non_idle(row)))
+            return None
+        return await super().quitall(core_id)
+
+    async def reboot(self, index, core_id=None):
+        if self.runtime is not None and (self.runtime.ops().launch_mode == "headless"
+                                         or await self.runtime.is_headless_instance(index)):
+            await self.runtime.shutdown(index)
+            return await self.runtime.launch(index)
+        if self._hidden() or self.runtime is not None and (
+                self.runtime.ops().graceful_shutdown_enabled or self.runtime.ops().performance_mode.enabled):
+            await self.runtime.shutdown(index)
+            return await self.runtime.launch(index)
+        if self.runtime is not None and os.name == "nt":
+            return await self.runtime.launch(index, command="reboot")
+        return await super().reboot(index, core_id)
+
+    async def sort_window(self, core_id=None):
+        if not self._hidden():
+            return await super().sort_window(core_id)
+
+    async def adb_restart(self, core_id: str | None = None) -> None:
+        if adb := self.paths.adb.strip('"'):
+            await async_run_exec((adb, "kill-server"), timeout=10)
+        else:
+            await super().adb_restart(core_id)
+
+    async def get_admission_sample(self, core_id: str | None = None) -> tuple[list[int], list[int]]:
+        records = (await self.runtime.list2() if self.runtime is not None else
+                   await read_list2((str(self.paths.ldconsole).strip('"'), "list2"), async_run_exec, timeout=3))
+        return (
+            [index for index, record in records.items() if record.android_started],
+            [index for index, record in records.items() if is_non_idle(record)],
+        )
+
+    async def get_running_list(self, core_id: str | None = None):
+        if self.runtime is not None:
+            return [index for index, record in (await self.runtime.list2()).items() if record.android_started]
+        return await super().get_running_list(core_id)
+
+    async def tap(self, index, x, y, core_id=None):
+        if self.runtime is not None and await self.runtime.is_headless_instance(index):
+            return await self._headless_adb(index, "shell", "input", "tap", str(x), str(y))
+        return await super().tap(index, x, y, core_id)
+
+    async def start_app(self, index, package_name, activity=None, core_id=None):
+        if self.runtime is not None and await self.runtime.is_headless_instance(index):
+            package = str(package_name).strip()
+            if activity:
+                component = activity if "/" in activity else f"{package}/{activity}"
+                return await self._headless_adb(index, "shell", "am", "start", "-n", component)
+            return await self._headless_adb(index, "shell", "monkey", "-p", package,
+                                            "-c", "android.intent.category.LAUNCHER", "1")
+        return await super().start_app(index, package_name, activity, core_id)
+
+    async def screencap_to_shared_pictures(self, index, screenshot_name, core_id=None):
+        if self.runtime is not None and await self.runtime.is_headless_instance(index):
+            path = f"/mnt/shared/Pictures/Temp_Screenshots/{screenshot_name}.png"
+            return await self._headless_adb(index, "shell", "/system/bin/screencap", "-p", path)
+        return await super().screencap_to_shared_pictures(index, screenshot_name, core_id)
 
     async def delete_all_temp_files(self, core_id: str | None = None) -> None:
         _ = core_id

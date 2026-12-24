@@ -4,6 +4,7 @@ import argparse
 from contextlib import ExitStack
 import json
 import os
+import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from itertools import takewhile
@@ -22,6 +23,7 @@ AUTO_RESTART_MARKER_NAME = "backend_auto_restart.marker.json"
 DEFAULT_DEBOUNCE_SECONDS = 5
 MARKER_MAX_AGE_SECONDS = 300
 CHILD_RETRY_DELAYS = (1, 2, 5, 10, 30)
+CORE_RESTART_EXIT_CODE = 75
 EXCLUDED_PARTS = {
     ".git",
     ".venv",
@@ -240,10 +242,11 @@ class ProcessSupervisor:
         self._job = None
         self._process_groups = False
         self._lock_core_instance = role == "core" and lock_core_instance
-        self._enable_proxy = role == "core" and enable_proxy_gateway and not any(
+        self._core_test_mode = role == "core" and any(
             arg.startswith("--test") and "--test-mode".startswith(arg)
             for arg in takewhile(lambda arg: arg != "--", self.command)
         )
+        self._enable_proxy = role == "core" and enable_proxy_gateway and not self._core_test_mode
         self._core_retry_at = 0.0
         self._core_started_at = 0.0
         self._core_failures = 0
@@ -284,7 +287,8 @@ class ProcessSupervisor:
                     from .supervisor_job import SupervisorJob
 
                     try:
-                        self._job = SupervisorJob()
+                        name = f"Local\\LDPlayer2Supervisor_{os.getpid()}_{secrets.token_hex(8)}"
+                        self._job = SupervisorJob(name=name)
                         resources.callback(self._job.close)
                     except OSError as error:
                         self._warn(f"could not create Windows Job Object: {error}")
@@ -301,17 +305,20 @@ class ProcessSupervisor:
                     if code is not None:
                         if self._stopping:
                             break
-                        if not self._manages_proxy():
+                        if self.role != "core" or self._core_test_mode or code == 0:
                             return int(code)
                         self.process = None
-                        self._delay_core_retry(f"Core Agent exited with code {code}")
+                        if code == CORE_RESTART_EXIT_CODE:
+                            self._core_retry_at = now
+                        else:
+                            self._delay_core_retry(f"Core Agent exited with code {code}")
                 if self._enable_proxy and (
                     self._proxy_snapshot is not None or (self.root / "run_proxy_gateway.py").is_file()
                 ):
                     self._tick_proxy()
                 settings = load_auto_restart_settings(self.role, self.settings_path)
                 if self._debounce.should_restart(
-                    scan_source_mtimes(self.root, self.role), enabled=settings.enabled or self.process is None,
+                    scan_source_mtimes(self.root, self.role), enabled=settings.enabled,
                     debounce_seconds=settings.debounce_seconds,
                 ):
                     self._restart_child()
@@ -323,9 +330,6 @@ class ProcessSupervisor:
 
     def _warn(self, message: str) -> None:
         print(f"[supervisor:{self.role}] {message}", file=sys.stderr, flush=True)
-
-    def _manages_proxy(self) -> bool:
-        return self._enable_proxy and (self.proxy_process is not None or self._has_proxy_config())
 
     def _has_proxy_config(self) -> bool:
         return any((self.proxy_data_dir / name).is_file() for name in (
@@ -412,7 +416,7 @@ class ProcessSupervisor:
         try:
             self.process = self._spawn(self.command)
         except OSError as error:
-            if not self._manages_proxy():
+            if self.role != "core" or self._core_test_mode:
                 raise
             self._delay_core_retry(f"Core Agent could not start: {error}")
         else:
@@ -421,7 +425,12 @@ class ProcessSupervisor:
     def _spawn(self, command: list[str]) -> subprocess.Popen[Any]:
         creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
         options = {"start_new_session": True} if self._process_groups else {}
-        process = self.popen_factory(command, cwd=str(self.root), creationflags=creationflags, **options)
+        kwargs = {"cwd": str(self.root), "creationflags": creationflags, **options}
+        if self._job is not None and self._job.name:
+            from .supervisor_job import SUPERVISOR_JOB_ENV
+
+            kwargs["env"] = {**os.environ, SUPERVISOR_JOB_ENV: self._job.name}
+        process = self.popen_factory(command, **kwargs)
         if self._job is not None:
             try:
                 self._job.assign(int(process._handle))
@@ -499,6 +508,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         command = command[1:]
     if not command:
         parser.error("child command is required after --")
+    if args.role == "core" and any(Path(arg).name == "run_core_agent.py" for arg in command):
+        command.append("--supervised")
     supervisor = ProcessSupervisor(
         role=args.role,
         command=command,

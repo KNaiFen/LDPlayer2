@@ -12,9 +12,11 @@ from typing import Any, Callable, Protocol
 
 from ldplayer2_core.config import AppConfig, NotificationEmailConfig, NotificationPolicy, NotificationScope
 from ldplayer2_core.identity import node_key
+from ldplayer2_core.logger import log
 from ldplayer2_core.operational_events import OperationalEventStore
 from ldplayer2_core.remote_commands import RemoteCoreRegistry
 from ldplayer2_core.sqlite_helpers import SQLiteAccess
+from ldplayer2_core.supervision import Progress
 from ldplayer2_core.task_center import TaskCenter
 from backend.proxy_service import (
     bound_egress_names, gateway_has_error, live_proxy_status, proxy_ddns_state, proxy_egress_statuses,
@@ -170,7 +172,15 @@ class SmtpEmailAdapter:
         self.config = config
 
     async def send(self, message: dict[str, Any]) -> dict[str, Any]:
-        refused = await asyncio.to_thread(self._send_sync, message)
+        delivery = asyncio.create_task(asyncio.to_thread(self._send_sync, message))
+        try:
+            refused = await asyncio.shield(delivery)
+        except asyncio.CancelledError:
+            try:
+                await delivery
+            except (OSError, smtplib.SMTPException) as error:
+                log.bind(subsystem="notifications").opt(exception=error).warning("SMTP delivery failed during shutdown")
+            raise
         if not refused:
             return {"ok": True}
         details = {
@@ -258,6 +268,14 @@ class NotificationService:
         self._wakeup = asyncio.Event()
         self._task = asyncio.create_task(self._run_loop())
 
+    async def run_supervised(self, progress: Progress) -> None:
+        self._stop = False
+        self._wakeup = asyncio.Event()
+        try:
+            await self._run_loop(progress)
+        finally:
+            self._wakeup = None
+
     async def stop(self) -> None:
         self._stop = True
         if self._wakeup is not None:
@@ -337,13 +355,16 @@ class NotificationService:
                 break
         return results
 
-    async def _run_loop(self) -> None:
+    async def _run_loop(self, progress: Progress | None = None) -> None:
         while not self._stop:
             try:
+                if progress is not None:
+                    progress.advance(budget=300, detail="evaluating notification policies")
                 await self.evaluate_once()
             except asyncio.CancelledError:
                 raise
             except Exception as error:
+                log.bind(subsystem="notifications").opt(exception=error).warning("notification service cycle failed")
                 self._record_event(
                     action="service_cycle_failed",
                     message=f"notification service cycle failed: {error}",
@@ -352,6 +373,8 @@ class NotificationService:
                 )
             if self._wakeup is None:
                 break
+            if progress is not None:
+                progress.advance(wait=self.poll_interval_seconds, detail="waiting for notification work")
             try:
                 await asyncio.wait_for(self._wakeup.wait(), timeout=self.poll_interval_seconds)
                 self._wakeup.clear()

@@ -1,6 +1,21 @@
 import type {
+  AffinityMode,
   AppSettingsConfig,
+  BootFlowConfig,
+  BootFlowGameWaitMode,
+  BootFlowMode,
+  BootFlowProxyConnectMode,
+  BootFlowScriptTriggerMode,
+  BootFlowTapStep,
+  CoreConfig,
+  CoreOpsConfig,
+  DiskCompactScheduleConfig,
+  DownsampleFormat,
+  LaunchMode,
   NodeConfig,
+  PendingRuntimeSwitchInstance,
+  PendingRuntimeSwitchItem,
+  PerformanceModeConfig,
   ProxyAnomalyCondition,
   ProxyReferences,
   ProxySettingsConfig,
@@ -9,6 +24,7 @@ import type {
   SchedulerModeConfig,
   SettingsConfigResponse,
 } from "../../types";
+import type { OpsHealthResponse } from "../ops/types";
 import { isDateInputValue } from "../shared/date";
 import { keepDraftRowKey } from "./draftRowKey";
 import { clearProxyCredentialDraftFields, normalizeProxySettings, validateProxySettings } from "./proxyLogic";
@@ -27,6 +43,750 @@ export const RUNTIME_FIELDS: Array<{ key: keyof AppSettingsConfig["runtime"]; la
 ];
 
 export const DETECTION_ACTIONS = ["quit_success", "reboot", "click", "warn", "ignore"];
+
+export const CPU_AFFINITY_HIGH_FPS_WARNING =
+  "高帧率下绑单核会导致渲染与 vCPU 抢核漏槽，默认推荐关闭，仅 12–24 FPS 纯挂机经实测有效再开。";
+
+export const DOWNSAMPLE_FORMAT_OPTIONS: ReadonlyArray<{
+  value: DownsampleFormat;
+  label: string;
+}> = [
+  { value: "32f", label: "32f（浮点高精度）" },
+  { value: "16f", label: "16f（默认平衡）" },
+  { value: "r11g11b10f", label: "r11g11b10f（低带宽）" },
+  { value: "8", label: "8（8 位兼容）" },
+  { value: "singlepass", label: "singlepass（单遍）" },
+];
+
+const VALID_DOWNSAMPLE_FORMATS = new Set<string>(DOWNSAMPLE_FORMAT_OPTIONS.map((item) => item.value));
+
+export const AFFINITY_MODE_OPTIONS: ReadonlyArray<{
+  value: AffinityMode;
+  label: string;
+}> = [
+  { value: "none", label: "不绑核（推荐，仅 EcoQoS + UI 修剪）" },
+  { value: "ccd", label: "按 CCD 分组（多 CCD 锐龙）" },
+  { value: "pcore", label: "仅 P 核（Intel 大小核）" },
+];
+
+const VALID_AFFINITY_MODES = new Set<string>(AFFINITY_MODE_OPTIONS.map((item) => item.value));
+
+export type HiddenFpsPresetId = "off" | "afk_recommended" | "fixed_12" | "custom";
+
+export const HIDDEN_FPS_PRESET_OPTIONS: ReadonlyArray<{
+  value: HiddenFpsPresetId;
+  label: string;
+  activeFps: number | null;
+  idleFps: number | null;
+  idleDelayMs: number | null;
+}> = [
+  { value: "off", label: "关闭（0 帧限制）", activeFps: 0, idleFps: 0, idleDelayMs: 3000 },
+  { value: "afk_recommended", label: "挂机推荐（活跃 12 / 静置 6 帧 · 3s）", activeFps: 12, idleFps: 6, idleDelayMs: 3000 },
+  { value: "fixed_12", label: "固定 12 帧", activeFps: 12, idleFps: 12, idleDelayMs: 3000 },
+  { value: "custom", label: "自定义", activeFps: null, idleFps: null, idleDelayMs: null },
+];
+
+export const HIDDEN_FPS_REQUIRES_HIDE_WARNING =
+  "隐藏态动态降帧仅在「隐身窗口（--hide）」或「纯无头（headless）」启动形态下生效。";
+
+export const LAUNCH_MODE_OPTIONS: ReadonlyArray<{
+  value: LaunchMode;
+  label: string;
+  badge?: string;
+  description: string;
+}> = [
+  {
+    value: "standard",
+    label: "标准窗口",
+    description: "常规雷电桌面窗口，兼容 .record",
+  },
+  {
+    value: "hidden",
+    label: "隐身窗口",
+    badge: "推荐",
+    description: "启动时传 --hide 隐藏主窗口并跳过排列，原生兼容 .record",
+  },
+  {
+    value: "headless",
+    label: "纯无头",
+    description: "零 dnplayer.exe 外壳、不改原盘，需 Vulkan + 2026.12.5+，不执行 .record",
+  },
+];
+
+const VALID_LAUNCH_MODES = new Set<string>(LAUNCH_MODE_OPTIONS.map((item) => item.value));
+
+export const BOOT_FLOW_MODE_OPTIONS: ReadonlyArray<{
+  value: BootFlowMode;
+  label: string;
+  description: string;
+}> = [
+  {
+    value: "record",
+    label: "默认（雷电 .record 回放）",
+    description: "沿用雷电内建 playOnBoot .record 回放",
+  },
+  {
+    value: "managed",
+    label: "自研托管启动流程",
+    description: "按代理 → 执行器 → 游戏就绪 → 脚本触发顺序托管",
+  },
+];
+
+const VALID_BOOT_FLOW_MODES = new Set<string>(BOOT_FLOW_MODE_OPTIONS.map((item) => item.value));
+
+export const BOOT_FLOW_PROXY_CONNECT_OPTIONS: ReadonlyArray<{
+  value: BootFlowProxyConnectMode;
+  label: string;
+}> = [
+  { value: "quick_toggle", label: "零 UI 自动连接（QuickToggle）" },
+  { value: "tap", label: "点击坐标兜底" },
+];
+
+const VALID_BOOT_FLOW_PROXY_CONNECT_MODES = new Set<string>(
+  BOOT_FLOW_PROXY_CONNECT_OPTIONS.map((item) => item.value),
+);
+
+export const BOOT_FLOW_GAME_WAIT_OPTIONS: ReadonlyArray<{
+  value: BootFlowGameWaitMode;
+  label: string;
+}> = [
+  { value: "delay", label: "定时等待" },
+  { value: "screen_match", label: "识别指定界面" },
+];
+
+const VALID_BOOT_FLOW_GAME_WAIT_MODES = new Set<string>(
+  BOOT_FLOW_GAME_WAIT_OPTIONS.map((item) => item.value),
+);
+
+export const BOOT_FLOW_SCRIPT_TRIGGER_OPTIONS: ReadonlyArray<{
+  value: BootFlowScriptTriggerMode;
+  label: string;
+}> = [
+  { value: "executor_intent", label: "执行器本地直启（推荐）" },
+  { value: "tap_sequence", label: "坐标点击序列兜底" },
+];
+
+const VALID_BOOT_FLOW_SCRIPT_TRIGGER_MODES = new Set<string>(
+  BOOT_FLOW_SCRIPT_TRIGGER_OPTIONS.map((item) => item.value),
+);
+
+export const BOOT_FLOW_MAX_TAP_STEPS = 8;
+export const BOOT_FLOW_MAX_READY_HASHES = 16;
+
+const ANDROID_PACKAGE_PATTERN = /^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+$/;
+const ANDROID_ACTIVITY_PATTERN = /^[A-Za-z0-9_./$]{1,192}$/;
+
+export type BootFlowWarningCode =
+  | "headless_requires_perf_and_toolkit"
+  | "headless_record_ignored"
+  | "window_mode_with_managed_flow";
+
+export type BootFlowWarning = {
+  code: BootFlowWarningCode;
+  message: string;
+};
+
+export const BOOT_FLOW_WARNING_MESSAGES: Record<BootFlowWarningCode, string> = {
+  headless_requires_perf_and_toolkit:
+    "纯无头模式需同时启用下方 Vulkan 性能模式并配置 2026.12.5+ 工具包",
+  headless_record_ignored:
+    "纯无头模式不会执行雷电 .record，建议下方开机启动流程切换为自研托管启动流程",
+  window_mode_with_managed_flow:
+    "当前为窗口模式，若雷电内仍开启 playOnBoot .record 会与自研流程重复触发，请关闭开机录制或切为纯无头",
+};
+
+export const AFFINITY_MODE_LIVE_SAVE_HINT =
+  "仅修改调优开关或亲和模式可免停机保存，对后续新启实例生效。";
+
+export function defaultPerformanceModeConfig(): PerformanceModeConfig {
+  return {
+    enabled: false,
+    etc_to_bc: false,
+    downsample_format: "16f",
+    skip_minimized_present: false,
+    tune_running: false,
+    allow_third_party_layers: false,
+    affinity_mode: "none",
+    hidden_active_fps: 0,
+    hidden_idle_fps: 0,
+    hidden_idle_delay_ms: 3000,
+  };
+}
+
+export function resolveHiddenFpsPreset(
+  perf: Pick<PerformanceModeConfig, "hidden_active_fps" | "hidden_idle_fps" | "hidden_idle_delay_ms">,
+): HiddenFpsPresetId {
+  for (const option of HIDDEN_FPS_PRESET_OPTIONS) {
+    if (
+      option.activeFps !== null
+      && option.idleFps !== null
+      && option.idleDelayMs !== null
+      && perf.hidden_active_fps === option.activeFps
+      && perf.hidden_idle_fps === option.idleFps
+      && perf.hidden_idle_delay_ms === option.idleDelayMs
+    ) {
+      return option.value;
+    }
+  }
+  return "custom";
+}
+
+export function applyHiddenFpsPreset(
+  preset: HiddenFpsPresetId,
+): Pick<PerformanceModeConfig, "hidden_active_fps" | "hidden_idle_fps" | "hidden_idle_delay_ms"> | null {
+  const matched = HIDDEN_FPS_PRESET_OPTIONS.find((item) => item.value === preset);
+  if (!matched || matched.activeFps === null || matched.idleFps === null || matched.idleDelayMs === null) {
+    return null;
+  }
+  return {
+    hidden_active_fps: matched.activeFps,
+    hidden_idle_fps: matched.idleFps,
+    hidden_idle_delay_ms: matched.idleDelayMs,
+  };
+}
+
+export function validateHiddenFpsConfig(
+  perf: Pick<PerformanceModeConfig, "hidden_active_fps" | "hidden_idle_fps" | "hidden_idle_delay_ms">,
+): string[] {
+  const errors: string[] = [];
+  if (!Number.isInteger(perf.hidden_active_fps) || perf.hidden_active_fps < 0 || perf.hidden_active_fps > 60) {
+    errors.push("隐藏态活跃帧率必须是 0 到 60 的整数");
+  }
+  if (!Number.isInteger(perf.hidden_idle_fps) || perf.hidden_idle_fps < 0 || perf.hidden_idle_fps > 60) {
+    errors.push("隐藏态静置帧率必须是 0 到 60 的整数");
+  }
+  if (!Number.isInteger(perf.hidden_idle_delay_ms) || perf.hidden_idle_delay_ms < 0 || perf.hidden_idle_delay_ms > 60000) {
+    errors.push("隐藏态静置延时必须是 0 到 60000 毫秒的整数");
+  }
+  if (
+    Number.isInteger(perf.hidden_active_fps)
+    && Number.isInteger(perf.hidden_idle_fps)
+    && perf.hidden_active_fps > 0
+    && perf.hidden_idle_fps > 0
+    && perf.hidden_idle_fps > perf.hidden_active_fps
+  ) {
+    errors.push(`隐藏态静置帧率（${perf.hidden_idle_fps}）不能大于活跃帧率（${perf.hidden_active_fps}）`);
+  }
+  return errors;
+}
+
+export function shouldShowHiddenFpsRequiresHideWarning(
+  core: Pick<CoreConfig, "ops">,
+): boolean {
+  const perf = core.ops?.performance_mode;
+  if (!perf) return false;
+  if (perf.hidden_active_fps <= 0 && perf.hidden_idle_fps <= 0) return false;
+  const launchMode: LaunchMode = core.ops?.launch_mode && VALID_LAUNCH_MODES.has(core.ops.launch_mode)
+    ? core.ops.launch_mode
+    : (core.ops?.hide_window_enabled === true ? "hidden" : "standard");
+  return launchMode === "standard";
+}
+
+export function defaultBootFlowConfig(): BootFlowConfig {
+  return {
+    mode: "record",
+    proxy_enabled: true,
+    proxy_package: "com.github.shadowsocks",
+    proxy_connect_mode: "quick_toggle",
+    proxy_tap_x: 0,
+    proxy_tap_y: 0,
+    proxy_verify_vpn: true,
+    proxy_timeout_seconds: 20,
+    executor_enabled: true,
+    executor_package: "com.xxexecutor.app",
+    executor_ready_delay_seconds: 3,
+    game_package: "com.tanyu.cjhwy",
+    game_activity: "",
+    game_wait_mode: "delay",
+    game_wait_seconds: 15,
+    game_ready_region: "",
+    game_ready_hashes: [],
+    game_ready_max_distance: 10,
+    game_ready_timeout_seconds: 45,
+    game_ready_fallback_start: true,
+    script_trigger_mode: "executor_intent",
+    script_auto_confirm_ui: true,
+    script_tap_steps: [],
+  };
+}
+
+function finiteNumberOr(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+export function normalizeBootFlowConfig(raw?: Partial<BootFlowConfig> | null): BootFlowConfig {
+  const defaults = defaultBootFlowConfig();
+  const src: Record<string, unknown> = isPlainRecord(raw) ? raw : {};
+  const mode: BootFlowMode = typeof src.mode === "string" && VALID_BOOT_FLOW_MODES.has(src.mode)
+    ? src.mode as BootFlowMode
+    : defaults.mode;
+  const proxyConnectMode: BootFlowProxyConnectMode =
+    typeof src.proxy_connect_mode === "string" && VALID_BOOT_FLOW_PROXY_CONNECT_MODES.has(src.proxy_connect_mode)
+      ? src.proxy_connect_mode as BootFlowProxyConnectMode
+      : defaults.proxy_connect_mode;
+  const gameWaitMode: BootFlowGameWaitMode =
+    typeof src.game_wait_mode === "string" && VALID_BOOT_FLOW_GAME_WAIT_MODES.has(src.game_wait_mode)
+      ? src.game_wait_mode as BootFlowGameWaitMode
+      : defaults.game_wait_mode;
+  const scriptTriggerMode: BootFlowScriptTriggerMode =
+    typeof src.script_trigger_mode === "string" && VALID_BOOT_FLOW_SCRIPT_TRIGGER_MODES.has(src.script_trigger_mode)
+      ? src.script_trigger_mode as BootFlowScriptTriggerMode
+      : defaults.script_trigger_mode;
+
+  const readyHashes: string[] = [];
+  if (Array.isArray(src.game_ready_hashes)) {
+    const seen = new Set<string>();
+    for (const item of src.game_ready_hashes) {
+      if (typeof item !== "string") continue;
+      const trimmed = item.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      readyHashes.push(trimmed);
+    }
+  }
+
+  const tapSteps: BootFlowTapStep[] = [];
+  if (Array.isArray(src.script_tap_steps)) {
+    for (const item of src.script_tap_steps) {
+      if (!isPlainRecord(item)) continue;
+      tapSteps.push({
+        x: finiteNumberOr(item.x, 0),
+        y: finiteNumberOr(item.y, 0),
+        delay_ms: finiteNumberOr(item.delay_ms, 1000),
+      });
+    }
+  }
+
+  return {
+    mode,
+    proxy_enabled: typeof src.proxy_enabled === "boolean" ? src.proxy_enabled : defaults.proxy_enabled,
+    proxy_package: typeof src.proxy_package === "string" ? src.proxy_package.trim() : defaults.proxy_package,
+    proxy_connect_mode: proxyConnectMode,
+    proxy_tap_x: finiteNumberOr(src.proxy_tap_x, defaults.proxy_tap_x),
+    proxy_tap_y: finiteNumberOr(src.proxy_tap_y, defaults.proxy_tap_y),
+    proxy_verify_vpn: typeof src.proxy_verify_vpn === "boolean" ? src.proxy_verify_vpn : defaults.proxy_verify_vpn,
+    proxy_timeout_seconds: finiteNumberOr(src.proxy_timeout_seconds, defaults.proxy_timeout_seconds),
+    executor_enabled: typeof src.executor_enabled === "boolean" ? src.executor_enabled : defaults.executor_enabled,
+    executor_package: typeof src.executor_package === "string" ? src.executor_package.trim() : defaults.executor_package,
+    executor_ready_delay_seconds: finiteNumberOr(
+      src.executor_ready_delay_seconds,
+      defaults.executor_ready_delay_seconds,
+    ),
+    game_package: typeof src.game_package === "string" ? src.game_package.trim() : defaults.game_package,
+    game_activity: typeof src.game_activity === "string" ? src.game_activity.trim() : defaults.game_activity,
+    game_wait_mode: gameWaitMode,
+    game_wait_seconds: finiteNumberOr(src.game_wait_seconds, defaults.game_wait_seconds),
+    game_ready_region: typeof src.game_ready_region === "string" ? src.game_ready_region.trim() : defaults.game_ready_region,
+    game_ready_hashes: readyHashes,
+    game_ready_max_distance: finiteNumberOr(src.game_ready_max_distance, defaults.game_ready_max_distance),
+    game_ready_timeout_seconds: finiteNumberOr(src.game_ready_timeout_seconds, defaults.game_ready_timeout_seconds),
+    game_ready_fallback_start: typeof src.game_ready_fallback_start === "boolean"
+      ? src.game_ready_fallback_start
+      : defaults.game_ready_fallback_start,
+    script_trigger_mode: scriptTriggerMode,
+    script_auto_confirm_ui: typeof src.script_auto_confirm_ui === "boolean"
+      ? src.script_auto_confirm_ui
+      : defaults.script_auto_confirm_ui,
+    script_tap_steps: tapSteps,
+  };
+}
+
+export function validateBootFlowConfig(
+  bootFlow: BootFlowConfig,
+  context?: {
+    regions?: ReadonlySet<string> | Record<string, unknown>;
+    hashList?: ReadonlySet<string> | Record<string, unknown>;
+  },
+): string[] {
+  const errors: string[] = [];
+  if (!VALID_BOOT_FLOW_MODES.has(bootFlow.mode)) {
+    errors.push(`开机启动流程模式不合法：${String(bootFlow.mode)}`);
+  }
+  if (!VALID_BOOT_FLOW_PROXY_CONNECT_MODES.has(bootFlow.proxy_connect_mode)) {
+    errors.push(`代理连接方式不合法：${String(bootFlow.proxy_connect_mode)}`);
+  }
+  if (!VALID_BOOT_FLOW_GAME_WAIT_MODES.has(bootFlow.game_wait_mode)) {
+    errors.push(`游戏就绪判定方式不合法：${String(bootFlow.game_wait_mode)}`);
+  }
+  if (!VALID_BOOT_FLOW_SCRIPT_TRIGGER_MODES.has(bootFlow.script_trigger_mode)) {
+    errors.push(`脚本触发方式不合法：${String(bootFlow.script_trigger_mode)}`);
+  }
+
+  if (!Number.isInteger(bootFlow.proxy_tap_x) || bootFlow.proxy_tap_x < 0 || bootFlow.proxy_tap_x > 4096) {
+    errors.push("代理点击 X 坐标必须是 0 到 4096 的整数");
+  }
+  if (!Number.isInteger(bootFlow.proxy_tap_y) || bootFlow.proxy_tap_y < 0 || bootFlow.proxy_tap_y > 4096) {
+    errors.push("代理点击 Y 坐标必须是 0 到 4096 的整数");
+  }
+  if (
+    !Number.isInteger(bootFlow.proxy_timeout_seconds)
+    || bootFlow.proxy_timeout_seconds < 3
+    || bootFlow.proxy_timeout_seconds > 120
+  ) {
+    errors.push("代理连接超时必须是 3 到 120 秒的整数");
+  }
+  if (
+    !Number.isInteger(bootFlow.executor_ready_delay_seconds)
+    || bootFlow.executor_ready_delay_seconds < 0
+    || bootFlow.executor_ready_delay_seconds > 60
+  ) {
+    errors.push("执行器预热等待必须是 0 到 60 秒的整数");
+  }
+  if (
+    !Number.isInteger(bootFlow.game_wait_seconds)
+    || bootFlow.game_wait_seconds < 0
+    || bootFlow.game_wait_seconds > 180
+  ) {
+    errors.push("游戏定时等待必须是 0 到 180 秒的整数");
+  }
+  if (
+    !Number.isInteger(bootFlow.game_ready_max_distance)
+    || bootFlow.game_ready_max_distance < 0
+    || bootFlow.game_ready_max_distance > 64
+  ) {
+    errors.push("游戏就绪汉明距离阈值必须是 0 到 64 的整数");
+  }
+  if (
+    !Number.isInteger(bootFlow.game_ready_timeout_seconds)
+    || bootFlow.game_ready_timeout_seconds < 5
+    || bootFlow.game_ready_timeout_seconds > 300
+  ) {
+    errors.push("游戏就绪识别超时必须是 5 到 300 秒的整数");
+  }
+
+  if (!Array.isArray(bootFlow.script_tap_steps)) {
+    errors.push("脚本坐标点击序列必须是数组");
+  } else {
+    if (bootFlow.script_tap_steps.length > BOOT_FLOW_MAX_TAP_STEPS) {
+      errors.push(`脚本坐标点击序列最多 ${BOOT_FLOW_MAX_TAP_STEPS} 步`);
+    }
+    bootFlow.script_tap_steps.forEach((step, idx) => {
+      if (!step || typeof step !== "object") {
+        errors.push(`脚本点击第 ${idx + 1} 步格式不合法`);
+        return;
+      }
+      if (!Number.isInteger(step.x) || step.x < 0 || step.x > 4096) {
+        errors.push(`脚本点击第 ${idx + 1} 步 X 坐标必须是 0 到 4096 的整数`);
+      }
+      if (!Number.isInteger(step.y) || step.y < 0 || step.y > 4096) {
+        errors.push(`脚本点击第 ${idx + 1} 步 Y 坐标必须是 0 到 4096 的整数`);
+      }
+      if (!Number.isInteger(step.delay_ms) || step.delay_ms < 0 || step.delay_ms > 30000) {
+        errors.push(`脚本点击第 ${idx + 1} 步延迟毫秒必须是 0 到 30000 的整数`);
+      }
+    });
+  }
+
+  const checkPkg = (value: string, label: string, required: boolean) => {
+    const trimmed = value.trim();
+    if (!trimmed) {
+      if (required) errors.push(`${label}不能为空`);
+      return;
+    }
+    if (trimmed.length > 128 || !ANDROID_PACKAGE_PATTERN.test(trimmed)) {
+      errors.push(`${label}格式不合法：${trimmed}`);
+    }
+  };
+
+  const isManaged = bootFlow.mode === "managed";
+  checkPkg(bootFlow.proxy_package, "代理包名", isManaged && bootFlow.proxy_enabled);
+  checkPkg(
+    bootFlow.executor_package,
+    "执行器包名",
+    isManaged && (bootFlow.executor_enabled || bootFlow.script_trigger_mode === "executor_intent"),
+  );
+  checkPkg(
+    bootFlow.game_package,
+    "游戏包名",
+    isManaged && bootFlow.game_wait_mode === "screen_match",
+  );
+
+  const trimmedActivity = bootFlow.game_activity.trim();
+  if (trimmedActivity && !ANDROID_ACTIVITY_PATTERN.test(trimmedActivity)) {
+    errors.push(`游戏启动 Activity 格式不合法：${trimmedActivity}`);
+  }
+
+  const readyHashes = Array.isArray(bootFlow.game_ready_hashes) ? bootFlow.game_ready_hashes : [];
+  if (readyHashes.length > BOOT_FLOW_MAX_READY_HASHES) {
+    errors.push(`游戏就绪目标 Hash 最多 ${BOOT_FLOW_MAX_READY_HASHES} 项`);
+  }
+
+  if (isManaged && bootFlow.game_wait_mode === "screen_match") {
+    const hasKey = (collection: ReadonlySet<string> | Record<string, unknown> | undefined, key: string): boolean => {
+      if (!collection) return true;
+      if (collection instanceof Set) return collection.has(key);
+      return Object.prototype.hasOwnProperty.call(collection, key);
+    };
+    const region = bootFlow.game_ready_region.trim();
+    if (!region) {
+      errors.push("游戏界面识别模式必须选择识别区域");
+    } else if (!hasKey(context?.regions, region)) {
+      errors.push(`游戏就绪识别区域不存在：${region}`);
+    }
+    if (readyHashes.length === 0) {
+      errors.push("游戏界面识别模式至少选择一个目标 Hash");
+    } else {
+      for (const hashKey of readyHashes) {
+        if (!hasKey(context?.hashList, hashKey)) {
+          errors.push(`游戏就绪目标 Hash 不存在：${hashKey}`);
+        }
+      }
+    }
+  }
+
+  if (isManaged && bootFlow.script_trigger_mode === "tap_sequence") {
+    if (!Array.isArray(bootFlow.script_tap_steps) || bootFlow.script_tap_steps.length === 0) {
+      errors.push("坐标点击序列模式至少需要添加 1 个点击步骤");
+    }
+  }
+
+  return errors;
+}
+
+export function findBootFlowWarnings(
+  ops: Pick<CoreOpsConfig, "launch_mode" | "toolkit_dir" | "performance_mode" | "boot_flow">,
+): BootFlowWarning[] {
+  const warnings: BootFlowWarning[] = [];
+  const launchMode = ops.launch_mode;
+  const bootMode = ops.boot_flow?.mode ?? "record";
+
+  if (launchMode === "headless" && (!ops.performance_mode?.enabled || !ops.toolkit_dir.trim())) {
+    warnings.push({
+      code: "headless_requires_perf_and_toolkit",
+      message: BOOT_FLOW_WARNING_MESSAGES.headless_requires_perf_and_toolkit,
+    });
+  }
+  if (launchMode === "headless" && bootMode === "record") {
+    warnings.push({
+      code: "headless_record_ignored",
+      message: BOOT_FLOW_WARNING_MESSAGES.headless_record_ignored,
+    });
+  }
+  if ((launchMode === "standard" || launchMode === "hidden") && bootMode === "managed") {
+    warnings.push({
+      code: "window_mode_with_managed_flow",
+      message: BOOT_FLOW_WARNING_MESSAGES.window_mode_with_managed_flow,
+    });
+  }
+  return warnings;
+}
+
+export type HostMemoryConcurrencyWarning = {
+  coreId: string;
+  physAvailMib: number;
+  physTotalMib: number;
+  estimatedSafeMaxVms: number;
+  coreRunningVms: number;
+  headroomAdditionalVms: number;
+  perVmBudgetMib: number;
+};
+
+export function findHostMemoryConcurrencyWarnings(
+  opsHealth: Pick<OpsHealthResponse, "cores"> | null | undefined,
+  maxRunningNodes: number,
+): HostMemoryConcurrencyWarning[] {
+  if (!opsHealth?.cores || !Number.isFinite(maxRunningNodes) || maxRunningNodes <= 0) {
+    return [];
+  }
+  const warnings: HostMemoryConcurrencyWarning[] = [];
+  const entries = Object.entries(opsHealth.cores).sort(([left], [right]) => left.localeCompare(right));
+  for (const [coreId, core] of entries) {
+    if (!core || !core.online || !core.host_memory) continue;
+    const mem = core.host_memory;
+    if (!Number.isFinite(mem.estimated_safe_max_vms)) continue;
+    if (mem.estimated_safe_max_vms < maxRunningNodes) {
+      warnings.push({
+        coreId,
+        physAvailMib: mem.phys_avail_mib,
+        physTotalMib: mem.phys_total_mib,
+        estimatedSafeMaxVms: mem.estimated_safe_max_vms,
+        coreRunningVms: mem.core_running_vms,
+        headroomAdditionalVms: mem.headroom_additional_vms,
+        perVmBudgetMib: mem.per_vm_budget_mib,
+      });
+    }
+  }
+  return warnings;
+}
+
+export function defaultDiskCompactScheduleConfig(): DiskCompactScheduleConfig {
+  return {
+    enabled: false,
+    interval_days: 30,
+    window_start: "05:00",
+    window_end: "07:00",
+    drain_timeout_minutes: 45,
+    target_node_ids: null,
+    min_savings_mib: 64,
+    repair_duplicate_gte: true,
+    repair_ext4: true,
+    keep_backup: true,
+    compress_system: false,
+  };
+}
+
+export function defaultCoreOpsConfig(): CoreOpsConfig {
+  return {
+    toolkit_dir: "",
+    launch_mode: "standard",
+    hide_window_enabled: false,
+    graceful_shutdown_enabled: false,
+    maintenance_concurrency: 4,
+    performance_mode: defaultPerformanceModeConfig(),
+    disk_compact_schedule: defaultDiskCompactScheduleConfig(),
+    boot_flow: defaultBootFlowConfig(),
+  };
+}
+
+export function normalizeCoreOps(raw?: Partial<CoreOpsConfig> | null): CoreOpsConfig {
+  const perfDefaults = defaultPerformanceModeConfig();
+  const diskDefaults = defaultDiskCompactScheduleConfig();
+  const rawPerf: Record<string, unknown> = isPlainRecord(raw?.performance_mode) ? raw.performance_mode : {};
+  const rawDisk: Record<string, unknown> = isPlainRecord(raw?.disk_compact_schedule) ? raw.disk_compact_schedule : {};
+  const rawLaunchMode = typeof raw?.launch_mode === "string" && VALID_LAUNCH_MODES.has(raw.launch_mode)
+    ? raw.launch_mode as LaunchMode
+    : (raw?.hide_window_enabled === true ? "hidden" : "standard");
+  const rawFormat = typeof rawPerf.downsample_format === "string" ? rawPerf.downsample_format : perfDefaults.downsample_format;
+  const downsampleFormat: DownsampleFormat = VALID_DOWNSAMPLE_FORMATS.has(rawFormat)
+    ? rawFormat as DownsampleFormat
+    : perfDefaults.downsample_format;
+  const rawAffinityMode = typeof rawPerf.affinity_mode === "string" ? rawPerf.affinity_mode : perfDefaults.affinity_mode;
+  const affinityMode: AffinityMode = VALID_AFFINITY_MODES.has(rawAffinityMode)
+    ? rawAffinityMode as AffinityMode
+    : perfDefaults.affinity_mode;
+  const hiddenActiveFps = typeof rawPerf.hidden_active_fps === "number" && Number.isFinite(rawPerf.hidden_active_fps)
+    ? rawPerf.hidden_active_fps
+    : perfDefaults.hidden_active_fps;
+  const hiddenIdleFps = typeof rawPerf.hidden_idle_fps === "number" && Number.isFinite(rawPerf.hidden_idle_fps)
+    ? rawPerf.hidden_idle_fps
+    : perfDefaults.hidden_idle_fps;
+  const hiddenIdleDelayMs = typeof rawPerf.hidden_idle_delay_ms === "number" && Number.isFinite(rawPerf.hidden_idle_delay_ms)
+    ? rawPerf.hidden_idle_delay_ms
+    : perfDefaults.hidden_idle_delay_ms;
+  const rawTargetIds = rawDisk.target_node_ids;
+  const targetNodeIds = Array.isArray(rawTargetIds)
+    ? rawTargetIds.filter((item): item is number => typeof item === "number")
+    : null;
+
+  return {
+    toolkit_dir: typeof raw?.toolkit_dir === "string" ? raw.toolkit_dir.trim() : "",
+    launch_mode: rawLaunchMode,
+    hide_window_enabled: rawLaunchMode === "hidden",
+    graceful_shutdown_enabled: Boolean(raw?.graceful_shutdown_enabled),
+    maintenance_concurrency: typeof raw?.maintenance_concurrency === "number"
+      ? raw.maintenance_concurrency
+      : 4,
+    performance_mode: {
+      enabled: Boolean(rawPerf.enabled),
+      etc_to_bc: Boolean(rawPerf.etc_to_bc),
+      downsample_format: downsampleFormat,
+      skip_minimized_present: Boolean(rawPerf.skip_minimized_present),
+      tune_running: Boolean(rawPerf.tune_running),
+      allow_third_party_layers: Boolean(rawPerf.allow_third_party_layers),
+      affinity_mode: affinityMode,
+      hidden_active_fps: hiddenActiveFps,
+      hidden_idle_fps: hiddenIdleFps,
+      hidden_idle_delay_ms: hiddenIdleDelayMs,
+    },
+    disk_compact_schedule: {
+      enabled: Boolean(rawDisk.enabled),
+      interval_days: typeof rawDisk.interval_days === "number" ? rawDisk.interval_days : diskDefaults.interval_days,
+      window_start: typeof rawDisk.window_start === "string" ? rawDisk.window_start : diskDefaults.window_start,
+      window_end: typeof rawDisk.window_end === "string" ? rawDisk.window_end : diskDefaults.window_end,
+      drain_timeout_minutes: typeof rawDisk.drain_timeout_minutes === "number"
+        ? rawDisk.drain_timeout_minutes
+        : diskDefaults.drain_timeout_minutes,
+      target_node_ids: targetNodeIds,
+      min_savings_mib: typeof rawDisk.min_savings_mib === "number" ? rawDisk.min_savings_mib : diskDefaults.min_savings_mib,
+      repair_duplicate_gte: typeof rawDisk.repair_duplicate_gte === "boolean"
+        ? rawDisk.repair_duplicate_gte
+        : diskDefaults.repair_duplicate_gte,
+      repair_ext4: typeof rawDisk.repair_ext4 === "boolean" ? rawDisk.repair_ext4 : diskDefaults.repair_ext4,
+      keep_backup: typeof rawDisk.keep_backup === "boolean" ? rawDisk.keep_backup : diskDefaults.keep_backup,
+      compress_system: typeof rawDisk.compress_system === "boolean"
+        ? rawDisk.compress_system
+        : diskDefaults.compress_system,
+    },
+    boot_flow: normalizeBootFlowConfig(raw?.boot_flow),
+  };
+}
+
+export function globalFlagToBool(value: number): boolean {
+  return value === 1;
+}
+
+export function boolToGlobalFlag(enabled: boolean): 0 | 1 {
+  return enabled ? 1 : 0;
+}
+
+export function shouldShowAffinityWarning(
+  core: Pick<CoreConfig, "global_settings" | "ops">,
+): boolean {
+  return Boolean(core.ops?.performance_mode?.enabled) || core.global_settings.fps > 24;
+}
+
+export function extractPendingRuntimeSwitchInstances(instances: PendingRuntimeSwitchInstance[]): number[] {
+  const ids = new Set<number>();
+  for (const item of instances) {
+    if (typeof item === "number" && Number.isInteger(item) && item >= 0) {
+      ids.add(item);
+    } else if (item && typeof item === "object" && typeof item.node_id === "number" && Number.isInteger(item.node_id) && item.node_id >= 0) {
+      ids.add(item.node_id);
+    }
+  }
+  return [...ids].sort((left, right) => left - right);
+}
+
+export function parsePendingRuntimeSwitch(payload: unknown): PendingRuntimeSwitchItem[] | null {
+  if (!isPlainRecord(payload) || !Array.isArray(payload.pending_runtime_switch)) return null;
+  const items: PendingRuntimeSwitchItem[] = [];
+  for (const raw of payload.pending_runtime_switch) {
+    if (!isPlainRecord(raw) || typeof raw.core_id !== "string" || typeof raw.target_enabled !== "boolean") {
+      continue;
+    }
+    const rawOpts = isPlainRecord(raw.options) ? raw.options : {};
+    const perfDefaults = defaultPerformanceModeConfig();
+    const fmt = typeof rawOpts.downsample_format === "string" && VALID_DOWNSAMPLE_FORMATS.has(rawOpts.downsample_format)
+      ? rawOpts.downsample_format as DownsampleFormat
+      : perfDefaults.downsample_format;
+    const affinityMode: AffinityMode = typeof rawOpts.affinity_mode === "string" && VALID_AFFINITY_MODES.has(rawOpts.affinity_mode)
+      ? rawOpts.affinity_mode as AffinityMode
+      : perfDefaults.affinity_mode;
+    const hiddenActiveFps = typeof rawOpts.hidden_active_fps === "number" && Number.isFinite(rawOpts.hidden_active_fps)
+      ? rawOpts.hidden_active_fps
+      : perfDefaults.hidden_active_fps;
+    const hiddenIdleFps = typeof rawOpts.hidden_idle_fps === "number" && Number.isFinite(rawOpts.hidden_idle_fps)
+      ? rawOpts.hidden_idle_fps
+      : perfDefaults.hidden_idle_fps;
+    const hiddenIdleDelayMs = typeof rawOpts.hidden_idle_delay_ms === "number" && Number.isFinite(rawOpts.hidden_idle_delay_ms)
+      ? rawOpts.hidden_idle_delay_ms
+      : perfDefaults.hidden_idle_delay_ms;
+    items.push({
+      core_id: raw.core_id,
+      running_instances: Array.isArray(raw.running_instances)
+        ? raw.running_instances as PendingRuntimeSwitchInstance[]
+        : [],
+      target_enabled: raw.target_enabled,
+      options: {
+        etc_to_bc: Boolean(rawOpts.etc_to_bc),
+        downsample_format: fmt,
+        skip_minimized_present: Boolean(rawOpts.skip_minimized_present),
+        tune_running: Boolean(rawOpts.tune_running),
+        allow_third_party_layers: Boolean(rawOpts.allow_third_party_layers),
+        affinity_mode: affinityMode,
+        hidden_active_fps: hiddenActiveFps,
+        hidden_idle_fps: hiddenIdleFps,
+        hidden_idle_delay_ms: hiddenIdleDelayMs,
+      },
+    });
+  }
+  return items;
+}
+
+export function parseRuntimeSwitchJobs(payload: unknown): string[] | null {
+  if (!isPlainRecord(payload) || !Array.isArray(payload.runtime_switch_jobs)) return null;
+  return payload.runtime_switch_jobs.filter((id): id is string => typeof id === "string" && id.length > 0);
+}
 
 export const PROXY_ANOMALY_CONDITION_OPTIONS: ReadonlyArray<{
   value: ProxyAnomalyCondition;
@@ -263,6 +1023,7 @@ export function normalizeSettingsForCompare(config: AppSettingsConfig): AppSetti
     paths: { ...core.paths },
     global_settings: { ...core.global_settings },
     cpu_affinity_enabled: Boolean(core.cpu_affinity_enabled),
+    ops: normalizeCoreOps(core.ops),
   }));
   if (next.notifications?.policies) {
     next.notifications.policies = next.notifications.policies.map((policy) => {
@@ -368,6 +1129,40 @@ export function validateSettingsDraft(
     for (const [key, value] of Object.entries(core.global_settings)) {
       if (!Number.isInteger(value) || (key === "fps" ? value < 1 : value < 0 || value > 1)) {
         errors.push(`core ${core.id} ${key} 数值不合法`);
+      }
+    }
+    if (core.ops) {
+      if (core.ops.launch_mode !== undefined && !VALID_LAUNCH_MODES.has(core.ops.launch_mode)) {
+        errors.push(`core ${core.id} 启动形态不合法`);
+      }
+      const concurrency = core.ops.maintenance_concurrency;
+      if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 4) {
+        errors.push(`core ${core.id} 维护并发上限必须是 1 到 4 的整数`);
+      }
+      if (core.ops.performance_mode) {
+        const perf = core.ops.performance_mode;
+        if (!VALID_DOWNSAMPLE_FORMATS.has(perf.downsample_format)) {
+          errors.push(`core ${core.id} 降采样格式不合法`);
+        }
+        if (perf.affinity_mode !== undefined && !VALID_AFFINITY_MODES.has(perf.affinity_mode)) {
+          errors.push(`core ${core.id} 亲和模式不合法`);
+        }
+        for (const msg of validateHiddenFpsConfig({
+          hidden_active_fps: perf.hidden_active_fps ?? 0,
+          hidden_idle_fps: perf.hidden_idle_fps ?? 0,
+          hidden_idle_delay_ms: perf.hidden_idle_delay_ms ?? 3000,
+        })) {
+          errors.push(`core ${core.id} ${msg}`);
+        }
+      }
+      if (core.ops.boot_flow) {
+        const bootErrors = validateBootFlowConfig(core.ops.boot_flow, {
+          regions: config.screenshot_detection?.regions ?? {},
+          hashList: config.hash_list ?? {},
+        });
+        for (const msg of bootErrors) {
+          errors.push(`core ${core.id} ${msg}`);
+        }
       }
     }
   }

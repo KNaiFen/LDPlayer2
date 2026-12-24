@@ -1,6 +1,26 @@
-import React from "react";
-import { KeyRound, Plus, Trash2 } from "lucide-react";
-import type { AppSettingsConfig, CoreConfig } from "../../types";
+import React, { useEffect, useRef, useState } from "react";
+import { AlertTriangle, ChevronDown, ChevronRight, KeyRound, Plus, ShieldCheck, Trash2 } from "lucide-react";
+import type {
+  AffinityMode,
+  AppSettingsConfig,
+  BootFlowConfig,
+  CoreConfig,
+  CoreOpsConfig,
+  DownsampleFormat,
+  PerformanceModeConfig,
+} from "../../types";
+import { probeOpsCore } from "../ops/api";
+import {
+  formatMibToGib,
+  formatOpsInspectError,
+  formatProbeCheckNote,
+  PROBE_CHECK_LABELS,
+  PROBE_FEATURE_LABELS,
+  resolveProbeCheckTone,
+  resolveProbeSummaryTone,
+  resolveVerifiedRuntimeModeMeta,
+} from "../ops/logic";
+import type { OpsCoreProbeResponse, OpsHealthResponse } from "../ops/types";
 import {
   NumberField,
   SettingCard,
@@ -10,13 +30,57 @@ import {
 import { cascadeCoreIdToNodes } from "./nodeConfigUtils";
 import { PATH_FIELDS } from "./constants";
 import { draftRowKey, keepDraftRowKey } from "./draftRowKey";
-import { generateCoreToken, RUNTIME_FIELDS } from "./logic";
+import { BootFlowEditor, LaunchModeSelector } from "./BootFlowEditor";
+import {
+  AFFINITY_MODE_LIVE_SAVE_HINT,
+  AFFINITY_MODE_OPTIONS,
+  applyHiddenFpsPreset,
+  boolToGlobalFlag,
+  CPU_AFFINITY_HIGH_FPS_WARNING,
+  defaultCoreOpsConfig,
+  DOWNSAMPLE_FORMAT_OPTIONS,
+  findBootFlowWarnings,
+  findHostMemoryConcurrencyWarnings,
+  generateCoreToken,
+  globalFlagToBool,
+  HIDDEN_FPS_PRESET_OPTIONS,
+  HIDDEN_FPS_REQUIRES_HIDE_WARNING,
+  type HiddenFpsPresetId,
+  normalizeCoreOps,
+  resolveHiddenFpsPreset,
+  RUNTIME_FIELDS,
+  shouldShowAffinityWarning,
+  shouldShowHiddenFpsRequiresHideWarning,
+  validateHiddenFpsConfig,
+} from "./logic";
+
+function HostMemoryConcurrencyWarningNote({
+  opsHealth,
+  maxRunningNodes,
+}: {
+  opsHealth?: OpsHealthResponse | null;
+  maxRunningNodes: number;
+}) {
+  const warnings = findHostMemoryConcurrencyWarnings(opsHealth, maxRunningNodes);
+  if (warnings.length === 0) return null;
+  const summary = warnings
+    .map((item) => `Core ${item.coreId} 所在宿主可用 ${formatMibToGib(item.physAvailMib)} GiB，估算上限 ${item.estimatedSafeMaxVms} 台`)
+    .join("；");
+  return (
+    <div className="settings-memory-warning tabular-nums" role="status">
+      <AlertTriangle size={14} aria-hidden="true" />
+      <span>{summary}，低于当前并发设置 {maxRunningNodes}（仅预警，不拦截保存）</span>
+    </div>
+  );
+}
 
 export function CommonSettingsSection({
   draft,
+  opsHealth,
   onPatch,
 }: {
   draft: AppSettingsConfig;
+  opsHealth?: OpsHealthResponse | null;
   onPatch: (patch: Partial<AppSettingsConfig>) => void;
 }) {
   const cores = draft.cores ?? [];
@@ -67,6 +131,7 @@ export function CommonSettingsSection({
         paths: { ...draft.paths },
         global_settings: { ...draft.global_settings },
         cpu_affinity_enabled: false,
+        ops: defaultCoreOpsConfig(),
       }],
     });
   }
@@ -81,6 +146,7 @@ export function CommonSettingsSection({
             min={1}
             onChange={(value) => onPatch({ runtime: { ...draft.runtime, max_running_nodes: value } })}
           />
+          <HostMemoryConcurrencyWarningNote opsHealth={opsHealth} maxRunningNodes={draft.runtime.max_running_nodes} />
           <NumberField
             label="截图间隔（秒）"
             value={draft.runtime.screenshot_interval_seconds}
@@ -171,6 +237,60 @@ export function CommonSettingsSection({
   );
 }
 
+function GlobalEmulatorFields({
+  settings,
+  onChange,
+  className,
+}: {
+  settings: AppSettingsConfig["global_settings"];
+  onChange: (next: AppSettingsConfig["global_settings"]) => void;
+  className: string;
+}) {
+  const isLegacyFps = settings.fps < 1 || settings.fps > 60;
+  return (
+    <div className={className}>
+      <div className="emulator-fps-field">
+        <NumberField
+          label="FPS"
+          value={settings.fps}
+          min={1}
+          max={60}
+          onChange={(value) => onChange({ ...settings, fps: value })}
+        />
+        {isLegacyFps && (
+          <span className="emulator-legacy-hint tabular-nums">
+            历史值 {settings.fps}，编辑后限定 1–60
+          </span>
+        )}
+      </div>
+      <label className="sequence-toggle emulator-bool-toggle">
+        <input
+          type="checkbox"
+          checked={globalFlagToBool(settings.audio)}
+          onChange={(event) => onChange({ ...settings, audio: boolToGlobalFlag(event.target.checked) })}
+        />
+        <span>减少音频（静音优化）</span>
+      </label>
+      <label className="sequence-toggle emulator-bool-toggle">
+        <input
+          type="checkbox"
+          checked={globalFlagToBool(settings.fastplay)}
+          onChange={(event) => onChange({ ...settings, fastplay: boolToGlobalFlag(event.target.checked) })}
+        />
+        <span>快速显示（fastplay）</span>
+      </label>
+      <label className="sequence-toggle emulator-bool-toggle">
+        <input
+          type="checkbox"
+          checked={globalFlagToBool(settings.cleanmode)}
+          onChange={(event) => onChange({ ...settings, cleanmode: boolToGlobalFlag(event.target.checked) })}
+        />
+        <span>清理模式（cleanmode）</span>
+      </label>
+    </div>
+  );
+}
+
 function CorePathsAndGlobalsFields({ core, onChange, emulator = false }: {
   core: CoreConfig;
   onChange: (patch: Partial<CoreConfig>) => void;
@@ -189,21 +309,22 @@ function CorePathsAndGlobalsFields({ core, onChange, emulator = false }: {
           </div>
         ))}
       </div>
-      <div className={`settings-form-grid four${emulator ? " emulator-runtime-grid" : ""}`}>
-        <NumberField label="FPS" value={core.global_settings.fps} min={1} onChange={(value) => onChange({ global_settings: { ...core.global_settings, fps: value } })} />
-        <NumberField label="静音 0/1" value={core.global_settings.audio} min={0} max={1} onChange={(value) => onChange({ global_settings: { ...core.global_settings, audio: value } })} />
-        <NumberField label="Fastplay 0/1" value={core.global_settings.fastplay} min={0} max={1} onChange={(value) => onChange({ global_settings: { ...core.global_settings, fastplay: value } })} />
-        <NumberField label="Cleanmode 0/1" value={core.global_settings.cleanmode} min={0} max={1} onChange={(value) => onChange({ global_settings: { ...core.global_settings, cleanmode: value } })} />
-      </div>
+      <GlobalEmulatorFields
+        className={`settings-form-grid four emulator-bool-grid${emulator ? " emulator-runtime-grid" : ""}`}
+        settings={core.global_settings}
+        onChange={(global_settings) => onChange({ global_settings })}
+      />
     </>
   );
 }
 
 export function RuntimeSettingsSection({
   runtime,
+  opsHealth,
   onChange,
 }: {
   runtime: AppSettingsConfig["runtime"];
+  opsHealth?: OpsHealthResponse | null;
   onChange: (runtime: AppSettingsConfig["runtime"]) => void;
 }) {
   const fieldByKey = Object.fromEntries(RUNTIME_FIELDS.map((field) => [field.key, field])) as Record<
@@ -246,6 +367,7 @@ export function RuntimeSettingsSection({
         <div className="settings-form-grid">
           {loopFields.map(renderField)}
         </div>
+        <HostMemoryConcurrencyWarningNote opsHealth={opsHealth} maxRunningNodes={runtime.max_running_nodes} />
       </SettingCard>
       <SettingCard title="补丁与冷却">
         <div className="settings-form-grid">
@@ -261,50 +383,477 @@ export function RuntimeSettingsSection({
   );
 }
 
+type CoreProbeState = {
+  loading: boolean;
+  result: OpsCoreProbeResponse | null;
+  error: string;
+};
+
+function CoreProbeInlineResult({ state }: { state: CoreProbeState }) {
+  if (state.error) {
+    return (
+      <div className="emulator-probe-error" role="alert">
+        <AlertTriangle size={14} aria-hidden="true" />
+        <span>{state.error}</span>
+      </div>
+    );
+  }
+  const probe = state.result;
+  if (!probe) return null;
+
+  const summaryTone = resolveProbeSummaryTone(probe);
+  const modeMeta = resolveVerifiedRuntimeModeMeta(probe.verified_runtime_mode);
+  const summarySquare = summaryTone === "pass" ? "green" : summaryTone === "warn" ? "yellow" : "red";
+  const summaryLabel = summaryTone === "pass" ? "校验通过" : summaryTone === "warn" ? "部分降级" : "校验未通过";
+  const comLabel = probe.com_baseline_matched === true
+    ? "匹配"
+    : probe.com_baseline_matched === false
+      ? "不匹配（回退原版）"
+      : "未检查";
+
+  return (
+    <div className={`emulator-probe-panel is-${summaryTone}`} role="region" aria-label="工具包校验结果">
+      <div className="emulator-probe-summary">
+        <span className="emulator-probe-verdict">
+          <span className={`sq ${summarySquare}`} aria-hidden="true" />
+          <strong>{summaryLabel}</strong>
+        </span>
+        <span className="emulator-probe-chip mono">
+          工具包 {probe.bundle_version ?? "—"}
+        </span>
+        <span className="emulator-probe-chip mono">
+          磁盘协议 v{probe.disk_tx_protocol_version ?? "—"}
+        </span>
+        <span className={`emulator-probe-chip mono ${probe.python_version_ok ? "is-ok" : "is-fail"}`}>
+          Python {probe.python_version ?? "缺失"}（要求 ≥3.12）
+        </span>
+        <span className={`emulator-probe-chip ${probe.com_baseline_matched === false ? "is-warn" : ""}`}>
+          COM 基线：{comLabel}
+        </span>
+        <span className="emulator-probe-chip">
+          <span className={`sq ${modeMeta.squareTone}`} aria-hidden="true" />
+          <span>{modeMeta.label}</span>
+        </span>
+        <span className="emulator-probe-chip mono">
+          Breakaway：{probe.job_breakaway_verified}
+        </span>
+      </div>
+
+      {probe.checks.length > 0 && (
+        <div className="emulator-probe-checks">
+          {probe.checks.map((check) => {
+            const tone = resolveProbeCheckTone(check, probe);
+            const square = tone === "pass" ? "green" : tone === "warn" ? "yellow" : "red";
+            return (
+              <div className={`emulator-probe-check is-${tone}`} key={check.name}>
+                <span className="emulator-probe-check-name">
+                  <span className={`sq ${square}`} aria-hidden="true" />
+                  <span>{PROBE_CHECK_LABELS[check.name] ?? check.name}</span>
+                </span>
+                <span className="emulator-probe-check-note">{formatProbeCheckNote(check)}</span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {Object.keys(probe.features).length > 0 && (
+        <div className="emulator-probe-features">
+          {Object.entries(probe.features).map(([featureKey, feat]) => (
+            <span
+              key={featureKey}
+              className={`emulator-probe-feature ${feat.available ? "is-available" : "is-unavailable"}`}
+              title={feat.reason || undefined}
+            >
+              <span className={`sq ${feat.available ? "green" : "red"}`} aria-hidden="true" />
+              <span>{PROBE_FEATURE_LABELS[featureKey] ?? featureKey}</span>
+              {!feat.available && feat.reason && (
+                <small>{feat.reason}</small>
+              )}
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function EmulatorSettingsSection({
   paths,
   globalSettings,
   cores,
+  regionKeys = [],
+  hashKeys = [],
   onPathsChange,
   onGlobalChange,
   onCoresChange,
+  onOpenRecognitionSubTab,
 }: {
   paths: AppSettingsConfig["paths"];
   globalSettings: AppSettingsConfig["global_settings"];
   cores: AppSettingsConfig["cores"];
+  regionKeys?: string[];
+  hashKeys?: string[];
   onPathsChange: (paths: AppSettingsConfig["paths"]) => void;
   onGlobalChange: (settings: AppSettingsConfig["global_settings"]) => void;
   onCoresChange: (cores: AppSettingsConfig["cores"]) => void;
+  onOpenRecognitionSubTab?: (subTab: "regions" | "hashes") => void;
 }) {
+  const [probeStates, setProbeStates] = useState<Record<string, CoreProbeState>>({});
+  const [expandedAdvanced, setExpandedAdvanced] = useState<Record<string, boolean>>({});
+  const [customFpsUnlocked, setCustomFpsUnlocked] = useState<Record<string, boolean>>({});
+  const probeControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const controllers = probeControllersRef.current;
+    return () => {
+      mountedRef.current = false;
+      for (const controller of controllers.values()) {
+        controller.abort();
+      }
+      controllers.clear();
+    };
+  }, []);
+
   function updateCore(index: number, patch: Partial<CoreConfig>) {
     onCoresChange(cores.map((core, currentIndex) => currentIndex === index ? keepDraftRowKey(core, { ...core, ...patch }) : core));
+  }
+
+  function updateCoreOps(index: number, core: CoreConfig, opsPatch: Partial<CoreOpsConfig>) {
+    const current = normalizeCoreOps(core.ops);
+    updateCore(index, {
+      ops: {
+        ...current,
+        ...opsPatch,
+      },
+    });
+  }
+
+  function updateCorePerf(index: number, core: CoreConfig, perfPatch: Partial<PerformanceModeConfig>) {
+    const current = normalizeCoreOps(core.ops);
+    updateCoreOps(index, core, {
+      performance_mode: {
+        ...current.performance_mode,
+        ...perfPatch,
+      },
+    });
+  }
+
+  function updateCoreBootFlow(index: number, core: CoreConfig, bootFlowPatch: Partial<BootFlowConfig>) {
+    const current = normalizeCoreOps(core.ops);
+    updateCoreOps(index, core, {
+      boot_flow: {
+        ...current.boot_flow,
+        ...bootFlowPatch,
+      },
+    });
+  }
+
+  async function runCoreProbe(core: CoreConfig) {
+    const key = String(draftRowKey(core));
+    const coreId = core.id.trim();
+    if (!coreId) {
+      setProbeStates((prev) => ({
+        ...prev,
+        [key]: { loading: false, result: null, error: "请先填写 Core ID 再校验工具包。" },
+      }));
+      return;
+    }
+    probeControllersRef.current.get(key)?.abort();
+    const controller = new AbortController();
+    probeControllersRef.current.set(key, controller);
+    setProbeStates((prev) => ({
+      ...prev,
+      [key]: { loading: true, result: null, error: "" },
+    }));
+    try {
+      const result = await probeOpsCore(coreId, controller.signal);
+      if (!mountedRef.current || controller.signal.aborted) return;
+      setProbeStates((prev) => ({
+        ...prev,
+        [key]: { loading: false, result, error: "" },
+      }));
+    } catch (err) {
+      if (!mountedRef.current || controller.signal.aborted) return;
+      setProbeStates((prev) => ({
+        ...prev,
+        [key]: { loading: false, result: null, error: formatOpsInspectError(err, "probe") },
+      }));
+    } finally {
+      if (probeControllersRef.current.get(key) === controller) {
+        probeControllersRef.current.delete(key);
+      }
+    }
   }
 
   return (
     <div className="settings-grid">
       <SettingCard title="核心运行命令路径">
         <div className="settings-grid compact emulator-core-list">
-          {cores.length > 0 ? cores.map((core, index) => (
-            <article className="emulator-core-config" key={draftRowKey(core)}>
-              <header className="emulator-core-header">
-                <div>
-                  <strong>{core.name || core.id || "未命名 core"}</strong>
-                  <span>{core.id || "未填写 Core ID"}</span>
+          {cores.length > 0 ? cores.map((core, index) => {
+            const rowKey = String(draftRowKey(core));
+            const ops = normalizeCoreOps(core.ops);
+            const perf = ops.performance_mode;
+            const showAffinityWarning = shouldShowAffinityWarning({ global_settings: core.global_settings, ops });
+            const showHiddenFpsHideWarning = shouldShowHiddenFpsRequiresHideWarning({ ops });
+            const bootFlowWarnings = findBootFlowWarnings(ops);
+            const launchModeWarning = bootFlowWarnings.find((item) => item.code === "headless_requires_perf_and_toolkit") ?? null;
+            const flowComboWarnings = bootFlowWarnings.filter((item) => item.code !== "headless_requires_perf_and_toolkit");
+            const hiddenFpsPreset: HiddenFpsPresetId = customFpsUnlocked[rowKey] ? "custom" : resolveHiddenFpsPreset(perf);
+            const hiddenFpsErrors = validateHiddenFpsConfig(perf);
+            const probeState = probeStates[rowKey];
+            const advOpen = Boolean(expandedAdvanced[rowKey]);
+
+            return (
+              <article className="emulator-core-config" key={rowKey}>
+                <header className="emulator-core-header">
+                  <div>
+                    <strong>{core.name || core.id || "未命名 core"}</strong>
+                    <span>{core.id || "未填写 Core ID"}</span>
+                  </div>
+                </header>
+                <CorePathsAndGlobalsFields emulator core={core} onChange={(patch) => updateCore(index, patch)} />
+
+                <div className="emulator-toolkit-row">
+                  <div className="emulator-toolkit-input">
+                    <TextField
+                      label="工具包目录（ops.toolkit_dir）"
+                      value={ops.toolkit_dir}
+                      placeholder="例如 D:\Tools\ld5_multibox_kit"
+                      onChange={(value) => updateCoreOps(index, core, { toolkit_dir: value })}
+                    />
+                  </div>
+                  <button
+                    className="secondary-button emulator-probe-btn"
+                    type="button"
+                    disabled={Boolean(probeState?.loading)}
+                    onClick={() => void runCoreProbe(core)}
+                  >
+                    <ShieldCheck size={15} aria-hidden="true" />
+                    <span>{probeState?.loading ? "校验中..." : "校验可用性"}</span>
+                  </button>
                 </div>
-              </header>
-              <CorePathsAndGlobalsFields emulator core={core} onChange={(patch) => updateCore(index, patch)} />
-              <div className="emulator-affinity-row">
-                <label className="sequence-toggle emulator-affinity-toggle">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(core.cpu_affinity_enabled)}
-                    onChange={(event) => updateCore(index, { cpu_affinity_enabled: event.target.checked })}
+                {probeState && (probeState.result || probeState.error) && (
+                  <CoreProbeInlineResult state={probeState} />
+                )}
+
+                <div className="emulator-ops-block">
+                  <LaunchModeSelector
+                    nameKey={rowKey}
+                    value={ops.launch_mode}
+                    warning={launchModeWarning}
+                    onChange={(mode) => updateCoreOps(index, core, {
+                      launch_mode: mode,
+                      hide_window_enabled: mode === "hidden",
+                    })}
                   />
-                  <span>CPU 单核亲和性</span>
-                </label>
-              </div>
-            </article>
-          )) : <div className="empty-inline">当前没有远程核心配置</div>}
+
+                  <div className="emulator-affinity-row">
+                    <label className="sequence-toggle emulator-affinity-toggle">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(core.cpu_affinity_enabled)}
+                        onChange={(event) => updateCore(index, { cpu_affinity_enabled: event.target.checked })}
+                      />
+                      <span>CPU 单核亲和性</span>
+                    </label>
+                    <label className="sequence-toggle emulator-affinity-toggle">
+                      <input
+                        type="checkbox"
+                        checked={ops.graceful_shutdown_enabled}
+                        onChange={(event) => updateCoreOps(index, core, { graceful_shutdown_enabled: event.target.checked })}
+                      />
+                      <span>优雅退场（停机前同步卸载磁盘）</span>
+                    </label>
+                    <label className="sequence-toggle emulator-affinity-toggle">
+                      <input
+                        type="checkbox"
+                        checked={perf.enabled}
+                        onChange={(event) => updateCorePerf(index, core, { enabled: event.target.checked })}
+                      />
+                      <span>性能优化模式（Vulkan v3 + 运行中调优）</span>
+                    </label>
+                  </div>
+
+                  {showAffinityWarning && (
+                    <div className="emulator-affinity-warning" role="status">
+                      <AlertTriangle size={15} aria-hidden="true" />
+                      <span>{CPU_AFFINITY_HIGH_FPS_WARNING}</span>
+                    </div>
+                  )}
+
+                  {showHiddenFpsHideWarning && !advOpen && (
+                    <div className="emulator-affinity-warning" role="status">
+                      <AlertTriangle size={15} aria-hidden="true" />
+                      <span>{HIDDEN_FPS_REQUIRES_HIDE_WARNING}</span>
+                    </div>
+                  )}
+
+                  <div className="emulator-advanced-wrap">
+                    <button
+                      className="emulator-advanced-toggle"
+                      type="button"
+                      aria-expanded={advOpen}
+                      onClick={() => setExpandedAdvanced((prev) => ({ ...prev, [rowKey]: !prev[rowKey] }))}
+                    >
+                      {advOpen ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+                      <span>高级性能选项</span>
+                    </button>
+                    {advOpen && (
+                      <div className="emulator-advanced-body">
+                        <div className="emulator-advanced-grid">
+                          <NumberField
+                            label="维护并发上限（1–4）"
+                            value={ops.maintenance_concurrency}
+                            min={1}
+                            max={4}
+                            onChange={(value) => updateCoreOps(index, core, { maintenance_concurrency: value })}
+                          />
+                          <label className="field-line compact-field">
+                            降采样格式
+                            <select
+                              value={perf.downsample_format}
+                              onChange={(event) => updateCorePerf(index, core, {
+                                downsample_format: event.target.value as DownsampleFormat,
+                              })}
+                            >
+                              {DOWNSAMPLE_FORMAT_OPTIONS.map((option) => (
+                                <option key={option.value} value={option.value}>{option.label}</option>
+                              ))}
+                            </select>
+                          </label>
+                          <div className="emulator-field-with-hint">
+                            <label className="field-line compact-field">
+                              运行中亲和模式
+                              <select
+                                value={perf.affinity_mode}
+                                onChange={(event) => updateCorePerf(index, core, {
+                                  affinity_mode: event.target.value as AffinityMode,
+                                })}
+                              >
+                                {AFFINITY_MODE_OPTIONS.map((option) => (
+                                  <option key={option.value} value={option.value}>{option.label}</option>
+                                ))}
+                              </select>
+                            </label>
+                            <span className="emulator-field-hint">{AFFINITY_MODE_LIVE_SAVE_HINT}</span>
+                          </div>
+                          <label className="field-line compact-field">
+                            隐藏态动态降帧
+                            <select
+                              value={hiddenFpsPreset}
+                              onChange={(event) => {
+                                const nextPreset = event.target.value as HiddenFpsPresetId;
+                                const presetValues = applyHiddenFpsPreset(nextPreset);
+                                if (presetValues) {
+                                  setCustomFpsUnlocked((prev) => ({ ...prev, [rowKey]: false }));
+                                  updateCorePerf(index, core, presetValues);
+                                } else {
+                                  setCustomFpsUnlocked((prev) => ({ ...prev, [rowKey]: true }));
+                                }
+                              }}
+                            >
+                              {HIDDEN_FPS_PRESET_OPTIONS.map((option) => (
+                                <option key={option.value} value={option.value}>{option.label}</option>
+                              ))}
+                            </select>
+                          </label>
+                        </div>
+
+                        {hiddenFpsPreset === "custom" && (
+                          <div className="emulator-hidden-fps-custom">
+                            <div className="emulator-hidden-fps-grid">
+                              <NumberField
+                                label="活跃帧率（0–60）"
+                                value={perf.hidden_active_fps}
+                                min={0}
+                                max={60}
+                                onChange={(value) => updateCorePerf(index, core, { hidden_active_fps: value })}
+                              />
+                              <NumberField
+                                label="静置帧率（0–60）"
+                                value={perf.hidden_idle_fps}
+                                min={0}
+                                max={60}
+                                onChange={(value) => updateCorePerf(index, core, { hidden_idle_fps: value })}
+                              />
+                              <NumberField
+                                label="静置延时（0–60000 ms）"
+                                value={perf.hidden_idle_delay_ms}
+                                min={0}
+                                max={60000}
+                                onChange={(value) => updateCorePerf(index, core, { hidden_idle_delay_ms: value })}
+                              />
+                            </div>
+                            {hiddenFpsErrors.length > 0 && (
+                              <div className="emulator-inline-validation" role="alert">
+                                <AlertTriangle size={14} aria-hidden="true" />
+                                <span>{hiddenFpsErrors[0]}</span>
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {showHiddenFpsHideWarning && (
+                          <div className="emulator-affinity-warning" role="status">
+                            <AlertTriangle size={15} aria-hidden="true" />
+                            <span>{HIDDEN_FPS_REQUIRES_HIDE_WARNING}</span>
+                          </div>
+                        )}
+
+                        <div className="emulator-advanced-toggles">
+                          <label className="sequence-toggle">
+                            <input
+                              type="checkbox"
+                              checked={perf.etc_to_bc}
+                              onChange={(event) => updateCorePerf(index, core, { etc_to_bc: event.target.checked })}
+                            />
+                            <span>ETC 转 BC 纹理</span>
+                          </label>
+                          <label className="sequence-toggle">
+                            <input
+                              type="checkbox"
+                              checked={perf.skip_minimized_present}
+                              onChange={(event) => updateCorePerf(index, core, { skip_minimized_present: event.target.checked })}
+                            />
+                            <span>最小化跳过 Present</span>
+                          </label>
+                          <label className="sequence-toggle">
+                            <input
+                              type="checkbox"
+                              checked={perf.tune_running}
+                              onChange={(event) => updateCorePerf(index, core, { tune_running: event.target.checked })}
+                            />
+                            <span>运行中异步调优</span>
+                          </label>
+                          <label className="sequence-toggle">
+                            <input
+                              type="checkbox"
+                              checked={perf.allow_third_party_layers}
+                              onChange={(event) => updateCorePerf(index, core, { allow_third_party_layers: event.target.checked })}
+                            />
+                            <span>允许第三方 Vulkan 层</span>
+                          </label>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  <BootFlowEditor
+                    nameKey={rowKey}
+                    bootFlow={ops.boot_flow}
+                    warnings={flowComboWarnings}
+                    regionKeys={regionKeys}
+                    hashKeys={hashKeys}
+                    onChange={(patch) => updateCoreBootFlow(index, core, patch)}
+                    onOpenRecognitionSubTab={onOpenRecognitionSubTab}
+                  />
+                </div>
+              </article>
+            );
+          }) : <div className="empty-inline">当前没有远程核心配置</div>}
         </div>
       </SettingCard>
       <SettingCard title="默认路径模板">
@@ -320,12 +869,11 @@ export function EmulatorSettingsSection({
         </div>
       </SettingCard>
       <SettingCard title="默认全局模拟器设置">
-        <div className="settings-form-grid four emulator-runtime-grid emulator-default-runtime-grid">
-          <NumberField label="FPS" value={globalSettings.fps} min={1} onChange={(value) => onGlobalChange({ ...globalSettings, fps: value })} />
-          <NumberField label="静音 0/1" value={globalSettings.audio} min={0} max={1} onChange={(value) => onGlobalChange({ ...globalSettings, audio: value })} />
-          <NumberField label="Fastplay 0/1" value={globalSettings.fastplay} min={0} max={1} onChange={(value) => onGlobalChange({ ...globalSettings, fastplay: value })} />
-          <NumberField label="Cleanmode 0/1" value={globalSettings.cleanmode} min={0} max={1} onChange={(value) => onGlobalChange({ ...globalSettings, cleanmode: value })} />
-        </div>
+        <GlobalEmulatorFields
+          className="settings-form-grid four emulator-bool-grid emulator-runtime-grid emulator-default-runtime-grid"
+          settings={globalSettings}
+          onChange={onGlobalChange}
+        />
       </SettingCard>
     </div>
   );

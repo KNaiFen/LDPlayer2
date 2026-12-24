@@ -216,6 +216,7 @@ def activate_backend_test_isolation() -> BackendTestIsolation:
         indexes: object | None = None,
         config: AppConfig | None = None,
         proxy_route_resolver=None,
+        admission=None,
     ) -> object:
         next_config = config or getattr(commands, "config", None)
         if next_config is None:
@@ -223,6 +224,7 @@ def activate_backend_test_isolation() -> BackendTestIsolation:
         fake_commands = FakeCommands(next_config, registry=getattr(commands, "registry", None))
         return real_task_center(
             commands=fake_commands, indexes=indexes, config=next_config, proxy_route_resolver=proxy_route_resolver,
+            admission=admission,
         )
 
     def create_fake_notification_service(*args: object, **kwargs: object) -> object:

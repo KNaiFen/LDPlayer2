@@ -584,6 +584,7 @@ class CoreAgentTestModeTests(unittest.IsolatedAsyncioTestCase):
         affinity = GatedAffinityController()
         agent.commands = commands  # type: ignore[assignment]
         agent.cpu_affinity = affinity  # type: ignore[assignment]
+        agent.ops.gate.list2 = AsyncMock(return_value={})
 
         launch = await asyncio.wait_for(agent._handle_command("launch", {"node_id": 1}), timeout=0.2)
         reboot = await asyncio.wait_for(agent._handle_command("reboot", {"node_id": 2}), timeout=0.2)
@@ -1149,6 +1150,56 @@ class CoreAgentTestModeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([call.args for call in raw.clear_serial_cache.call_args_list], [(1,), (1,)])
             h264.clear_serial_cache.assert_not_called()
 
+    async def test_screenshot_inspect_rejects_small_host_shm_and_accepts_usable_dimensions(self) -> None:
+        def frame(width: int, height: int) -> bytes:
+            return struct.pack("<III", width, height, 3) + bytes(width * height * 3)
+
+        small_raw = frame(510, 287)
+        full_raw = frame(1280, 720)
+        with tempfile.TemporaryDirectory() as root:
+            paths = replace(test_paths(), temp_folder=root, temp_screenshots=str(Path(root) / "shared"))
+            host = SimpleNamespace(capture_raw=AsyncMock(side_effect=[small_raw, full_raw, small_raw]))
+            adb = SimpleNamespace(capture_raw=AsyncMock(return_value=full_raw))
+            agent = CoreAgent(replace(test_config(), paths=paths), raw_live_capturer=adb)
+            agent.commands = SimpleNamespace(paths=paths)
+            agent._active_host_shm_capturer = Mock(return_value=host)
+            full_image = np.zeros((720, 1280, 3), dtype=np.uint8)
+            agent._inspect_frame_cache[1] = ("baseline", full_image, len(full_raw), "captured")
+            detection = {
+                "regions": {"full": [0, 0, 1279, 719]},
+                "rules": [{
+                    "id": "same", "conditions": [{"type": "image_distance", "region": "full", "max_distance": 0}],
+                    "action": {"type": "ignore"},
+                }],
+            }
+            payload = {"screenshot_name": "small_rejected", "previous_screenshot_name": "baseline",
+                       "detection": detection}
+
+            rejected = await agent._screenshot_inspect(1, payload)
+            self.assertEqual(rejected["capture_mode"], "raw")
+            self.assertEqual(host.capture_raw.await_count, 1)
+            self.assertEqual(adb.capture_raw.await_count, 1)
+
+            agent._inspect_frame_cache[1] = ("baseline", full_image, len(full_raw), "captured")
+            accepted = await agent._screenshot_inspect(1, {**payload, "screenshot_name": "full_accepted"})
+            self.assertEqual(accepted["capture_mode"], "host_shm")
+            self.assertEqual(adb.capture_raw.await_count, 1)
+
+            agent._inspect_frame_cache[1] = ("baseline", full_image, len(full_raw), "captured")
+            small_region = {
+                "regions": {"window": [0, 0, 509, 286]},
+                "rules": [{
+                    "id": "same", "conditions": [{"type": "image_distance", "region": "window", "max_distance": 0}],
+                    "action": {"type": "ignore"},
+                }],
+            }
+            mismatch = await agent._screenshot_inspect(
+                1, {**payload, "screenshot_name": "size_mismatch", "detection": small_region},
+            )
+            self.assertEqual(mismatch["capture_mode"], "raw")
+            self.assertEqual(host.capture_raw.await_count, 3)
+            self.assertEqual(adb.capture_raw.await_count, 2)
+
     async def test_inspection_raw_png_pixels_phash_and_actions_match_across_capture_modes(self) -> None:
         bgr, raw, png = detailed_test_frame()
         region = (3, 2, 38, 21)
@@ -1211,6 +1262,7 @@ class CoreAgentTestModeTests(unittest.IsolatedAsyncioTestCase):
             agent = CoreAgent(replace(test_config(), paths=paths), raw_live_capturer=SimpleNamespace(capture_raw=AsyncMock(return_value=raw)))
             commands = ("launch", "quit", "reboot", "quitall", "delete_number_temp_files", "delete_all_temp_files")
             agent.commands = SimpleNamespace(paths=paths, **{name: AsyncMock() for name in commands})
+            agent.ops.gate.list2 = AsyncMock(return_value={})
             for node_id in range(1, 34):
                 await agent._handle_command("screenshot_inspect", {"node_id": node_id, "screenshot_name": f"{node_id}_old"})
             self.assertEqual(list(agent._inspect_frame_cache), list(range(2, 34)))
@@ -1225,6 +1277,11 @@ class CoreAgentTestModeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(result["inspection"]["details"]["previous_exists"])
                     if command in {"quitall", "delete_all_temp_files"}:
                         self.assertEqual(list(agent._inspect_frame_cache), [33])
+                    if command in {"launch", "reboot"}:
+                        watchers = tuple(agent.ops.gate._watchers)
+                        for task in watchers:
+                            task.cancel()
+                        await asyncio.gather(*watchers, return_exceptions=True)
 
     async def test_inspection_cache_keeps_two_rounds_for_forty_online_nodes_and_shrinks(self) -> None:
         _, raw, _ = detailed_test_frame()

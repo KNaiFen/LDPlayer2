@@ -1,5 +1,5 @@
 import React from "react";
-import { Activity, Grid2X2, LogOut, Network, Settings } from "lucide-react";
+import { Activity, Grid2X2, LogOut, Network, Settings, Wrench } from "lucide-react";
 import type { Page } from "./types";
 
 export function Sidebar({
@@ -45,6 +45,17 @@ export function Sidebar({
       >
         <Network size={18} aria-hidden="true" />
         <span>代理</span>
+      </button>
+      <button
+        className={`nav-item ${page === "ops" ? "active" : ""}`.trim()}
+        type="button"
+        title="运维"
+        aria-label="运维"
+        aria-current={page === "ops" ? "page" : undefined}
+        onClick={() => onPageChange("ops")}
+      >
+        <Wrench size={18} aria-hidden="true" />
+        <span>运维</span>
       </button>
       <button
         className={`nav-item ${page === "settings" ? "active" : ""}`.trim()}

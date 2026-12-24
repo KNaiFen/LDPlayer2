@@ -9,15 +9,18 @@ LDPlayer2 控制台用于集中管理 Windows 多开雷电模拟器（LDPlayer�
 - **多机集中管理**：支持本机单机运行，也支持公网控制台 + 多台远程核心机器（核心端主动连接后端，无需核心机器拥有公网 IP）。
 - **分时段多轮调度**：按运行计划（Plan）、模式序列（Mode Sequence）与节点级时间窗口自动调度，支持优先级、冷却时间、多轮循环及启动后主动任务（启动应用、等待、点击）。
 - **卡死识别与自愈**：在核心机器本地通过截图识别判断正常/卡死/异常画面，按规则自动点击、成功退出或重启模拟器。
-- **实时预览与时间轴**：支持节点卡片实时缩略图、1 秒级直播和 7 天节点事件回看。时间线可按自然日筛选、在宽幅放大悬浮窗中精细浏览，悬停事件可看当天序次。
+- **实时预览与时间轴**：支持节点卡片实时缩略图、交互式实时直播（支持 H.264/JPEG WebSocket 推流与键鼠操控，旧端自动回退 1 秒级 HTTP 轮询）和 7 天节点事件回看。时间线可按自然日筛选、在宽幅放大悬浮窗中精细浏览，悬停事件可看当天序次。
+- **运维自动化与分发中心**：内置独立「运维」主页签（5 子页），支持统一动态槽位维护队列与双向 Launch Gate、手动/定时维护窗虚拟机硬盘瘦身与验活后备份清理、LD5 Vulkan 性能优化/隐身/优雅退场/客机裁剪/宿主机 8 键去广告、物料版本库与通用 APK 批量安装（含可选 ADB 自动点击雷电 5 超级用户授权弹窗）及零侵入 `XX_Executor` 原位脚本推送，并提供子系统健康监控与脱敏诊断包导出。
+- **独立代理网关**：支持 Core 级 Shadowsocks→SOCKS5/Direct 独立代理网关托管、出口健康探测、VPS DDNS 同步与节点端口/线路绑定，Core 源码重启不中断转发。
 - **历史查询**：卡死截图可按节点和类型筛选；卡死截图与最近事件历史自动补全最新 2,000 条，可继续分批加载。
 - **配置安全与通知**：支持网页端热更新配置、保存前差异预览、分页查看和回滚备份、损坏自愈、SMTP 邮件告警和日报通知，以及 Windows 模拟器 CPU 单核亲和性。
 
 ## 运行环境
 
 - **操作系统**：Windows（已安装雷电模拟器，并可用 `ldconsole.exe` / `ld.exe` 正常控制）。
-- **Python**：3.11、3.12 或 3.13。
+- **Python**：3.11、3.12 或 3.13（若核心机接入 LD5 独立工具包 `ld5_kit_bundle/`，工具包要求 Python 3.12+ 与 PowerShell 7.2+）。
 - **Node.js**：Node.js 20.19+ 或 22.12+（仅构建网页前端时需要；纯远程核心机器不需要 Node.js）。
+- **Android SDK 与 Java（可选）**：仅在使用网页 APK 上传/验签与批量安装时需要，在后端与执行安装的核心机配置 `LDPLAYER2_ANDROID_SDK_ROOT` 与 `JAVA_HOME` 即可（缺工具时不影响 `.xsp`/`.lua` 脚本分发）。
 - **终端**：PowerShell。
 - **默认端口**：控制台 Web 与后端服务共用 `8000` 端口。
 
@@ -46,6 +49,7 @@ Copy-Item .\config.example.json .\config.json
 - `console.auth_username` / `console.auth_password`：登录控制台的账号与密码（模板故意留空，没有默认密码）。若后端监听非本机地址（如 `0.0.0.0`），密码长度至少 12 位，且不能是纯数字或与用户名相同。
 - `cores[0].paths`：改为你本机 LDPlayer 的真实可执行文件与截图目录路径。
 - `cores[0].token`：核心端连接后端的密钥（至少 32 字节随机数据生成的 43～256 位 URL-safe 字符串；也可启动后在网页 Settings 新增或轮换时点击按钮生成）。
+- `cores[0].ops`（可选）：配置 LD5 独立工具包目录（`toolkit_dir`）、隐身启动、优雅退场、维护并发、Vulkan 性能优化模式及定时瘦身维护窗；旧配置可省略，功能开关默认关闭。
 - `nodes`：检查各节点的 `core_id`（对应 `cores[].id`，示例为 `Core_1`）、`node_id`（模拟器编号，`id` 须等于 `node_id`）、`plan_id`（使用的运行计划）与 `automation_enabled`（是否参与自动调度）。
 
 3. 从模板创建核心代理配置文件 `core_agent.json`：
@@ -110,6 +114,8 @@ python .\scripts\supervise_process.py --role backend --settings .\config.json --
 ```powershell
 python .\scripts\supervise_process.py --role core --settings .\core_agent.json -- python .\run_core_agent.py --config .\core_agent.json
 ```
+
+> 托管进程与命名 `SupervisorJob`：`scripts/supervise_process.py` 在 Windows 下会自动创建命名 `SupervisorJob`（开启 `KILL_ON_JOB_CLOSE | BREAKAWAY_OK`，并通过 `LDPLAYER2_SUPERVISOR_JOB_NAME` 传入子进程），在 Windows Terminal 等嵌套桌面 Job 环境下也能准确探针验证脱离状态，保障运行中的模拟器与 Vulkan 隔离 `LdVBoxSVC` 在后端/核心热重启时不掉线。
 
 核心代理日志默认写入 `data/logs/core_agent_<core_id>.log`（默认级别为 `WARNING`，只记录告警与错误；排障需要查看详细连接与命令过程时，可追加 `--file-log-level INFO`）。
 
@@ -214,8 +220,9 @@ npm.cmd --prefix frontend run build
 ### 控制台页面总览
 
 - **Dashboard（总览）**：查看任务中心状态、总体健康、队列压力、当前窗口进度、异常排行、平均运行时长、调度预演、预览健康与最近运维事件，控制任务中心启动/停止/暂停/继续。
-- **Nodes（节点）**：按核心查看节点卡片、实时预览、筛选状态，点开节点详情可查看计划上下文、卡死检测日志、7 天时间轴、历史截图与 1 秒级正式直播，或手动执行启动、退出、重启、截图与设置额外运行时间段（危险操作前会展示调度影响预览）。
+- **Nodes（节点）**：按核心查看节点卡片、实时预览、筛选状态，点开节点详情抽屉可查看计划上下文、卡死检测日志、7 天时间轴、历史截图与交互式实时直播（支持 H.264/JPEG 推流与点击/滑动/按键操控），手动执行启动、退出、重启、截图、设置额外运行时间段（危险操作前会展示调度影响预览），以及发起单节点快捷运维（单机瘦身、安装 APK、推送脚本、客机裁剪/还原）。
 - **Proxy（代理）**：按核心查看独立代理网关运行状态、活跃 TCP/UDP 连接、出口 10m/1h/24h/7d 健康率与探测失败率、手工/自动禁用状态及公网 IP DDNS 同步情况，支持立即探测、立即同步 DDNS、手工禁用/解除出口、受控重启代理网关以及二次确认导出单节点 VPS Receiver 配置。
+- **Ops（运维）**：包含 5 个子页（顶栏右上角常驻健康/报错角标直达）——**任务队列**（动态槽位、双向 Launch Gate、取消/重试/恢复）、**硬盘瘦身**（在线大小、离线审计、手动/定时维护窗瘦身与验活后受控备份清理）、**模拟器优化**（Vulkan 性能模式状态、宿主机 8 键去广告与防火墙审计、客机 Tier 1–3 裁剪/还原）、**物料与分发**（上传 `.apk`/`.xsp`/`.lua` 物料版本库、通用 APK 批量安装[含可选 ADB 控件树自动点击雷电 5 超级用户授权弹窗]与零侵入 `XX_Executor` 原位脚本推送）、**系统健康与日志**（子系统健康与 Job Breakaway 探针、单子系统/受控 Core 进程重启、结构化错误日志筛选与脱敏诊断包导出）。
 - **Settings（设置）**：分为 9 个标签页——常用设置、调度设置、运行参数、模拟器与路径、控制台与安全、通知与邮件、卡死检测与点击、节点配置、代理网络；支持保存前差异对比以及一键从历史备份回滚。
 
 ### 任务中心四种操作
@@ -241,7 +248,7 @@ npm.cmd --prefix frontend run build
 ### 预览图与直播行为
 
 - **压缩位置（`preview_compression_mode`）**：`core` 表示核心机器压成 JPG 后上传（更省带宽）；`backend` 表示核心直传 PNG、由后端压缩（减轻核心机器 CPU，适合局域网）。
-- **临时直播图**：可见节点卡片按活跃间隔请求临时图，点开节点详情的正式直播固定每秒请求 1 次（仅正式直播期间会暂停普通定时预览，关闭后自动恢复，且卡死识别始终保持最高优先级）。临时图不进入历史目录。
+- **临时直播图与正式直播**：可见节点卡片按活跃间隔请求临时图；点开节点详情的正式直播优先走独立 WebSocket 推流（支持 H.264 fMP4 与自适应帧率 JPEG 及点击/滑动/按键操控，旧核心或不支持的浏览器自动回退 1 秒级 HTTP 轮询）。仅正式直播期间会暂停普通定时预览，关闭后自动恢复，且卡死识别始终保持最高优先级。临时图与直播帧均不进入历史目录。
 - **自动降频与保留**：无人打开浏览器页面时，普通预览自动降频（默认 1 小时 1 次）；已停止节点保留最后一张图。历史预览默认每节点保留 `360` 张，节点时间轴事件默认保留 `7` 天。
 
 ## 常用配置说明
@@ -253,6 +260,7 @@ npm.cmd --prefix frontend run build
 | 配置段 | 常见用途与关键规则 |
 | --- | --- |
 | `cores` | 远程核心列表：每项含 `id`、`name`、`token`、LDPlayer `paths`、`global_settings` 及可选 `cpu_affinity_enabled`（Windows CPU 单核亲和性）。 |
+| `cores[].ops` | 每核心的工具包路径、隐身启动、优雅退场、维护并发与性能优化设置；定时瘦身维护窗由后端按本地时间调度。旧配置可省略此项，功能开关默认关闭。 |
 | `console` | 登录账号密码、前端静态目录、CORS、预览图质量/尺寸/压缩位置/间隔、自动重启开关与“后端启动时自动运行任务中心”开关。 |
 | `runtime` | 最大并发节点数、截图识别间隔、循环间隔、冷却分钟数、随机等待与最小截图字节数。 |
 | `nodes` | 节点列表：唯一身份为 `core_id:node_id`（`id` 须等于 `node_id`）；**列表顺序影响普通任务调度优先级**；`automation_enabled: false` 不参与自动调度；`runtime_windows: null` 表示无额外时段限制。 |
@@ -260,6 +268,12 @@ npm.cmd --prefix frontend run build
 | `notifications` | SMTP 邮件通道、默认收件人与告警/日报策略，可在 Settings“通知与邮件”中配置并发送测试邮件。 |
 | `proxy` | 可选的 Core 级独立代理网关配置：共享 SOCKS5 出口库、共享 VPS DDNS Receiver 库与按核心显式绑定的 Shadowsocks 端口段、固定槽位防漂移策略、屏蔽规则、出口健康监控及来源 IP 同步配置（默认关闭，凭据在网页端脱敏不回显）。 |
 | `hash_list` / `screenshot_detection` / `click_targets` | 截图识别哈希、裁剪区域、按顺序匹配的规则动作（`quit_success` / `reboot` / `click` / `warn` / `ignore`）与点击坐标。 |
+
+### 接入 LD5 独立工具包与运维分发环境
+
+- **LD5 独立工具包（`ld5_kit_bundle/`）**：将 `Emulator_Sandbox_RE` 导出的预编译只读工具包 `ld5_kit_bundle/`（当前版本 `2026.12.4`、`disk_tx_protocol_version: 2`）拷贝到目标核心机器。在「设置 → 模拟器与路径」填写该核心的 `cores[].ops.toolkit_dir` 并保存，再点「校验可用性」查看分项结果。工具包可只读部署，无需源码或现场编译；核心机需 PowerShell 7.2+ 与 Python 3.12+，磁盘写入与恢复要求工具包的 `disk_tx_protocol_version` 至少为 `2`。配置示例见 [config.example.json](config.example.json)。
+- **APK 上传验签与批量安装**：网页上传 `.apk` 及核心机执行安装需可定位 Android SDK 工具（`apkanalyzer`/`aapt2`/`aapt` 与 `apksigner`）及 Java。推荐在后端与目标核心机显式配置环境变量 `LDPLAYER2_ANDROID_SDK_ROOT` 与 `JAVA_HOME`（若复用上层共享 Android 环境，**勿在运行 `LDPlyaer2` 时 dot-source `env.ps1`**，以免其设置 `ADB_SERVER_SOCKET=tcp:5038` 覆盖雷电默认 `5037` ADB 通道；缺少工具时仅禁用 APK 能力，`.xsp`/`.lua` 脚本分发仍正常可用）。
+- **APK 安装可选 Root 自动确认**：在「运维 → 物料与分发」下发 APK 时，勾选实例 Root 检查后可额外勾选「自动确认应用 ROOT」——Core 在安装核验后启动应用，并通过 ADB 控件树自动点击已实测的雷电 5 简体中文超级用户「永久记住并允许」弹窗（`XX_Executor` 另校验 `preferredBackend=ROOT`）；无法识别弹窗时保留安装成功并单独回报结果，不影响安装主流程。
 
 ### Core Token 安全轮换
 

@@ -523,7 +523,8 @@ def make_proxy_router(
         return {
             "ss_provision_supported": bool(connection and registry.is_current_connection(connection)
                                            and not connection.capabilities.get("test_mode")
-                                           and connection.capabilities.get("ss_provision_v1") is True),
+                                           and connection.capabilities.get("ops_v1") is True
+                                           and "proxy_bind" in connection.capabilities.get("ops_features", ())),
             "binding_summary": binding_summary(core_id) if binding_summary else None,
         }
 

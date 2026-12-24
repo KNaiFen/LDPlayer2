@@ -52,9 +52,10 @@ def seeded_backend_client(preset: str = "smoke", **options: Any) -> Iterator[Tes
             ("task_center", center), ("operational_events", events), ("notification_service", notifications),
             ("config_backups", ConfigBackupStore(root / "data" / "config_backups")),
             ("active_auth_tokens", set()), ("login_attempts", {}),
-            ("proxy_bindings", api._new_proxy_binding_service(BindingState(root / "data" / "proxy_bindings_state.json"))),
         ):
             stack.enter_context(patch.object(api, name, value))
+        bindings = api._new_proxy_binding_service(BindingState(root / "data" / "proxy_bindings_state.json"))
+        stack.enter_context(patch.object(api, "proxy_bindings", bindings))
         api.active_auth_tokens.clear()
         api.read_snapshot_cache.invalidate()
         try:

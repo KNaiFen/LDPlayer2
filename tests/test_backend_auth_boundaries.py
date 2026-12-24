@@ -219,6 +219,7 @@ class BackendManagementAuthBoundaryTests(unittest.TestCase):
             ("POST", "/auth/logout"),
             ("POST", "/cores/{core_id}/nodes/{node_id}/preview"),
             ("POST", "/cores/{core_id}/nodes/{node_id}/live-preview"),
+            ("GET", "/cores/{core_id}/ops/artifacts/{artifact_id}"),
         }
         missing: list[str] = []
         for route in api.app.routes:
@@ -237,6 +238,24 @@ class BackendManagementAuthBoundaryTests(unittest.TestCase):
                     missing.append(f"{method} {route.path} is not protected")
 
         self.assertEqual(missing, [])
+
+    def test_only_exact_artifact_download_uses_core_auth(self) -> None:
+        exact = "/cores/core-1/ops/artifacts/art-1"
+        self.assertFalse(api._requires_auth(exact, "GET"))
+        for method, path in (("POST", exact), ("DELETE", exact), ("HEAD", exact),
+                             ("POST", "/cores/core-1/ops/artifacts/preview"),
+                             ("GET", exact + "/"), ("GET", exact + "/more"),
+                             ("GET", "/cores/core-1/ops/jobs"),
+                             ("GET", "/cores/core-1/ops/artifacts"), ("GET", "/ops/artifacts")):
+            with self.subTest(method=method, path=path):
+                self.assertTrue(api._requires_auth(path, method))
+        with TestClient(api.app) as client:
+            self.assertEqual(client.get(exact).json()["detail"]["code"], "invalid_core_token")
+            core = api.config.cores[0]
+            actual = f"/cores/{core.id}/ops/artifacts/art-1"
+            forbidden = client.get(actual, headers={"X-Core-Token": core.token})
+            self.assertEqual(forbidden.status_code, 403)
+            self.assertEqual(forbidden.json()["detail"]["code"], "artifact_download_forbidden")
 
     def test_selected_management_routes_return_401_without_session(self) -> None:
         cases = [

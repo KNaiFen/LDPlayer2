@@ -310,7 +310,7 @@ export function formatLiveStreamTelemetry(params: {
     }
     const modeLabel = params.captureMode === "h264" || params.codec === "h264"
       ? "WS H.264"
-      : params.captureMode === "raw"
+      : params.captureMode === "raw" || params.captureMode === "host_shm"
         ? "WS 原始流"
         : params.captureMode === "fallback_png"
           ? "WS 兼容抓帧"

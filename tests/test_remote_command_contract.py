@@ -101,6 +101,12 @@ class CommandProcessContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(str(failure.exception), "command exited with exit code 7")
         self.assertEqual(failure.exception.signed_return_code, 7)
         self.assertEqual(failure.exception.stdout, "result details")
+        self.assertEqual(failure.exception.stderr, "failed")
+
+        with self.assertRaises(utils.CommandExecutionError) as quiet_failure:
+            await utils.async_run_exec(argv, timeout=3, log_output=False)
+        self.assertEqual(quiet_failure.exception.stdout, "<empty>")
+        self.assertEqual(quiet_failure.exception.stderr, "failed")
 
     async def test_structured_exec_preserves_arguments_without_using_shell(self) -> None:
         literal = "$(this-must-not-run); & |"

@@ -46,6 +46,11 @@ class NodeEvent:
     result_future: Any | None = field(default=None, repr=False)
 
 
+@dataclass(frozen=True)
+class LaunchDeferred:
+    reason: str = "launch_gate_busy"
+
+
 @dataclass
 class NodeActionResult:
     accepted: bool
@@ -53,3 +58,4 @@ class NodeActionResult:
     index: int
     state: NodeState
     payload: dict[str, Any] = field(default_factory=dict)
+    deferred: LaunchDeferred | None = None

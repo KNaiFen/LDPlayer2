@@ -1,4 +1,4 @@
-"""Plan proxy bindings and coordinate one maintenance job across the console."""
+"""Plan proxy bindings and project maintenance jobs into the existing proxy UI."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ from hashlib import sha256
 import json
 from pathlib import Path
 from typing import Literal
-from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt
@@ -17,12 +16,10 @@ from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 from ldplayer2_core.config import AppConfig
 from ldplayer2_core.config_recovery import last_good_config_path, load_json_config, write_json_with_last_good
 from ldplayer2_core.identity import NodeKey
-from ldplayer2_core.logger import log
 from ldplayer2_core.proxy_config import (
     CoreProxyConfig, build_core_gateway_payload, gateway_config_version, parse_ss_client_host,
     proxy_config_to_public_raw,
 )
-from ldplayer2_core.remote_commands import RemoteCoreError
 
 from .proxy_service import bound_egress_names, live_proxy_status
 
@@ -275,7 +272,8 @@ _TERMINAL = {"completed", "failed", "cancelled"}
 
 
 class ProxyBindingService:
-    def __init__(self, state: BindingState, get_config, get_registry, get_task_center, config_lock, apply, broadcast):
+    def __init__(self, state: BindingState, get_config, get_registry, get_task_center, config_lock, apply, broadcast,
+                 ops):
         self.state = state
         self.get_config = get_config
         self.get_registry = get_registry
@@ -283,38 +281,7 @@ class ProxyBindingService:
         self.config_lock = config_lock
         self.apply = apply
         self.broadcast = broadcast
-        self.worker: asyncio.Task | None = None
-        self.wake = asyncio.Event()
-        self.cancel_requested = False
-
-    def restore_guard(self) -> bool:
-        job = self.state.job
-        if not job or job["state"] in _TERMINAL:
-            return False
-        self._guard(job["core_id"], job.get("target_node_id"))
-        if job["state"] != "recovery_required":
-            self._update(state="recovery_required", recovery_required=True,
-                         error="backend restarted before maintenance completed")
-        return True
-
-    async def shutdown(self) -> None:
-        if self.worker and not self.worker.done():
-            self.worker.cancel()
-            await asyncio.gather(self.worker, return_exceptions=True)
-        if self.state.job and self.state.job["state"] not in _TERMINAL | {"recovery_required"}:
-            self._update(state="recovery_required", error="backend shut down before maintenance completed")
-
-    def _update(self, **changes) -> dict:
-        if self.state.job and all(self.state.job.get(key) == value for key, value in changes.items()):
-            return self.state.job
-        job = {**(self.state.job or {}), **changes, "updated_at": datetime.now().isoformat()}
-        self.state.save(active_job=job)
-        return job
-
-    def _guard(self, core_id: str, node_id: int | None = None) -> None:
-        self.get_task_center().set_maintenance_guard(
-            True, core_id=core_id, target_node_key=f"{core_id}:{node_id}" if node_id is not None else None,
-        )
+        self.ops = ops
 
     def _core(self, core_id: str, *, configured: bool = True) -> CoreProxyConfig | None:
         config = self.get_config()
@@ -329,19 +296,27 @@ class ProxyBindingService:
         conn = self.get_registry().connections.get(core_id)
         if conn is None or not self.get_registry().is_current_connection(conn):
             raise HTTPException(503, "Core is offline")
-        if conn.capabilities.get("test_mode") or conn.capabilities.get("ss_provision_v1") is not True:
+        if conn.capabilities.get("test_mode") or not self.ops._supports(conn, "proxy_bind"):
             raise HTTPException(409, "Core does not support Shadowsocks provisioning")
         return conn
 
     async def _preflight(self, core_id: str) -> dict | None:
         try:
-            connection = self._connection(core_id)
-            result = await self.get_registry().request(core_id, "ss_provision_preflight", timeout=10)
-        except (HTTPException, RemoteCoreError):
+            self._connection(core_id)
+            result = await self.ops.inspect(core_id)
+        except HTTPException:
             return None
-        if self.get_registry().connections.get(core_id) is not connection:
-            return None
-        return result
+        state, status, _ = live_proxy_status(core_id, self.get_registry())
+        return {
+            "ok": result["records_status"]["ok"] and not result["pending_recovery"],
+            "list2_ok": True, "list2_error": None, "running_instances": result["running_instances"],
+            "records_status": result["records_status"],
+            "recovery_state": {"pending": result["pending_recovery"], "conflict": result["launch_gate"] == "conflict",
+                               "node_id": result.get("legacy_node_id"), "job_id": None, "error": None},
+            "gateway_status": {**{key: status.get(key) for key in
+                                  ("active_config_version", "desired_config_version", "restart_required",
+                                   "last_apply_error", "config_error")}, "state": state},
+        }
 
     def _plan(self, core_id: str, body: BindingRequest, sample: dict | None = None) -> dict:
         self._core(core_id)
@@ -370,21 +345,12 @@ class ProxyBindingService:
             })
         return plan
 
-    async def _finish(self, state: str, **changes) -> dict:
-        job = self._update(state=state, recovery_required=False, **changes)
-        tc = self.get_task_center()
-        tc.set_maintenance_guard(False)
-        if job["prior_task_center_state"] == "running":
-            await tc.resume()
-        return job
-
     async def sync(self, core_id: str, body: BindingCommit) -> dict:
         self._core(core_id)
         self._connection(core_id)
         if body.mode == "routes_only":
             raise HTTPException(422, "use bindings/routes for a route-only update")
-        tc = self.get_task_center()
-        tc.check_maintenance_admission()
+        self.get_task_center().check_maintenance_admission()
         sample = await self._preflight(core_id)
         if sample is None:
             raise HTTPException(503, "Core did not acknowledge the binding preflight")
@@ -394,7 +360,7 @@ class ProxyBindingService:
             raise HTTPException(409, {"message": "boot script records cannot be protected",
                                       "errors": sample["records_status"]["errors"]})
         async with self.config_lock:
-            tc.check_maintenance_admission()
+            self.get_task_center().check_maintenance_admission()
             self._connection(core_id)
             core = self._core(core_id)
             plan = self._commit_plan(core_id, body, sample)
@@ -402,36 +368,16 @@ class ProxyBindingService:
                 raise HTTPException(422, "ss_client_host and a Shadowsocks password are required")
             if not core.enabled:
                 raise HTTPException(409, "proxy gateway is disabled")
-            self._guard(core_id)
-            try:
-                self._update(
-                    job_id=uuid4().hex, core_id=core_id, state="preparing", prior_task_center_state=tc.lifecycle_state,
-                    sync_target_node_ids=plan["sync_target_node_ids"], target_node_id=None, results=[],
-                    recovery_required=False, error=None, running_business_nodes=[], occupied_count=0,
-                    unavailable_core_ids=[], created_at=datetime.now().isoformat(),
-                )
-                await self.apply(core_id, {
-                    key: plan[key] for key in ("node_ports", "slot_overrides", "ss_client_host", "allocation_strategy")
-                })
-            except BaseException:
-                if self.state.job and self.state.job["state"] == "preparing":
-                    self._update(state="failed", error="could not commit binding configuration")
-                tc.set_maintenance_guard(False)
-                raise
-        try:
-            await self.broadcast()
-            async with asyncio.timeout(60):
-                await tc.settle_for_maintenance()
-        except asyncio.CancelledError:
-            self._update(state="recovery_required", recovery_required=True, error="maintenance admission was interrupted")
-            raise
-        except Exception as error:
-            self._update(state="recovery_required", recovery_required=True, error=f"admission failed ({type(error).__name__})")
-            raise HTTPException(409, "maintenance admission did not settle") from error
-        self.cancel_requested = False
-        job = self._update(state="running")
-        self.worker = asyncio.create_task(self._run(core_id, plan))
-        return {"ok": True, "job": job}
+            self.get_task_center().require_no_maintenance(core_id=core_id)
+            await self.apply(core_id, {
+                key: plan[key] for key in ("node_ports", "slot_overrides", "ss_client_host", "allocation_strategy")
+            })
+            keys = [f"{core_id}:{node_id}" for node_id in plan["sync_target_node_ids"]]
+            if keys:
+                self.ops.enqueue("proxy_bind", {core_id: keys},
+                                 {"by_core": {core_id: self.parameters(core_id, keys)}})
+        await self.broadcast()
+        return {"ok": True, "job": self.job(core_id)}
 
     async def routes(self, core_id: str, body: BindingCommit) -> dict:
         if body.ss_client_host is not None or body.mode == "ports_only":
@@ -448,176 +394,137 @@ class ProxyBindingService:
             await self.apply(core_id, {key: plan[key] for key in ("slot_overrides", "allocation_strategy")})
             version = gateway_config_version(build_core_gateway_payload(self.get_config(), core_id, "pending"))
         await self.broadcast()
-        gateway_applied = await self._gateway_ready(core_id, version, timeout=1.5, maintenance=False)
+        gateway_applied = await self._gateway_ready(core_id, version)
         return {"ok": True, "updated_ports": updated, "route_change_count": len(updated),
                 "allocation_strategy": plan["allocation_strategy"], "gateway_applied": gateway_applied,
                 "route_overrides_effective": plan["allocation_strategy"] != "legacy_modulo",
                 "tcp_notice": "已有 TCP 连接沿用原线路，新连接使用新线路。"}
 
-    async def _gateway_ready(
-        self, core_id: str, version: str, *, timeout: float = 10, maintenance: bool = True,
-    ) -> bool:
+    async def _gateway_ready(self, core_id: str, version: str) -> bool:
         loop = asyncio.get_running_loop()
-        until = loop.time() + timeout
+        until = loop.time() + 1.5
         while True:
             registry = self.get_registry()
-            if not maintenance:
-                core = self.get_config().proxy.cores.get(core_id)
-                conn = registry.connections.get(core_id)
-                if (not core or not core.enabled or conn is None or not registry.is_current_connection(conn)
-                        or conn.capabilities.get("test_mode") or conn.capabilities.get("proxy_gateway") is not True):
-                    return False
+            core = self.get_config().proxy.cores.get(core_id)
+            conn = registry.connections.get(core_id)
+            if (not core or not core.enabled or conn is None or not registry.is_current_connection(conn)
+                    or conn.capabilities.get("test_mode") or conn.capabilities.get("proxy_gateway") is not True):
+                return False
             state, status, stale = live_proxy_status(core_id, registry)
             if (not stale and state == "running" and not status.get("restart_required")
                     and not status.get("last_apply_error") and not status.get("config_error")
                     and status.get("active_config_version") == version):
                 return True
             remaining = until - loop.time()
-            if (self.cancel_requested if maintenance else state == "disabled") or remaining <= 0:
+            if state == "disabled" or remaining <= 0:
                 return False
             await asyncio.sleep(min(0.5, remaining))
 
-    async def _occupancy(self, target_core_id: str) -> tuple[set[str], list[str], dict | None]:
-        tc, registry = self.get_task_center(), self.get_registry()
-        cores = {target_core_id, *(node.core_id for node in self.get_config().nodes), *registry.connections}
-        cores.update(NodeKey.parse(key).core_id for key in tc.node_tombstones)
-        connections = dict(registry.connections)
-        core_ids = sorted(core_id for core_id in cores if not (
-            core_id != target_core_id and core_id in connections and connections[core_id].capabilities.get("test_mode")
-        ))
-        samples = await asyncio.gather(*(self._preflight(core_id) for core_id in core_ids))
-        occupied = {key for key, node in tc.nodes.items() if node.status}
-        occupied.update(key for key, tombstone in tc.node_tombstones.items() if tombstone.requires_quit)
-        occupied.update(key for key, actor in tc.actors.items() if actor.launch_in_flight or actor.state.value == "rebooting")
-        unknown = set(registry.connections) - connections.keys()
-        for core_id, sample in zip(core_ids, samples):
-            if (sample is None or not sample["list2_ok"]
-                    or registry.connections.get(core_id) is not connections.get(core_id)):
-                unknown.add(core_id)
-                continue
-            occupied.update(f"{core_id}:{entry['node_id']}" for entry in sample["running_instances"])
-        return occupied, sorted(unknown), samples[core_ids.index(target_core_id)]
+    def parameters(self, core_id: str, keys: list[str]) -> dict:
+        core = self._core(core_id)
+        if not core.enabled or not core.ss_client_host or not core.shadowsocks.password:
+            raise HTTPException(409, "proxy gateway or Shadowsocks client configuration unavailable")
+        version = gateway_config_version(build_core_gateway_payload(self.get_config(), core_id, "pending"))
+        bindings = {}
+        for key in keys:
+            node_id = str(NodeKey.parse(key).node_id)
+            if node_id not in core.node_ports:
+                raise HTTPException(409, "target node has no proxy port")
+            port = core.node_ports[node_id]
+            bindings[node_id] = {"port": port, "ss_client_host": core.ss_client_host,
+                                 "expected_method": core.shadowsocks.method,
+                                 "expected_password_fingerprint": password_fingerprint(core),
+                                 "expected_gateway_version": version}
+        return {"bindings": bindings}
 
-    async def _run(self, core_id: str, plan: dict) -> None:
-        try:
-            core = self._core(core_id)
-            tc = self.get_task_center()
-            version = gateway_config_version(build_core_gateway_payload(self.get_config(), core_id, "pending"))
-            for node_id in plan["sync_target_node_ids"]:
-                key = f"{core_id}:{node_id}"
-                while not self.cancel_requested:
-                    if not await self._gateway_ready(core_id, version):
-                        if self.cancel_requested:
-                            break
-                        await self._finish("failed", error="gateway is not running with the required configuration")
-                        return
-                    occupied, unknown, sample = await self._occupancy(core_id)
-                    if sample and sample["recovery_state"]["pending"]:
-                        self._guard(core_id, sample["recovery_state"]["node_id"])
-                        self._update(state="recovery_required", recovery_required=True,
-                                     target_node_id=sample["recovery_state"]["node_id"], error="Core requires binding recovery")
-                        return
-                    if not unknown and key not in occupied and len(occupied) < tc.runtime.max_running_nodes:
-                        break
-                    running = []
-                    for identity in sorted(occupied):
-                        node = tc.nodes.get(identity)
-                        parsed = NodeKey.parse(identity)
-                        running.append({"node_key": identity, "core_id": parsed.core_id, "node_id": parsed.node_id,
-                                        "managed": node is not None,
-                                        "death_time": node.death_time.isoformat() if node and node.death_time else None})
-                    self._update(state="waiting_for_slot", occupied_count=len(occupied), unavailable_core_ids=unknown,
-                                 running_business_nodes=running)
-                    try:
-                        await asyncio.wait_for(self.wake.wait(), 5)
-                    except TimeoutError:
-                        pass
-                    self.wake.clear()
-                if self.cancel_requested:
-                    break
-                self._guard(core_id, node_id)
-                job = self._update(state="provisioning", target_node_id=node_id, running_business_nodes=[],
-                                   unavailable_core_ids=[], occupied_count=len(occupied))
-                port = plan["node_ports"][str(node_id)]
-                result = await self.get_registry().request(core_id, "ss_provision_node", {
-                    "job_id": job["job_id"], "node_id": node_id, "port": port,
-                    "ss_client_host": core.ss_client_host, "expected_method": core.shadowsocks.method,
-                    "expected_password_fingerprint": password_fingerprint(core), "expected_gateway_version": version,
-                }, timeout=180)
-                item = {"node_id": node_id, "port": port, "ok": result["ok"], "error": result.get("error")}
-                results = [*job["results"], item]
-                if result["ok"] or result.get("database_verified"):
-                    verified = {**self.state.verified, key: {
-                        "port": port, "target_fingerprint": target_fingerprint(core_id, node_id, core, core.ss_client_host, port),
-                        "verified_at": datetime.now().isoformat(),
-                    }}
-                    self.state.save(verified_nodes=verified, active_job={**self.state.job, "results": results})
-                elif (result.get("recovery_required") or result.get("database_replacement_failed")) and key in self.state.verified:
-                    verified = self.state.verified.copy()
-                    del verified[key]
-                    self.state.save(verified_nodes=verified)
-                if result.get("recovery_required"):
-                    self._update(state="recovery_required", recovery_required=True, results=results, error=item["error"])
-                    return
-                self._guard(core_id)
-                self._update(state="running", target_node_id=None, results=results)
-            failed = any(not item["ok"] for item in self.state.job["results"])
-            await self._finish("cancelled" if self.cancel_requested else "failed" if failed else "completed")
-        except asyncio.CancelledError:
-            self._update(state="recovery_required", recovery_required=True, error="binding worker was cancelled")
-            raise
-        except Exception as error:
-            if self.get_task_center().maintenance_active:
-                self._update(state="recovery_required", recovery_required=True,
-                             error=f"binding maintenance interrupted ({type(error).__name__})")
-            else:
-                log.error(f"TaskCenter could not resume after binding ({type(error).__name__})")
+    def gateway_matches(self, core_id: str, version: str) -> bool:
+        state, status, stale = live_proxy_status(core_id, self.get_registry())
+        return (not stale and state == "running" and not status.get("restart_required")
+                and not status.get("last_apply_error") and not status.get("config_error")
+                and status.get("active_config_version") == version)
+
+    def record_result(self, job: dict, item: dict) -> None:
+        result = item["result"]
+        key = item["target_key"]
+        node = NodeKey.parse(key)
+        core = self.get_config().proxy.cores.get(node.core_id)
+        binding = job["params"]["by_core"][node.core_id]["bindings"][str(node.node_id)]
+        port = binding["port"]
+        fingerprint = _digest([node.core_id, node.node_id, binding["ss_client_host"], port,
+                               binding["expected_method"], binding["expected_password_fingerprint"]])
+        previous = self.state.verified.get(key)
+        if result.get("ok") or result.get("database_verified"):
+            if core is None or core.node_ports.get(str(node.node_id)) != port or not any(
+                    entry.core_id == node.core_id and entry.node_id == node.node_id for entry in self.get_config().nodes):
+                return
+            if not previous or previous["target_fingerprint"] != fingerprint:
+                self.state.save(verified_nodes={**self.state.verified, key: {
+                    "port": port, "target_fingerprint": fingerprint, "verified_at": item["updated_at"],
+                }})
+        elif previous and (result.get("recovery_required") or result.get("database_replacement_failed")):
+            self.state.save(verified_nodes={node_key: entry for node_key, entry in self.state.verified.items()
+                                            if node_key != key})
 
     async def recover(self, core_id: str) -> dict:
         self._core(core_id, configured=False)
-        self._connection(core_id)
-        tc = self.get_task_center()
-        async with self.config_lock:
-            job = self.state.job
-            if ((self.worker and not self.worker.done()) or (
-                tc.maintenance_active and (not job or job["core_id"] != core_id or job["state"] != "recovery_required")
-            )):
-                raise HTTPException(409, "another binding operation is active")
-            if not tc.maintenance_active:
-                tc.check_maintenance_admission()
-                self._guard(core_id)
-                self._update(job_id=uuid4().hex, core_id=core_id, state="recovering", target_node_id=None,
-                             prior_task_center_state=tc.lifecycle_state, results=[], sync_target_node_ids=[],
-                             running_business_nodes=[], unavailable_core_ids=[], occupied_count=0, error=None,
-                             recovery_required=True, created_at=datetime.now().isoformat())
-            else:
-                self._update(state="recovering")
-        try:
-            async with asyncio.timeout(60):
-                await tc.settle_for_maintenance()
-            sample = await self._preflight(core_id)
-            if sample is None:
-                raise RemoteCoreError("Core recovery preflight could not be confirmed")
-            if sample["recovery_state"]["node_id"] is not None:
-                self._guard(core_id, sample["recovery_state"]["node_id"])
-                self._update(target_node_id=sample["recovery_state"]["node_id"])
-            result = await self.get_registry().request(core_id, "ss_provision_recover", timeout=60)
-        except asyncio.CancelledError:
-            self._update(state="recovery_required", recovery_required=True, error="recovery was interrupted")
-            raise
-        except Exception as error:
-            self._update(state="recovery_required", recovery_required=True, error="Core recovery could not be confirmed")
-            raise HTTPException(503, "Core recovery could not be confirmed") from error
-        if not result["ok"]:
-            self._update(state="recovery_required", recovery_required=True, error=result.get("error"))
-            raise HTTPException(409, result.get("error") or "binding recovery is still required")
-        job = await self._finish("cancelled", error=None, target_node_id=None)
-        return {**result, "job": job}
+        job = self.job(core_id)
+        if job and job["state"] == "recovery_required" and self.ops.store.get(job["job_id"]):
+            result = await self.ops.recover(job["job_id"], "all")
+        else:
+            result = await self.ops.recover_core(core_id)
+            legacy = self.state.job
+            if legacy and legacy["core_id"] == core_id and not result["pending_recovery"]:
+                self.state.save(active_job={**legacy, "state": "cancelled", "recovery_required": False,
+                                            "error": None, "target_node_id": None})
+        return {**result, "job": self.job(core_id)}
 
     def job(self, core_id: str) -> dict | None:
         self._core(core_id, configured=False)
-        job = self.state.job
-        return job if job and job["core_id"] == core_id else None
+        jobs = self.ops.store.list(core_id=core_id, kind="proxy_bind", limit=1)["items"]
+        if not jobs:
+            legacy = self.state.job
+            if legacy and legacy["core_id"] == core_id:
+                return legacy if legacy["state"] in _TERMINAL else {
+                    **legacy, "state": "recovery_required", "recovery_required": True,
+                }
+            return None
+        job = self.ops.store.get(jobs[0]["id"])
+        items = job["items"]
+        current = next((item for item in items if item["state"] == "recovery_required"), None)
+        current = current or next((item for item in items if item["state"] == "running"), None)
+        status = job["status"]
+        if status == "succeeded":
+            status = "completed"
+        elif current:
+            status = ("recovery_required" if status == "recovery_required" or
+                      current["wait_reason"] == "awaiting_reconciliation" else "provisioning")
+        elif status in {"queued", "running"}:
+            status = "waiting_for_slot"
+        by_node = job["params"]["by_core"][core_id]["bindings"]
+        results = []
+        for item in items:
+            if item["result"] is None and not item["error_code"]:
+                continue
+            node = NodeKey.parse(item["target_key"]).node_id
+            results.append({"node_id": node, "port": by_node[str(node)]["port"],
+                            "ok": item["state"] == "succeeded", "error": item["error_message"]})
+        occupancy = self.ops.admission.compute_occupancy()
+        running = []
+        for key in sorted(occupancy.regular):
+            node = self.get_task_center().nodes.get(key)
+            identity = NodeKey.parse(key)
+            running.append({"node_key": key, "core_id": identity.core_id, "node_id": identity.node_id,
+                            "managed": node is not None,
+                            "death_time": node.death_time.isoformat() if node and node.death_time else None})
+        return {"job_id": job["id"], "core_id": core_id, "state": status,
+                "prior_task_center_state": self.get_task_center().lifecycle_state,
+                "sync_target_node_ids": [NodeKey.parse(item["target_key"]).node_id for item in items],
+                "target_node_id": NodeKey.parse(current["target_key"]).node_id if current else None,
+                "results": results, "recovery_required": status == "recovery_required",
+                "error": next((item["error_message"] for item in items if item["error_message"]), None),
+                "running_business_nodes": running, "occupied_count": len(occupancy.regular),
+                "unavailable_core_ids": self.ops.admission.unavailable_cores(),
+                "created_at": job["created_at"], "updated_at": max(item["updated_at"] for item in items)}
 
     def summary(self, core_id: str) -> dict:
         config = self.get_config()
@@ -682,7 +589,7 @@ def make_binding_router(get_service) -> APIRouter:
         job = service.job(core_id)
         if not job or job["state"] != "waiting_for_slot":
             raise HTTPException(409, "binding job is not waiting for a slot")
-        service.wake.set()
+        service.ops.admission.changed.set()
         return {"ok": True, "job": job}
 
     @router.post("/bindings/cancel")
@@ -691,12 +598,7 @@ def make_binding_router(get_service) -> APIRouter:
         job = service.job(core_id)
         if not job or job["state"] not in {"running", "provisioning", "waiting_for_slot"}:
             raise HTTPException(409, "no cancellable binding job")
-        service.cancel_requested = True
-        if job["state"] == "provisioning":
-            service._update(state="recovery_required", recovery_required=True, error="provisioning was cancelled")
-            service.worker.cancel()
-        else:
-            service.wake.set()
+        service.ops.cancel(job["job_id"])
         return {"ok": True, "job": service.job(core_id)}
 
     @router.post("/bindings/recover")

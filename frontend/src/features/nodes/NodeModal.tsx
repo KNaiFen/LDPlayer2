@@ -1,6 +1,19 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, Camera, GitBranch, Play, Power, Radio, RotateCw, X } from "lucide-react";
+import {
+  AlertTriangle,
+  Camera,
+  FileCode2,
+  GitBranch,
+  HardDrive,
+  PackagePlus,
+  Play,
+  Power,
+  Radio,
+  RotateCw,
+  Scissors,
+  X,
+} from "lucide-react";
 import {
   fetchDetectionEvents,
   fetchNode,
@@ -68,6 +81,8 @@ import { NodeActionImpactBody, DetectionLogPanel, NodeEventsPanel } from "./Node
 import { NodeRuntimeMetricsSection } from "./NodeRuntimeMetricsSection";
 import { ScreenshotHistoryPanel } from "./ScreenshotHistoryPanel";
 import { LivePreviewLightbox } from "./LivePreviewLightbox";
+import { OpsJobCreatorModal } from "../ops/OpsJobCreatorModal";
+import type { OpsCreatorMode } from "../ops/types";
 import { nodeIdentity, syncWindowsFromNode } from "./utils";
 
 type NodeDetailTab = "overview" | "runtime" | "logs";
@@ -83,6 +98,7 @@ export function NodeModal({
   onClose,
   onChanged,
   onOpenProxyCore,
+  onOpenOpsQueue,
 }: {
   node: NodeInfo;
   previewHealth: NodePreviewHealth | null;
@@ -93,6 +109,7 @@ export function NodeModal({
   onClose: () => void;
   onChanged: () => void;
   onOpenProxyCore?: (coreId: string) => void;
+  onOpenOpsQueue?: () => void;
 }) {
   const [nodeState, setNodeState] = useState(node);
   const [previewHealthState, setPreviewHealthState] = useState<NodePreviewHealth | null>(previewHealth);
@@ -124,6 +141,7 @@ export function NodeModal({
   const [coreProxyEnabled, setCoreProxyEnabled] = useState(false);
   const [coreAvailableSlots, setCoreAvailableSlots] = useState<ProxySlotBindingConfig[]>([]);
   const [routeSwitchOpen, setRouteSwitchOpen] = useState(false);
+  const [opsCreatorMode, setOpsCreatorMode] = useState<OpsCreatorMode | null>(null);
   const [proxyNotice, setProxyNotice] = useState("");
   const nodeRuntimeMetricsRangeRef = useRef(nodeRuntimeMetricsRange);
   const runtimeMetricsRequestIdRef = useRef(0);
@@ -197,6 +215,7 @@ export function NodeModal({
   }, [node]);
 
   const nodeCoreId = nodeState.core_id ?? "default";
+  const targetNodeId = nodeState.node_id ?? nodeState.index;
   const hasMappedProxy = nodeState.proxy != null;
 
   useEffect(() => {
@@ -394,6 +413,10 @@ export function NodeModal({
   function closeNodeModal() {
     if (livePreviewOpen) {
       setLivePreviewOpen(false);
+      return;
+    }
+    if (opsCreatorMode !== null) {
+      setOpsCreatorMode(null);
       return;
     }
     if (routeSwitchOpen) {
@@ -624,6 +647,51 @@ export function NodeModal({
                 </div>
               </section>
             ) : null}
+
+            <section className="detail-kv-group detail-kv-group-full" aria-label="快捷维护">
+              <div className="detail-kv-group-header">
+                <h3>快捷维护</h3>
+                <span className="node-quick-ops-target mono">{nodeCoreId}:{targetNodeId}</span>
+              </div>
+              <div className="node-quick-ops-grid">
+                <button
+                  className="secondary-button node-quick-ops-btn"
+                  type="button"
+                  disabled={busyFlag}
+                  onClick={() => setOpsCreatorMode("apk")}
+                >
+                  <PackagePlus size={14} aria-hidden="true" />
+                  <span>装 APK</span>
+                </button>
+                <button
+                  className="secondary-button node-quick-ops-btn"
+                  type="button"
+                  disabled={busyFlag}
+                  onClick={() => setOpsCreatorMode("script")}
+                >
+                  <FileCode2 size={14} aria-hidden="true" />
+                  <span>推脚本</span>
+                </button>
+                <button
+                  className="secondary-button node-quick-ops-btn"
+                  type="button"
+                  disabled={busyFlag}
+                  onClick={() => setOpsCreatorMode("guest_trim")}
+                >
+                  <Scissors size={14} aria-hidden="true" />
+                  <span>客机裁剪 / 还原</span>
+                </button>
+                <button
+                  className="secondary-button node-quick-ops-btn"
+                  type="button"
+                  disabled={busyFlag}
+                  onClick={() => setOpsCreatorMode("disk_compact")}
+                >
+                  <HardDrive size={14} aria-hidden="true" />
+                  <span>硬盘瘦身</span>
+                </button>
+              </div>
+            </section>
           </div>
         )}
 
@@ -714,6 +782,20 @@ export function NodeModal({
           }}
           onOpenProxyCore={onOpenProxyCore}
           onClose={() => setRouteSwitchOpen(false)}
+        />,
+        document.body,
+      )}
+      {opsCreatorMode !== null && createPortal(
+        <OpsJobCreatorModal
+          initialMode={opsCreatorMode}
+          lockedTarget={{ core_id: nodeCoreId, node_id: targetNodeId }}
+          nodeName={nodeState.name || `节点 ${targetNodeId}`}
+          onClose={() => setOpsCreatorMode(null)}
+          onSubmitted={() => onChanged()}
+          onOpenQueue={onOpenOpsQueue ? () => {
+            setOpsCreatorMode(null);
+            onOpenOpsQueue();
+          } : undefined}
         />,
         document.body,
       )}

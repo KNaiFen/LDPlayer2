@@ -1,0 +1,576 @@
+"""Core maintenance ownership survives command deadlines and WS reconnects."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+from hashlib import sha256
+import json
+from pathlib import Path
+import xml.etree.ElementTree as ET
+
+from .android_sdk import AndroidSDK, ArtifactError
+from .config import parse_performance_mode
+from .config_recovery import atomic_write_bytes, serialize_json
+from .cpu_affinity import is_non_idle, read_list2
+from .disk_maintenance import DISK_JOBS, UNSAFE_DISK, DiskMaintenance, inventory
+from .guest_maintenance import ArtifactCache, GuestMaintenance
+from .logger import log
+from .operation_records import GateBudget, LaunchGate, OperationRecords, RecordError
+from .ops_kit import ADBLOCK, GUEST, supports_disk_transactions
+from .utils import CommandExecutionError, async_run_exec
+
+
+OPS_COMMANDS = frozenset({"ops_inspect", "ops_begin", "ops_snapshot", "ops_cancel", "ops_recover"})
+KIND_MODES = {"proxy_bind": "node_online", "noop": "slotless", "noop_host": "host_exclusive",
+              "noop_node": "node_online", "guest_trim": "node_online",
+              "performance_mode_switch": "host_exclusive", "host_adblock": "host_exclusive",
+              "artifact_prefetch": "slotless", "apk_install": "node_online", "executor_script_push": "node_online",
+              "disk_audit": "host_exclusive", "disk_compact": "host_exclusive", "disk_backup_cleanup": "slotless"}
+DONE = frozenset({"succeeded", "failed", "cancelled"})
+
+
+class OpsExecutor:
+    def __init__(self, core_id, data_dir: Path, commands, *, bridge=None, coordinator=None,
+                 budget=GateBudget(), run=async_run_exec, paths=None, runtime=None, artifact_connection=None):
+        self.core_id, self.data_dir, self.commands = core_id, data_dir, commands
+        self.bridge, self.coordinator, self.budget, self.run = bridge, coordinator, budget, run
+        self.paths = paths or (lambda: self.commands.paths)
+        self.runtime = runtime
+        self.toolkit_probe = None
+        self._gates = {}
+        self._active = set()
+        self.changed = asyncio.Event()
+        self.handlers = {kind: self._noop for kind in ("noop", "noop_host", "noop_node")}
+        if bridge is not None:
+            self.handlers["proxy_bind"] = self._proxy
+        if runtime is not None:
+            self.disks = DiskMaintenance(self)
+            self.handlers.update(disk_audit=self.disks.execute, disk_compact=self.disks.execute,
+                                 disk_backup_cleanup=self.disks.cleanup)
+            self.handlers.update(performance_mode_switch=self._performance_switch,
+                                 guest_trim=self._guest_trim, host_adblock=self._host_adblock)
+            if artifact_connection is not None:
+                self.artifact_cache = ArtifactCache(data_dir / "artifact_cache", artifact_connection)
+                self.handlers.update(artifact_prefetch=self._artifact_prefetch, apk_install=self._guest_artifact,
+                                     executor_script_push=self._guest_artifact)
+        self.path = data_dir / "accepted.json"
+        try:
+            self.entries = json.loads(self.path.read_bytes())
+        except FileNotFoundError:
+            self.entries = {}
+        for entry in tuple(self.entries.values()):
+            if entry["state"] == "running":
+                self._event(entry, "recovery_required", "recovery", error_code="core_restarted",
+                            error_message="Core restarted before safe completion was confirmed")
+
+    @property
+    def gate(self):
+        paths = self.paths()
+        install = Path(paths.ldconsole.strip('"')).resolve().parent
+        if install not in self._gates:
+            async def list2():
+                if self.runtime is not None:
+                    return await self.runtime.list2()
+                return await read_list2([paths.ldconsole.strip('"'), "list2"], self.run, timeout=5)
+
+            async def quit_node(node):
+                if self.runtime is not None and (self.runtime.ops().launch_mode == "headless"
+                                                  or await self.runtime.is_headless_instance(node)):
+                    return await self.runtime.shutdown(node)
+                return await self.run([paths.ldconsole.strip('"'), "quit", "--index", str(node)], timeout=10,
+                                      log_output=False)
+
+            async def booted(node):
+                if self.runtime is not None and (self.runtime.ops().launch_mode == "headless"
+                                                  or await self.runtime.is_headless_instance(node)):
+                    ready = await self.runtime.is_booted(node)
+                else:
+                    result = await self.run([paths.ldexe.strip('"'), "-s", str(node), "getprop sys.boot_completed"],
+                                            timeout=5, log_output=False)
+                    ready = result.strip() == "1"
+                if ready and self.runtime:
+                    self.disks.record_boot(node)
+                return ready
+
+            # The record journal is stable across process restarts and isolated by installation.
+            folder = self.data_dir / sha256(str(install).casefold().encode()).hexdigest()[:24]
+            legacy = self.bridge.data_dir / "binding_recovery.json" if self.bridge is not None and not self._gates else None
+            gate = LaunchGate(
+                self.core_id, OperationRecords(paths.ldconsole, folder / "record_recovery.json"),
+                folder / "maintenance_instances.json", list2, quit_node, booted,
+                legacy_path=legacy, budget=self.budget, on_change=self.changed.set,
+                retire=self.runtime.shutdown if self.runtime else None,
+            )
+            self._gates[install] = gate, paths
+        return self._gates[install][0]
+
+    def _save(self):
+        atomic_write_bytes(self.path, serialize_json(self.entries))
+        self.changed.set()
+
+    def _event(self, entry, state, phase, *, result=None, error_code=None, error_message=None, wait_reason=None):
+        self._set_event(entry, state, phase, result, error_code, error_message)
+        entry["event"]["wait_reason"] = wait_reason
+        self._save()
+
+    @staticmethod
+    def _set_event(entry, state, phase, result=None, error_code=None, error_message=None):
+        prior = entry.get("event")
+        entry["state"] = state
+        entry["event"] = {
+            **{key: entry[key] for key in ("job_id", "item_id", "attempt")},
+            "seq": (prior["seq"] if prior else 0) + 1, "state": state, "phase": phase, "wait_reason": None,
+            "result": result, "error_code": error_code, "error_message": error_message,
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        }
+
+    def events(self):
+        return [entry["event"] for entry in self.entries.values() if entry.get("event") is not None]
+
+    def ack(self, payload):
+        if not isinstance(payload, dict) or not isinstance(payload.get("item_id"), str):
+            return
+        entry = self.entries.get(payload["item_id"])
+        if entry and (event := entry.get("event")) and entry["state"] in DONE:
+            if (type(payload.get("attempt")) is int and payload["attempt"] == entry["attempt"]
+                    and type(payload.get("seq")) is int and payload["seq"] == event["seq"]):
+                if (entry["kind"] == "disk_backup_cleanup" and event["result"] and event["result"]["ok"]):
+                    key = entry["disk_params"]["_backup"]["host_rel_key"]
+                    if key in self.disks.published:
+                        del self.disks.published[key]
+                        atomic_write_bytes(self.disks.path, serialize_json(self.disks.published))
+                # Keep an acceptance receipt so a repeated begin stays idempotent after ACK/restart.
+                self.entries[payload["item_id"]] = {k: entry[k] for k in ("job_id", "attempt", "state")}
+                self._save()
+
+    def capabilities(self):
+        probe = self.toolkit_probe or {}
+        features = set(self.handlers)
+        if not supports_disk_transactions(probe.get("disk_tx_protocol_version")):
+            features -= {"disk_compact", "disk_backup_cleanup"}
+        if "executor_script_push" in features:
+            features.add("executor_push")
+        return {"ops_v1": True, "ops_features": sorted(features),
+                "ops_kit_version": probe.get("bundle_version"),
+                "disk_tx_protocol_version": probe.get("disk_tx_protocol_version"),
+                "pending_recovery": self.gate.state == "conflict" or any(
+                    entry["state"] == "recovery_required" for entry in self.entries.values())}
+
+    @property
+    def host_locked(self):
+        return any(entry.get("mode") == "host_exclusive" and entry.get("state") not in DONE
+                   for entry in self.entries.values())
+
+    @property
+    def maintenance_hidden(self):
+        return bool(self.gate.launched or self.gate.retirement_path.exists())
+
+    def _installation(self):
+        return str(self.gate.records.directory.resolve())
+
+    def _legacy_status(self, gate):
+        if not gate.legacy or not gate.legacy.recovery_path.exists():
+            return {"legacy_binding_recovery": False}
+        try:
+            manifest = gate.legacy.load(self.core_id)
+        except (OSError, RecordError):
+            return {"legacy_binding_recovery": True}
+        return {"legacy_binding_recovery": True, "legacy_node_id": manifest["node_id"]}
+
+    async def command(self, command, payload):
+        gate = self.gate
+        if command == "ops_inspect":
+            scope = payload.get("scope")
+            if scope == "probe" and self.runtime:
+                self.toolkit_probe = await self.runtime.kit().probe()
+                return self.toolkit_probe
+            if scope == "adblock" and self.runtime:
+                return await self._adblock_audit()
+            if scope not in (None, "probe", "adblock", "disks") or scope == "disks" and not self.runtime:
+                raise ValueError("不支持的运维审计范围")
+            sample = await gate.list2()
+            return {**self.capabilities(), "launch_gate": gate.state, "node_ids": sorted(sample),
+                    **({"apk_tools": AndroidSDK.discover().status} if "apk_install" in self.handlers else {}),
+                    "records_status": gate.records.status(),
+                    **(await asyncio.to_thread(inventory, self.runtime.kit().install, sample) if scope == "disks" else {}),
+                    **self._legacy_status(gate),
+                    "running_instances": [{"node_id": row.index, "android_started": row.android_started,
+                                           "dnplayer_pid": row.dnplayer_pid, "vbox_pid": row.vbox_pid}
+                                          for row in sample.values() if is_non_idle(row)]}
+        if command == "ops_snapshot":
+            return {"items": self.events(), "launch_gate": gate.state, **self.capabilities(), **self._legacy_status(gate),
+                    "record_recovery": gate.records.recovery_path.exists(),
+                    "maintenance_instances": gate.retirement_path.exists()}
+        if command == "ops_begin":
+            return self.begin(payload, gate)
+        if command == "ops_cancel":
+            job_id, item_id = payload["job_id"], payload.get("item_id")
+            entries = [entry for key, entry in self.entries.items()
+                       if entry["job_id"] == job_id and (item_id is None or item_id == key)]
+            for entry in entries:
+                if entry["state"] not in DONE:
+                    entry["cancel_requested"] = True
+            if entries:
+                self._save()
+            return {"accepted": bool(entries), "deferred_critical_section": any(
+                entry["state"] == "running" and (entry.get("kind") not in DISK_JOBS
+                                                  or entry["event"]["phase"] == "disk_cli") for entry in entries)}
+        scope = payload["scope"]
+        if scope not in ("records", "instances", "all"):
+            raise ValueError("invalid recovery scope")
+        if self._active:
+            return {"ok": False, "error": "maintenance execution is active"}
+        if payload.get("job_id") and any(
+                entry["job_id"] == payload["job_id"] and entry["state"] == "recovery_required"
+                and entry["installation"] != self._installation() for entry in self.entries.values()):
+            return {"ok": False, "error": "select the installation that owns the maintenance item before recovery"}
+        if self.runtime and any(entry.get("kind") == "performance_mode_switch" and entry["state"] == "recovery_required"
+                                and entry["installation"] == self._installation()
+                                and (not payload.get("job_id") or entry["job_id"] == payload["job_id"])
+                                for entry in self.entries.values()):
+            repair = await self.runtime.switch(self.runtime.ops().performance_mode, allow_drain=False)
+            if not repair["ok"]:
+                return repair
+        result = await gate.recover(scope)
+        if result["ok"] and not result["recovery_required"]:
+            for entry in tuple(self.entries.values()):
+                if (entry["state"] == "recovery_required"
+                        and entry["installation"] == self._installation()
+                        and (not payload.get("job_id") or entry["job_id"] == payload["job_id"])):
+                    previous = entry["event"]
+                    detail = previous["result"]
+                    if entry["kind"] in DISK_JOBS:
+                        if scope == "instances":
+                            result["recovery_required"] = True
+                            continue
+                        action = "Recover" if entry["kind"] == "disk_compact" else "Audit"
+                        detail = await self.disks.transaction(action, entry, entry["disk_params"])
+                        if not detail["ok"]:
+                            result["recovery_required"] = True
+                            result["error"] = detail.get("error") or detail.get("error_code")
+                            continue
+                        published = detail["disks"][0].get("decision_point") == "publish_verified"
+                        if action == "Recover" and not published:
+                            audit = await self.disks.transaction("Audit", entry, entry["disk_params"])
+                            if not audit["ok"]:
+                                result["recovery_required"] = True
+                                result["error"] = audit.get("error") or audit.get("error_code")
+                                continue
+                        resolved = ("succeeded" if published or action == "Audit" else
+                                    "cancelled" if entry["cancel_requested"] else "failed")
+                        self._event(entry, resolved, "recovered", result=detail)
+                        result["recovered"] = True
+                        continue
+                    if previous["error_code"] == "database_rollback_failed":
+                        # Exiting the VM and restoring boot scripts cannot verify the guest database.
+                        detail = {**(detail or {}), "database_replacement_failed": True}
+                    resolved = "cancelled" if entry["cancel_requested"] else (
+                        "succeeded" if detail and detail.get("database_verified") else "failed")
+                    self._event(entry, resolved, "recovered",
+                                result=detail, error_code=previous["error_code"],
+                                error_message=previous["error_message"])
+            try:
+                sample = await gate.list2()
+            except (CommandExecutionError, OSError, RecordError, ValueError) as error:
+                log.warning("maintenance recovery list2 failed for {}: {}", self.core_id, type(error).__name__)
+                result["host_idle"] = False
+            else:
+                result["host_idle"] = not any(is_non_idle(row) for row in sample.values())
+                if payload.get("targets"):
+                    result["idle_targets"] = [node for node in payload["targets"]
+                                              if node in sample and not is_non_idle(sample[node])]
+        return result
+
+    def begin(self, payload, gate):
+        job_id, item_id, attempt = (payload[key] for key in ("job_id", "item_id", "attempt"))
+        if item_id in self.entries:
+            prior = self.entries[item_id]
+            if (prior["job_id"], prior["attempt"]) != (job_id, attempt):
+                raise ValueError("maintenance attempt conflicts with local receipt")
+            return {"accepted": True, "state": prior["state"]}
+        kind, mode, target = (payload[key] for key in ("kind", "mode", "target"))
+        if kind not in self.handlers or KIND_MODES[kind] != mode:
+            raise ValueError("unsupported maintenance kind or mode")
+        params = payload["params"].copy()
+        if kind in DISK_JOBS | {"disk_backup_cleanup"}:
+            disk = params["_backup" if kind == "disk_backup_cleanup" else "_disk"]
+            for other in self.entries.values():
+                if other["state"] in DONE or other.get("kind") not in DISK_JOBS | {"disk_backup_cleanup"}:
+                    continue
+                other_params = other["disk_params"]
+                other_disk = other_params.get("_backup") or other_params["_disk"]
+                same_disk = (disk["node_id"], disk["disk_type"]) == (other_disk["node_id"], other_disk["disk_type"])
+                same_batch_refusal = (job_id == other["job_id"] and other["state"] == "recovery_required"
+                                      and other["event"]["error_code"] in UNSAFE_DISK and not same_disk)
+                if same_batch_refusal:
+                    continue
+                if ((mode == "host_exclusive" and other["mode"] == "host_exclusive") or
+                        (same_disk and (other["state"] == "recovery_required"
+                                        or "disk_audit" not in {kind, other["kind"]}))):
+                    raise ValueError("目标磁盘已有未结束的维护或恢复")
+        group = [{"item_id": item_id, "attempt": attempt, "target": target}, *params.pop("_group", [])]
+        if (not 1 <= len(group) <= (4 if mode == "node_online" else 1)
+                or len({item["item_id"] for item in group}) != len(group)
+                or any(not isinstance(item["item_id"], str) or item["item_id"] in self.entries
+                       or type(item["attempt"]) is not int or item["attempt"] < 1 for item in group)):
+            raise ValueError("invalid frozen maintenance group")
+        if mode == "node_online" and (any(type(item["target"]) is not int or item["target"] < 0 for item in group)
+                                      or len({item["target"] for item in group}) != len(group)):
+            raise ValueError("invalid maintenance node group")
+        installation = self._installation()
+        accepted = {}
+        for item in group:
+            entry = {**item, "job_id": job_id, "kind": kind, "mode": mode, "cancel_requested": False,
+                     "installation": installation}
+            if kind in DISK_JOBS | {"disk_backup_cleanup"}:
+                entry["disk_params"] = params
+            self._set_event(entry, "running", "accepted")
+            accepted[item["item_id"]] = entry
+        atomic_write_bytes(self.path, serialize_json({**self.entries, **accepted}))
+        self.entries.update(accepted)
+        self.changed.set()
+        task = asyncio.create_task(self._execute(kind, mode, params, group, gate))
+        self._active.add(task)
+        task.add_done_callback(self._finish_task)
+        return {"accepted": True, "state": "running"}
+
+    def _finish_task(self, task):
+        self._active.discard(task)
+        if not task.cancelled() and (error := task.exception()):
+            log.error("maintenance executor failed: {}", type(error).__name__)
+
+    async def _execute(self, kind, mode, params, group, gate):
+        entries = [self.entries[item["item_id"]] for item in group]
+        entered = False
+        cleanup = None
+        try:
+            if mode == "node_online":
+                await gate.enter(entries[0]["job_id"], tuple(entry["target"] for entry in entries))
+                entered = True
+            elif mode == "host_exclusive" and self.runtime and kind in {"performance_mode_switch", "host_adblock"}:
+                async with asyncio.timeout(gate.budget.drain):
+                    while gate._regular:
+                        gate._regular_changed.clear()
+                        await gate._regular_changed.wait()
+            results = await asyncio.gather(*(self._run_item(entry, params, gate, index)
+                                             for index, entry in enumerate(entries)))
+        except (RecordError, CommandExecutionError, OSError, ValueError, TimeoutError) as error:
+            results = [{"ok": False, "error": str(error), "recovery_required": gate.state == "conflict"}] * len(entries)
+        finally:
+            if entered:
+                task = asyncio.create_task(gate.recover(finishing=True))
+                try:
+                    cleanup = await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    await task
+                    raise
+        for entry, result in zip(entries, results):
+            cleanup_failed = cleanup is not None and not cleanup["ok"]
+            if cleanup_failed:
+                error = "; ".join(filter(None, (result.get("error"), "instance or recording cleanup: " + cleanup["error"])))
+                result = {**result, "ok": False, "recovery_required": True, "error": error}
+            committed_switch = kind == "performance_mode_switch" and result["ok"]
+            state = ("recovery_required" if result.get("recovery_required") else
+                     "cancelled" if entry["cancel_requested"] and not committed_switch else
+                     "succeeded" if result["ok"] else "failed")
+            code = result.get("error_code") or ("database_rollback_failed" if result.get("database_rollback_failed") else
+                    "retirement_unconfirmed" if cleanup_failed else "operation_failed" if not result["ok"] else None)
+            self._event(entry, state, "recovery" if state == "recovery_required" else state, result=result,
+                        error_code=code, error_message=result.get("error"))
+
+    async def _run_item(self, entry, params, gate, index):
+        if entry["mode"] == "node_online" and index:
+            await asyncio.sleep(index * gate.budget.stagger)
+        if entry["cancel_requested"]:
+            return {"ok": False}
+        if entry["mode"] == "node_online" and asyncio.get_running_loop().time() >= gate.deadline - gate.budget.quit:
+            return {"ok": False, "error": "maintenance group budget expired"}
+        self._event(entry, "running", "executing")
+        try:
+            if entry["mode"] == "node_online":
+                async with asyncio.timeout_at(gate.deadline - gate.budget.quit):
+                    return await self.handlers[entry["kind"]](entry, params, gate)
+            if entry["kind"] in DISK_JOBS:
+                return await self.handlers[entry["kind"]](entry, params, gate)
+            async with asyncio.timeout(gate.budget.operation):
+                return await self.handlers[entry["kind"]](entry, params, gate)
+        except ArtifactError as error:
+            return {"ok": False, "error_code": error.code, "error": str(error)}
+        except (RecordError, CommandExecutionError, OSError, TimeoutError, ValueError) as error:
+            return {"ok": False, "error": str(error) or type(error).__name__}
+
+    async def _noop(self, entry, params, gate):
+        return {"ok": True}
+
+    async def _artifact_prefetch(self, entry, params, gate):
+        hit = await self.artifact_cache.prefetch(self.core_id, params["artifact_id"], params["sha256"], params["size_bytes"])
+        return {"ok": True, **params, "cache_hit": hit}
+
+    async def _guest_artifact(self, entry, params, gate):
+        node = entry["target"]
+        apk = entry["kind"] == "apk_install"
+        if apk:
+            AndroidSDK.discover().require()
+        paths = next(paths for candidate, paths in self._gates.values() if candidate is gate)
+        guest = GuestMaintenance(paths.adb, node, self.run)
+        with self.artifact_cache.use(params["sha256"], params["size_bytes"]) as local:
+            root = (await guest.instance_root(gate, node, params["confirm_enable_instance_root"])
+                    if apk and params["check_or_enable_root"] else None)
+            gate.mark_launch(node)
+            async with asyncio.timeout(gate.budget.boot):
+                await self.runtime.launch(node, hidden=True)
+                while not (row := (await gate.list2()).get(node)) or not row.android_started:
+                    await asyncio.sleep(1)
+                await guest.connect()
+                while await guest.shell("getprop", "sys.boot_completed") != "1":
+                    await asyncio.sleep(1)
+                self.disks.record_boot(node)
+            if entry["cancel_requested"]:
+                return {"ok": False}
+            deadline = asyncio.get_running_loop().time() + gate.budget.operation
+            async with asyncio.timeout_at(deadline):
+                result = await (guest.install(local, params, root) if apk else guest.push_script(local, params))
+            if apk and params["check_or_enable_root"] and params.get("auto_grant_root_dialog"):
+                await guest.auto_grant_root(result["package_name"], result["root"],
+                                            cancelled=lambda: entry["cancel_requested"],
+                                            deadline=min(deadline, gate.deadline - gate.budget.quit - 1))
+            return result
+
+    async def _performance_switch(self, entry, params, gate):
+        mode = parse_performance_mode({**params["options"], "enabled": params["target_enabled"]})
+        return await self.runtime.switch(mode, allow_drain=params.get("_allow_drain", True))
+
+    async def _adblock_audit(self):
+        kit = self.runtime.kit()
+        reply = await kit.invoke(ADBLOCK, "Audit")
+        if not reply["ok"]:
+            return reply
+        probe = await kit.probe()
+        data = reply["data"]
+        return {"config_applied": data["ConfigApplied"], "ledger_present": data["LedgerPresent"],
+                "keys": [{key.lower(): value for key, value in row.items()} for row in data["Keys"]],
+                "firewall": {"supported": bool(data["ApplyFirewallCommand"]), "rules": data["FirewallRules"],
+                             "apply_uac_command": data["ApplyFirewallCommand"],
+                             "remove_uac_command": data["RemoveFirewallCommand"]},
+                "boundary_note": "配置仅覆盖 8 键；出站规则由管理员单独应用或移除。",
+                "verified_runtime_mode": probe["verified_runtime_mode"]}
+
+    async def _host_adblock(self, entry, params, gate):
+        if any(is_non_idle(row) for row in (await gate.list2()).values()) or await self.runtime.unknown_vms():
+            return {"ok": False, "error": "未确认宿主机实例全部停止"}
+        return await self.runtime.kit().invoke(ADBLOCK, {"apply": "ApplyConfig", "restore": "RestoreConfig"}[params["action"]])
+
+    async def _guest_trim(self, entry, params, gate):
+        node = entry["target"]
+        kit = self.runtime.kit()
+        paths = self.paths()
+        machine = ET.parse(kit.install / "vms" / f"leidian{node}" / "leidian.vbox").getroot()
+        uuid = next((e.attrib["uuid"] for e in machine.iter() if e.tag.rsplit("}", 1)[-1] == "Machine"), None)
+        if uuid is None:
+            raise ValueError("未找到维护实例的 VM UUID")
+        gate.mark_launch(node)
+        async with asyncio.timeout(gate.budget.boot):
+            await self.runtime.launch(node, hidden=True)
+            while not (row := (await gate.list2()).get(node)) or not row.android_started:
+                await asyncio.sleep(1)
+            while True:
+                try:
+                    if await gate.booted(node):
+                        break
+                except CommandExecutionError:
+                    pass
+                await asyncio.sleep(1)
+            # Audit leaves ADB connections alone; explicitly register the ready guest.
+            executable = paths.adb.strip('"')
+            await self.run([executable, "start-server"], timeout=10, log_output=False,
+                           detach_stdio=True, inherit_job=True)
+            adb = [executable, "-H", "127.0.0.1", "-P", "5037"]
+            serial = f"127.0.0.1:{5555 + 2 * node}"
+            while True:
+                try:
+                    await self.run([*adb, "connect", serial], timeout=10, log_output=False)
+                    devices = await self.run([*adb, "devices"], timeout=5, log_output=False)
+                    peers = [line.split()[:2] for line in devices.splitlines()]
+                    if [serial, "device"] in peers:
+                        break
+                    if [serial, "offline"] in peers:
+                        await self.run([*adb, "disconnect", serial], timeout=5, log_output=False)
+                except CommandExecutionError:
+                    pass
+                await asyncio.sleep(0.5)
+        args = ["-FleetIndex", str(node), "-ExpectedVmUuid", uuid,
+                "-AdbPath", paths.adb.strip('"'), "-AdbSocket", "tcp:5037"]
+        return await self._trim_action(kit, node, args, params)
+
+    async def _trim_action(self, kit, node, args, params):
+        action = params["action"]
+        tier = params.get("tier")
+        if action == "audit":
+            return await kit.invoke(GUEST, "Audit", *args, "-Tier", str(tier or 3))
+        key = sha256(str(kit.install).upper().encode("utf-8")).hexdigest()[:16]
+        fleet = kit.work / f"fleet-guest-{node}.json"
+        legacy = kit.work / f"batch-guest-{key}-{node}.json"
+        if legacy.exists() and fleet.exists():
+            raise ValueError("存在多个客机裁剪账本，须先核对归属")
+        journal = fleet if fleet.exists() else legacy
+        args = [*args, "-Journal", journal]
+        if action == "apply" and journal.exists():
+            data = json.loads(journal.read_bytes())
+            saved_tier = data.get("tier") or data.get("batch_tier")
+            raw_residual = data.get("residual")
+            residual_valid = raw_residual is None or isinstance(raw_residual, dict)
+            saved_residual = raw_residual if isinstance(raw_residual, dict) else {}
+            unmanaged_residual = not residual_valid or bool(saved_residual.keys() - {"audio", "policy_control"})
+            want_audio = bool(params.get("disable_audio_hal"))
+            want_immersive = bool(params.get("immersive_status_bar"))
+            audio_ok = (isinstance(saved_residual.get("audio"), dict)
+                        and saved_residual["audio"].get("keep_audio_server") is True) if want_audio else (
+                            "audio" not in saved_residual)
+            immersive_ok = (isinstance(saved_residual.get("policy_control"), dict)
+                            and "original" in saved_residual["policy_control"]) if want_immersive else (
+                                "policy_control" not in saved_residual)
+            if saved_tier != tier or unmanaged_residual or not audio_ok or not immersive_ok:
+                restored = await kit.invoke(GUEST, "Restore", *args, timeout=60)
+                if not restored["ok"]:
+                    return {**restored, "recovery_required": True}
+                if journal.exists():
+                    return {"ok": False, "recovery_required": True, "error": "还原后原始账本仍存在"}
+            else:
+                action = "reenforce"
+        if tier is not None and action in ("apply", "reenforce"):
+            args += ["-Tier", str(tier)]
+        if params.get("stop_unused_daemons") and action in ("apply", "reenforce"):
+            args.append("-StopUnusedDaemons")
+        if action == "apply":
+            args.append("-IncludeSysTune")
+            if params.get("disable_audio_hal"):
+                args += ["-DisableAudioHal", "-KeepAudioServer"]
+            if params.get("immersive_status_bar"):
+                args.append("-ImmersiveStatusBar")
+        reply = await kit.invoke(GUEST, action.capitalize(), *args, timeout=60)
+        return {**reply, "recovery_required": not reply["ok"] and journal.exists()}
+
+    async def _proxy(self, entry, params, gate):
+        from .shadowsocks_provision import ShadowsocksProvision
+
+        paths = next(paths for candidate, paths in self._gates.values() if candidate is gate)
+        provision = ShadowsocksProvision(paths, self.bridge, coordinator=self.coordinator, run=self.run, gate=gate,
+                                         launch=self.runtime.launch if self.runtime else None)
+        node = entry["target"]
+        return await provision.provision({"job_id": entry["job_id"], "node_id": node, **params["bindings"][str(node)]})
+
+    async def forward(self, send, send_gate):
+        gate_state = None
+        while True:
+            self.changed.clear()
+            if gate_state != self.gate.state:
+                gate_state = self.gate.state
+                await send_gate()
+            for event in self.events():
+                async with asyncio.timeout(5):
+                    await send({"type": "core.ops.event", "payload": event})
+            try:
+                await asyncio.wait_for(self.changed.wait(), timeout=5)
+            except TimeoutError:
+                pass

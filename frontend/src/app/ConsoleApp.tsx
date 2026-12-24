@@ -10,6 +10,9 @@ import {
 } from "../features/nodes/logic";
 import { nodeIdentity } from "../features/nodes/utils";
 import { BrandMark, ConfirmModal, ModalShell } from "../features/shared/ui";
+import { OpsErrorBoundary } from "../features/ops/OpsErrorBoundary";
+import { OpsHealthBadge, useOpsHealthBadge } from "../features/ops/OpsHealthBadge";
+import type { OpsSubTab } from "../features/ops/types";
 import { TASK_CENTER_CONFIRMATION, UNSAVED_SETTINGS_CONFIRMATION, STALE_SYNC_MS } from "./constants";
 import { Sidebar } from "./Sidebar";
 import { useConsoleData } from "./useConsoleData";
@@ -20,6 +23,7 @@ import type { NodeInfo } from "../types";
 
 const LazyNodesPage = lazy(async () => ({ default: (await import("../features/nodes/NodesPage")).NodesPage }));
 const LazyProxyPage = lazy(async () => ({ default: (await import("../features/proxy/ProxyPage")).ProxyPage }));
+const LazyOpsPage = lazy(async () => ({ default: (await import("../features/ops/OpsPage")).OpsPage }));
 const LazySettingsPage = lazy(async () => ({ default: (await import("../features/settings/SettingsPage")).SettingsPage }));
 const LazyNodeModal = lazy(async () => ({ default: (await import("../features/nodes/NodeModal")).NodeModal }));
 const LazyBatchModal = lazy(async () => ({ default: (await import("../features/nodes/BatchModal")).BatchModal }));
@@ -43,6 +47,7 @@ export function ConsoleApp({
   const [privacyMode, setPrivacyMode] = useState(false);
   const [settingsDirty, setSettingsDirty] = useState(false);
   const [requestedSettingsTab, setRequestedSettingsTab] = useState<{ tab: SettingsTab; nonce: number } | null>(null);
+  const [requestedOpsTab, setRequestedOpsTab] = useState<{ tab: OpsSubTab; nonce: number } | null>(null);
   const [requestedProxyCore, setRequestedProxyCore] = useState<{ coreId: string; nonce: number } | null>(null);
   const [pendingLifecycleAction, setPendingLifecycleAction] = useState<TaskCenterLifecycleAction | null>(null);
   const [pendingSettingsDiscard, setPendingSettingsDiscard] = useState<SettingsDiscardAction | null>(null);
@@ -73,11 +78,16 @@ export function ConsoleApp({
     changeRuntimeMetricsRange,
   } = useConsoleData(page, { autoRefreshPaused, viewerPingPaused: livePreviewActive });
 
+  const opsHealth = useOpsHealthBadge();
+
   function applyPageChange(nextPage: Page) {
     if (page === "settings") setSettingsDirty(false);
     setPage(nextPage);
     window.scrollTo({ top: 0, left: 0 });
-    void refresh({ force: true }, nextPage);
+    void opsHealth.refreshHealth();
+    if (nextPage !== "ops") {
+      void refresh({ force: true }, nextPage);
+    }
   }
 
   function changePage(nextPage: Page) {
@@ -97,6 +107,20 @@ export function ConsoleApp({
   function openProxyCore(coreId: string) {
     setRequestedProxyCore((current) => ({ coreId, nonce: (current?.nonce ?? 0) + 1 }));
     changePage("proxy");
+  }
+
+  function openOpsTab(tab: OpsSubTab) {
+    setRequestedOpsTab((current) => ({ tab, nonce: (current?.nonce ?? 0) + 1 }));
+    if (page === "ops") {
+      window.scrollTo({ top: 0, left: 0 });
+      void opsHealth.refreshHealth();
+      return;
+    }
+    changePage("ops");
+  }
+
+  function openOpsHealth() {
+    openOpsTab("health");
   }
 
   function handleLogout() {
@@ -210,7 +234,7 @@ export function ConsoleApp({
         <header className="topbar">
           <div className="topbar-inner">
             <div className="topbar-leading">
-              <span className="brand-wordmark mono">
+              <span className="brand-wordmark mono" title="LDPLAYER2 // SYS">
                 <BrandMark />
                 <span>LDPLAYER2 // SYS</span>
               </span>
@@ -221,6 +245,12 @@ export function ConsoleApp({
               />
             </div>
             <div className="topbar-actions">
+              <OpsHealthBadge
+                health={opsHealth.health}
+                error={opsHealth.error}
+                active={page === "ops"}
+                onClick={openOpsHealth}
+              />
               <span className={`sync-status mono ${syncStatusClass}`} title={syncStatusText}>
                 <span className={`sq ${syncSquareTone}`} aria-hidden="true" />
                 <span className="sync-status-full">{syncStatusText}</span>
@@ -267,8 +297,24 @@ export function ConsoleApp({
           </div>
         </header>
         <div className="main-container">
-          {error && <div className="banner-error">{error}</div>}
-          {loading ? (
+          {error && page !== "ops" && <div className="banner-error">{error}</div>}
+          {page === "ops" ? (
+            <OpsErrorBoundary resetKey={requestedOpsTab?.nonce ?? 0}>
+              <Suspense fallback={<div className="loading-state">加载运维页面...</div>}>
+                <LazyOpsPage
+                  requestedTab={requestedOpsTab}
+                  health={opsHealth.health}
+                  healthLoading={opsHealth.loading}
+                  healthRefreshing={opsHealth.refreshing}
+                  healthError={opsHealth.error}
+                  healthUpdatedAt={opsHealth.lastUpdatedAt}
+                  readCursorId={opsHealth.readCursorId}
+                  onRefreshHealth={() => opsHealth.refreshHealth()}
+                  onMarkAllRead={opsHealth.markAllRead}
+                />
+              </Suspense>
+            </OpsErrorBoundary>
+          ) : loading ? (
             <div className="loading-state">加载控制台数据...</div>
           ) : page === "dashboard" ? (
             <DashboardPage
@@ -329,9 +375,11 @@ export function ConsoleApp({
             <Suspense fallback={<div className="loading-state">加载设置...</div>}>
               <LazySettingsPage
                 requestedTab={requestedSettingsTab}
+                opsHealth={opsHealth.health}
                 onChanged={() => void refresh({ force: true })}
                 onDirtyChange={setSettingsDirty}
                 onOpenProxyCore={openProxyCore}
+                onOpenOpsTab={openOpsTab}
               />
             </Suspense>
           )}
@@ -371,6 +419,10 @@ export function ConsoleApp({
             onOpenProxyCore={(coreId) => {
               closeNodeModal();
               openProxyCore(coreId);
+            }}
+            onOpenOpsQueue={() => {
+              closeNodeModal();
+              openOpsTab("jobs");
             }}
           />
         </Suspense>

@@ -1,7 +1,8 @@
 import React from "react";
 import { AlertTriangle, RefreshCw, Save } from "lucide-react";
 import { formatDateTime } from "../../utils";
-import { ConfirmModal } from "../shared/ui";
+import type { OpsHealthResponse, OpsSubTab } from "../ops/types";
+import { ConfirmModal, ModalShell } from "../shared/ui";
 import { SETTINGS_RELOAD_CONFIRMATION, SETTINGS_TABS } from "./constants";
 import {
   ConfigBackupSection,
@@ -20,18 +21,23 @@ import { ProxySettingsSection } from "./ProxySettingsSection";
 import { RecognitionSettingsSection } from "./RecognitionSettingsSection";
 import { SchedulerSettingsSection } from "./SchedulerSettingsSection";
 import type { SettingsTab } from "./constants";
+import { extractPendingRuntimeSwitchInstances } from "./logic";
 import { useSettingsPageState } from "./useSettingsPageState";
 
 export function SettingsPage({
   onChanged,
   onDirtyChange,
   requestedTab,
+  opsHealth,
   onOpenProxyCore,
+  onOpenOpsTab,
 }: {
   onChanged: () => void;
   onDirtyChange: (dirty: boolean) => void;
   requestedTab?: { tab: SettingsTab; nonce: number } | null;
+  opsHealth?: OpsHealthResponse | null;
   onOpenProxyCore?: (coreId: string) => void;
+  onOpenOpsTab?: (tab: OpsSubTab) => void;
 }) {
   const state = useSettingsPageState({ onChanged, onDirtyChange, requestedTab });
 
@@ -65,9 +71,24 @@ export function SettingsPage({
           {state.response.warnings.length > 0 && <div className="config-impact">{state.response.warnings.join("；")}</div>}
           {state.localErrors.length > 0 && <div className="form-error"><AlertTriangle size={16} />{state.localErrors[0]}</div>}
           {state.error && <div className="form-error"><AlertTriangle size={16} />{state.error}</div>}
-          {state.notice && <div className="form-success">{state.notice}</div>}
+          {state.notice && (
+            <div className="form-success settings-notice-row">
+              <span>{state.notice}</span>
+              {state.runtimeSwitchJobIds.length > 0 && onOpenOpsTab && (
+                <button
+                  className="secondary-button ops-inline-retry"
+                  type="button"
+                  onClick={() => onOpenOpsTab("jobs")}
+                >
+                  前往任务队列
+                </button>
+              )}
+            </div>
+          )}
 
-          {state.tab === "common" && <CommonSettingsSection draft={state.draft} onPatch={state.updateDraft} />}
+          {state.tab === "common" && (
+            <CommonSettingsSection draft={state.draft} opsHealth={opsHealth} onPatch={state.updateDraft} />
+          )}
           {state.tab === "scheduler" && (
             <SchedulerSettingsSection
               config={state.schedulerConfig}
@@ -81,6 +102,7 @@ export function SettingsPage({
           {state.tab === "runtime" && (
             <RuntimeSettingsSection
               runtime={state.draft.runtime}
+              opsHealth={opsHealth}
               onChange={(runtime) => state.updateDraft({ runtime })}
             />
           )}
@@ -89,9 +111,15 @@ export function SettingsPage({
               paths={state.draft.paths}
               globalSettings={state.draft.global_settings}
               cores={state.draft.cores}
+              regionKeys={Object.keys(state.draft.screenshot_detection?.regions ?? {})}
+              hashKeys={Object.keys(state.draft.hash_list ?? {})}
               onPathsChange={(paths) => state.updateDraft({ paths })}
               onGlobalChange={(global_settings) => state.updateDraft({ global_settings })}
               onCoresChange={(cores) => state.updateDraft({ cores })}
+              onOpenRecognitionSubTab={(subTab) => {
+                state.setRecognitionTab(subTab);
+                state.changeTab("recognition");
+              }}
             />
           )}
           {state.tab === "console" && (
@@ -208,6 +236,60 @@ export function SettingsPage({
           onCancel={state.cancelRestoreBackup}
           onConfirm={() => void state.confirmRestoreBackup()}
         />
+      )}
+      {state.pendingRuntimeSwitch && (
+        <ModalShell className="small" onClose={state.cancelPendingRuntimeSwitch}>
+          <div className="modal-header">
+            <div>
+              <h2>确认切换运行模式</h2>
+              <p>目标 Core 存在运行中实例，当前尚未写入持久化配置。</p>
+            </div>
+          </div>
+          <div className="modal-warning settings-runtime-switch-body">
+            <p>确认后将先优雅停机受影响实例并提交独占切换任务（<code>performance_mode_switch</code>），待验证生效后再正式写入配置并广播；取消则保持现有运行模式不变。</p>
+            <div className="settings-runtime-switch-list">
+              {state.pendingRuntimeSwitch.map((item) => {
+                const instanceIds = extractPendingRuntimeSwitchInstances(item.running_instances);
+                return (
+                  <div className="settings-runtime-switch-item" key={item.core_id}>
+                    <div className="settings-runtime-switch-head">
+                      <strong className="mono">{item.core_id}</strong>
+                      <span>{item.target_enabled ? "启用 Vulkan 性能优化模式" : "切回原版模式"}</span>
+                    </div>
+                    <span className="settings-runtime-switch-instances mono">
+                      运行中实例：{instanceIds.length > 0 ? instanceIds.map((id) => `#${id}`).join(", ") : "待核对"}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+          {state.pendingSwitchError && (
+            <div className="ops-inline-error ops-modal-error" role="alert">
+              <AlertTriangle size={15} aria-hidden="true" />
+              <span>{state.pendingSwitchError}</span>
+            </div>
+          )}
+          <div className="button-row confirm-actions">
+            <button
+              className="secondary-button"
+              type="button"
+              data-modal-focus
+              disabled={state.pendingSwitchBusy}
+              onClick={state.cancelPendingRuntimeSwitch}
+            >
+              取消
+            </button>
+            <button
+              className="primary-button"
+              type="button"
+              disabled={state.pendingSwitchBusy}
+              onClick={() => void state.confirmPendingRuntimeSwitch()}
+            >
+              {state.pendingSwitchBusy ? "提交中..." : "确认停机并切换"}
+            </button>
+          </div>
+        </ModalShell>
       )}
     </>
   );

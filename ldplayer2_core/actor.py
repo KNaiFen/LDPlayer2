@@ -4,17 +4,20 @@ import asyncio
 from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable
 
+from .admission import UnifiedAdmission
 from .command_base import EmulatorCommandAPI
 from .config import Mode, RuntimeSettings
-from .events import NodeActionResult, NodeEvent, NodeEventType, NodeHealth, NodeState
+from .events import LaunchDeferred, NodeActionResult, NodeEvent, NodeEventType, NodeHealth, NodeState
 from .logger import log
 from .metrics import DailyMetricsStore, ProxyRouteSnapshot
 from .node import EmulatorNode
+from .remote_commands import RemoteCoreError
 
 
 ScreenshotHandler = Callable[[EmulatorNode, dict[str, Any]], Awaitable[dict[str, Any]]]
 _STALE_EVENT_RESULT = object()
 _TRANSITION_STATES = {NodeState.STARTING, NodeState.STOPPING, NodeState.REBOOTING, NodeState.SCREENSHOTTING}
+_LAUNCH_EVENTS = {NodeEventType.LAUNCH_REQUESTED, NodeEventType.UNEXPECTED_STOPPED, NodeEventType.REBOOT_REQUESTED}
 
 
 class NodeActor:
@@ -32,6 +35,7 @@ class NodeActor:
         config_generation: Callable[[], int] | None = None,
         stability_event_recorder: Callable[[str, str, int, datetime], None] | None = None,
         core_available: Callable[[str], bool] | None = None,
+        admission: UnifiedAdmission | None = None,
     ) -> None:
         self.node = node
         self.commands = commands
@@ -42,6 +46,7 @@ class NodeActor:
         self._config_generation = config_generation
         self._stability_event_recorder = stability_event_recorder
         self._core_available = core_available
+        self.admission = admission
         self.queue: asyncio.Queue[NodeEvent] = asyncio.Queue()
         self.worker_task: asyncio.Task | None = None
         self.state = NodeState.RUNNING if node.status else NodeState.IDLE
@@ -58,10 +63,15 @@ class NodeActor:
         self._current_event: NodeEvent | None = None
         self._generation = 0
         self._state_version = 0
+        self._pending_launches = 0
 
     @property
     def state_version(self) -> int:
         return self._state_version
+
+    @property
+    def has_pending_launch(self) -> bool:
+        return self._pending_launches > 0
 
     async def start(self) -> int | None:
         if self._hard_stop_in_progress and self._hard_stop_in_progress():
@@ -102,13 +112,19 @@ class NodeActor:
                 if future and not future.done():
                     future.cancel()
             else:
+                if event_type in _LAUNCH_EVENTS:
+                    self._pending_launches += 1
                 await self.queue.put(event)
         accepted = True
         result_payload: dict[str, Any] | None = None
+        deferred = None
         if future:
             result = await future
             if result is _STALE_EVENT_RESULT:
                 accepted = False
+            elif isinstance(result, LaunchDeferred):
+                accepted = False
+                deferred = result
             elif isinstance(result, dict):
                 result_payload = result
         return NodeActionResult(
@@ -116,7 +132,8 @@ class NodeActor:
             event=event_type,
             index=self.node.index,
             state=self.state,
-            payload=result_payload or self.snapshot(),
+            payload=result_payload if result_payload else ({} if deferred else self.snapshot()),
+            deferred=deferred,
         )
 
     def mark_config_changed(self) -> None:
@@ -177,6 +194,8 @@ class NodeActor:
             result: Any = None
             completed = False
             attempted = False
+            reserved = False
+            uncertain = False
             self._current_event = event
             try:
                 expected_state_version = event.payload.get("expected_state_version")
@@ -193,11 +212,28 @@ class NodeActor:
                     or (can_dispatch is not None and not can_dispatch())
                 ):
                     result = _STALE_EVENT_RESULT
+                elif event.type != NodeEventType.CONFIG_CHANGED and self.admission and self.admission.is_node_owned(self.node.key):
+                    result = _STALE_EVENT_RESULT
+                elif event.type == NodeEventType.UNEXPECTED_RUNNING and self.admission and self.admission.is_intercepted(self.node.key):
+                    result = _STALE_EVENT_RESULT
                 else:
-                    attempted = True
-                    result = await self._handle(event)
+                    if event.type in _LAUNCH_EVENTS and self.admission:
+                        result = self.admission.reserve_regular(
+                            self.node.key, continuing=self.node.status,
+                            relaunch=event.type == NodeEventType.UNEXPECTED_STOPPED,
+                            reboot=event.type == NodeEventType.REBOOT_REQUESTED,
+                        )
+                        reserved = result is None
+                    if result is None:
+                        attempted = True
+                        result = await self._handle(event)
+                        if isinstance(result, LaunchDeferred):
+                            attempted = False
+                        elif reserved and event.type == NodeEventType.REBOOT_REQUESTED and not self.node.status:
+                            uncertain = True
                 completed = True
             except asyncio.CancelledError:
+                uncertain = reserved and attempted
                 if self.state in _TRANSITION_STATES:
                     self.state = NodeState.IDLE
                     self._sync_passive_state()
@@ -205,6 +241,7 @@ class NodeActor:
                     event.result_future.cancel()
                 raise
             except Exception as error:  # pragma: no cover - actor runtime guard
+                uncertain = reserved and isinstance(error, RemoteCoreError)
                 try:
                     self._record_runtime_outcome(event, "error")
                 except Exception:
@@ -225,6 +262,8 @@ class NodeActor:
                 if event.result_future and not event.result_future.done():
                     event.result_future.set_exception(error)
             finally:
+                if reserved:
+                    self.admission.release_regular(self.node.key, uncertain=uncertain)
                 if attempted:
                     self._state_version += 1
                     self.last_event = event.type
@@ -233,6 +272,8 @@ class NodeActor:
                 if completed and event.result_future and not event.result_future.done():
                     event.result_future.set_result(result)
                 self._current_event = None
+                if event.type in _LAUNCH_EVENTS:
+                    self._pending_launches -= 1
                 self.queue.task_done()
 
     def _cancel_pending_events(self) -> None:
@@ -246,6 +287,8 @@ class NodeActor:
                 break
             if event.result_future and not event.result_future.done():
                 event.result_future.cancel()
+            if event.type in _LAUNCH_EVENTS:
+                self._pending_launches -= 1
             self.queue.task_done()
 
     async def _handle(self, event: NodeEvent) -> Any:
@@ -270,18 +313,28 @@ class NodeActor:
     async def _launch(self, event: NodeEvent) -> Any:
         mode = event.payload.get("mode", Mode.Run)
         is_relaunch = event.type == NodeEventType.UNEXPECTED_STOPPED
+        previous_state = self.state
         self.state = NodeState.STARTING
         priority = str(event.payload.get("priority", "normal"))
         cycle = event.payload.get("cycle")
         self.current_action = f"{priority}:cycle{cycle}" if cycle is not None else (
             mode.value if isinstance(mode, Mode) else str(mode)
         )
-        self.last_error = None
         before_launch = event.payload.get("before_launch")
         can_dispatch = event.payload.get("can_dispatch")
 
+        def can_start() -> bool | LaunchDeferred:
+            blocked = self.admission.launch_block(self.node.key) if self.admission else None
+            return blocked or (can_dispatch is None or can_dispatch())
+
+        gate_deferral = None
+
         def ready_to_launch() -> bool:
-            if can_dispatch is not None and not can_dispatch():
+            nonlocal gate_deferral
+            allowed = can_start()
+            if isinstance(allowed, LaunchDeferred):
+                gate_deferral = allowed
+            if allowed is not True:
                 return False
             if before_launch is not None:
                 before_launch()
@@ -305,10 +358,14 @@ class NodeActor:
                 run_source=event.payload.get("run_source"),
                 active_tasks=event.payload.get("active_tasks") if isinstance(event.payload.get("active_tasks"), list) else None,
                 before_launch=ready_to_launch,
+                can_dispatch=can_start,
                 preserve_reboot_count=is_relaunch,
             )
         finally:
             self.launch_in_flight = False
+        if isinstance(launched, LaunchDeferred) or gate_deferral:
+            self.state = previous_state
+            return gate_deferral or launched
         if not launched:
             self.state = NodeState.IDLE
             self._sync_passive_state()
@@ -320,6 +377,7 @@ class NodeActor:
         if is_relaunch:
             self._emit_stability_event("relaunch", self.node.current_reboot_count, datetime.now())
         self._record_metrics("launch", self.metrics.record_launch, self.node.key)
+        self.last_error = None
         self.state = NodeState.RUNNING
         self.cooldown_until = None
 
@@ -393,8 +451,9 @@ class NodeActor:
             self.commands, mode=mode, reason=reason, on_confirmed=confirmed, core_available=self._core_available,
         )
 
-    async def _reboot(self, event: NodeEvent) -> None:
+    async def _reboot(self, event: NodeEvent) -> LaunchDeferred | None:
         mode = event.payload.get("mode", Mode.ReBoot)
+        previous_state = self.state
         self.state = NodeState.REBOOTING
         self.current_action = mode.value if isinstance(mode, Mode) else str(mode)
         def confirmed() -> None:
@@ -405,8 +464,12 @@ class NodeActor:
                 proxy["proxy_route"] = event.payload.get("proxy_route_snapshot") or ProxyRouteSnapshot()
             self._record_metrics("reboot", self.metrics.record_reboot, self.node.key, when=now, **proxy)
 
-        await self.node.reboot(self.commands, mode=mode, runtime=self.runtime, on_confirmed=confirmed)
+        deferred = await self.node.reboot(self.commands, mode=mode, runtime=self.runtime, on_confirmed=confirmed)
+        if deferred:
+            self.state = previous_state
+            return deferred
         self.state = NodeState.RUNNING if self.node.status else NodeState.IDLE
+        return None
 
     async def _screenshot(self, event: NodeEvent) -> dict[str, Any] | None:
         self.state = NodeState.SCREENSHOTTING

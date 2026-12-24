@@ -243,7 +243,7 @@ def accept_live_meta(
 ) -> None:
     capture_mode, codec, mime = (payload.get(key) for key in ("capture_mode", "codec", "codec_mime"))
     width, height = payload.get("width"), payload.get("height")
-    if capture_mode not in ("raw", "fallback_png", "h264"):
+    if capture_mode not in ("raw", "fallback_png", "host_shm", "h264"):
         return
     if "codec" in payload and codec not in ("jpeg", "h264"):
         return

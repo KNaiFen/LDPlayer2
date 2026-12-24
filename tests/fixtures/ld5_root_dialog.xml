@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 0 号机隐身启动时实采。仅保留用于识别的节点和字段。 -->
+<hierarchy rotation="0">
+  <node class="android.widget.FrameLayout" package="com.android.settings" bounds="[310,64][970,692]">
+    <node text="超级用户请求" resource-id="android:id/title" class="android.widget.TextView" package="com.android.settings" enabled="true" bounds="[322,76][958,172]" />
+    <node text="“XX Executor”正在请求超级用户访问权限。" resource-id="com.android.settings:id/request" class="android.widget.TextView" package="com.android.settings" enabled="true" bounds="[379,181][900,218]" />
+    <node text="永久记住选择" resource-id="com.android.settings:id/remember_forever" class="android.widget.RadioButton" package="com.android.settings" checkable="true" checked="false" clickable="true" enabled="true" bounds="[525,552][717,600]" />
+    <node text="允许" resource-id="com.android.settings:id/allow" class="android.widget.Button" package="com.android.settings" clickable="true" enabled="true" bounds="[641,608][958,680]" />
+  </node>
+</hierarchy>

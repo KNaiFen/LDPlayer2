@@ -40,6 +40,7 @@ import type {
   SchedulerPreview,
   ScreenshotHistorySummaryResponse,
   SettingsConfigResponse,
+  SettingsSaveResult,
   StuckPreviewEvent,
   StuckPreviewResponse,
   NodeTimelineEventsPageResponse,
@@ -50,7 +51,7 @@ export const API_BASE = import.meta.env.VITE_API_BASE ?? "";
 export const AUTH_KEY = "ldplayer2.console.auth";
 export const LEGACY_AUTH_KEY = "ldp-auth-token";
 export const AUTH_EXPIRED_EVENT = "ldplayer2-auth-expired";
-const READ_TIMEOUT_MS = 15000;
+export const READ_TIMEOUT_MS = 15000;
 const VIEWER_TIMEOUT_MS = 8000;
 const LIVE_START_TIMEOUT_MS = 15000;
 
@@ -92,7 +93,7 @@ function clearAuthTokenIfCurrent(expectedToken: string): boolean {
   return true;
 }
 
-async function withRequestTimeout<T>(
+export async function withRequestTimeout<T>(
   timeoutMs: number,
   signal: AbortSignal | null | undefined,
   run: (signal: AbortSignal) => Promise<T>,
@@ -110,7 +111,7 @@ async function withRequestTimeout<T>(
   }
 }
 
-function request<T>(path: string, init?: RequestInit, timeoutMs = init?.method ? 0 : READ_TIMEOUT_MS): Promise<T> {
+export function request<T>(path: string, init?: RequestInit, timeoutMs = init?.method ? 0 : READ_TIMEOUT_MS): Promise<T> {
   async function read(requestInit?: RequestInit): Promise<T> {
     const response = await authedFetch(path, requestInit);
     if (!response.ok) {
@@ -122,7 +123,7 @@ function request<T>(path: string, init?: RequestInit, timeoutMs = init?.method ?
   return timeoutMs ? withRequestTimeout(timeoutMs, init?.signal, (signal) => read({ ...init, signal })) : read(init);
 }
 
-async function authedFetch(path: string, init?: RequestInit): Promise<Response> {
+export async function authedFetch(path: string, init?: RequestInit): Promise<Response> {
   const token = currentAuthToken();
   const headers: HeadersInit = {
     "Content-Type": "application/json",
@@ -151,8 +152,8 @@ export function fetchSettingsConfig(): Promise<SettingsConfigResponse> {
   return request<SettingsConfigResponse>("/settings/config");
 }
 
-export function saveSettingsConfig(config: AppSettingsConfig): Promise<SettingsConfigResponse> {
-  return request<SettingsConfigResponse>("/settings/config", {
+export function saveSettingsConfig(config: AppSettingsConfig): Promise<SettingsSaveResult> {
+  return request<SettingsSaveResult>("/settings/config", {
     method: "PUT",
     body: JSON.stringify({ config }),
   });
@@ -675,7 +676,7 @@ function fetchScreenshotHistoryObjectUrl(path: string, requestSignal?: AbortSign
   });
 }
 
-function parseContentDispositionFilename(header: string | null, fallback: string): string {
+export function parseContentDispositionFilename(header: string | null, fallback: string): string {
   if (!header) return fallback;
   const utf8Match = header.match(/filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\r\n]+)/i);
   if (utf8Match?.[1]) {

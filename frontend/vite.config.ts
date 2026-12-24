@@ -16,6 +16,7 @@ export default defineConfig({
       "/metrics": "http://127.0.0.1:8000",
       "/nodes": "http://127.0.0.1:8000",
       "/notifications": "http://127.0.0.1:8000",
+      "/ops": "http://127.0.0.1:8000",
       "/proxy": "http://127.0.0.1:8000",
       "/scheduler": "http://127.0.0.1:8000",
       "/settings": "http://127.0.0.1:8000",

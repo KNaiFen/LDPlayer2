@@ -6,7 +6,6 @@ from copy import deepcopy
 from dataclasses import replace
 from datetime import date, timedelta
 from hashlib import sha256
-import io
 import json
 from pathlib import Path
 import shutil
@@ -19,16 +18,18 @@ from unittest.mock import AsyncMock, patch
 from fastapi import HTTPException
 
 from backend import api
+from backend.ops_service import OpsService
+from backend.ops_store import OpsStore
 from backend.proxy_binding import (
     BindingCommit, BindingRequest, BindingState, ProxyBindingService, plan_bindings, target_fingerprint,
 )
 from ldplayer2_core.config import Mode, NodeConfig
-from ldplayer2_core.operation_records import OperationRecords, RecordError
+from ldplayer2_core.operation_records import GateBudget, OperationRecords, RecordError
+from ldplayer2_core.ops_executor import OPS_COMMANDS, OpsExecutor
 from ldplayer2_core.proxy_config import (
     build_core_gateway_payload, gateway_config_version, parse_proxy_settings, parse_ss_client_host,
 )
 from ldplayer2_core.remote_commands import RemoteCoreError, RemoteCoreRegistry
-from ldplayer2_core.shadowsocks_provision import PROVISION_COMMANDS, ShadowsocksProvision
 from ldplayer2_core.sqlite_helpers import flush_sqlite_background_writes
 from ldplayer2_core.task_center import MaintenanceConflict, TaskCenter
 from ldplayer2_core.utils import CommandExecutionError
@@ -196,8 +197,8 @@ class OperationRecordsTests(unittest.TestCase):
 class CoreProvisionTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        self.records_dir = self.root / "scripts"
-        self.records_dir.mkdir()
+        self.records_dir = self.root / "vms" / "operationRecords"
+        self.records_dir.mkdir(parents=True)
         self.script = self.records_dir / "example.record"
         self.script.write_bytes(_SCRIPT)
         self.device = self.root / "test-device"
@@ -206,7 +207,6 @@ class CoreProvisionTests(unittest.IsolatedAsyncioTestCase):
         self.running = False
         self.quit_fails = False
         self.quit_ignores = 0
-        self.kill_stops_running = False
         self.readback_fails = False
         self.rollback_readback_fails = False
         self.list2_output = None
@@ -221,12 +221,29 @@ class CoreProvisionTests(unittest.IsolatedAsyncioTestCase):
                                   ldexe=str(self.root / "ld.exe")),
             launch=self.launch, quit=self.quit,
         )
-        self.provision = ShadowsocksProvision(commands, self.bridge, records_dir=self.records_dir, run=self.exec)
+        self.ops = OpsExecutor("default", self.root / "ops", commands, bridge=self.bridge, run=self.exec,
+                               budget=GateBudget(quit=.11, quit_retry=.03, poll=.005, regular_turn=0))
+        self.gate = self.ops.gate
         self.payload = {
             "node_id": 1, "job_id": "job", "port": 8388, "ss_client_host": "192.0.2.5",
             "expected_method": "aes-256-gcm", "expected_gateway_version": "expected",
             "expected_password_fingerprint": sha256(SS_PASSWORD.encode()).hexdigest()[:12],
         }
+
+    async def provision(self, payload=None):
+        from ldplayer2_core.shadowsocks_provision import ShadowsocksProvision
+        payload = (payload or self.payload).copy()
+        # Tests exercising the handler's preflight can call it with an already frozen group.
+        if self.running:
+            handler = ShadowsocksProvision(self.ops.commands.paths, self.bridge, gate=self.gate, run=self.exec)
+            self.gate.members = (1,)
+            return await handler.provision(payload)
+        item_id = str(len(self.ops.entries))
+        await self.ops.command("ops_begin", {"job_id": "job", "item_id": item_id, "attempt": 1,
+                                           "kind": "proxy_bind", "mode": "node_online", "target": 1,
+                                           "params": {"bindings": {"1": payload}}})
+        await asyncio.gather(*self.ops._active)
+        return self.ops.entries[item_id]["event"]["result"]
 
     def seed(self, *, count=1, profile_id=4):
         for name in ("profile.db", "config.db"):
@@ -252,7 +269,7 @@ class CoreProvisionTests(unittest.IsolatedAsyncioTestCase):
     async def launch(self, node_id):
         self.calls.append(("launch", node_id))
         self.assertFalse(json.loads(self.script.read_bytes())["recordInfo"]["playOnBoot"])
-        self.assertTrue(self.provision.records.load("default")["launched_by_maintenance"])
+        self.assertIn(node_id, self.gate.launched)
         self.running = True
 
     async def quit(self, node_id):
@@ -269,9 +286,12 @@ class CoreProvisionTests(unittest.IsolatedAsyncioTestCase):
         self.calls.append(args)
         self.assertNotIn(SS_PASSWORD, repr(args))
         self.assertFalse(kwargs["log_output"])
-        if args[0] == "taskkill":
-            if self.kill_stops_running:
-                self.running = False
+        if args[1] == "launch":
+            self.assertEqual(args[2:], ("--index", "1", "--hide"))
+            await self.launch(1)
+            return ""
+        if args[1] == "quit":
+            await self.quit(1)
             return ""
         if args[1:] == ("list2",):
             return self.list2_output if self.list2_output is not None else (
@@ -310,7 +330,7 @@ class CoreProvisionTests(unittest.IsolatedAsyncioTestCase):
     async def test_provisions_wal_profile_and_its_editor_cache_with_verified_cleanup(self):
         self.seed()
         config_files = {path.name: path.read_bytes() for path in self.device.glob("config.db*")}
-        result = await self.provision.provision(self.payload)
+        result = await self.provision()
         self.assertTrue(result["ok"], result)
         self.assertNotIn(SS_PASSWORD, repr(result))
         with closing(sqlite3.connect(self.device / "profile.db")) as conn:
@@ -325,13 +345,13 @@ class CoreProvisionTests(unittest.IsolatedAsyncioTestCase):
         move = next(i for i, call in enumerate(self.calls) if "mv /data/data/" in str(call))
         self.assertLess(permission, move)
         self.assertEqual(self.script.read_bytes(), _SCRIPT)
-        self.assertFalse(self.provision.records.recovery_path.exists())
+        self.assertFalse(self.gate.records.recovery_path.exists())
 
     async def test_rejects_wrong_version_or_pid_before_touching_scripts(self):
-        result = await self.provision.provision({**self.payload, "expected_gateway_version": "old"})
+        result = await self.provision({**self.payload, "expected_gateway_version": "old"})
         self.assertIn("required active configuration", result["error"])
         self.running = True
-        result = await self.provision.provision(self.payload)
+        result = await self.provision()
         self.assertIn("still running", result["error"])
         self.assertNotIn(("launch", 1), self.calls)
         self.assertEqual(self.script.read_bytes(), _SCRIPT)
@@ -342,34 +362,35 @@ class CoreProvisionTests(unittest.IsolatedAsyncioTestCase):
                 for name in ("profile.db", "config.db"):
                     (self.root / name).unlink(missing_ok=True)
                 self.seed(count=count, profile_id=active)
-                result = await self.provision.provision(self.payload)
+                result = await self.provision()
                 self.assertIn(message, result["error"])
                 self.assertFalse(result["recovery_required"])
                 self.assertEqual(self.replacements, 0)
 
-    async def test_readback_failure_rolls_back_and_quit_failure_restores_scripts(self):
+    async def test_readback_failure_rolls_back_and_quit_failure_keeps_scripts_disabled(self):
         self.seed()
         self.readback_fails = True
         self.quit_fails = True
-        result = await self.provision.provision(self.payload)
+        result = await self.provision()
         self.assertIn("original restored", result["error"])
         self.assertTrue(result["database_replacement_failed"])
-        self.assertIn("instance exit confirmation", result["error"])
+        self.assertIn("instance or recording cleanup", result["error"])
         self.assertTrue(result["recovery_required"])
         self.assertNotIn(SS_PASSWORD, repr(result))
         self.assertEqual(self.replacements, 2)
-        self.assertEqual(self.script.read_bytes(), _SCRIPT)
+        self.assertNotEqual(self.script.read_bytes(), _SCRIPT)
         with closing(sqlite3.connect(self.device / "profile.db")) as copy:
             self.assertEqual(copy.execute("SELECT host FROM Profile").fetchone(), ("old",))
         self.quit_fails = False
-        self.assertTrue((await self.provision.recover())["recovered"])
+        self.assertTrue((await self.ops.command("ops_recover", {"scope": "all"}))["recovered"])
         self.assertFalse(self.running)
-        self.assertFalse(self.provision.records.recovery_path.exists())
+        self.assertFalse(self.gate.records.recovery_path.exists())
+        self.assertEqual(self.script.read_bytes(), _SCRIPT)
 
     async def test_failed_database_rollback_requires_confirmation_even_after_cleanup(self):
         self.seed()
         self.readback_fails = self.rollback_readback_fails = True
-        result = await self.provision.provision(self.payload)
+        result = await self.provision()
         self.assertFalse(result["ok"])
         self.assertTrue(result["database_replacement_failed"])
         self.assertTrue(result["recovery_required"])
@@ -378,74 +399,52 @@ class CoreProvisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.replacements, 2)
         self.assertFalse(self.running)
         self.assertEqual(self.script.read_bytes(), _SCRIPT)
-        self.assertFalse(self.provision.records.recovery_path.exists())
-        self.assertEqual(await self.provision.recover(), {"ok": True, "recovered": False})
+        self.assertFalse(self.gate.records.recovery_path.exists())
+        self.assertFalse((await self.ops.command("ops_recover", {"scope": "all"}))["recovered"])
 
-    async def test_quit_retries_and_falls_back_to_image_filtered_taskkill(self):
+    async def test_quit_retries_once_and_never_force_kills(self):
         self.seed()
-        self.provision.quit_timeout_seconds = 1.0
-        self.provision.quit_retry_interval_seconds = 0.03
-        self.provision.quit_force_kill_after_seconds = 0.08
-        self.provision.quit_poll_interval_seconds = 0.01
-        self.provision.quit_settle_seconds = 0.01
-        self.provision._allow_force_kill = True
-
-        # 1) First quit ignored -> second quit retry closes instance without taskkill
         self.quit_ignores = 1
-        result = await self.provision.provision(self.payload)
+        result = await self.provision()
         self.assertTrue(result["ok"], result)
         self.assertTrue(result["database_verified"])
-        self.assertGreaterEqual(self.calls.count(("quit", 1)), 2)
+        self.assertEqual(self.calls.count(("quit", 1)), 2)
         self.assertFalse(any(call[0] == "taskkill" for call in self.calls if isinstance(call, tuple)))
 
-        # 2) Repeated quits ignored -> falls back to image-filtered taskkill on exact PIDs
         self.calls.clear()
         self.quit_ignores = 99
-        self.kill_stops_running = True
-        result = await self.provision.provision(self.payload)
-        self.assertTrue(result["ok"], result)
-        kills = [call for call in self.calls if isinstance(call, tuple) and call[0] == "taskkill"]
-        self.assertIn(("taskkill", "/F", "/PID", "432", "/FI", "IMAGENAME eq dnplayer.exe"), kills)
-        self.assertIn(("taskkill", "/F", "/PID", "433", "/FI", "IMAGENAME eq LdVBoxHeadless.exe"), kills)
-        self.assertFalse(self.running)
-
-        # 3) If exit still times out after verified DB write, database_verified is preserved with diagnostics
-        self.calls.clear()
-        self.quit_ignores = 99
-        self.kill_stops_running = False
-        self.provision.quit_timeout_seconds = 0.12
-        result = await self.provision.provision(self.payload)
+        result = await self.provision()
         self.assertFalse(result["ok"])
         self.assertTrue(result["recovery_required"])
         self.assertTrue(result["database_verified"])
-        self.assertIn("dnplayer_pid=432", result["error"])
-        self.assertIn("vbox_pid=433", result["error"])
+        self.assertEqual(self.calls.count(("quit", 1)), 2)
+        self.assertFalse(any(call[0] == "taskkill" for call in self.calls))
+        self.assertTrue(self.running)
+        self.assertNotEqual(self.script.read_bytes(), _SCRIPT)
+        self.assertEqual(self.gate.state, "conflict")
 
-    async def test_preflight_and_startup_recover_a_crash_manifest(self):
-        self.list2_output = ""
-        self.assertFalse((await self.provision.preflight())["list2_ok"])
+    async def test_inspection_and_explicit_recovery_of_legacy_crash_manifest(self):
         self.list2_output = "1,Test Phone,0,0,0,-1,-1\ninvalid line"
-        self.assertFalse((await self.provision.preflight())["list2_ok"])
+        with self.assertRaises(ValueError):
+            await self.ops.command("ops_inspect", {})
         self.list2_output = None
-        manifest = self.provision.records.disable(job_id="old-job", core_id="default", node_id=1)
-        self.provision.records.mark_launch(manifest)
+        legacy = self.gate.legacy
+        manifest = legacy.disable(job_id="old-job", core_id="default", node_id=1)
+        legacy.mark_launch(manifest)
         self.running = True
-        agent = CoreAgent(test_config(), config_path=self.root / "core_agent.json", status_stream=io.StringIO())
-
-        async def connect():
-            self.assertFalse(self.running)
-            self.assertEqual(self.script.read_bytes(), _SCRIPT)
-            self.assertFalse(self.provision.records.recovery_path.exists())
-            raise asyncio.CancelledError
-
-        with patch("run_core_agent.ShadowsocksProvision", return_value=self.provision), patch.object(agent, "_run_once", connect):
-            with self.assertRaises(asyncio.CancelledError):
-                await agent.run_forever()
+        restarted = OpsExecutor("default", self.ops.data_dir, self.ops.commands, bridge=self.bridge, run=self.exec)
+        result = await restarted.command("ops_inspect", {})
+        self.assertTrue(result["legacy_binding_recovery"])
+        self.assertEqual(result["launch_gate"], "conflict")
+        self.assertTrue((await restarted.command("ops_recover", {"scope": "all"}))["recovered"])
+        self.assertFalse(self.running)
+        self.assertEqual(self.script.read_bytes(), _SCRIPT)
+        self.assertFalse(legacy.recovery_path.exists())
 
     async def test_test_mode_reports_and_skips_all_provision_commands(self):
         agent = CoreAgent(test_config(), config_path=self.root / "core_agent.json", test_mode=True)
-        self.assertNotIn("ss_provision_v1", agent._capabilities())
-        for name in PROVISION_COMMANDS:
+        self.assertNotIn("ops_v1", agent._capabilities())
+        for name in OPS_COMMANDS:
             result = await agent._handle_command(name, {})
             self.assertTrue(result["skipped_execution"], result)
 
@@ -458,23 +457,32 @@ class BindingMaintenanceTests(unittest.IsolatedAsyncioTestCase):
         self.registry = RemoteCoreRegistry(self.config)
         self.commands = FakeCommands(self.config)
         self.tc = TaskCenter(commands=self.commands, config=self.config)
+        self.tc._admission_connections = lambda: {
+            core.id: self.registry.connections.get(core.id) for core in self.config.cores}
+        self.tc.admission.bind(lambda: self.tc.runtime.max_running_nodes,
+                               self.tc._admission_sources, self.tc._admission_connections)
+        self.commands.get_admission_sample = self.sample
         self.state = BindingState(self.root / "binding.json")
+        self.ops_service = OpsService(OpsStore(self.root / "ops.sqlite3"), self.registry, self.tc, lambda **event: None)
         self.service = ProxyBindingService(
             self.state, lambda: self.config, lambda: self.registry, lambda: self.tc, asyncio.Lock(),
-            self.apply, self.broadcast,
+            self.apply, self.broadcast, self.ops_service,
         )
-        self.connection = await self.registry.register("default", AsyncMock(), {"ss_provision_v1": True, "proxy_gateway": True})
+        self.ops_service.proxy = self.service
+        self.connection = await self.registry.register("default", AsyncMock(), {
+            "ops_v1": True, "ops_features": ["proxy_bind"], "proxy_gateway": True})
         self.preflight_rows = []
         self.calls = []
         self.block = asyncio.Event()
         self.reply = {"ok": True, "recovery_required": False}
         self.recovery_reply = {"ok": True, "recovered": True}
+        self.events = {}
         self.request = self.enterContext(patch.object(self.registry, "request", side_effect=self.remote))
         self.enterContext(patch("ldplayer2_core.node._node_sleep", new=AsyncMock()))
+        await self.ops_service.reconcile(self.connection)
 
     async def asyncTearDown(self):
-        await self.service.shutdown()
-        self.tc.set_maintenance_guard(False)
+        await self.ops_service.close()
         for actor in self.tc.actors.values():
             await actor.stop()
         await asyncio.to_thread(flush_sqlite_background_writes, 10)
@@ -490,20 +498,35 @@ class BindingMaintenanceTests(unittest.IsolatedAsyncioTestCase):
             "state": "running", "active_config_version": version,
         }})
 
+    async def sample(self, core_id):
+        return ([row["node_id"] for row in self.preflight_rows if row.get("android_started")],
+                [row["node_id"] for row in self.preflight_rows])
+
     async def remote(self, core_id, command, payload=None, **kwargs):
         self.calls.append((core_id, command, payload))
-        if command == "ss_provision_preflight":
+        if command == "ops_inspect":
             return {
-                "ok": True, "list2_ok": True, "running_instances": list(self.preflight_rows),
-                "records_status": {"ok": True}, "recovery_state": {"pending": False, "node_id": None},
+                "running_instances": list(self.preflight_rows), "node_ids": [1, 2], "launch_gate": "idle",
+                "pending_recovery": False, "records_status": {"ok": True},
             }
-        if command == "ss_provision_recover":
-            return self.recovery_reply
+        if command == "ops_snapshot":
+            return {"items": list(self.events.values()), "launch_gate": "idle"}
+        if command == "ops_recover":
+            for event in self.events.values():
+                if event["state"] == "recovery_required":
+                    event.update(seq=event["seq"] + 1, state="failed", phase="recovered")
+            return {**self.recovery_reply, "idle_targets": payload.get("targets", [])}
+        self.assertEqual(command, "ops_begin")
         if isinstance(self.reply, Exception):
             raise self.reply
         if self.reply == "wait":
             await self.block.wait()
-        return self.reply
+        state = "recovery_required" if self.reply.get("recovery_required") else "succeeded"
+        event = {**{key: payload[key] for key in ("job_id", "item_id", "attempt")}, "seq": 1, "state": state,
+                 "phase": state, "result": self.reply, "error_message": self.reply.get("error")}
+        self.events[event["item_id"]] = event
+        await self.ops_service.receive_event(self.connection, event)
+        return {"accepted": True, "state": "running"}
 
     def body(self, **changes):
         params = BindingRequest(node_ids=[1], **changes)
@@ -512,7 +535,11 @@ class BindingMaintenanceTests(unittest.IsolatedAsyncioTestCase):
 
     async def wait_state(self, state):
         async with asyncio.timeout(3):
-            while self.state.job["state"] != state:
+            while True:
+                await self.tc._running_indexes_by_core()
+                self.ops_service._advance()
+                if self.service.job("default")["state"] == state:
+                    return
                 await asyncio.sleep(0.01)
 
     async def test_running_pid_reserves_capacity_and_non_target_quit_unblocks_binding(self):
@@ -520,23 +547,21 @@ class BindingMaintenanceTests(unittest.IsolatedAsyncioTestCase):
         self.tc.nodes["default:2"].status = True
         await self.service.sync("default", self.body())
         await self.wait_state("waiting_for_slot")
-        self.assertEqual(self.state.job["occupied_count"], 2)
-        self.assertEqual(self.state.job["running_business_nodes"], [
+        job = self.service.job("default")
+        self.assertEqual(job["occupied_count"], 2)
+        self.assertEqual(job["running_business_nodes"], [
             {"node_key": "default:2", "core_id": "default", "node_id": 2, "managed": True, "death_time": None},
             {"node_key": "default:91", "core_id": "default", "node_id": 91, "managed": False, "death_time": None},
         ])
-        self.assertFalse(any(command == "ss_provision_node" for _, command, _ in self.calls))
-        for operation in (self.tc.start, self.tc.stop, self.tc.resume,
-                          lambda: self.tc.reconcile_now("test"), lambda: self.tc.launch_node(1),
-                          lambda: self.tc.reboot_node(1)):
+        self.assertFalse(any(command == "ops_begin" for _, command, _ in self.calls))
+        for operation in (lambda: self.tc.launch_node(1), lambda: self.tc.reboot_node(1)):
             with self.assertRaises(MaintenanceConflict):
                 await operation()
         await self.tc.quit_node(2)
         self.preflight_rows.clear()
-        self.service.wake.set()
         await self.wait_state("completed")
         self.assertIn("default:1", BindingState(self.state.path).verified)
-        self.assertFalse(self.tc.maintenance_active)
+        self.assertFalse(self.tc.admission.maintenance_conflicts())
         self.assertNotIn(SS_PASSWORD, repr(self.calls))
 
     async def test_offline_core_makes_capacity_unknown(self):
@@ -547,35 +572,34 @@ class BindingMaintenanceTests(unittest.IsolatedAsyncioTestCase):
         )
         await self.service.sync("default", self.body())
         await self.wait_state("waiting_for_slot")
-        self.assertEqual(self.state.job["unavailable_core_ids"], ["Other"])
-        self.assertFalse(any(cmd == "ss_provision_node" for _, cmd, _ in self.calls))
+        self.assertEqual(self.service.job("default")["unavailable_core_ids"], ["Other"])
+        self.assertFalse(any(cmd == "ops_begin" for _, cmd, _ in self.calls))
 
     async def test_remote_timeout_persists_guard_until_explicit_recovery(self):
         self.reply = RemoteCoreError("synthetic timeout")
         await self.service.sync("default", self.body())
         await self.wait_state("recovery_required")
-        self.assertTrue(self.tc.maintenance_active)
-        self.assertEqual(BindingState(self.state.path).job["target_node_id"], 1)
+        self.assertTrue(self.tc.is_maintenance_target("default:1"))
+        self.assertEqual(self.service.job("default")["target_node_id"], 1)
         with self.assertRaises(MaintenanceConflict):
             await self.tc.quit_node(1)
-        await self.service.worker
         self.assertTrue((await self.service.recover("default"))["recovered"])
-        self.assertFalse(self.tc.maintenance_active)
+        self.assertFalse(self.tc.is_maintenance_target("default:1"))
 
     async def test_worker_cancellation_keeps_guard_on_backend_restart(self):
         self.reply = "wait"
         await self.service.sync("default", self.body())
         await self.wait_state("provisioning")
-        await self.service.shutdown()
-        restarted = ProxyBindingService(
-            BindingState(self.state.path), lambda: self.config, lambda: self.registry, lambda: self.tc,
-            asyncio.Lock(), self.apply, self.broadcast,
-        )
-        self.tc.set_maintenance_guard(False)
-        self.assertTrue(restarted.restore_guard())
-        self.assertEqual(self.tc.maintenance_target_node_key, "default:1")
-        await restarted.recover("default")
-        self.assertFalse(self.tc.maintenance_active)
+        await self.ops_service.close()
+        self.tc.admission.release_confirmed_online("default:1")
+        self.ops_service = OpsService(OpsStore(self.ops_service.store.path), self.registry, self.tc, lambda **event: None)
+        self.ops_service.proxy = self.service
+        self.service.ops = self.ops_service
+        self.ops_service.restore()
+        self.assertTrue(self.tc.is_maintenance_target("default:1"))
+        await self.ops_service.reconcile(self.connection)
+        await self.service.recover("default")
+        self.assertFalse(self.tc.is_maintenance_target("default:1"))
 
     async def test_failed_database_rollback_invalidates_verification_and_blocks_until_recover(self):
         await self.apply("default", {"node_ports": {"1": 8388}})
@@ -592,15 +616,16 @@ class BindingMaintenanceTests(unittest.IsolatedAsyncioTestCase):
         params = BindingRequest(ss_client_host="192.0.2.8")
         plan = self.service._plan("default", params)
         await self.service.sync("default", BindingCommit(**params.model_dump(), plan_revision=plan["plan_revision"]))
-        await self.service.worker
+        await self.wait_state("recovery_required")
         saved = BindingState(self.state.path)
-        self.assertEqual(saved.job["state"], "recovery_required")
-        self.assertTrue(saved.job["recovery_required"])
-        self.assertEqual(saved.job["target_node_id"], 1)
-        self.assertEqual(saved.job["error"], self.reply["error"])
+        job = self.service.job("default")
+        self.assertEqual(job["state"], "recovery_required")
+        self.assertTrue(job["recovery_required"])
+        self.assertEqual(job["target_node_id"], 1)
+        self.assertEqual(job["error"], self.reply["error"])
         self.assertEqual(saved.verified, {})
-        self.assertEqual([payload["node_id"] for _, command, payload in self.calls if command == "ss_provision_node"], [1])
-        self.assertEqual(self.tc.lifecycle_state, "paused")
+        self.assertEqual([payload["target"] for _, command, payload in self.calls if command == "ops_begin"], [1])
+        self.assertEqual(self.tc.lifecycle_state, "running")
         resume.assert_not_awaited()
         for operation in (self.tc.quit_node(1), self.tc.click_node(1, 0, 0), self.tc.screenshot_node(1)):
             with self.assertRaises(MaintenanceConflict):
@@ -608,9 +633,10 @@ class BindingMaintenanceTests(unittest.IsolatedAsyncioTestCase):
         self.recovery_reply = {"ok": True, "recovered": False}
         recovery = await self.service.recover("default")
         self.assertFalse(recovery["recovered"])
-        self.assertEqual(recovery["job"]["state"], "cancelled")
-        self.assertFalse(self.tc.maintenance_active)
-        resume.assert_awaited_once()
+        self.assertEqual(recovery["job"]["state"], "waiting_for_slot")
+        self.assertEqual(recovery["job"]["results"][0]["error"], self.reply["error"])
+        self.assertFalse(self.tc.is_maintenance_target("default:1"))
+        resume.assert_not_awaited()
 
     async def test_database_verified_survives_cleanup_timeout_recovery(self):
         self.reply = {
@@ -620,9 +646,9 @@ class BindingMaintenanceTests(unittest.IsolatedAsyncioTestCase):
         params = BindingRequest(node_ids=[1])
         plan = self.service._plan("default", params)
         await self.service.sync("default", BindingCommit(**params.model_dump(), plan_revision=plan["plan_revision"]))
-        await self.service.worker
+        await self.wait_state("recovery_required")
         saved = BindingState(self.state.path)
-        self.assertEqual(saved.job["state"], "recovery_required")
+        self.assertEqual(self.service.job("default")["state"], "recovery_required")
         self.assertIn("default:1", saved.verified)
         self.assertEqual(saved.verified["default:1"]["port"], 8388)
 
@@ -655,8 +681,8 @@ class BindingMaintenanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["route_overrides_effective"])
         self.assertTrue(result["gateway_applied"])
         self.assertEqual(self.config.proxy.cores["default"].slot_overrides, {"8388": "slot3"})
-        self.assertEqual(self.calls, [])
-        self.assertFalse(self.tc.maintenance_active)
+        self.assertEqual([call for call in self.calls if call[1] != "ops_snapshot"], [])
+        self.assertFalse(self.tc.admission.maintenance_conflicts())
 
     async def test_revision_rejects_changed_orphan_occupancy_and_request(self):
         await self.apply("default", {"node_ports": {"91": 8388}})
@@ -805,15 +831,17 @@ class BindingApiTests(unittest.TestCase):
             self.assertEqual(client.get(path + "?days=91", headers=headers).status_code, 422)
             self.assertEqual(client.get(path, headers=headers).json()["lines"], [])
             target = next(node for node in api.config.nodes if node.core_id == core_id)
-            api.task_center.set_maintenance_guard(True, core_id=core_id, target_node_key=target.key)
-            for path in ("/task-center/start", "/task-center/stop", "/task-center/resume", "/emulators/quitall"):
+            api.task_center.admission.restore_node_online(target.key)
+            for path in ("/task-center/start", "/task-center/resume"):
                 self.assertEqual(client.post(path, headers=headers).status_code, 409, path)
+            with self.assertRaises(MaintenanceConflict):
+                api.task_center.core_quitall(core_id)
             self.assertEqual(client.put("/settings/config", headers=headers, json={"config": {}}).status_code, 409)
             for path in ("/viewer/card-preview", "/viewer/live"):
                 result = client.post(path, headers=headers, json={"core_id": core_id, "node_id": target.node_id})
                 self.assertEqual(result.status_code, 409, result.text)
-                self.assertEqual(result.json()["detail"], "proxy binding maintenance is active")
-            api.task_center.set_maintenance_guard(False)
+                self.assertEqual(result.json()["detail"], "maintenance is active")
+            api.task_center.admission.release_confirmed_online(target.key)
             node = api.config.nodes[-1]
             api.proxy_bindings.state.save(verified_nodes={
                 node.key: {"port": 8388, "target_fingerprint": "0" * 64, "verified_at": "2026-01-01T00:00:00"},

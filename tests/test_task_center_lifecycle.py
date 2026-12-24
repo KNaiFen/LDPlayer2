@@ -187,7 +187,8 @@ class TaskCenterLifecycleConcurrencyTests(unittest.IsolatedAsyncioTestCase):
     async def test_hard_stop_records_each_core_and_keeps_unconfirmed_tombstone_across_restart(self) -> None:
         first, second = self.config.nodes[:2]
         config = replace(self.config, cores=(*self.config.cores, replace(self.config.cores[0], id="other")),
-                         nodes=(first, replace(second, core_id="other")))
+                         nodes=(first, replace(second, core_id="other")),
+                         runtime=replace(self.config.runtime, max_running_nodes=2))
         commands = BlockingLaunchCommands(config)
         center = TaskCenter(commands=commands, config=config)
         center.lifecycle_state = "running"

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime, time
 from enum import Enum
 import hashlib
@@ -142,6 +142,81 @@ class GlobalSettings:
 
 
 @dataclass(frozen=True)
+class PerformanceModeConfig:
+    enabled: bool = False
+    etc_to_bc: bool = False
+    downsample_format: str = "16f"
+    skip_minimized_present: bool = False
+    tune_running: bool = False
+    allow_third_party_layers: bool = False
+    hidden_active_fps: int = 0
+    hidden_idle_fps: int = 0
+    hidden_idle_delay_ms: int = 3000
+    affinity_mode: str = "none"
+
+
+@dataclass(frozen=True)
+class BootFlowTapStep:
+    x: int
+    y: int
+    delay_ms: int = 1000
+
+
+@dataclass(frozen=True)
+class BootFlowConfig:
+    mode: str = "record"
+    proxy_enabled: bool = True
+    proxy_package: str = "com.github.shadowsocks"
+    proxy_connect_mode: str = "quick_toggle"
+    proxy_tap_x: int = 0
+    proxy_tap_y: int = 0
+    proxy_verify_vpn: bool = True
+    proxy_timeout_seconds: int = 20
+    executor_enabled: bool = True
+    executor_package: str = "com.xxexecutor.app"
+    executor_ready_delay_seconds: int = 3
+    game_package: str = "com.tanyu.cjhwy"
+    game_activity: str = ""
+    game_wait_mode: str = "delay"
+    game_wait_seconds: int = 15
+    game_ready_region: str = ""
+    game_ready_hashes: tuple[str, ...] = ()
+    game_ready_max_distance: int = 10
+    game_ready_timeout_seconds: int = 45
+    game_ready_fallback_start: bool = True
+    script_trigger_mode: str = "executor_intent"
+    script_auto_confirm_ui: bool = True
+    script_tap_steps: tuple[BootFlowTapStep, ...] = ()
+
+
+@dataclass(frozen=True)
+class DiskCompactScheduleConfig:
+    enabled: bool = False
+    interval_days: int = 30
+    window_start: str = "05:00"
+    window_end: str = "07:00"
+    drain_timeout_minutes: int = 45
+    target_node_ids: tuple[int, ...] | None = None
+    min_savings_mib: int = 64
+    repair_duplicate_gte: bool = True
+    repair_ext4: bool = True
+    keep_backup: bool = True
+    compress_system: bool = False
+
+
+@dataclass(frozen=True)
+class CoreOpsConfig:
+    toolkit_dir: str = ""
+    hide_window_enabled: bool = False
+    launch_mode: str = "standard"
+    graceful_shutdown_enabled: bool = False
+    maintenance_concurrency: int = 4
+    performance_mode: PerformanceModeConfig = field(default_factory=PerformanceModeConfig)
+    boot_flow: BootFlowConfig = field(default_factory=BootFlowConfig)
+    disk_compact_schedule: DiskCompactScheduleConfig = field(default_factory=DiskCompactScheduleConfig)
+
+
+@dataclass(frozen=True)
 class CoreConfig:
     id: str
     name: str
@@ -149,6 +224,7 @@ class CoreConfig:
     paths: EmulatorPaths
     global_settings: GlobalSettings
     cpu_affinity_enabled: bool = False
+    ops: CoreOpsConfig = field(default_factory=CoreOpsConfig)
 
 
 ClickTargets = dict[str, tuple[int, int]]
@@ -694,6 +770,7 @@ def cores_to_raw(cores: tuple[CoreConfig, ...]) -> list[dict[str, Any]]:
             "paths": _paths_to_raw(core.paths),
             "global_settings": _global_settings_to_raw(core.global_settings),
             "cpu_affinity_enabled": core.cpu_affinity_enabled,
+            "ops": core_ops_to_raw(core.ops),
         }
         for core in cores
     ]
@@ -724,6 +801,7 @@ def cores_to_public_raw(cores: tuple[CoreConfig, ...]) -> list[dict[str, Any]]:
             "paths": _paths_to_raw(core.paths),
             "global_settings": _global_settings_to_raw(core.global_settings),
             "cpu_affinity_enabled": core.cpu_affinity_enabled,
+            "ops": core_ops_to_raw(core.ops),
         }
         for core in cores
     ]
@@ -734,7 +812,7 @@ def _parse_core_config(raw: Any) -> CoreConfig:
         raise ValueError("cores item must be an object")
     _ensure_known_keys(
         raw,
-        {"id", "name", "token", "paths", "global_settings", "cpu_affinity_enabled"},
+        {"id", "name", "token", "paths", "global_settings", "cpu_affinity_enabled", "ops"},
         "cores item",
     )
     core_id = validate_core_id(str(raw.get("id", "")))
@@ -754,7 +832,160 @@ def _parse_core_config(raw: Any) -> CoreConfig:
         paths=_parse_emulator_paths(raw.get("paths"), f"core {core_id} paths"),
         global_settings=_parse_global_settings(raw.get("global_settings"), f"core {core_id} global_settings"),
         cpu_affinity_enabled=cpu_affinity_enabled,
+        ops=parse_core_ops(raw.get("ops", {})),
     )
+
+
+def _parse_ops_fields(raw, defaults, label, *, exclude=()):
+    if not isinstance(raw, dict):
+        raise ValueError(f"{label} must be an object")
+    _ensure_known_keys(raw, {item.name for item in fields(defaults)} - set(exclude), label)
+    for key, value in raw.items():
+        default = getattr(defaults, key)
+        if type(default) in (bool, int, str) and type(value) is not type(default):
+            raise ValueError(f"{label}.{key} must be {type(default).__name__}")
+    return replace(defaults, **raw)
+
+
+def parse_performance_mode(raw: Any) -> PerformanceModeConfig:
+    value = _parse_ops_fields(raw, PerformanceModeConfig(), "ops.performance_mode")
+    if value.downsample_format not in ("32f", "16f", "r11g11b10f", "8", "singlepass"):
+        raise ValueError("ops.performance_mode.downsample_format is invalid")
+    if not 0 <= value.hidden_active_fps <= 60 or not 0 <= value.hidden_idle_fps <= 60:
+        raise ValueError("ops.performance_mode hidden FPS must be between 0 and 60")
+    if value.hidden_active_fps > 0 and value.hidden_idle_fps > value.hidden_active_fps:
+        raise ValueError("ops.performance_mode.hidden_idle_fps cannot exceed hidden_active_fps")
+    if not 0 <= value.hidden_idle_delay_ms <= 60000:
+        raise ValueError("ops.performance_mode.hidden_idle_delay_ms must be between 0 and 60000")
+    if value.affinity_mode not in ("none", "ccd", "pcore"):
+        raise ValueError("ops.performance_mode.affinity_mode is invalid")
+    return value
+
+
+def parse_core_ops(raw: Any, *, agent: bool = False) -> CoreOpsConfig:
+    if not isinstance(raw, dict):
+        raise ValueError("ops must be an object")
+    normalized = dict(raw)
+    if "launch_mode" not in normalized:
+        hide = normalized.get("hide_window_enabled", False)
+        if type(hide) is not bool:
+            raise ValueError("ops.hide_window_enabled must be boolean")
+        normalized["launch_mode"] = "hidden" if hide else "standard"
+    value = _parse_ops_fields(normalized, CoreOpsConfig(), "ops", exclude=("disk_compact_schedule",) if agent else ())
+    if value.launch_mode not in ("standard", "hidden", "headless"):
+        raise ValueError("ops.launch_mode must be standard, hidden, or headless")
+    if not 1 <= value.maintenance_concurrency <= 4:
+        raise ValueError("ops.maintenance_concurrency must be between 1 and 4")
+    disk = _parse_ops_fields(raw.get("disk_compact_schedule", {}), DiskCompactScheduleConfig(),
+                             "ops.disk_compact_schedule")
+    if any(not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", t) for t in (disk.window_start, disk.window_end)):
+        raise ValueError("ops.disk_compact_schedule windows must use HH:MM")
+    if disk.window_end <= disk.window_start:
+        raise ValueError("ops.disk_compact_schedule.window_end must be later than window_start")
+    if min(disk.interval_days, disk.drain_timeout_minutes, disk.min_savings_mib) < 1:
+        raise ValueError("ops.disk_compact_schedule intervals and savings must be positive")
+    ids = disk.target_node_ids
+    if ids is not None:
+        if (not isinstance(ids, (list, tuple)) or len(ids) > 1000 or
+                any(type(i) is not int or not 0 <= i <= 29990 for i in ids) or len(ids) != len(set(ids))):
+            raise ValueError("ops.disk_compact_schedule.target_node_ids must contain distinct node IDs from 0 to 29990")
+    if disk.min_savings_mib > 1048576 or disk.drain_timeout_minutes > 1440:
+        raise ValueError("ops.disk_compact_schedule thresholds exceed supported limits")
+    if ids is not None:
+        disk = replace(disk, target_node_ids=tuple(ids))
+    return replace(
+        value,
+        toolkit_dir=value.toolkit_dir.strip(),
+        hide_window_enabled=value.launch_mode == "hidden",
+        disk_compact_schedule=disk,
+        performance_mode=parse_performance_mode(raw.get("performance_mode", {})),
+        boot_flow=parse_boot_flow(raw.get("boot_flow", {})),
+    )
+
+
+_ANDROID_PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+$")
+_ANDROID_ACTIVITY_RE = re.compile(r"^[A-Za-z0-9_./$]{1,192}$")
+
+
+def parse_boot_flow(raw: Any) -> BootFlowConfig:
+    defaults = BootFlowConfig()
+    value = _parse_ops_fields(raw, defaults, "ops.boot_flow")
+    value = replace(
+        value,
+        proxy_package=value.proxy_package.strip(),
+        executor_package=value.executor_package.strip(),
+        game_package=value.game_package.strip(),
+        game_activity=value.game_activity.strip(),
+        game_ready_region=value.game_ready_region.strip(),
+    )
+    if value.mode not in ("record", "managed"):
+        raise ValueError("ops.boot_flow.mode must be record or managed")
+    if value.proxy_connect_mode not in ("quick_toggle", "tap"):
+        raise ValueError("ops.boot_flow.proxy_connect_mode is invalid")
+    if value.game_wait_mode not in ("delay", "screen_match"):
+        raise ValueError("ops.boot_flow.game_wait_mode is invalid")
+    if value.script_trigger_mode not in ("executor_intent", "tap_sequence"):
+        raise ValueError("ops.boot_flow.script_trigger_mode is invalid")
+
+    ranges = {
+        "proxy_tap_x": (0, 4096), "proxy_tap_y": (0, 4096),
+        "proxy_timeout_seconds": (3, 120), "executor_ready_delay_seconds": (0, 60),
+        "game_wait_seconds": (0, 180), "game_ready_max_distance": (0, 64),
+        "game_ready_timeout_seconds": (5, 300),
+    }
+    for name, (minimum, maximum) in ranges.items():
+        item = getattr(value, name)
+        if type(item) is not int or not minimum <= item <= maximum:
+            raise ValueError(f"ops.boot_flow.{name} must be between {minimum} and {maximum}")
+
+    for name in ("proxy_package", "executor_package", "game_package"):
+        package = getattr(value, name)
+        if package and (len(package) > 128 or not _ANDROID_PACKAGE_RE.fullmatch(package)):
+            raise ValueError(f"ops.boot_flow.{name} is not a valid Android package name")
+    if value.game_activity and not _ANDROID_ACTIVITY_RE.fullmatch(value.game_activity):
+        raise ValueError("ops.boot_flow.game_activity is invalid")
+
+    hashes = raw.get("game_ready_hashes", ())
+    if not isinstance(hashes, (list, tuple)) or len(hashes) > 16:
+        raise ValueError("ops.boot_flow.game_ready_hashes must contain at most 16 hashes")
+    if any(type(item) is not str or not item.strip() for item in hashes):
+        raise ValueError("ops.boot_flow.game_ready_hashes must contain non-empty strings")
+    hashes = tuple(dict.fromkeys(item.strip() for item in hashes))
+
+    steps_raw = raw.get("script_tap_steps", ())
+    if not isinstance(steps_raw, (list, tuple)) or len(steps_raw) > 8:
+        raise ValueError("ops.boot_flow.script_tap_steps must contain at most 8 steps")
+    steps = []
+    for index, item in enumerate(steps_raw):
+        step = _parse_ops_fields(item, BootFlowTapStep(0, 0), f"ops.boot_flow.script_tap_steps[{index}]")
+        if any(type(number) is not int for number in (step.x, step.y, step.delay_ms)):
+            raise ValueError(f"ops.boot_flow.script_tap_steps[{index}] coordinates and delay must be integers")
+        if not 0 <= step.x <= 4096 or not 0 <= step.y <= 4096 or not 0 <= step.delay_ms <= 30000:
+            raise ValueError(f"ops.boot_flow.script_tap_steps[{index}] values are out of range")
+        steps.append(step)
+
+    if value.mode == "managed":
+        if value.proxy_enabled and not value.proxy_package:
+            raise ValueError("托管启动启用代理时必须填写 proxy_package")
+        if (value.executor_enabled or value.script_trigger_mode == "executor_intent") and not value.executor_package:
+            raise ValueError("托管启动需要执行器包名 executor_package")
+        if value.game_wait_mode == "screen_match" and not (value.game_package and value.game_ready_region and hashes):
+            raise ValueError("托管启动 screen_match 必须填写游戏包名、就绪区域与至少一个哈希")
+        if value.script_trigger_mode == "tap_sequence" and not steps:
+            raise ValueError("托管启动 tap_sequence 至少需要一个点击步骤")
+    return replace(value, game_ready_hashes=hashes, script_tap_steps=tuple(steps))
+
+
+def core_ops_to_raw(ops: CoreOpsConfig, *, agent: bool = False) -> dict[str, Any]:
+    result = asdict(ops)
+    result["hide_window_enabled"] = ops.launch_mode == "hidden"
+    result["boot_flow"]["game_ready_hashes"] = list(ops.boot_flow.game_ready_hashes)
+    result["boot_flow"]["script_tap_steps"] = [asdict(step) for step in ops.boot_flow.script_tap_steps]
+    if agent:
+        result.pop("disk_compact_schedule")
+    elif ops.disk_compact_schedule.target_node_ids is not None:
+        result["disk_compact_schedule"]["target_node_ids"] = list(ops.disk_compact_schedule.target_node_ids)
+    return result
 
 
 def _paths_to_raw(paths: EmulatorPaths) -> dict[str, str]:

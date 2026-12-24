@@ -39,6 +39,7 @@ from ldplayer2_core.config import (
     PROJECT_ROOT,
     RuntimeSettings,
     RuntimeWindow,
+    core_ops_to_raw,
     cores_to_public_raw,
     cores_to_raw,
     load_raw_config,
@@ -56,10 +57,11 @@ from ldplayer2_core.config import (
     write_raw_config,
 )
 from ldplayer2_core.config_recovery import ConfigLoadResult, load_json_config
+from ldplayer2_core.diagnostics import DiagnosticStore, Redactor, committed
 from ldplayer2_core.identity import node_key, validate_core_id
 from ldplayer2_core.config_backups import ConfigBackupStore
 from ldplayer2_core.live_capture import LIVE_INPUT_KEYCODES, validate_png_ihdr_dimensions
-from ldplayer2_core.logger import log
+from ldplayer2_core.logger import diagnostic_logging, log
 from ldplayer2_core.operational_events import OperationalEventStore
 from ldplayer2_core.proxy_config import (
     ProxyReferenceConflict, merge_proxy_secrets, protect_proxy_deletions,
@@ -73,7 +75,9 @@ from ldplayer2_core.remote_commands import (
     RemoteCoreRegistry,
 )
 from ldplayer2_core.screenshot_paths import resolve_screenshot_path, validate_screenshot_name
-from ldplayer2_core.sqlite_helpers import flush_sqlite_background_writes
+from ldplayer2_core.sqlite_helpers import flush_sqlite_background_writes, get_sqlite_background_writer
+from ldplayer2_core.supervision import Progress, SubsystemSupervisor
+from ldplayer2_core.admission import UnifiedAdmission
 from ldplayer2_core.task_center import MaintenanceConflict, TaskCenterStoppingError
 from backend import live_stream, timeline_queries
 from backend.live_stream import (
@@ -83,6 +87,11 @@ from backend.live_stream import (
     sanitize_live_stream_stats as _sanitize_live_stream_stats,
 )
 from backend.notifications import NotificationService
+from backend.artifacts import CORE_DOWNLOAD_PATH
+from backend.ops_api import OpsRuntime, make_artifact_download_router, make_ops_router
+from backend.ops_service import OpsRequest, OpsService
+from ldplayer2_core.android_sdk import ArtifactError
+from backend.ops_store import OpsStore
 from backend.process_lock import BackendProcessLock
 from backend.proxy_binding import BindingState, ProxyBindingService, make_binding_router
 from backend.proxy_service import (
@@ -143,7 +152,7 @@ class _LoginAttemptState:
 login_attempts: dict[str, _LoginAttemptState] = {}
 login_attempts_lock = Lock()
 last_viewer_seen: datetime | None = None
-preview_worker_task: asyncio.Task | None = None
+ops_runtime: OpsRuntime | None = None
 preview_history_index_task: asyncio.Task | None = None
 preview_wakeup_event: asyncio.Event | None = None
 live_preview_task: asyncio.Task | None = None
@@ -153,7 +162,6 @@ ended_live_sessions: dict[str, datetime] = {}
 pending_preview_captures: dict[str, dict[str, Any]] = {}
 card_preview_tasks: dict[str, asyncio.Task[bytes]] = {}
 card_preview_core_locks: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Lock]] = {}
-runtime_window_cleanup_task: asyncio.Task | None = None
 runtime_windows_reconcile_task: asyncio.Task | None = None
 runtime_windows_reconcile_requested = False
 core_connect_tasks: set[asyncio.Task[None]] = set()
@@ -610,7 +618,7 @@ async def _get_card_preview(core_id: str, node_id: int) -> bytes:
 
 def preview_worker_status() -> dict[str, Any]:
     return {
-        "running": bool(preview_worker_task and not preview_worker_task.done()),
+        "running": ops_runtime is not None and ops_runtime.supervisor.progress("preview").state == "healthy",
         "paused": _live_session_is_active(),
         "pause_reason": "live_preview" if _live_session_is_active() else None,
         "active_interval_seconds": max(1, int(config.console.preview_active_interval_seconds)),
@@ -779,8 +787,7 @@ def _login_throttled_error(retry_after: int) -> HTTPException:
 def _is_core_preview_upload(path: str, method: str) -> bool:
     return (
         method.upper() == "POST"
-        and path.startswith("/cores/")
-        and (path.endswith("/preview") or path.endswith("/live-preview"))
+        and re.fullmatch(r"/cores/[^/]+/nodes/[^/]+/(?:live-)?preview", path) is not None
     )
 
 
@@ -791,7 +798,7 @@ def _requires_auth(path: str, method: str) -> bool:
         return False
     if path in {"/docs", "/redoc", "/openapi.json"} or path.startswith("/docs/"):
         return True
-    if _is_core_preview_upload(path, method):
+    if _is_core_preview_upload(path, method) or (method.upper() == "GET" and CORE_DOWNLOAD_PATH.fullmatch(path)):
         return False
     protected_prefixes = (
         "/commands",
@@ -801,6 +808,7 @@ def _requires_auth(path: str, method: str) -> bool:
         "/metrics",
         "/notifications",
         "/nodes",
+        "/ops",
         "/proxy",
         "/scheduler",
         "/settings",
@@ -904,6 +912,8 @@ def _record_event(
     node_key_value: str | None = None,
     payload: dict[str, Any] | None = None,
 ) -> None:
+    if severity.lower() in {"warning", "error", "critical"}:
+        log.bind(subsystem=category, core_id=core_id or "", node_id=node_id, error_code=action).log(severity.upper(), message)
     try:
         asyncio.get_running_loop()
     except RuntimeError:
@@ -978,10 +988,13 @@ def _resolve_proxy_route(core_id: str, node_id: int) -> dict[str, str] | None:
 
 
 def _new_proxy_binding_service(state: BindingState) -> ProxyBindingService:
-    return ProxyBindingService(
+    jobs = OpsService(OpsStore(state.path.parent / "ldplayer2_ops.sqlite3"), core_registry, task_center,
+                      _record_event, commit_runtime_mode=_commit_verified_performance_mode)
+    jobs.proxy = ProxyBindingService(
         state, lambda: config, lambda: core_registry, lambda: task_center,
-        config_apply_lock, _apply_proxy_binding_config, _broadcast_core_config_updates,
+        config_apply_lock, _apply_proxy_binding_config, _broadcast_core_config_updates, jobs,
     )
+    return jobs.proxy
 
 
 def _initialize_backend_runtime() -> None:
@@ -1002,6 +1015,7 @@ def _initialize_backend_runtime() -> None:
         next_remote_commands = RemoteCommandAPI(next_core_registry)
         next_task_center = TaskCenter(
             commands=next_remote_commands, config=next_config, proxy_route_resolver=_resolve_proxy_route,
+            admission=UnifiedAdmission(),
         )
         next_operational_events = OperationalEventStore(
             legacy_db_path=next_config.console.metrics_db,
@@ -1778,16 +1792,21 @@ async def _cleanup_expired_runtime_windows(now: datetime | None = None) -> int:
     return removed_count
 
 
-async def _runtime_window_cleanup_loop() -> None:
+async def _runtime_window_cleanup_loop(progress: Progress | None = None) -> None:
     while True:
         try:
+            if progress is not None:
+                progress.advance(wait=RUNTIME_WINDOW_CLEANUP_INTERVAL_SECONDS)
             await asyncio.sleep(RUNTIME_WINDOW_CLEANUP_INTERVAL_SECONDS)
+            if progress is not None:
+                progress.advance(budget=180, detail="cleaning runtime windows and retired nodes")
             if task_center.lifecycle_state in {"stopped", "paused"} and task_center.node_tombstones:
                 await task_center.reconcile_node_tombstones()
             await _cleanup_expired_runtime_windows()
         except asyncio.CancelledError:
             raise
         except Exception as error:
+            log.bind(subsystem="runtime_window_cleanup").opt(exception=error).warning("runtime window cleanup failed")
             _record_event(
                 category="config",
                 action="runtime_windows_cleanup_failed",
@@ -1872,25 +1891,20 @@ async def _runtime_windows_reconcile_loop(reason: str) -> None:
 
 
 async def _startup_backend_runtime() -> None:
-    global preview_worker_task, runtime_window_cleanup_task
     _validate_backend_startup_security()
-    recovering_binding = proxy_bindings.restore_guard()
+    ops_runtime.jobs.restore()
     await _cleanup_expired_runtime_windows()
     if task_center.node_tombstones:
         await task_center.reconcile_node_tombstones()
     _schedule_preview_history_index_rebuild()
-    if preview_worker_task is None or preview_worker_task.done():
-        preview_worker_task = asyncio.create_task(_preview_loop())
-    if runtime_window_cleanup_task is None or runtime_window_cleanup_task.done():
-        runtime_window_cleanup_task = asyncio.create_task(_runtime_window_cleanup_loop())
-    await notification_service.start()
-    if _backend_startup_automation_enabled and not recovering_binding:
+    ops_runtime.supervisor.start()
+    if _backend_startup_automation_enabled:
         await _maybe_resume_after_backend_auto_restart()
 
 
 async def _shutdown_backend_runtime() -> None:
-    await proxy_bindings.shutdown()
-    await notification_service.stop()
+    await ops_runtime.supervisor.close()
+    await ops_runtime.jobs.close()
     connect_tasks = tuple(core_connect_tasks)
     for task in connect_tasks:
         task.cancel()
@@ -1910,18 +1924,6 @@ async def _shutdown_backend_runtime() -> None:
         runtime_windows_reconcile_task.cancel()
         try:
             await runtime_windows_reconcile_task
-        except asyncio.CancelledError:
-            pass
-    if runtime_window_cleanup_task:
-        runtime_window_cleanup_task.cancel()
-        try:
-            await runtime_window_cleanup_task
-        except asyncio.CancelledError:
-            pass
-    if preview_worker_task:
-        preview_worker_task.cancel()
-        try:
-            await preview_worker_task
         except asyncio.CancelledError:
             pass
     await _prepare_task_center_for_backend_shutdown()
@@ -1959,6 +1961,8 @@ async def _read_limited_request_body(request: Request, max_bytes: int) -> bytes:
 async def core_ws(websocket: WebSocket) -> None:
     await websocket.accept()
     connection = None
+    diagnostic_task = None
+    reconcile_task = None
     core_id = ""
     try:
         try:
@@ -2006,9 +2010,27 @@ async def core_ws(websocket: WebSocket) -> None:
             task = asyncio.create_task(_after_production_core_connect(connection))
             core_connect_tasks.add(task)
             task.add_done_callback(core_connect_tasks.discard)
+        if ops_runtime is not None:
+            reconcile_task = asyncio.create_task(ops_runtime.jobs.reconcile(connection))
         while True:
             message = await websocket.receive_json()
             if isinstance(message, dict):
+                if not core_registry.is_current_connection(connection):
+                    break
+                if message.get("type") == "core.diagnostics.batch":
+                    if ops_runtime is not None and (diagnostic_task is None or diagnostic_task.done()):
+                        if diagnostic_task is not None:
+                            diagnostic_task.result()
+                        diagnostic_task = asyncio.create_task(
+                            ops_runtime.receive_batch(core_registry, connection, message.get("payload")),
+                        )
+                    continue
+                if ops_runtime is not None and message.get("type") == "core.ops.event":
+                    await ops_runtime.jobs.receive_event(connection, message.get("payload"))
+                    continue
+                if (ops_runtime is not None and message.get("type") == "core.heartbeat"
+                        and isinstance(message.get("payload"), dict)):
+                    ops_runtime.jobs.observe_gate(connection, message["payload"])
                 await core_registry.handle_message(connection, message)
     except WebSocketDisconnect:
         pass
@@ -2019,6 +2041,12 @@ async def core_ws(websocket: WebSocket) -> None:
             except Exception as close_error:
                 log.warning(f"failed to close core connection {core_id}: {close_error}")
     finally:
+        if reconcile_task is not None:
+            reconcile_task.cancel()
+            await asyncio.gather(reconcile_task, return_exceptions=True)
+        if diagnostic_task is not None:
+            diagnostic_task.cancel()
+            await asyncio.gather(diagnostic_task, return_exceptions=True)
         if core_id and connection is not None:
             await _handle_core_disconnect(core_id, connection)
 
@@ -2038,6 +2066,8 @@ async def _handle_core_disconnect(core_id: str, connection: Any) -> bool:
     disconnected = await core_registry.unregister(core_id, connection)
     if not disconnected:
         return False
+    if ops_runtime is not None:
+        ops_runtime.jobs.disconnected(connection)
     _cancel_card_preview_tasks(core_id=core_id)
     _cancel_preview_captures("core disconnected", core_id=core_id)
     current_live_session = live_session
@@ -2542,7 +2572,7 @@ async def core_live_stream(websocket: WebSocket, core_id: str, node_id: int) -> 
                         payload.get("type") == "live.heartbeat" and session["frame_version"] > 0
                         and (
                             (session["codec"] == "h264" and capture_mode == "h264" and session["fmp4_gen_ready"])
-                            or (session["codec"] == "jpeg" and capture_mode in ("raw", "fallback_png")
+                            or (session["codec"] == "jpeg" and capture_mode in ("raw", "fallback_png", "host_shm")
                                 and payload.get("skipped_static") is True and valid_size)
                         )
                     ):
@@ -3178,7 +3208,7 @@ async def apply_globalsetting(_: None = Depends(_require_auth)) -> dict[str, str
 
 @router.post("/commands/sort-window")
 async def sort_window(_: None = Depends(_require_auth)) -> dict[str, str | None]:
-    output = await _remote_command_output(remote_commands.sort_window)
+    output = await _remote_command_output(lambda: task_center.sort_windows(remote_commands.sort_window))
     return {"output": output}
 
 
@@ -3210,8 +3240,10 @@ async def screenshot_emulator(index: int, screenshot_name: str | None = None) ->
 @router.post("/emulators/quitall")
 async def quit_all_emulators() -> dict[str, str | None]:
     async with config_apply_lock:
-        task_center.require_no_maintenance()
-        output = await _remote_command_output(lambda: remote_commands.quitall("default"))
+        with task_center.core_quitall("default") as allowed:
+            if not allowed:
+                raise MaintenanceConflict("Core is busy")
+            output = await _remote_command_output(lambda: remote_commands.quitall("default"))
     return {"output": output}
 
 
@@ -4029,6 +4061,8 @@ async def restore_settings_config_backup(
         except (TypeError, ValueError) as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
 
+        if _performance_mode_changes(next_config):
+            raise HTTPException(409, "请先确认应用备份中的性能模式，再还原其余设置")
         config_backups.create(current_raw, reason="before_restore", changed_fields=changed_fields)
         response = await _apply_normalized_settings_config_locked(
             normalized_raw,
@@ -4052,12 +4086,111 @@ class CoreNotificationReferenceConflict(ValueError):
     pass
 
 
+def _performance_mode_changes(next_config):
+    current = {core.id: core for core in config.cores}
+    changes = {}
+    for core in next_config.cores:
+        previous = current.get(core.id)
+        mode = core.ops.performance_mode
+        if previous is None and mode.enabled:
+            raise HTTPException(409, "请先保存并连接 Core，再启用性能模式")
+        if previous is None:
+            continue
+        previous_mode = asdict(previous.ops.performance_mode)
+        next_mode = asdict(mode)
+        for key in ("tune_running", "affinity_mode"):
+            previous_mode.pop(key)
+            next_mode.pop(key)
+        if previous_mode == next_mode:
+            continue
+        if core.paths != previous.paths or core.ops.toolkit_dir != previous.ops.toolkit_dir or core.token != previous.token:
+            raise HTTPException(409, "请先保存并确认路径、工具包或凭据更改，再切换性能模式")
+        options = asdict(mode)
+        changes[core.id] = {"target_enabled": options.pop("enabled"), "options": options}
+    return changes
+
+
+async def _commit_verified_performance_mode(core_id, mode):
+    async with config_apply_lock:
+        current = load_raw_config()
+        raw = deepcopy(current)
+        raw["cores"] = cores_to_raw(parse_cores(current["cores"]))
+        target = next((core for core in raw["cores"] if core["id"] == core_id), None)
+        if target is None:
+            raise ValueError("切换完成时 Core 已不存在")
+        if target["ops"]["performance_mode"] != asdict(mode):
+            target["ops"]["performance_mode"] = asdict(mode)
+            config_backups.create(current, reason="performance_mode_switch", changed_fields=["cores"])
+            await _apply_normalized_settings_config_locked(
+                raw, parse_config(raw), warnings=[], restart_required=False, replan_required=False,
+                changed_fields=["cores"],
+            )
+        else:
+            await _broadcast_core_config_updates()
+
+
+async def _apply_idle_runtime_switches(changes, current_raw, incoming):
+    if ops_runtime is None or (jobs := ops_runtime.jobs) is None:
+        raise HTTPException(503, "维护服务不可用")
+    observed = await asyncio.gather(*(jobs.inspect(core_id) for core_id in changes))
+    if any(row["running_instances"] for row in observed):
+        return {"pending_runtime_switch": [
+            {"core_id": core_id, "running_instances": row["running_instances"], **changes[core_id]}
+            for core_id, row in zip(changes, observed)
+        ]}
+    prepared = await asyncio.gather(*(
+        jobs.preview(OpsRequest(kind="performance_mode_switch", core_ids=[core_id], params=params))
+        for core_id, params in changes.items()))
+    if conflicts := [p["conflicts"] for p in prepared if not p["ok"]]:
+        raise HTTPException(409, {"conflicts": [entry for group in conflicts for entry in group]})
+    if any(p["affected_running_nodes"] for p in prepared):
+        return {"pending_runtime_switch": [
+            {"core_id": core_id, "running_instances": p["affected_running_nodes"], **changes[core_id]}
+            for core_id, p in zip(changes, prepared)
+        ]}
+    async with config_apply_lock:
+        if load_raw_config() != current_raw:
+            raise HTTPException(409, "校验期间配置已修改，请重新保存")
+        task_center.require_no_maintenance()
+        job_ids = [
+            jobs.enqueue("performance_mode_switch", {core_id: [core_id]}, {**params, "_allow_drain": False})["jobs"][0]["id"]
+            for core_id, params in changes.items()
+        ]
+    try:
+        async with asyncio.timeout(100):
+            while True:
+                states = [jobs.get(job_id)["status"] for job_id in job_ids]
+                if any(state in ("failed", "cancelled", "recovery_required") for state in states):
+                    raise HTTPException(409, {"runtime_switch_job_ids": job_ids, "states": states})
+                if all(state == "succeeded" for state in states):
+                    break
+                await asyncio.sleep(0.25)
+    except TimeoutError:
+        return {"runtime_switch_jobs": job_ids}
+    # The verified mode is already durable. Only apply the rest of the submitted
+    # form if unrelated settings have not changed since the first validation.
+    expected = deepcopy(current_raw)
+    expected["cores"] = cores_to_raw(parse_cores(expected["cores"]))
+    for core in expected["cores"]:
+        if params := changes.get(core["id"]):
+            core["ops"]["performance_mode"] = {"enabled": params["target_enabled"], **params["options"]}
+    if load_raw_config() != expected:
+        raise HTTPException(409, {"runtime_switch_job_ids": job_ids, "detail": "切换期间其他配置已修改，请重新编辑"})
+    return await _put_settings_config(incoming, _expected_raw=expected)
+
+
 @router.put("/settings/config")
 async def put_settings_config(payload: SettingsConfigRequest) -> dict[str, Any]:
+    return await _put_settings_config(payload)
+
+
+async def _put_settings_config(payload: SettingsConfigRequest, *, _expected_raw=None) -> dict[str, Any]:
     global config
     async with config_apply_lock:
         task_center.require_no_maintenance()
         current_raw = load_raw_config()
+        if _expected_raw is not None and current_raw != _expected_raw:
+            raise HTTPException(409, "配置已修改，请重新编辑")
         current_scheduler_raw = current_raw.get("scheduler")
         if not isinstance(current_scheduler_raw, dict):
             raise HTTPException(status_code=422, detail="scheduler is required")
@@ -4077,16 +4210,20 @@ async def put_settings_config(payload: SettingsConfigRequest) -> dict[str, Any]:
         except (TypeError, ValueError) as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
 
-        config_backups.create(current_raw, reason="settings_saved", changed_fields=changed_fields)
-        response = await _apply_normalized_settings_config_locked(
-            normalized_raw,
-            next_config,
-            warnings=list(warnings),
-            restart_required=restart_required,
-            replan_required=replan_required,
-            changed_fields=changed_fields,
-            auth_session_invalidated=_auth_fields_changed(current_raw, normalized_raw),
-        )
+        changes = _performance_mode_changes(next_config)
+        if not changes:
+            config_backups.create(current_raw, reason="settings_saved", changed_fields=changed_fields)
+            response = await _apply_normalized_settings_config_locked(
+                normalized_raw,
+                next_config,
+                warnings=list(warnings),
+                restart_required=restart_required,
+                replan_required=replan_required,
+                changed_fields=changed_fields,
+                auth_session_invalidated=_auth_fields_changed(current_raw, normalized_raw),
+            )
+    if changes:
+        return await _apply_idle_runtime_switches(changes, current_raw, payload)
     _record_event(
         category="config",
         action="settings_saved",
@@ -4189,6 +4326,8 @@ async def _apply_staged_config_update_locked(
 ) -> None:
     global config, operational_events
     previous_raw = load_raw_config()
+    if ops_runtime is not None:
+        ops_runtime.store.redact.add_config(next_config)
     previous_config = config
     previous_operational_events = operational_events
     prepared = task_center.prepare_config_update(next_config)
@@ -4455,6 +4594,7 @@ def _validate_settings_raw(
             raw.get("hash_list", {}),
             current_raw.get("click_targets", {}),
             raw.get("click_targets", {}),
+            raw.get("cores", current_raw.get("cores", [])),
         )
 
     current_paths = current_raw.get("paths", asdict(config.paths))
@@ -4501,6 +4641,7 @@ def _validate_settings_raw(
         raw["hash_list"],
         current_raw.get("click_targets", {}),
         raw["click_targets"],
+        raw["cores"],
     )
     detection = parse_screenshot_detection(
         next_detection_raw,
@@ -4508,6 +4649,17 @@ def _validate_settings_raw(
         click_targets={key: tuple(value) for key, value in raw["click_targets"].items()},
     )
     raw["screenshot_detection"] = screenshot_detection_to_raw(detection)
+    regions = raw["screenshot_detection"].get("regions", {})
+    hash_keys = set(raw["hash_list"])
+    for core in raw["cores"]:
+        flow = core.get("ops", {}).get("boot_flow", {})
+        if flow.get("mode") != "managed" or flow.get("game_wait_mode") != "screen_match":
+            continue
+        if flow.get("game_ready_region") not in regions:
+            raise ValueError(f"Core {core['id']} 托管启动引用的就绪区域不存在：{flow.get('game_ready_region')!r}")
+        missing = [key for key in flow.get("game_ready_hashes", []) if key not in hash_keys]
+        if missing:
+            raise ValueError(f"Core {core['id']} 托管启动引用的哈希不存在：{missing}")
     if legacy_core_values_changed:
         raw["cores"] = _apply_legacy_top_level_core_values(raw["cores"], raw["paths"], raw["global_settings"])
     raw.pop("paths", None)
@@ -4516,6 +4668,14 @@ def _validate_settings_raw(
     runtime = RuntimeSettings(**raw["runtime"])
     scheduler_raw = raw.get("scheduler")
     scheduler, warnings = validate_scheduler_raw(scheduler_raw, nodes, runtime)
+    warnings = list(warnings)
+    for core in raw["cores"]:
+        ops = core["ops"]
+        flow = ops["boot_flow"]
+        if ops["launch_mode"] == "headless" and flow["mode"] == "record":
+            warnings.append(f"Core {core['id']} 已启用纯无头模式，但开机流程仍为 record；实例启动后不会自动执行托管流程。")
+        elif ops["launch_mode"] in ("standard", "hidden") and flow["mode"] == "managed":
+            warnings.append(f"Core {core['id']} 已启用托管开机流程，但启动模式不是 headless；托管流程仍会在 Android 就绪后执行。")
     raw["scheduler"] = scheduler_config_to_raw(scheduler)
 
     app_config = parse_config(raw)
@@ -4633,6 +4793,8 @@ def _validate_cores(value: Any, current_value: Any) -> list[dict[str, Any]]:
         normalized_item.pop("token_configured", None)
         normalized_item.pop("token_fingerprint", None)
         normalized_item["token"] = token
+        if "ops" not in normalized_item and current_core is not None:
+            normalized_item["ops"] = core_ops_to_raw(current_core.ops)
         normalized.append(normalized_item)
     cores = parse_cores(normalized)
     return cores_to_raw(cores)
@@ -5101,10 +5263,11 @@ def _preview_upload_failure_message(result: Any) -> str | None:
     return "core did not upload preview: " + ", ".join(details)
 
 
-async def _preview_loop() -> None:
+async def _preview_loop(progress: Progress) -> None:
     next_prune = time.monotonic()
     prune_cursor = None
     while True:
+        progress.advance(budget=90, detail="sampling nodes and capturing previews")
         if time.monotonic() >= next_prune:
             next_prune = time.monotonic() + 3600
             try:
@@ -5117,7 +5280,9 @@ async def _preview_loop() -> None:
             raise
         except Exception as error:
             preview_worker_state["last_error"] = str(error)
+            log.bind(subsystem="preview").opt(exception=error).warning("preview round failed")
         interval = _preview_interval_seconds()
+        progress.advance(wait=interval, detail="waiting for next preview round")
         preview_worker_state["next_round_after"] = datetime.now() + timedelta(seconds=interval)
         try:
             await asyncio.wait_for(_preview_event().wait(), timeout=interval)
@@ -5445,8 +5610,25 @@ def _ensure_screenshot_detection_deletions_allowed(
     next_hash_list: dict[str, Any],
     current_click_targets: dict[str, Any],
     next_click_targets: dict[str, Any],
+    cores_raw: Any = None,
 ) -> None:
     references = _screenshot_detection_references(next_detection_raw)
+    if isinstance(cores_raw, list):
+        for core in cores_raw:
+            if not isinstance(core, dict):
+                continue
+            flow = core.get("ops", {}).get("boot_flow", {}) if isinstance(core.get("ops"), dict) else {}
+            if flow.get("mode") != "managed" or flow.get("game_wait_mode") != "screen_match":
+                continue
+            core_label = f"{core.get('id', 'unknown')} boot_flow"
+            region = flow.get("game_ready_region")
+            if isinstance(region, str) and region:
+                references["regions"].setdefault(region, []).append(core_label)
+            hashes = flow.get("game_ready_hashes", [])
+            if isinstance(hashes, (list, tuple)):
+                for key in hashes:
+                    if isinstance(key, str):
+                        references["hashes"].setdefault(key, []).append(core_label)
     removed_regions = set((current_detection_raw.get("regions") or {}).keys()) - set((next_detection_raw.get("regions") or {}).keys())
     removed_hashes = set(current_hash_list.keys()) - set(next_hash_list.keys())
     removed_click_targets = set(current_click_targets.keys()) - set(next_click_targets.keys())
@@ -5578,6 +5760,7 @@ async def task_center_status() -> dict[str, Any]:
         "resume_available": task_center.resume_available,
         "stop_requested": task_center.stop_requested,
         "scheduler": task_center.get_scheduler_state(),
+        "admission": task_center.admission.snapshot(),
     }
 
 
@@ -5595,22 +5778,58 @@ def _mount_frontend(application: FastAPI) -> None:
 
 @asynccontextmanager
 async def _backend_lifespan(application: FastAPI) -> AsyncIterator[None]:
+    global ops_runtime
     process_lock = BackendProcessLock(_backend_process_lock_path())
     process_lock.acquire()
-    startup_entered = False
     try:
         application.state.backend_process_lock = process_lock
         _initialize_backend_runtime()
         _mount_frontend(application)
-        startup_entered = True
+        redact = Redactor(config)
+        store = DiagnosticStore(PROJECT_ROOT / "data" / "ldplayer2_diagnostics.sqlite3", redact,
+                                report_failure=log.bind(local_only=True).warning)
+        supervisor = SubsystemSupervisor(redact)
+        ops_runtime = OpsRuntime(store, supervisor, proxy_bindings.ops)
         try:
-            await _startup_backend_runtime()
-            yield
+            supervisor.register("preview", _preview_loop)
+            supervisor.register("runtime_window_cleanup", _runtime_window_cleanup_loop)
+            supervisor.register("notifications", notification_service.run_supervised)
+            supervisor.register("operational_events", _watch_operational_events)
+            supervisor.register("ops_service", ops_runtime.jobs.run)
+            supervisor.register("disk_compact_schedule", ops_runtime.jobs.run_disk_schedule)
+            supervisor.register("diagnostics")
+            task_center.supervise_progress(supervisor.register("task_center"), supervisor.register("reconciler"))
+            with diagnostic_logging(store.emit, redact, backend_log=PROJECT_ROOT / "data" / "logs" / "backend.log"):
+                try:
+                    await committed(store.flush())
+                    await _startup_backend_runtime()
+                    yield
+                finally:
+                    await _shutdown_backend_runtime()
         finally:
-            if startup_entered:
-                await _shutdown_backend_runtime()
+            task_center.supervise_progress(None, None)
+            ops_runtime = None
+            await asyncio.to_thread(store.close)
     finally:
         process_lock.release()
+
+
+async def _watch_operational_events(progress: Progress) -> None:
+    observed = None
+    writer = get_sqlite_background_writer()
+    while True:
+        health = _event_store_health_snapshot()
+        progress.state = "healthy" if health["healthy"] else "degraded"
+        progress.last_error = health["last_error"]
+        latest = health["last_success_at"]
+        progress.idle(detail=f"consecutive_failures={health['consecutive_failures']}", progressed=latest != observed)
+        progress.queue_depth = writer.pending_count()
+        if (progress.queue_depth and latest is not None and
+                (datetime.now() - latest).total_seconds() > 120):
+            progress.state = "degraded"
+            progress.last_error = "event writes have not advanced while work is pending"
+        observed = latest
+        await asyncio.sleep(5)
 
 
 def create_app() -> FastAPI:
@@ -5626,7 +5845,13 @@ def create_app() -> FastAPI:
     async def maintenance_conflict(_request: Request, error: MaintenanceConflict) -> JSONResponse:
         return JSONResponse(status_code=409, content={"detail": str(error)})
 
+    @application.exception_handler(ArtifactError)
+    async def artifact_error(_request: Request, error: ArtifactError) -> JSONResponse:
+        return JSONResponse(status_code=error.status, content={"detail": error.detail})
+
     application.include_router(router)
+    application.include_router(make_ops_router(lambda: ops_runtime, lambda: core_registry, _require_auth))
+    application.include_router(make_artifact_download_router(lambda: ops_runtime, lambda: core_registry))
     application.include_router(make_proxy_router(
         lambda: config, lambda: core_registry, _record_event, revocations=proxy_receiver_revocations,
         binding_summary=lambda core_id: proxy_bindings.summary(core_id),

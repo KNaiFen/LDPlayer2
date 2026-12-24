@@ -14,15 +14,20 @@ import type {
   ConfigBackup,
   ConfigBackupsResponse,
   ConfigDiffResponse,
+  PendingRuntimeSwitchItem,
   SchedulerConfig,
   SettingsConfigResponse,
 } from "../../types";
 import { formatDateTime } from "../../utils";
+import { createOpsJobs } from "../ops/api";
+import { buildPerformanceModeSwitchPayload, formatOpsQueueError } from "../ops/logic";
 import { clearStoredAuthTokenAndNotify } from "../shared/auth";
 import {
   clonePlain,
   extractErrorMessage,
   isSettingsDraftDirty,
+  parsePendingRuntimeSwitch,
+  parseRuntimeSwitchJobs,
   rebaseSettingsDraftAfterSave,
   schedulerConfigFromDraft,
   settingsDraftFromResponse,
@@ -70,6 +75,10 @@ export function useSettingsPageState({
   const [testEmailBusy, setTestEmailBusy] = useState(false);
   const [testEmailError, setTestEmailError] = useState("");
   const [testEmailNotice, setTestEmailNotice] = useState("");
+  const [pendingRuntimeSwitch, setPendingRuntimeSwitch] = useState<PendingRuntimeSwitchItem[] | null>(null);
+  const [pendingSwitchBusy, setPendingSwitchBusy] = useState(false);
+  const [pendingSwitchError, setPendingSwitchError] = useState("");
+  const [runtimeSwitchJobIds, setRuntimeSwitchJobIds] = useState<string[]>([]);
 
   async function loadConfigBackups(cursor?: string): Promise<boolean> {
     if (cursor && backupRequestRef.current) return false;
@@ -143,21 +152,35 @@ export function useSettingsPageState({
       setBusy(true);
       setError("");
       setNotice("");
+      setRuntimeSwitchJobIds([]);
       const saved = await saveSettingsConfig(stripTransientSettings(draft));
-      setResponse(saved);
-      const savedDraft = settingsDraftFromResponse(saved.config);
+      const pendingSwitch = parsePendingRuntimeSwitch(saved);
+      if (pendingSwitch && pendingSwitch.length > 0) {
+        setPendingSwitchError("");
+        setPendingRuntimeSwitch(pendingSwitch);
+        return;
+      }
+      const queuedSwitchJobs = parseRuntimeSwitchJobs(saved);
+      if (queuedSwitchJobs && queuedSwitchJobs.length > 0) {
+        setRuntimeSwitchJobIds(queuedSwitchJobs);
+        setNotice(`性能模式切换任务已异步排队（共 ${queuedSwitchJobs.length} 项：${queuedSwitchJobs.join("、")}），可前往任务队列查看进度。`);
+        return;
+      }
+      const savedResponse = saved as SettingsConfigResponse;
+      setResponse(savedResponse);
+      const savedDraft = settingsDraftFromResponse(savedResponse.config);
       setDraft((current) => rebaseSettingsDraftAfterSave(savedDraft, submittedDraft, current ?? submittedDraft));
       setTestEmailError("");
       setTestEmailNotice("");
-      if (saved.auth_session_invalidated) {
+      if (savedResponse.auth_session_invalidated) {
         clearStoredAuthTokenAndNotify();
         window.dispatchEvent(new CustomEvent(AUTH_EXPIRED_EVENT));
         return;
       }
       const backupsOk = await loadConfigBackups();
       const hints = [
-        saved.replan_required ? "调度已重新规划" : "",
-        saved.restart_required ? "部分控制台配置需要重启后完全生效" : "",
+        savedResponse.replan_required ? "调度已重新规划" : "",
+        savedResponse.restart_required ? "部分控制台配置需要重启后完全生效" : "",
         backupsOk ? "" : "备份列表刷新失败",
       ].filter(Boolean);
       setNotice(hints.length > 0 ? `保存成功，${hints.join("，")}。` : "保存成功。");
@@ -332,6 +355,37 @@ export function useSettingsPageState({
     }
   }
 
+  function cancelPendingRuntimeSwitch() {
+    if (!pendingSwitchBusy) {
+      setPendingRuntimeSwitch(null);
+      setPendingSwitchError("");
+    }
+  }
+
+  async function confirmPendingRuntimeSwitch() {
+    if (!pendingRuntimeSwitch || pendingSwitchBusy) return;
+    setPendingSwitchBusy(true);
+    setPendingSwitchError("");
+    const createdIds: string[] = [];
+    try {
+      for (const item of pendingRuntimeSwitch) {
+        const created = await createOpsJobs(buildPerformanceModeSwitchPayload(item));
+        for (const job of created.jobs) {
+          createdIds.push(job.id);
+        }
+      }
+      setPendingRuntimeSwitch(null);
+      setRuntimeSwitchJobIds(createdIds);
+      setNotice(`已提交性能模式切换任务（${createdIds.join("、")}），验证生效后将自动持久化并广播配置。`);
+      onChanged();
+    } catch (err) {
+      const partial = createdIds.length > 0 ? `（此前已提交：${createdIds.join("、")}）` : "";
+      setPendingSwitchError(`${formatOpsQueueError(err, "create")}${partial}`);
+    } finally {
+      setPendingSwitchBusy(false);
+    }
+  }
+
   return {
     response,
     draft,
@@ -357,6 +411,10 @@ export function useSettingsPageState({
     testEmailBusy,
     testEmailError,
     testEmailNotice,
+    pendingRuntimeSwitch,
+    pendingSwitchBusy,
+    pendingSwitchError,
+    runtimeSwitchJobIds,
     dirty,
     schedulerConfig,
     localErrors,
@@ -379,5 +437,7 @@ export function useSettingsPageState({
     closeDiff: () => setDiffOpen(false),
     cancelReloadDiscard: () => setPendingReloadDiscard(false),
     cancelRestoreBackup,
+    cancelPendingRuntimeSwitch,
+    confirmPendingRuntimeSwitch,
   };
 }

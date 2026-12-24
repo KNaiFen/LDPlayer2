@@ -24,7 +24,8 @@ from fastapi import WebSocket
 import cv2
 import numpy as np
 
-from .config import AppConfig, PROJECT_ROOT, load_config
+from .config import AppConfig, PROJECT_ROOT, core_ops_to_raw, load_config
+from .events import LaunchDeferred
 from .config_recovery import atomic_write_bytes
 from .identity import validate_core_id
 from .live_capture import validate_png_ihdr_dimensions
@@ -1312,12 +1313,21 @@ class RemoteCoreRegistry:
         core = next((item for item in self.config.cores if item.id == core_id), None)
         if core is None:
             raise RemoteCoreError(f"unknown core id: {core_id}")
+        match_context = None
+        flow = core.ops.boot_flow
+        if flow.mode == "managed" and flow.game_wait_mode == "screen_match":
+            region_rect = self.config.screenshot_detection.regions.get(flow.game_ready_region)
+            if region_rect is not None and all(key in self.config.hash_list for key in flow.game_ready_hashes):
+                match_context = {"region_rect": list(region_rect),
+                                 "hashes": {key: self.config.hash_list[key] for key in flow.game_ready_hashes}}
         return {
             "id": core.id,
             "name": core.name,
             "paths": asdict(core.paths),
             "global_settings": asdict(core.global_settings),
             "cpu_affinity_enabled": core.cpu_affinity_enabled,
+            "ops": core_ops_to_raw(core.ops, agent=True),
+            "boot_flow_match_context": match_context,
             "auto_restart": {
                 "enabled": bool(getattr(self.config.console, "core_auto_restart_enabled", False)),
                 "debounce_seconds": int(getattr(self.config.console, "auto_restart_debounce_seconds", 5)),
@@ -1489,8 +1499,11 @@ class RemoteCoreRegistry:
         *,
         allow_test_mode: bool = False,
         idempotency_key: str | None = None,
+        expected_connection: CoreConnection | None = None,
     ) -> Any:
         connection = self.connections.get(core_id)
+        if expected_connection is not None and connection is not expected_connection:
+            raise RemoteCoreError(f"core connection changed: {core_id}")
         if connection is None:
             raise RemoteCoreError(f"core is not connected: {core_id}")
         if connection.revoked_reason is not None:
@@ -1525,6 +1538,8 @@ class RemoteCoreRegistry:
 
         async def send_and_wait() -> Any:
             async with connection.send_lock:
+                if expected_connection is not None and not self.is_current_connection(connection):
+                    raise RemoteCoreError(f"core connection changed: {core_id}")
                 if connection.revoked_reason is not None:
                     raise RemoteCoreError(connection.revoked_reason)
                 await connection.websocket.send_text(json.dumps(request_message, ensure_ascii=False))
@@ -2575,7 +2590,7 @@ class RemoteCommandAPI:
             return "\n".join(outputs) if outputs else None
         return await self._request_output(core_id, "globalsetting")
 
-    async def launch(self, index: int, core_id: str | None = None) -> str | None:
+    async def launch(self, index: int, core_id: str | None = None) -> str | LaunchDeferred | None:
         return await self._request_output(core_id, "launch", {"node_id": index})
 
     async def quit(self, index: int, core_id: str | None = None) -> str | None:
@@ -2591,18 +2606,23 @@ class RemoteCommandAPI:
                 outputs.append(output)
         return "\n".join(outputs) if outputs else None
 
-    async def reboot(self, index: int, core_id: str | None = None) -> str | None:
+    async def reboot(self, index: int, core_id: str | None = None) -> str | LaunchDeferred | None:
         return await self._request_output(core_id, "reboot", {"node_id": index})
 
     async def sort_window(self, core_id: str | None = None) -> str | None:
-        if core_id is None:
-            outputs: list[str] = []
-            for connected_core in self.registry.production_connected_cores():
-                output = await self._request_output(connected_core["core_id"], "sort_window")
-                if output:
-                    outputs.append(output)
-            return "\n".join(outputs) if outputs else None
-        return await self._request_output(core_id, "sort_window")
+        targets = [core_id] if core_id is not None else [
+            row["core_id"] for row in self.registry.production_connected_cores()]
+        hidden = {core.id for core in self.registry.config.cores if core.ops.hide_window_enabled}
+        outputs: list[str] = []
+        for target in targets:
+            connection = self.registry.connections.get(target)
+            if target in hidden or (connection is not None and
+                    (connection.capabilities.get("heartbeat") or {}).get("hide_window_active") is True):
+                continue
+            output = await self._request_output(target, "sort_window")
+            if output:
+                outputs.append(output)
+        return "\n".join(outputs) if outputs else None
 
     async def tap(self, index: int, x: int, y: int, core_id: str | None = None) -> str | None:
         return await self._request_output(core_id, "tap", {"node_id": index, "x": x, "y": y})
@@ -2635,6 +2655,12 @@ class RemoteCommandAPI:
         if isinstance(result, dict):
             return result.get("running", False)
         return False
+
+    async def get_admission_sample(self, core_id: str) -> tuple[list[int] | None, list[int] | None]:
+        result = await self.registry.request(core_id, "get_running_list", {"admission_sample": True}, timeout=10)
+        if isinstance(result, dict):
+            return result.get("running"), result.get("non_idle")
+        return None, None
 
     async def move_shared_screenshot_to_temp(self, screenshot_name: str, core_id: str | None = None) -> bool:
         safe_core_id = self._required_core_id(core_id, "screenshot")
@@ -2764,9 +2790,11 @@ class RemoteCommandAPI:
     async def delete_number_temp_files(self, target_number: str, core_id: str | None = None) -> None:
         await self._request_output(core_id, "delete_number_temp_files", {"target_number": target_number})
 
-    async def _request_output(self, core_id: str | None, command: str, payload: dict[str, Any] | None = None) -> str | None:
+    async def _request_output(self, core_id: str | None, command: str, payload: dict[str, Any] | None = None) -> str | LaunchDeferred | None:
         result = await self.registry.request(self._required_core_id(core_id, command), command, payload)
         if isinstance(result, dict):
+            if command in {"launch", "reboot"} and result.get("error_code") == "launch_gate_busy":
+                return LaunchDeferred()
             output = result.get("output")
             return str(output) if output is not None else None
         return str(result) if result is not None else None

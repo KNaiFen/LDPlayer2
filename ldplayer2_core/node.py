@@ -7,6 +7,7 @@ from typing import Any, Callable
 
 from .command_base import EmulatorCommandAPI
 from .config import Mode, RuntimeSettings, RuntimeWindow
+from .events import LaunchDeferred
 from .identity import node_key
 from .logger import log
 from .remote_commands import RemoteCoreError
@@ -104,8 +105,9 @@ class EmulatorNode:
         run_source: str | None = None,
         active_tasks: list[dict[str, Any]] | None = None,
         before_launch: Callable[[], bool] | None = None,
+        can_dispatch: Callable[[], bool | LaunchDeferred] | None = None,
         preserve_reboot_count: bool = False,
-    ) -> bool:
+    ) -> bool | LaunchDeferred:
         if mode == Mode.Run:
             if priority == "quick":
                 log.info(f"client {self.label()}: quick launch")
@@ -118,12 +120,22 @@ class EmulatorNode:
         elif mode == Mode.Run_Patch:
             log.info(f"client {self.label()}: patch launch")
 
+        allowed = can_dispatch() if can_dispatch is not None else True
+        if allowed is not True:
+            return allowed
         if mode != Mode.Run or priority == "quick":
             await commands.quit(self.index, core_id=self.core_id)
             await _node_sleep(2)
         if before_launch is not None and not before_launch():
             return False
-        await commands.launch(self.index, core_id=self.core_id)
+        try:
+            result = await commands.launch(self.index, core_id=self.core_id)
+        except RemoteCoreError as error:
+            if error.error_code == "launch_gate_busy":
+                return LaunchDeferred()
+            raise
+        if isinstance(result, LaunchDeferred):
+            return result
         self.status = True
         self.need_quit = False
         self.need_quit_detected_at = None
@@ -195,11 +207,18 @@ class EmulatorNode:
         mode: Mode = Mode.ReBoot,
         runtime: RuntimeSettings | None = None,
         on_confirmed: Callable[[], None] | None = None,
-    ) -> None:
+    ) -> LaunchDeferred | None:
         if mode == Mode.ReBoot:
             log.warning(f"client {self.label()}[{get_time_interval(self.start_times)}]: suspected stuck, reboot")
 
-        await commands.reboot(self.index, core_id=self.core_id)
+        try:
+            result = await commands.reboot(self.index, core_id=self.core_id)
+        except RemoteCoreError as error:
+            if error.error_code == "launch_gate_busy":
+                return LaunchDeferred()
+            raise
+        if isinstance(result, LaunchDeferred):
+            return result
         now = datetime.now()
         self.current_reboot_count += 1
         self.last_reboot_time = now
@@ -220,6 +239,7 @@ class EmulatorNode:
             await commands.delete_number_temp_files(f"{self.index}", core_id=self.core_id)
         except (OSError, UnsafeTempCleanupError, RemoteCoreError) as error:
             log.warning(f"client {self.label()}: temp cleanup after reboot failed: {error}")
+        return None
 
     async def click(self, commands: EmulatorCommandAPI, mode: Mode = Mode.Click) -> None:
         if self.need_click is not None:

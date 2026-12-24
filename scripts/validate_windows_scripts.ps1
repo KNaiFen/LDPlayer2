@@ -20,7 +20,7 @@ function Assert-PowerShellSyntax {
     }
 }
 
-Get-ChildItem -LiteralPath $PSScriptRoot -Filter "*.ps1" -File | ForEach-Object {
+Get-ChildItem -LiteralPath $PSScriptRoot -Filter "*.ps1" -File -Recurse | ForEach-Object {
     Assert-PowerShellSyntax -Path $_.FullName
 }
 

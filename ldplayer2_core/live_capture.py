@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
+import mmap
 import os
 import re
 import socket
 import struct
 import subprocess
+import threading
 import time
-from typing import AsyncIterator, Callable
+from typing import AsyncIterator, Awaitable, Callable
 
 import cv2
 import numpy as np
@@ -57,6 +59,271 @@ def decode_raw_screencap_view(raw: bytes) -> tuple[np.ndarray, int, int, int]:
 
 def raw_view_to_bgr(view: np.ndarray, pixel_format: int) -> np.ndarray:
     return cv2.cvtColor(view, cv2.COLOR_RGB2BGR if pixel_format == 3 else cv2.COLOR_RGBA2BGR)
+
+
+HOST_SHM_MAGIC = 0x314D4644
+HOST_SHM_VERSION = 1
+HOST_SHM_HEADER_SIZE = 64
+HOST_SHM_FMT_RGBA8888 = 1
+HOST_SHM_FMT_BGRA8888 = 2
+HOST_SHM_FLAG_ORIGIN_BOTTOM_LEFT = 0x01
+HOST_SHM_FLAG_FROM_HIDDEN_SKIP = 0x02
+HOST_SHM_HEADER = struct.Struct("<12IQ2I")
+HOST_SHM_DEFAULT_CAPACITY = 12 * 1024 * 1024
+HOST_SHM_MAX_CAPACITY = 256 * 1024 * 1024
+HOST_SHM_WAIT_TIMEOUT_SECONDS = 0.4
+
+
+class HostShmCaptureError(RuntimeError):
+    pass
+
+
+class HostShmFrameCapturer:
+    """Read one requested frame from the public LD5 B1 SHM v1 contract."""
+
+    def __init__(
+        self,
+        pid_resolver: Callable[[int], Awaitable[int | None]],
+        *,
+        timeout_seconds: float = HOST_SHM_WAIT_TIMEOUT_SECONDS,
+    ) -> None:
+        if os.name != "nt":
+            raise HostShmCaptureError("host shared-memory capture requires Windows")
+        self._pid_resolver = pid_resolver
+        self.timeout_seconds = timeout_seconds
+        self._api = self._make_win32_api()
+        self._node_pids: dict[int, int] = {}
+        self._pid_cache_until: dict[int, float] = {}
+        self._sessions: dict[int, dict[str, object]] = {}
+        self._unavailable_until: dict[int, float] = {}
+        self._sessions_lock = threading.Lock()
+        self._pid_locks: dict[int, threading.Lock] = {}
+        self._close_pending: set[int] = set()
+        self._closed = False
+
+    @staticmethod
+    def _make_win32_api() -> dict[str, object]:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenFileMappingW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.OpenFileMappingW.restype = wintypes.HANDLE
+        kernel32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.OpenEventW.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        kernel32.WaitForMultipleObjects.argtypes = [
+            wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE), wintypes.BOOL, wintypes.DWORD,
+        ]
+        kernel32.WaitForMultipleObjects.restype = wintypes.DWORD
+        kernel32.SetEvent.argtypes = [wintypes.HANDLE]
+        kernel32.SetEvent.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        return {
+            "ctypes": ctypes,
+            "kernel32": kernel32,
+            "FILE_MAP_ALL_ACCESS": 0x000F001F,
+            "EVENT_MODIFY_STATE": 0x0002,
+            "SYNCHRONIZE": 0x00100000,
+            "PROCESS_SYNCHRONIZE": 0x00100000,
+            "WAIT_OBJECT_0": 0,
+            "WAIT_TIMEOUT": 0x102,
+        }
+
+    def _open_session(self, pid: int) -> dict[str, object]:
+        api = self._api
+        kernel32 = api["kernel32"]
+        process = kernel32.OpenProcess(api["PROCESS_SYNCHRONIZE"], False, pid)
+        if not process:
+            raise HostShmCaptureError("target VBox process is unavailable")
+        mapping = request = ready = None
+        view = None
+        try:
+            shm_name = f"Local\\LD5_B1_FrameShm_v1_{pid}"
+            req_name = f"Local\\LD5_B1_FrameReq_v1_{pid}"
+            ready_name = f"Local\\LD5_B1_FrameReady_v1_{pid}"
+            mapping = kernel32.OpenFileMappingW(api["FILE_MAP_ALL_ACCESS"], False, shm_name)
+            request = kernel32.OpenEventW(api["EVENT_MODIFY_STATE"] | api["SYNCHRONIZE"], False, req_name)
+            ready = kernel32.OpenEventW(api["SYNCHRONIZE"], False, ready_name)
+            if not mapping or not request or not ready:
+                raise HostShmCaptureError("host SHM v1 objects are unavailable")
+            with mmap.mmap(-1, HOST_SHM_HEADER_SIZE, tagname=shm_name, access=mmap.ACCESS_READ) as probe:
+                header = HOST_SHM_HEADER.unpack_from(probe)
+            magic, version, header_size, capacity, writer_pid = header[:5]
+            if (magic != HOST_SHM_MAGIC or version != HOST_SHM_VERSION or header_size != HOST_SHM_HEADER_SIZE
+                    or writer_pid != pid or not 0 < capacity <= HOST_SHM_MAX_CAPACITY):
+                raise HostShmCaptureError("host SHM v1 mapping header failed validation")
+            view = mmap.mmap(-1, HOST_SHM_HEADER_SIZE + capacity, tagname=shm_name, access=mmap.ACCESS_WRITE)
+            if len(view) < HOST_SHM_HEADER_SIZE + capacity:
+                raise HostShmCaptureError("host SHM v1 mapping is shorter than its capacity")
+            return {"pid": pid, "process": process, "mapping": mapping, "request": request,
+                    "ready": ready, "view": view, "capacity": capacity}
+        except BaseException:
+            if view is not None:
+                view.close()
+            for handle in (ready, request, mapping, process):
+                if handle:
+                    kernel32.CloseHandle(handle)
+            raise
+
+    def _dispose_session(self, session: dict[str, object]) -> None:
+        session["view"].close()
+        for key in ("ready", "request", "mapping", "process"):
+            self._api["kernel32"].CloseHandle(session[key])
+
+    def _close_session(self, pid: int) -> None:
+        with self._sessions_lock:
+            pid_lock = self._pid_locks.setdefault(pid, threading.Lock())
+        with pid_lock:
+            with self._sessions_lock:
+                session = self._sessions.pop(pid, None)
+                self._close_pending.discard(pid)
+            if session is None:
+                return
+            self._dispose_session(session)
+
+    def _capture_sync(self, pid: int) -> bytes:
+        with self._sessions_lock:
+            if self._closed:
+                raise HostShmCaptureError("host SHM capturer is closed")
+            pid_lock = self._pid_locks.setdefault(pid, threading.Lock())
+        with pid_lock:
+            with self._sessions_lock:
+                if self._closed:
+                    raise HostShmCaptureError("host SHM capturer is closed")
+                session = self._sessions.get(pid)
+            if session is None:
+                if time.monotonic() < self._unavailable_until.get(pid, 0.0):
+                    raise HostShmCaptureError("host SHM v1 objects are unavailable")
+                try:
+                    session = self._open_session(pid)
+                except HostShmCaptureError:
+                    self._unavailable_until[pid] = time.monotonic() + 1.0
+                    raise
+                with self._sessions_lock:
+                    closed = self._closed
+                    if not closed:
+                        self._sessions[pid] = session
+                        self._unavailable_until.pop(pid, None)
+                if closed:
+                    self._dispose_session(session)
+                    raise HostShmCaptureError("host SHM capturer is closed")
+            try:
+                return self._capture_session(session, pid)
+            except BaseException:
+                with self._sessions_lock:
+                    if self._sessions.get(pid) is session:
+                        self._sessions.pop(pid, None)
+                    self._close_pending.discard(pid)
+                self._unavailable_until[pid] = time.monotonic() + 1.0
+                self._dispose_session(session)
+                raise
+            finally:
+                with self._sessions_lock:
+                    close_session = pid in self._close_pending
+                    if close_session:
+                        if self._sessions.get(pid) is session:
+                            self._sessions.pop(pid, None)
+                        self._close_pending.discard(pid)
+                if close_session:
+                    self._dispose_session(session)
+
+    def _capture_session(self, session: dict[str, object], pid: int) -> bytes:
+        import ctypes
+
+        api = self._api
+        kernel32 = api["kernel32"]
+        process = session.get("process")
+        if process and kernel32.WaitForSingleObject(process, 0) != api["WAIT_TIMEOUT"]:
+            raise HostShmCaptureError("target VBox process exited")
+        wait_handles = (ctypes.c_void_p * 2)(session["ready"], process) if process else None
+        view = session["view"]
+        req_value = ctypes.c_long.from_buffer(view, 0x14)
+        target = (int(req_value.value) + 1) & 0xFFFFFFFF
+        if target == 0:
+            target = 1
+        req_value.value = ctypes.c_long(target).value
+        del req_value
+        if not kernel32.SetEvent(session["request"]):
+            raise HostShmCaptureError("could not signal host SHM frame request")
+
+        deadline = time.monotonic() + self.timeout_seconds
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise HostShmCaptureError("host SHM frame request timed out")
+            wait_ms = max(1, int(remaining * 1000 + 0.999))
+            if wait_handles is None:
+                wait_result = kernel32.WaitForSingleObject(session["ready"], wait_ms)
+            else:
+                wait_result = kernel32.WaitForMultipleObjects(2, wait_handles, False, wait_ms)
+                if wait_result == api["WAIT_OBJECT_0"] + 1:
+                    raise HostShmCaptureError("target VBox process exited")
+            if wait_result != api["WAIT_OBJECT_0"]:
+                raise HostShmCaptureError("host SHM frame request timed out")
+            fields = HOST_SHM_HEADER.unpack_from(view)
+            (magic, version, header_size, capacity, writer_pid, _, frame_seq, width, height,
+             stride, pixel_format, flags, _, data_bytes, status) = fields
+            if frame_seq != target:
+                continue
+            if (magic != HOST_SHM_MAGIC or version != HOST_SHM_VERSION or header_size != HOST_SHM_HEADER_SIZE
+                    or writer_pid != pid or status != 0 or width <= 0 or height <= 0
+                    or stride < width * 4 or data_bytes < stride * height or data_bytes > capacity
+                    or capacity != session["capacity"] or capacity > len(view) - HOST_SHM_HEADER_SIZE):
+                raise HostShmCaptureError("host SHM frame header failed validation")
+            if pixel_format not in (HOST_SHM_FMT_RGBA8888, HOST_SHM_FMT_BGRA8888):
+                raise HostShmCaptureError("host SHM pixel format is unsupported")
+            pixels = bytes(view[HOST_SHM_HEADER_SIZE:HOST_SHM_HEADER_SIZE + data_bytes])
+            rgba = np.ndarray((height, width, 4), dtype=np.uint8, buffer=pixels,
+                              strides=(stride, 4, 1))
+            if flags & HOST_SHM_FLAG_ORIGIN_BOTTOM_LEFT:
+                rgba = rgba[::-1]
+            conversion = cv2.COLOR_RGBA2RGB if pixel_format == HOST_SHM_FMT_RGBA8888 else cv2.COLOR_BGRA2RGB
+            rgb = cv2.cvtColor(rgba, conversion)
+            return struct.pack("<III", width, height, 3) + rgb.tobytes()
+
+    async def capture_raw(self, node_id: int) -> bytes:
+        with self._sessions_lock:
+            if self._closed:
+                raise HostShmCaptureError("host SHM capturer is closed")
+        if time.monotonic() < self._pid_cache_until.get(node_id, 0.0):
+            pid = self._node_pids[node_id]
+        else:
+            pid = await self._pid_resolver(node_id)
+        if type(pid) is not int or pid <= 0:
+            raise HostShmCaptureError("list2 has no active VBox PID for the node")
+        old_pid = self._node_pids.get(node_id)
+        if old_pid is not None and old_pid != pid:
+            await asyncio.to_thread(self._close_session, old_pid)
+        self._node_pids[node_id] = pid
+        self._pid_cache_until[node_id] = time.monotonic() + 2.0
+        try:
+            return await asyncio.to_thread(self._capture_sync, pid)
+        except (HostShmCaptureError, OSError, ValueError):
+            self._pid_cache_until.pop(node_id, None)
+            raise
+
+    def close(self) -> None:
+        with self._sessions_lock:
+            self._closed = True
+            pids = tuple(self._sessions)
+            self._close_pending.update(pids)
+            pid_locks = {pid: self._pid_locks[pid] for pid in pids}
+        for pid, pid_lock in pid_locks.items():
+            if not pid_lock.acquire(blocking=False):
+                continue
+            try:
+                with self._sessions_lock:
+                    session = self._sessions.pop(pid, None)
+                    self._close_pending.discard(pid)
+                if session is not None:
+                    self._dispose_session(session)
+            finally:
+                pid_lock.release()
 
 
 def compute_motion_thumb(image_view: np.ndarray, *, channels_order: str) -> np.ndarray:

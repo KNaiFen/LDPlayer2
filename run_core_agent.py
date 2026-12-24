@@ -7,12 +7,13 @@ import hashlib
 import json
 import logging
 import math
+import os
 import re
 import signal
 import ssl
 import sys
 from collections import OrderedDict
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from itertools import count
 from logging.handlers import RotatingFileHandler
@@ -29,8 +30,13 @@ import websockets
 from websockets.exceptions import ConnectionClosedOK, WebSocketException
 
 from ldplayer2_core import safe_command_api
-from ldplayer2_core.config import EmulatorPaths, GlobalSettings, parse_screenshot_detection
+from ldplayer2_core.auto_restart import CORE_RESTART_EXIT_CODE
+from ldplayer2_core.config import (
+    CoreOpsConfig, EmulatorPaths, GlobalSettings, core_ops_to_raw, parse_core_ops,
+    parse_screenshot_detection,
+)
 from ldplayer2_core.cpu_affinity import CPUAffinityController
+from ldplayer2_core.boot_flow import BootFlowRunner
 from ldplayer2_core.config_recovery import (
     ConfigLoadResult,
     load_json_config,
@@ -38,16 +44,20 @@ from ldplayer2_core.config_recovery import (
     summarize_config_error,
     write_json_with_last_good,
 )
+from ldplayer2_core.diagnostics import CoreDiagnosticsForwarder, Redactor, TRACEBACK_LIMIT, is_sensitive_key
 from ldplayer2_core.detection import inspect_screenshot_images_detailed
 from ldplayer2_core.h264_fmp4 import LDMP_DELTA, LDMP_INIT, LDMP_KEYFRAME, Fmp4Muxer, pack_ldmp_packet
 from ldplayer2_core.identity import validate_core_id
 from ldplayer2_core.image_hash import read_screenshot_image
+from ldplayer2_core.logger import diagnostic_logging
 from ldplayer2_core.live_capture import (
     AdbH264CaptureError,
     AdbH264StreamCapturer,
     AdbRawCaptureError,
     AdbRawScreencapCapturer,
     AdbServerCoordinator,
+    HostShmCaptureError,
+    HostShmFrameCapturer,
     compute_h264_dimensions,
     compute_motion_thumb,
     decode_raw_screencap_view,
@@ -62,14 +72,18 @@ from ldplayer2_core.live_capture import (
 from ldplayer2_core.proxy_bridge import PROXY_COMMANDS, ProxyBridge
 from ldplayer2_core.safe_command_api import LDPlayerCommandAPI
 from ldplayer2_core.screenshot_paths import resolve_screenshot_path, validate_screenshot_name
-from ldplayer2_core.shadowsocks_provision import PROVISION_COMMANDS, ShadowsocksProvision
+from ldplayer2_core.ops_executor import OPS_COMMANDS, OpsExecutor
+from ldplayer2_core.ops_kit import OpsKit
+from ldplayer2_core.ld5_runtime import LD5Runtime, host_memory_snapshot
+from ldplayer2_core.supervision import Progress, SubsystemSupervisor
+from ldplayer2_core.supervisor_job import probe_job_breakaway
 from ldplayer2_core.utils import CommandExecutionError
 
 
 READ_ONLY_TEST_COMMANDS = ("get_running_list",)
 SKIPPED_TEST_COMMANDS = {
     *PROXY_COMMANDS,
-    *PROVISION_COMMANDS,
+    *OPS_COMMANDS,
     "globalsetting",
     "launch",
     "quit",
@@ -90,7 +104,6 @@ SKIPPED_TEST_COMMANDS = {
 LIVE_STATS_INTERVAL_SECONDS = 5.0
 LIVE_INPUT_TEXT_MAX_BYTES = 4096
 CORE_AGENT_LOGGER_NAME = "ldplayer2.core_agent"
-SENSITIVE_LOG_KEY_PARTS = ("token", "password", "secret", "authorization", "x-core-token")
 UNVALIDATED_SCREENSHOT_LOG_KEYS = {"screenshot_name", "previous_screenshot_name"}
 LOG_PREVIEW_LIMIT = 200
 DEFAULT_LOG_MAX_BYTES = 20 * 1024 * 1024
@@ -109,6 +122,7 @@ INSPECT_FRAME_CACHE_MIN_LIMIT = 32
 INSPECT_FRAME_CACHE_MAX_LIMIT = 256
 INSPECT_FRAME_CACHE_LIMIT = INSPECT_FRAME_CACHE_MIN_LIMIT
 LIVE_STREAM_STOP_TIMEOUT_SECONDS = 0.5
+HEARTBEAT_INTERVAL_SECONDS = 30
 T = TypeVar("T")
 COMMAND_NAME_PATTERN = re.compile(r"[a-z][a-z0-9_]{0,63}")
 CONTROL_WS_LOGGER = logging.getLogger("ldplayer2.core_agent.control_transport")
@@ -126,17 +140,25 @@ class CoreAgentLogFilter(logging.Filter):
         return True
 
 
-class CoreAgentConsoleFormatter(logging.Formatter):
+class CoreAgentFormatter(logging.Formatter):
+    def __init__(self, *args, redact: Redactor, show_trace: bool = True, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.redact, self.show_trace = redact, show_trace
+
     def format(self, record: logging.LogRecord) -> str:
         exc_info = record.exc_info
         exc_text = record.exc_text
-        record.exc_info = None
-        record.exc_text = None
+        if not self.show_trace:
+            record.exc_info = record.exc_text = None
         try:
-            return super().format(record)
+            return self.redact.text(super().format(record))
         finally:
             record.exc_info = exc_info
             record.exc_text = exc_text
+
+    def formatException(self, exc_info) -> str:
+        text = self.redact.text(super().formatException(exc_info))
+        return text.encode("utf-8", errors="replace")[:TRACEBACK_LIMIT].decode("utf-8", errors="ignore")
 
 
 def configure_core_agent_logging(
@@ -147,7 +169,9 @@ def configure_core_agent_logging(
     file_log_level: str | int = "WARNING",
     console_log_level: str | int = "WARNING",
     console_stream: TextIO | None = None,
+    redact: Redactor | None = None,
 ) -> logging.Logger:
+    redact = redact or Redactor()
     resolved_file = Path(log_file) if log_file is not None else Path(log_dir) / f"core_agent_{core_id}.log"
     resolved_file.parent.mkdir(parents=True, exist_ok=True)
 
@@ -170,17 +194,17 @@ def configure_core_agent_logging(
         encoding="utf-8",
     )
     file_handler.setLevel(file_level)
-    file_handler.setFormatter(logging.Formatter(
+    file_handler.setFormatter(CoreAgentFormatter(
         "%(asctime)s | core=%(core_id)s | %(levelname)s | %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
+        datefmt="%Y-%m-%d %H:%M:%S", redact=redact,
     ))
     logger.addHandler(file_handler)
 
     console_handler = logging.StreamHandler(console_stream)
     console_handler.setLevel(console_level)
-    console_handler.setFormatter(CoreAgentConsoleFormatter(
+    console_handler.setFormatter(CoreAgentFormatter(
         "%(asctime)s | %(levelname)s | %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
+        datefmt="%Y-%m-%d %H:%M:%S", redact=redact, show_trace=False,
     ))
     logger.addHandler(console_handler)
 
@@ -202,14 +226,9 @@ def _parse_log_level(level: str | int) -> int:
     return parsed
 
 
-def _is_sensitive_log_key(key: str) -> bool:
-    normalized = key.lower().replace("_", "-")
-    return any(part in normalized for part in SENSITIVE_LOG_KEY_PARTS)
-
-
 def _safe_log_value(value: Any) -> Any:
     if isinstance(value, dict):
-        return {str(key): ("***" if _is_sensitive_log_key(str(key)) else _safe_log_value(item)) for key, item in value.items()}
+        return {str(key): ("***" if is_sensitive_key(str(key)) else _safe_log_value(item)) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         if len(value) > 8:
             return f"<{type(value).__name__} len={len(value)}>"
@@ -226,7 +245,7 @@ def _summarize_command_payload(payload: dict[str, Any]) -> dict[str, Any]:
     summary: dict[str, Any] = {}
     for key, value in payload.items():
         key_text = str(key)
-        if _is_sensitive_log_key(key_text) or key_text in UNVALIDATED_SCREENSHOT_LOG_KEYS:
+        if is_sensitive_key(key_text) or key_text in UNVALIDATED_SCREENSHOT_LOG_KEYS:
             summary[key_text] = "***"
         elif key_text == "detection":
             rules = value.get("rules") if isinstance(value, dict) else None
@@ -252,6 +271,7 @@ class CoreAgentConfig:
     cpu_affinity_enabled: bool = False
     core_auto_restart_enabled: bool = False
     auto_restart_debounce_seconds: int = 5
+    ops: CoreOpsConfig = field(default_factory=CoreOpsConfig)
 
 
 class PreviewCommandError(RuntimeError):
@@ -323,6 +343,7 @@ def parse_core_agent_config(raw: dict[str, Any]) -> CoreAgentConfig:
         cpu_affinity_enabled=cpu_affinity_enabled,
         core_auto_restart_enabled=auto_restart_enabled,
         auto_restart_debounce_seconds=auto_restart_debounce_seconds,
+        ops=parse_core_ops(raw.get("ops", {}), agent=True),
     )
 
 
@@ -444,6 +465,7 @@ def core_agent_config_to_raw(config: CoreAgentConfig) -> dict[str, Any]:
         "paths": asdict(config.paths),
         "global_settings": asdict(config.global_settings),
         "cpu_affinity_enabled": config.cpu_affinity_enabled,
+        "ops": core_ops_to_raw(config.ops, agent=True),
         "auto_restart": {
             "enabled": config.core_auto_restart_enabled,
             "debounce_seconds": config.auto_restart_debounce_seconds,
@@ -476,21 +498,58 @@ class CoreAgent:
         status_stream: TextIO | None = None,
         raw_live_capturer: Any | None = None,
         h264_live_capturer: AdbH264StreamCapturer | None = None,
+        redact: Redactor | None = None,
+        supervised: bool = False,
     ) -> None:
         self.config = config
         self.config_path = Path(config_path)
         self.test_mode = test_mode
+        self.supervised = supervised
+        self.process_restart_requested = False
+        self._stopped = asyncio.Event()
         self.proxy_bridge = None if test_mode or not ProxyBridge.available() else ProxyBridge(
             self.config_path.parent / "data" / "proxy" / config.core_id, config.core_id,
         )
         self.logger = logger or logging.getLogger(f"{CORE_AGENT_LOGGER_NAME}.{config.core_id}")
+        self._redact = redact or Redactor(config)
+        self._diagnostics = CoreDiagnosticsForwarder(config.core_id, self._redact)
+        self._breakaway_status = "blocked"
+        self._unknown_running_vms: bool | None = False if test_mode else None
+        self._host_memory_snapshot: dict | None = None
+        self._next_vm_ownership_probe = 0.0
+        self._control_supervisor: SubsystemSupervisor | None = None
+        self._connection_supervisor: SubsystemSupervisor | None = None
+        self._capture_progress = Progress("frame_capture")
+        self._affinity_progress = Progress("startup_tuning")
+        self._retiring_affinity_tasks: set[asyncio.Task] = set()
         if not self.logger.handlers:
             self.logger.addHandler(logging.NullHandler())
         self.commands = LDPlayerCommandAPI(paths=config.paths, global_settings=config.global_settings)
         self._adb_coordinator = AdbServerCoordinator()
+        ops_dir = self.config_path.parent / "data" / "ops" / config.core_id
+
+        def toolkit():
+            install = Path(self.config.paths.ldconsole.strip('"')).absolute().parent
+            install_key = hashlib.sha256(str(install).casefold().encode()).hexdigest()[:24]
+            return OpsKit(self.config.ops.toolkit_dir, install, ops_dir / install_key / "kit")
+
+        self.runtime = LD5Runtime(lambda: self.config.paths, lambda: self.config.ops, toolkit,
+                                  global_settings=lambda: self.config.global_settings,
+                                  hidden=lambda: self.ops.maintenance_hidden,
+                                  breakaway=lambda: self._breakaway_status in ("verified", "not_required"))
+        if not test_mode:
+            self.commands.runtime = self.runtime
+        self.ops = OpsExecutor(config.core_id, ops_dir,
+                               self.commands, bridge=self.proxy_bridge, coordinator=self._adb_coordinator,
+                               paths=lambda: self.config.paths, runtime=self.runtime if not test_mode else None,
+                               artifact_connection=lambda: (self.config.backend_http_url, self.config.token,
+                                                            self._ssl_context("http")))
+        if not self.test_mode:
+            self.ops.gate  # Bind a legacy recovery journal to the startup installation.
         self._raw_live_commands = None
         self.raw_live_capturer = raw_live_capturer
         self.h264_live_capturer = h264_live_capturer
+        self.host_shm_capturer: HostShmFrameCapturer | None = None
         # A mock with an LDPlayerCommandAPI spec passes isinstance without using real commands.
         if raw_live_capturer is None and not self.test_mode and issubclass(type(self.commands), safe_command_api.LDPlayerCommandAPI):
             server_coordinator = self._adb_coordinator
@@ -508,8 +567,13 @@ class CoreAgent:
         self._live_stream_session_id: str | None = None
         self._live_stream_keyframe_event: asyncio.Event | None = None
         self._retiring_live_tasks: set[asyncio.Task] = set()
-        self.cpu_affinity = CPUAffinityController()
+        self.cpu_affinity = CPUAffinityController(records_provider=lambda _timeout: self.runtime.list2())
         self._cpu_affinity_tasks: dict[int, asyncio.Task[dict[str, Any]]] = {}
+        self._boot_flow_tasks: dict[int, asyncio.Task] = {}
+        self._boot_flow_match_context: dict | None = None
+        self.last_boot_flow_status: dict[str, Any] | None = None
+        self.boot_flow_runner = BootFlowRunner(lambda: self.config.paths.adb, run=self.runtime.run,
+                                               capture_frame=self._capture_boot_flow_frame)
         self.config_applied = True
         self.config_updated_at: str | None = None
         self.last_config_error: str | None = None
@@ -530,19 +594,37 @@ class CoreAgent:
         self._exit_status_printed = False
 
     async def run_forever(self) -> None:
-        try:
-            if self.proxy_bridge is not None:
-                result = await ShadowsocksProvision(self.commands, self.proxy_bridge).recover()
-                if not result["ok"]:
-                    self.logger.warning("Shadowsocks binding recovery pending: %s", result["error"])
+        stopped = self._stopped
+
+        async def control(progress: Progress) -> None:
             while True:
+                progress.advance(budget=30, detail="connecting to backend")
                 try:
                     await self._run_once()
                 except asyncio.CancelledError:
+                    if not asyncio.current_task().cancelling():
+                        stopped.set()
                     raise
-                except Exception as error:
-                    self.logger.warning("core agent disconnected; retrying in 5s error=%s", error, exc_info=True)
-                    await asyncio.sleep(5)
+                except (OSError, TimeoutError, WebSocketException, CommandResultSendError) as error:
+                    self.logger.warning("core agent disconnected; retrying in 5s: %s", error)
+                progress.advance(wait=5, detail="waiting to reconnect")
+                await asyncio.sleep(5)
+
+        try:
+            self._breakaway_status = await asyncio.to_thread(probe_job_breakaway)
+            supervisor = self._control_supervisor = SubsystemSupervisor(self._redact)
+            supervisor.register("control_connection", control)
+            self._capture_progress = supervisor.register("frame_capture", self._own_capture)
+            self._affinity_progress = supervisor.register("startup_tuning", self._own_affinity)
+            with diagnostic_logging(self._diagnostics.emit, self._redact, stdlib_logger=self.logger):
+                supervisor.start()
+                try:
+                    await stopped.wait()
+                    if self.process_restart_requested:
+                        return
+                    raise asyncio.CancelledError
+                finally:
+                    await supervisor.close()
         finally:
             try:
                 try:
@@ -558,7 +640,10 @@ class CoreAgent:
                 self._status("核心已退出")
 
     def close(self) -> None:
+        self._cancel_boot_flows()
         self._cancel_all_cpu_affinity_tasks()
+        if self.host_shm_capturer is not None:
+            self.host_shm_capturer.close()
         with self._preview_http_lock:
             self._closed = True
             if self._preview_http_client is not None:
@@ -571,6 +656,8 @@ class CoreAgent:
             self.config.backend_ws_url,
             self.test_mode,
         )
+        if not self.test_mode and self.config.ops.toolkit_dir and self.ops.toolkit_probe is None:
+            self.ops.toolkit_probe = await self.runtime.kit().probe()
         async with websockets.connect(
             self.config.backend_ws_url, ssl=self._ssl_context("ws"), logger=CONTROL_WS_LOGGER,
         ) as websocket:
@@ -583,7 +670,7 @@ class CoreAgent:
                     "capabilities": self._capabilities(),
                 },
             }, ensure_ascii=False))
-            hello = json.loads(await websocket.recv())
+            hello = json.loads(await asyncio.wait_for(websocket.recv(), timeout=10))
             if hello.get("type") != "core.hello.ok":
                 raise RuntimeError("unexpected backend hello")
             self.logger.info("backend hello accepted")
@@ -595,11 +682,25 @@ class CoreAgent:
                 maxsize=CORE_COMMAND_QUEUE_LIMIT
             )
             proxy_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=PROXY_COMMAND_QUEUE_LIMIT)
-            heartbeat_task = asyncio.create_task(self._heartbeat_loop(websocket))
-            worker_task = asyncio.create_task(self._command_worker(websocket, command_queue))
-            proxy_worker_task = asyncio.create_task(self._command_worker(websocket, proxy_queue))
             reader_task = asyncio.create_task(self._websocket_reader(websocket, command_queue, proxy_queue))
-            tasks = {reader_task, heartbeat_task, worker_task, proxy_worker_task}
+            heartbeat_task = asyncio.create_task(self._heartbeat_loop(websocket))
+            tasks = {reader_task, heartbeat_task}
+            if not self.test_mode:
+                tasks.add(asyncio.create_task(self.ops.forward(
+                    lambda message: self._send_json(websocket, message), lambda: self._send_heartbeat(websocket))))
+            managed = None
+            if self._control_supervisor is None:
+                # Direct, single-connection callers still own the original fail-fast lifecycle.
+                worker_task = asyncio.create_task(self._command_worker(websocket, command_queue))
+                proxy_worker_task = asyncio.create_task(self._command_worker(websocket, proxy_queue))
+                tasks.update((worker_task, proxy_worker_task))
+            else:
+                managed = self._connection_supervisor = SubsystemSupervisor(self._redact)
+                managed.register("command_worker", lambda _: self._command_worker(websocket, command_queue))
+                managed.register("proxy_command_worker", lambda _: self._command_worker(websocket, proxy_queue))
+                managed.register("diagnostics_forwarder", lambda progress: self._forward_diagnostics(websocket, progress))
+                managed.start()
+                self._control_supervisor.progress("control_connection").advance(wait=30, budget=20, detail="control connection established")
             if self.proxy_bridge is not None:
                 tasks.add(asyncio.create_task(self._proxy_status_loop(websocket, self.proxy_bridge)))
             try:
@@ -611,9 +712,9 @@ class CoreAgent:
                     exception = task.exception()
                     if exception is not None:
                         raise exception
-                if worker_task in done:
+                if managed is None and worker_task in done:
                     raise RuntimeError("core command worker exited unexpectedly")
-                if proxy_worker_task in done:
+                if managed is None and proxy_worker_task in done:
                     raise RuntimeError("core proxy command worker exited unexpectedly")
                 if heartbeat_task in done:
                     raise RuntimeError("core heartbeat loop exited unexpectedly")
@@ -622,10 +723,29 @@ class CoreAgent:
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
+                if managed is not None:
+                    await managed.close(wait_for_exit=True)
+                    self._connection_supervisor = None
                 self._inspect_frame_cache.clear()
                 await self._stop_live_stream()
                 self._pending_commands.clear()
                 self._send_lock = None
+
+    async def _own_capture(self, progress: Progress) -> None:
+        progress.idle(detail="waiting for live capture requests")
+        try:
+            await asyncio.Future()
+        finally:
+            await self._stop_live_stream()
+            if self._retiring_live_tasks:
+                await asyncio.wait(self._retiring_live_tasks)
+
+    async def _own_affinity(self, progress: Progress) -> None:
+        progress.idle(detail="waiting for emulator starts")
+        try:
+            await asyncio.Future()
+        finally:
+            await self._stop_cpu_affinity_tasks()
 
     async def _websocket_reader(
         self,
@@ -641,6 +761,9 @@ class CoreAgent:
             if message_type == "command.request":
                 try:
                     self._validate_command_request(message)
+                    if message["command"] == "ops_restart_subsystem":
+                        await self._handle_ops_restart(websocket, message)
+                        continue
                     queue = proxy_queue if proxy_queue is not None and message["command"] in PROXY_COMMANDS else command_queue
                     await self._enqueue_command(queue, message)
                 except asyncio.QueueFull:
@@ -649,11 +772,19 @@ class CoreAgent:
                     await self._send_json(websocket, self._rejected_command_result(message, str(error)))
             elif message_type == "command.cancel":
                 self._cancel_command(message)
+            elif message_type == "core.diagnostics.ack":
+                payload = message.get("payload")
+                if isinstance(payload, dict):
+                    self._diagnostics.ack(payload.get("last_event_id"))
+            elif message_type == "core.ops.event.ack" and not self.test_mode:
+                self.ops.ack(message.get("payload"))
             elif message_type == "core.config.update":
                 self.logger.info("core config update message received")
                 await self._apply_config_message(websocket, message)
             elif message_type == "core.proxy.config.update" and self.proxy_bridge is not None:
-                await self.proxy_bridge.save_desired(message.get("payload"))
+                payload = message.get("payload")
+                self._redact.add_config(payload)
+                await self.proxy_bridge.save_desired(payload)
             elif message_type == "live.start" and not self.test_mode:
                 payload = message.get("payload")
                 if isinstance(payload, dict):
@@ -690,10 +821,14 @@ class CoreAgent:
         ):
             self.logger.warning("invalid live.start payload")
             return
+        if self._control_supervisor is not None and self._capture_progress.state != "healthy":
+            self.logger.warning("live capture subsystem is unavailable")
+            return
         await self._stop_live_stream()
         fps_limit = 8.0 if compression_mode == "core" else 3.0
         self._live_stream_session_id = session_id
         keyframe_event = self._live_stream_keyframe_event = asyncio.Event()
+        self._capture_progress.advance(budget=30, detail="starting live capture")
         self._live_stream_task = asyncio.create_task(self._run_live_stream(
             session_id, node_id, max_edge, quality, compression_mode, min(fps_limit, max_fps or fps_limit),
             codec=codec, keyframe_event=keyframe_event,
@@ -709,6 +844,7 @@ class CoreAgent:
         if not task.cancelling():
             task.cancel()
         await asyncio.wait((task,), timeout=LIVE_STREAM_STOP_TIMEOUT_SECONDS)
+        self._capture_progress.idle(detail="waiting for live capture requests")
 
     def _retire_live_stream(self, task: asyncio.Task) -> None:
         self._retiring_live_tasks.discard(task)
@@ -749,6 +885,8 @@ class CoreAgent:
                 async def send(data: str | bytes) -> None:
                     async with send_lock:
                         await websocket.send(data)
+                    if self._live_stream_session_id == session_id:
+                        self._capture_progress.advance(budget=25, detail="sending live frames")
 
                 async def send_ack(ack: dict[str, Any]) -> None:
                     try:
@@ -818,6 +956,7 @@ class CoreAgent:
         finally:
             if self._live_stream_task is asyncio.current_task():
                 self._live_stream_task = self._live_stream_session_id = self._live_stream_keyframe_event = None
+                self._capture_progress.idle(detail="waiting for live capture requests")
 
     @staticmethod
     def _live_input_ack(payload: dict[str, Any], **result: Any) -> dict[str, Any]:
@@ -884,6 +1023,17 @@ class CoreAgent:
         if self._raw_live_commands is not None and self.commands is not self._raw_live_commands:
             return None
         return self.raw_live_capturer
+
+    def _active_host_shm_capturer(self) -> HostShmFrameCapturer | None:
+        if os.name != "nt" or self.test_mode or not self.config.ops.performance_mode.enabled:
+            return None
+        if self.host_shm_capturer is None:
+            async def resolve_vbox_pid(node_id: int) -> int | None:
+                record = (await self.runtime.list2()).get(int(node_id))
+                return record.vbox_pid if record is not None else None
+
+            self.host_shm_capturer = HostShmFrameCapturer(resolve_vbox_pid)
+        return self.host_shm_capturer
 
     def _clear_adb_serial_caches(
         self, node_id: int | None = None, *, reset_server_cooldown: bool = False,
@@ -1077,7 +1227,8 @@ class CoreAgent:
                 assert data is not None
                 await send(data)
                 raw_h, raw_w = source_size
-                display_state["display"] = (raw_w, raw_h)
+                if frame_capture_mode != "host_shm":
+                    display_state["display"] = (raw_w, raw_h)
                 display_state["sent_frame"] = (out_w, out_h)
                 failures = 0
                 send_ms = (perf_counter() - t_send0) * 1000.0
@@ -1114,8 +1265,9 @@ class CoreAgent:
         try:
             while True:
                 tick = perf_counter()
-                capture_mode = "raw" if capturer is not None else "fallback_png"
-                interval = 1.0 / (min(fps, 2.0) if capturer is None else fps)
+                host_capturer = self._active_host_shm_capturer()
+                capture_mode = "host_shm" if host_capturer is not None else ("raw" if capturer is not None else "fallback_png")
+                interval = 1.0 / (min(fps, 2.0) if host_capturer is None and capturer is None else fps)
                 if static_since is not None and tick - static_since >= 1.5:
                     interval = max(interval, 0.5)
                 try:
@@ -1123,7 +1275,17 @@ class CoreAgent:
                     view: np.ndarray | None = None
                     pixel_format: int | None = None
                     order = "bgr"
-                    if capturer is not None:
+                    if host_capturer is not None:
+                        try:
+                            async with asyncio.timeout(max(host_capturer.timeout_seconds + 1.0, 1.5)):
+                                raw = await host_capturer.capture_raw(node_id)
+                            view, _, _, pixel_format = decode_raw_screencap_view(raw)
+                            order = "rgb"
+                            capture_mode = "host_shm"
+                            first_raw_succeeded = True
+                        except (HostShmCaptureError, OSError, TimeoutError, ValueError, RuntimeError, cv2.error):
+                            pass
+                    if view is None and capturer is not None:
                         try:
                             # First frame allows extra time for cold `adb start-server` bootstrap on Windows.
                             raw_timeout = 12.0 if not first_raw_succeeded else 4.5
@@ -1132,6 +1294,7 @@ class CoreAgent:
                             view, _, _, pixel_format = decode_raw_screencap_view(raw)
                             first_raw_succeeded = True
                             order = "rgb" if pixel_format == 3 else "rgba"
+                            capture_mode = "raw"
                         except (NotImplementedError, OSError, TimeoutError, ValueError, RuntimeError) as raw_error:
                             self.logger.warning(
                                 "live raw capture unavailable node_id=%s, switching to fallback_png: %s",
@@ -1145,6 +1308,7 @@ class CoreAgent:
                         view = await self._capture_live_fallback(node_id, session_id=session_id)
                         pixel_format = None
                         order = "bgr"
+                        capture_mode = "fallback_png"
                     capture_ms = (perf_counter() - t_cap0) * 1000.0
                     if in_flight is not None:
                         await in_flight
@@ -1315,12 +1479,31 @@ class CoreAgent:
         return COMMAND_PRIORITY_NORMAL
 
     async def _command_worker(self, websocket: Any, command_queue: Any) -> None:
+        managed = self._connection_supervisor
+        progress = None if managed is None else managed.progress(
+            "command_worker" if isinstance(command_queue, asyncio.PriorityQueue) else "proxy_command_worker",
+        )
         while True:
+            if progress is not None:
+                progress.idle()
             queued_item = await command_queue.get()
             message = queued_item[2] if isinstance(queued_item, tuple) and len(queued_item) == 3 else queued_item
             if message is None:
                 return
-            await self._process_command_message(websocket, message)
+            if progress is not None:
+                remaining = self._deadline_remaining_seconds(message)
+                progress.advance(budget=max(0, remaining or 0) + 15, queue_depth=command_queue.qsize(),
+                                 detail="executing command")
+            try:
+                await self._process_command_message(websocket, message)
+            except asyncio.CancelledError:
+                if managed is not None:
+                    try:
+                        async with asyncio.timeout(2):
+                            await self._send_json(websocket, self._rejected_command_result(message, "command worker restarted"))
+                    except (OSError, TimeoutError, WebSocketException) as error:
+                        self.logger.warning("could not send command cancellation: %s", error)
+                raise
 
     async def _process_command_message(self, websocket: Any, message: dict[str, Any]) -> None:
         request_id = str(message.get("request_id") or "")
@@ -1342,7 +1525,7 @@ class CoreAgent:
             "command received request_id=%s command=%s payload=%s",
             request_id,
             command,
-            "[proxy operation]" if command in PROXY_COMMANDS or command in PROVISION_COMMANDS
+            "[maintenance or proxy operation]" if command in PROXY_COMMANDS or command in OPS_COMMANDS
             else _summarize_command_payload(payload),
         )
 
@@ -1390,7 +1573,7 @@ class CoreAgent:
                     request_id,
                     command,
                     duration_ms,
-                    _safe_log_value(result),
+                    "[maintenance result]" if command in OPS_COMMANDS else _safe_log_value(result),
                 )
         except Exception as error:
             execution_error = error
@@ -1578,13 +1761,82 @@ class CoreAgent:
     async def _heartbeat_loop(self, websocket: Any) -> None:
         while True:
             try:
-                await self._send_heartbeat(websocket)
+                async with asyncio.timeout(10):
+                    await self._send_heartbeat(websocket)
+                if self._control_supervisor is not None:
+                    self._control_supervisor.progress("control_connection").advance(
+                        wait=30, budget=20, detail="control heartbeat sent",
+                    )
             except asyncio.CancelledError:
                 raise
             except Exception as error:
                 self.logger.warning("heartbeat send failed error=%s", error, exc_info=True)
                 raise
-            await asyncio.sleep(30)
+            await asyncio.sleep(HEARTBEAT_INTERVAL_SECONDS)
+
+    async def _forward_diagnostics(self, websocket: Any, progress: Progress) -> None:
+        while True:
+            progress.advance(budget=10, queue_depth=self._diagnostics.depth(), detail="sending diagnostic batch")
+            if (batch := self._diagnostics.batch()) is not None:
+                async with asyncio.timeout(5):
+                    await self._send_json(websocket, {"type": "core.diagnostics.batch", "payload": batch})
+            progress.advance(wait=1, queue_depth=self._diagnostics.depth(), detail="waiting for diagnostic work or ACK")
+            await asyncio.sleep(1)
+
+    async def _handle_ops_restart(self, websocket: Any, message: dict[str, Any]) -> None:
+        component = message["payload"].get("component")
+        deadline = self._deadline_remaining_seconds(message)
+        if deadline is not None and deadline <= 0:
+            await self._send_json(websocket, self._rejected_command_result(message, "command deadline exceeded"))
+            return
+        fingerprint = self._command_fingerprint(message["command"], message["payload"])
+        if self._command_operation_key(message) in self._pending_commands:
+            raise IdempotencyConflictError("idempotency key already in use by a pending command")
+        if (cached := self._cached_command_result(message, fingerprint)) is not None:
+            await self._send_json(websocket, {**cached, "request_id": message["request_id"]})
+            return
+        if component == "process":
+            reason = await self._process_restart_refusal()
+            result = {"type": "command.result", "request_id": message["request_id"],
+                      "idempotency_key": message["idempotency_key"], "ok": True,
+                      "payload": {"accepted": reason is None, "reason": reason}}
+            await self._send_json(websocket, result)
+            self._cache_command_result(message, fingerprint, result)
+            if reason is None:
+                self.process_restart_requested = True
+                self._stopped.set()
+            return
+        owner = next((supervisor for supervisor in (self._control_supervisor, self._connection_supervisor)
+                      if isinstance(component, str) and supervisor is not None and supervisor.restartable(component)), None)
+        accepted = owner is not None and owner.can_restart(component)
+        result = {
+            "type": "command.result", "request_id": message["request_id"],
+            "idempotency_key": message["idempotency_key"], "ok": True,
+            "payload": {"accepted": accepted, "unknown": owner is None},
+        }
+        await self._send_json(websocket, result)
+        self._cache_command_result(message, fingerprint, result)
+        if accepted:
+            owner.restart(component)
+
+    async def _process_restart_refusal(self):
+        eligible = ("verified", "not_required")
+        if self.test_mode or not self.supervised:
+            return "目标 Core 未由受控监督器启动"
+        if await asyncio.to_thread(probe_job_breakaway) not in eligible:
+            return "Core 虚拟机启动路径未通过 Breakaway 核验"
+        if self.config.ops.performance_mode.enabled:
+            result = await self.runtime.kit().probe()
+            if result["job_breakaway_verified"] not in eligible or result["verified_runtime_mode"] not in ("stock", "vulkan"):
+                return "Vulkan SVC 启动路径或归属未通过核验"
+        try:
+            if await self.runtime.unknown_vms():
+                return "存在归属不明的运行中 VM"
+        except (CommandExecutionError, OSError, ValueError):
+            return "无法核对运行中 VM 的进程归属"
+        if self.ops._active or self.ops.gate.pending or self.ops.gate._regular or self.ops.host_locked:
+            return "Core 正在启动实例或执行维护，请稍后重试"
+        return None
 
     async def _proxy_status_loop(self, websocket: Any, bridge: ProxyBridge) -> None:
         while True:
@@ -1596,6 +1848,26 @@ class CoreAgent:
                 continue
 
     async def _send_heartbeat(self, websocket: Any) -> None:
+        now = perf_counter()
+        disk_boot_reports = []
+        if not self.test_mode and now >= self._next_vm_ownership_probe:
+            # Gate changes also send heartbeats; share one probe per interval.
+            self._next_vm_ownership_probe = now + HEARTBEAT_INTERVAL_SECONDS
+            self._unknown_running_vms = None
+            try:
+                async with asyncio.timeout(5):
+                    self._unknown_running_vms = await self.ops.runtime.unknown_vms()
+            except (CommandExecutionError, OSError, TimeoutError, ValueError) as error:
+                self.logger.debug("VM ownership probe failed: %s", error)
+            self._host_memory_snapshot = await asyncio.to_thread(
+                host_memory_snapshot, self.ops.runtime.running_vm_count)
+            disk_boot_reports = await self.ops.disks.boot_reports()
+        subsystems = []
+        for supervisor in (self._control_supervisor, self._connection_supervisor):
+            if supervisor is not None:
+                subsystems.extend(supervisor.snapshots())
+        if self._control_supervisor is None:
+            subsystems.extend((self._capture_progress.snapshot(), self._affinity_progress.snapshot()))
         await self._send_json(websocket, {
             "type": "core.heartbeat",
             "payload": {
@@ -1608,10 +1880,26 @@ class CoreAgent:
                 "last_cpu_affinity": self.last_cpu_affinity_status,
                 "last_screenshot": self.last_screenshot_status,
                 "last_preview": self.last_preview_status,
+                "last_boot_flow": None if self.test_mode else self.last_boot_flow_status,
                 "test_mode": self.test_mode,
+                "subsystems": subsystems,
+                **({"launch_gate": self.ops.gate.state} if not self.test_mode else {}),
+                "hide_window_active": not self.test_mode and self.ops.maintenance_hidden,
+                **({"toolkit_probe": self.ops.toolkit_probe} if self.ops.toolkit_probe else {}),
+                "job_breakaway_verified": self._job_breakaway(),
+                "unknown_running_vms": self._unknown_running_vms,
+                "host_memory": None if self.test_mode else self._host_memory_snapshot,
+                "disk_boot_reports": disk_boot_reports,
             },
         })
         self.logger.debug("heartbeat sent")
+
+    def _job_breakaway(self):
+        svc = (self.ops.toolkit_probe or {}).get("job_breakaway_verified", "blocked")
+        vm = self._breakaway_status
+        enabled = self.config.ops.performance_mode.enabled
+        return {"status": "blocked" if enabled and svc == "blocked" else vm,
+                "core_vm_launch": vm, "start_runtime_svc": svc if self.config.ops.toolkit_dir else "not_configured"}
 
     def _capabilities(self) -> dict[str, Any]:
         if self.test_mode:
@@ -1621,7 +1909,8 @@ class CoreAgent:
                 "skipped_commands": sorted(SKIPPED_TEST_COMMANDS),
             }
         return {
-            **({"proxy_gateway": True, "ss_provision_v1": True} if self.proxy_bridge is not None else {}),
+            **({"proxy_gateway": True} if self.proxy_bridge is not None else {}),
+            **self.ops.capabilities(),
             "preview_upload": "http",
             "local_detection": True,
             "live_stream": "ws",
@@ -1652,6 +1941,15 @@ class CoreAgent:
                     "config_updated_at": self.config_updated_at,
                 },
             })
+            if not self.test_mode and self.config.ops.toolkit_dir and self.ops.toolkit_probe is None:
+                async def refresh():
+                    kit = self.runtime.kit()
+                    probe = await kit.probe()
+                    current = self.runtime.kit()
+                    if (current.root, current.install) == (kit.root, kit.install):
+                        self.ops.toolkit_probe = probe
+
+                asyncio.create_task(refresh())
         else:
             await self._send_json(websocket, {
                 "type": "core.config.error",
@@ -1667,6 +1965,7 @@ class CoreAgent:
             and "global_settings" not in payload
             and "cpu_affinity_enabled" not in payload
             and "auto_restart" not in payload
+            and "ops" not in payload
         ):
             return None
         try:
@@ -1680,15 +1979,41 @@ class CoreAgent:
                 self.test_mode,
             )
             next_raw = core_agent_config_to_raw(self.config)
+            previous_boot_mode = self.config.ops.boot_flow.mode
             for key in ("paths", "global_settings", "cpu_affinity_enabled", "auto_restart"):
                 if key in payload:
                     next_raw[key] = payload[key]
+            if "ops" in payload:
+                ops_payload = payload["ops"]
+                if isinstance(ops_payload, dict):
+                    current_ops = next_raw["ops"]
+                    mode = ops_payload.get("performance_mode")
+                    if isinstance(mode, dict):
+                        ops_payload = {**ops_payload, "performance_mode": {**current_ops["performance_mode"], **mode}}
+                    boot_flow = ops_payload.get("boot_flow")
+                    if isinstance(boot_flow, dict):
+                        ops_payload = {**ops_payload, "boot_flow": {**current_ops.get("boot_flow", {}), **boot_flow}}
+                    ops_payload = {**current_ops, **ops_payload}
+                next_raw["ops"] = ops_payload
             next_config = parse_core_agent_config(next_raw)
+            changed_paths = (next_config.paths != self.config.paths or
+                             next_config.ops.toolkit_dir != self.config.ops.toolkit_dir)
+            if changed_paths and not self.test_mode and (
+                    self.ops._active or self.ops.gate.pending or self.ops.gate._regular or self.ops.host_locked
+                    or self.runtime.launch_lock.locked()):
+                raise ValueError("维护或启动期间禁止更换模拟器路径和工具包")
             if not self.test_mode:
                 self._persist_config_cache(next_config)
             else:
                 self.logger.info("test-mode config update applied in memory only")
             self.config = next_config
+            self._boot_flow_match_context = payload.get("boot_flow_match_context")
+            if previous_boot_mode == "managed" and next_config.ops.boot_flow.mode != "managed":
+                self._cancel_boot_flows()
+            if changed_paths:
+                self.ops.toolkit_probe = None
+                self.ops._gates.clear()
+            self._redact.add_config(next_config)
             self.commands.paths = next_config.paths
             self.commands.global_settings = next_config.global_settings
             if not next_config.cpu_affinity_enabled:
@@ -1724,7 +2049,7 @@ class CoreAgent:
             )
             raw = core_agent_config_to_raw(next_config)
         next_raw = core_agent_config_to_raw(next_config)
-        for key in ("paths", "global_settings", "cpu_affinity_enabled", "auto_restart"):
+        for key in ("paths", "global_settings", "cpu_affinity_enabled", "auto_restart", "ops"):
             raw[key] = next_raw[key]
         parse_core_agent_config(raw)
         write_json_with_last_good(raw, self.config_path)
@@ -1782,23 +2107,19 @@ class CoreAgent:
     def _cancel_cpu_affinity_task(self, node_id: int) -> None:
         task = self._cpu_affinity_tasks.pop(int(node_id), None)
         if task is not None and not task.done():
+            self._retiring_affinity_tasks.add(task)
+            task.add_done_callback(self._retiring_affinity_tasks.discard)
             task.cancel()
 
     def _cancel_all_cpu_affinity_tasks(self) -> None:
-        tasks = list(self._cpu_affinity_tasks.values())
-        self._cpu_affinity_tasks.clear()
-        for task in tasks:
-            if not task.done():
-                task.cancel()
+        for node_id in tuple(self._cpu_affinity_tasks):
+            self._cancel_cpu_affinity_task(node_id)
 
     async def _stop_cpu_affinity_tasks(self) -> None:
-        tasks = list(self._cpu_affinity_tasks.values())
-        self._cpu_affinity_tasks.clear()
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        self._cancel_all_cpu_affinity_tasks()
+        if self._retiring_affinity_tasks:
+            await asyncio.gather(*self._retiring_affinity_tasks, return_exceptions=True)
+        self._affinity_progress.idle(detail="waiting for emulator starts")
 
     def _schedule_cpu_affinity(
         self,
@@ -1811,6 +2132,9 @@ class CoreAgent:
         self._cancel_cpu_affinity_task(node_key)
         if not self.config.cpu_affinity_enabled:
             return CPUAffinityController.disabled_result(node_key)
+        if self._control_supervisor is not None and self._affinity_progress.state != "healthy":
+            self.logger.warning("startup tuning subsystem is unavailable node_id=%s", node_key)
+            return CPUAffinityController.disabled_result(node_key)
         target_command_status = (
             self.last_command_status
             if isinstance(self.last_command_status, dict)
@@ -1818,6 +2142,7 @@ class CoreAgent:
             else None
         )
         scheduled = CPUAffinityController.scheduled_result(node_key)
+        self._affinity_progress.advance(budget=120, queue_depth=len(self._cpu_affinity_tasks) + 1, detail="applying CPU affinity")
 
         async def run_affinity() -> dict[str, Any]:
             current = asyncio.current_task()
@@ -1846,6 +2171,9 @@ class CoreAgent:
             finally:
                 if current is not None and self._cpu_affinity_tasks.get(node_key) is current:
                     self._cpu_affinity_tasks.pop(node_key, None)
+                    self._affinity_progress.advance(budget=120, queue_depth=len(self._cpu_affinity_tasks))
+                    if not self._cpu_affinity_tasks:
+                        self._affinity_progress.idle(detail="waiting for emulator starts")
 
         self._cpu_affinity_tasks[node_key] = asyncio.create_task(run_affinity())
         self.logger.info(
@@ -1917,21 +2245,28 @@ class CoreAgent:
     async def _handle_command(self, command: str, payload: dict[str, Any]) -> dict[str, Any]:
         if self.test_mode:
             return await self._handle_test_command(command, payload)
-        if command in PROVISION_COMMANDS:
-            if self.proxy_bridge is None:
-                return {"ok": False, "error": "Shadowsocks provisioning is unsupported"}
-            provision = ShadowsocksProvision(self.commands, self.proxy_bridge, coordinator=self._adb_coordinator)
-            if command == "ss_provision_preflight":
-                return await provision.preflight()
-            if command == "ss_provision_recover":
-                return await provision.recover()
-            return await provision.provision(payload)
+        if command in OPS_COMMANDS:
+            return await self.ops.command(command, payload)
         if command in PROXY_COMMANDS:
             if self.proxy_bridge is None:
                 return {"ok": False, "error": "proxy gateway is unsupported", "error_code": "gateway_unavailable"}
             return await self.proxy_bridge.command(command, payload)
         node_id = int(payload.get("node_id", 0) or 0)
+        if command in {"launch", "reboot"}:
+            if command == "reboot":
+                self._cancel_boot_flow(node_id)
+            if self.ops.host_locked:
+                return {"error_code": "launch_gate_busy", "error": "宿主机正在维护"}
+            return await self.ops.gate.regular(node_id, lambda: self._handle_vm_command(command, payload, node_id),
+                                               reboot=command == "reboot")
+        return await self._handle_vm_command(command, payload, node_id)
+
+    async def _handle_vm_command(self, command: str, payload: dict[str, Any], node_id: int) -> dict[str, Any]:
         payload = self._prepare_screenshot_payload(command, payload, node_id)
+        if command in {"quit", "reboot"}:
+            self._cancel_boot_flow(node_id)
+        elif command == "quitall":
+            self._cancel_boot_flows()
         if command in {"launch", "quit", "reboot"}:
             self._inspect_frame_cache.pop(node_id, None)
             self._clear_adb_serial_caches(node_id)
@@ -1946,16 +2281,21 @@ class CoreAgent:
         if command == "launch":
             self.logger.info("executing command launch node_id=%s", node_id)
             output = await self.commands.launch(node_id)
+            self._schedule_boot_flow(node_id)
             return {
                 "output": output,
                 "cpu_affinity": self._schedule_cpu_affinity(node_id, command),
             }
         if command == "quit":
             self.logger.info("executing command quit node_id=%s", node_id)
-            return {"output": await self.commands.quit(node_id)}
+            output = await self.commands.quit(node_id)
+            self.ops.gate.notify_regular_stopped(node_id)
+            return {"output": output}
         if command == "quitall":
             self.logger.info("executing command quitall")
-            return {"output": await self.commands.quitall()}
+            output = await self.commands.quitall()
+            self.ops.gate.notify_regular_stopped()
+            return {"output": output}
         if command == "reboot":
             self.logger.info("executing command reboot node_id=%s", node_id)
             previous_pid: int | None = None
@@ -1974,6 +2314,7 @@ class CoreAgent:
                         type(error).__name__,
                     )
             output = await self.commands.reboot(node_id)
+            self._schedule_boot_flow(node_id)
             return {
                 "output": output,
                 "cpu_affinity": self._schedule_cpu_affinity(
@@ -2123,11 +2464,15 @@ class CoreAgent:
             return {"ok": True}
         if command == "get_running_list":
             self.logger.info("executing read-only command get_running_list")
-            running = await self.commands.get_running_list()
+            non_idle = None
+            if payload.get("admission_sample") is True:
+                running, non_idle = await self.commands.get_admission_sample()
+            else:
+                running = await self.commands.get_running_list()
             if isinstance(running, list) and all(type(node_id) is int and node_id >= 0 for node_id in running):
                 self._online_node_count = len(running)
                 self._trim_inspect_frame_cache()
-            return {"running": running}
+            return {"running": running, "non_idle": non_idle} if non_idle is not None else {"running": running}
         if command == "delete_all_temp_files":
             self.logger.info("executing command delete_all_temp_files")
             await self.commands.delete_all_temp_files()
@@ -2139,6 +2484,48 @@ class CoreAgent:
             self._inspect_frame_cache.pop(int(payload["target_number"]), None)
             return {"ok": True}
         raise ValueError(f"unknown command: {command}")
+
+    def _cancel_boot_flow(self, node_id: int) -> None:
+        task = self._boot_flow_tasks.pop(int(node_id), None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _cancel_boot_flows(self) -> None:
+        for node_id in tuple(self._boot_flow_tasks):
+            self._cancel_boot_flow(node_id)
+
+    def _schedule_boot_flow(self, node_id: int) -> None:
+        if self.test_mode or self.config.ops.boot_flow.mode != "managed":
+            return
+        self._cancel_boot_flow(node_id)
+
+        async def run_flow() -> None:
+            try:
+                status = await self.boot_flow_runner.run_for_node(
+                    int(node_id), self.config.ops.boot_flow, match_context=self._boot_flow_match_context,
+                    is_headless=await self.runtime.is_headless_instance(node_id),
+                )
+                self.last_boot_flow_status = {**status, "updated_at": self._timestamp()}
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                self.last_boot_flow_status = {"ok": False, "node_id": int(node_id), "status": "failed",
+                                              "error": str(error), "updated_at": self._timestamp()}
+            finally:
+                if self._boot_flow_tasks.get(int(node_id)) is asyncio.current_task():
+                    self._boot_flow_tasks.pop(int(node_id), None)
+
+        self._boot_flow_tasks[int(node_id)] = asyncio.create_task(run_flow(), name=f"boot-flow-{node_id}")
+
+    async def _capture_boot_flow_frame(self, node_id: int) -> np.ndarray:
+        def decode(raw: bytes) -> np.ndarray:
+            view, _, _, pixel_format = decode_raw_screencap_view(raw)
+            return raw_view_to_bgr(view, pixel_format)
+
+        captured = await self._try_capture_raw(node_id, 8.0, decode)
+        if captured is None:
+            raise ValueError("无法取得托管启动就绪检测截图")
+        return captured[0]
 
     async def _handle_test_command(self, command: str, payload: dict[str, Any]) -> dict[str, Any]:
         if command == "diagnostic_ping":
@@ -2161,11 +2548,11 @@ class CoreAgent:
             }
         if command in SKIPPED_TEST_COMMANDS:
             self.logger.info("test-mode skipped command command=%s payload=%s", command,
-                             "[proxy operation]" if command in PROXY_COMMANDS or command in PROVISION_COMMANDS
+                             "[maintenance or proxy operation]" if command in PROXY_COMMANDS or command in OPS_COMMANDS
                              else _summarize_command_payload(payload))
             return {
                 "command": command,
-                "payload": {} if command in PROVISION_COMMANDS else payload,
+                "payload": {} if command in OPS_COMMANDS else payload,
                 "test_mode": True,
                 "executed": False,
                 "skipped_execution": True,
@@ -2174,15 +2561,27 @@ class CoreAgent:
         raise ValueError(f"unknown command: {command}")
 
     async def _try_capture_raw(
-        self, node_id: int, timeout: float, convert: Callable[[bytes], T],
-    ) -> T | None:
+        self, node_id: int, timeout: float, convert: Callable[[bytes], T], *,
+        accept_host_frame: Callable[[T], bool] | None = None,
+    ) -> tuple[T, str] | None:
+        host_capturer = self._active_host_shm_capturer()
+        if host_capturer is not None:
+            try:
+                async with asyncio.timeout(timeout):
+                    raw = await host_capturer.capture_raw(node_id)
+                    converted = await asyncio.to_thread(convert, raw)
+                if accept_host_frame is None or accept_host_frame(converted):
+                    return converted, "host_shm"
+            except (HostShmCaptureError, OSError, TimeoutError, ValueError, RuntimeError, cv2.error):
+                pass
         capturer = self._active_raw_capturer()
         if capturer is None:
             return None
         try:
             async with asyncio.timeout(timeout):
                 raw = await capturer.capture_raw(node_id)
-                return await asyncio.to_thread(convert, raw)
+                converted = await asyncio.to_thread(convert, raw)
+                return converted, "raw"
         except (OSError, ValueError, RuntimeError, cv2.error) as error:
             clear = getattr(capturer, "clear_serial_cache", None)
             if callable(clear):
@@ -2200,10 +2599,46 @@ class CoreAgent:
             view, _, _, pixel_format = decode_raw_screencap_view(raw)
             return raw_view_to_bgr(view, pixel_format), len(raw)
 
-        frame = await self._try_capture_raw(node_id, 8.0, decode_frame)
+        hash_list: dict[str, str] = {}
+        click_targets: dict[str, tuple[int, int]] = {}
+        detection = None
+        required_width = required_height = 1
+        previous_frame = self._inspect_frame_cache.get(node_id)
+        if previous_frame is not None and previous_frame[0] != previous_name:
+            previous_frame = None
+        previous_exists_for_capture = previous_frame is not None
+        if previous_name and not previous_exists_for_capture:
+            _, previous_path = self._resolve_existing_screenshot(previous_name)
+            previous_exists_for_capture = previous_path.exists()
+        if payload.get("detection") is not None or previous_exists_for_capture:
+            raw_hash_list = payload.get("hash_list") if isinstance(payload.get("hash_list"), dict) else {}
+            hash_list = {str(key): str(value) for key, value in raw_hash_list.items()}
+            raw_click_targets = payload.get("click_targets") if isinstance(payload.get("click_targets"), dict) else {}
+            click_targets = {str(key): tuple(value) for key, value in raw_click_targets.items()}
+            detection = parse_screenshot_detection(
+                payload.get("detection"), hash_list=hash_list, click_targets=click_targets,
+            )
+            active_regions = {
+                condition.region
+                for rule in detection.rules if rule.enabled
+                for condition in rule.conditions
+            }
+            required_width = max((detection.regions[region][2] + 1 for region in active_regions), default=1)
+            required_height = max((detection.regions[region][3] + 1 for region in active_regions), default=1)
+
+        def host_frame_is_usable(frame: tuple[np.ndarray, int]) -> bool:
+            image, _ = frame
+            height, width = image.shape[:2]
+            if width < required_width or height < required_height:
+                return False
+            return previous_frame is None or image.shape[:2] == previous_frame[1].shape[:2]
+
+        frame = await self._try_capture_raw(
+            node_id, 8.0, decode_frame, accept_host_frame=host_frame_is_usable,
+        )
         if frame is not None:
-            now_image, now_size = frame
-            capture_mode, output, moved = "raw", None, True
+            (now_image, now_size), capture_mode = frame
+            output, moved = None, True
         else:
             now_image, now_size = None, 0
             capture_mode = "fallback_png"
@@ -2238,7 +2673,6 @@ class CoreAgent:
                     "screenshot_inspect skipped node_id=%s screenshot_name=%s reason=%s", node_id, screenshot_name, reason,
                 )
                 return result
-            previous_frame = self._inspect_frame_cache.get(node_id)
             previous_is_raw = previous_frame is not None and previous_frame[0] == previous_name
             if previous_is_raw:
                 _, before, previous_size, _ = previous_frame
@@ -2273,14 +2707,6 @@ class CoreAgent:
                     node_id, screenshot_name, previous_name, details,
                 )
                 return result
-            hash_list = payload.get("hash_list") if isinstance(payload.get("hash_list"), dict) else {}
-            hash_list = {str(key): str(value) for key, value in hash_list.items()}
-            click_targets = payload.get("click_targets") if isinstance(payload.get("click_targets"), dict) else {}
-            detection = parse_screenshot_detection(
-                payload.get("detection"),
-                hash_list=hash_list,
-                click_targets={str(key): tuple(value) for key, value in click_targets.items()},
-            )
             if not previous_exists and not any(
                 rule.enabled and all(c.type == "hash_match" and c.image != "before" for c in rule.conditions)
                 for rule in detection.rules
@@ -2390,10 +2816,12 @@ class CoreAgent:
         image_bytes = None
         if remaining is None or remaining >= 2.5:
             raw_timeout = 8.0 if remaining is None else min(3.0, remaining * 0.5)
-            image_bytes = await self._try_capture_raw(node_id, raw_timeout, encode_raw)
+            captured = await self._try_capture_raw(node_id, raw_timeout, encode_raw)
+            if captured is not None:
+                image_bytes, capture_mode = captured
 
         if image_bytes is not None:
-            status.update(moved_to_host=True, capture_mode="raw")
+            status.update(moved_to_host=True, capture_mode=capture_mode)
         else:
             try:
                 png_bytes = await self._capture_temporary_png(node_id, screenshot_name, status=status)
@@ -2622,6 +3050,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="LDPlayer2 remote core agent")
     parser.add_argument("--config", default="core_agent.json")
     parser.add_argument("--test-mode", action="store_true", help="Connect for backend diagnostics without executing dangerous LDPlayer commands.")
+    parser.add_argument("--supervised", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--log-dir", default="data/logs", help="Directory for core agent log files. Default: data/logs.")
     parser.add_argument("--log-file", default=None, help="Explicit core agent log file path. Overrides --log-dir.")
     parser.add_argument("--file-log-level", default="WARNING", help="Core agent file log level. Default: WARNING.")
@@ -2629,9 +3058,10 @@ def main() -> None:
     args = parser.parse_args()
     config_load_result = load_core_agent_config_result(args.config)
     config = config_load_result.value
+    redact = Redactor(config)
     log_path = Path(args.log_file) if args.log_file else Path(args.log_dir) / f"core_agent_{config.core_id}.log"
     print(
-        f"核心启动中 core_id={config.core_id} backend={config.backend_ws_url} log={log_path}",
+        redact.text(f"核心启动中 core_id={config.core_id} backend={config.backend_ws_url} log={log_path}"),
         flush=True,
     )
     logger = configure_core_agent_logging(
@@ -2640,6 +3070,7 @@ def main() -> None:
         log_file=args.log_file,
         file_log_level=args.file_log_level,
         console_log_level=args.console_log_level,
+        redact=redact,
     )
     if config_load_result.source != "primary" or config_load_result.warnings:
         logger.warning(
@@ -2656,7 +3087,8 @@ def main() -> None:
         config.backend_http_url,
         args.test_mode,
     )
-    agent = CoreAgent(config, config_path=args.config, test_mode=args.test_mode, logger=logger)
+    agent = CoreAgent(config, config_path=args.config, test_mode=args.test_mode, logger=logger,
+                      redact=redact, supervised=args.supervised)
 
     async def serve() -> None:
         loop = asyncio.get_running_loop()
@@ -2684,6 +3116,8 @@ def main() -> None:
 
     try:
         asyncio.run(serve())
+        if agent.process_restart_requested:
+            raise SystemExit(CORE_RESTART_EXIT_CODE)
     except KeyboardInterrupt:
         agent._status("收到 Ctrl+C，正在退出")
         agent._status("核心已退出")

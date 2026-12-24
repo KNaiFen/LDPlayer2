@@ -7,3 +7,8 @@ require("./proxy.test.cjs");
 require("./proxy_phase2.test.cjs");
 require("./proxy_phase3.test.cjs");
 require("./proxy_phase4.test.cjs");
+require("./ops_health.test.cjs");
+require("./ops_queue.test.cjs");
+require("./ops_optimizer_and_settings.test.cjs");
+require("./ops_artifacts_and_distribute.test.cjs");
+require("./ops_disks.test.cjs");

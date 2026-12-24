@@ -1,0 +1,567 @@
+"""LD5 shutdown and runtime ownership for Core-managed launches."""
+from __future__ import annotations
+
+import asyncio
+import ctypes
+from dataclasses import asdict
+import json
+import os
+from pathlib import Path
+from ctypes import wintypes
+import time
+
+from .config_recovery import atomic_write_bytes, serialize_json
+from .config import parse_performance_mode
+from .cpu_affinity import LDPlayerProcessRecord, is_non_idle, read_list2
+from . import ld5_headless
+from .ld5_headless import build_headless_env, clear_state, load_states, prepare_ephemeral_vbox, save_state, spawn_detached
+from .logger import log
+from .ops_kit import FLEET, STOCK
+from .utils import CommandExecutionError, async_run_exec
+
+
+_PROCESS_QUERY = """
+$ErrorActionPreference = 'Stop'
+$rows = @(Get-CimInstance Win32_Process -Filter "Name='dnplayer.exe' OR Name='LdVBoxHeadless.exe' OR Name='ld5_headless_broker.exe' OR Name='LdVBoxSVC.exe' OR Name='dnmultiplayer.exe' OR Name='dnmultiplayerex.exe'" |
+ ForEach-Object {
+    $p = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue
+    if ($p) {
+        try { $ticks = $p.StartTime.ToUniversalTime().Ticks } catch { $ticks = $null }
+        [ordered]@{ name = $_.Name; pid = $_.ProcessId; path = $_.ExecutablePath; start_ticks = $ticks; command_line = $_.CommandLine }
+    }
+ })
+ConvertTo-Json -InputObject $rows -Compress
+"""
+
+
+def host_memory_snapshot(core_running_vms: int) -> dict | None:
+    if os.name != "nt" or type(core_running_vms) is not int or core_running_vms < 0:
+        return None
+
+    class MemoryStatusEx(ctypes.Structure):
+        _fields_ = [("dwLength", wintypes.DWORD), ("dwMemoryLoad", wintypes.DWORD),
+                    ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+    class PerformanceInformation(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("CommitTotal", ctypes.c_size_t),
+                    ("CommitLimit", ctypes.c_size_t), ("CommitPeak", ctypes.c_size_t),
+                    ("PhysicalTotal", ctypes.c_size_t), ("PhysicalAvailable", ctypes.c_size_t),
+                    ("SystemCache", ctypes.c_size_t), ("KernelTotal", ctypes.c_size_t),
+                    ("KernelPaged", ctypes.c_size_t), ("KernelNonpaged", ctypes.c_size_t),
+                    ("PageSize", ctypes.c_size_t), ("HandleCount", wintypes.DWORD),
+                    ("ProcessCount", wintypes.DWORD), ("ThreadCount", wintypes.DWORD)]
+
+    try:
+        memory = MemoryStatusEx()
+        memory.dwLength = ctypes.sizeof(memory)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(memory)):
+            return None
+        performance = PerformanceInformation()
+        performance.cb = ctypes.sizeof(performance)
+        if not ctypes.windll.psapi.GetPerformanceInfo(ctypes.byref(performance), performance.cb):
+            return None
+        mib = 1024 * 1024
+        total = max(0, int(memory.ullTotalPhys) // mib)
+        available = min(total, max(0, int(memory.ullAvailPhys) // mib))
+        commit_total = max(0, int(performance.CommitTotal) * int(performance.PageSize) // mib)
+        commit_limit = max(0, int(performance.CommitLimit) * int(performance.PageSize) // mib)
+    except Exception:
+        return None
+    headroom = max(0, (available - 2048) // 922)
+    return {"phys_total_mib": total, "phys_avail_mib": available, "phys_used_mib": total - available,
+            "commit_total_mib": commit_total, "commit_limit_mib": commit_limit,
+            "core_running_vms": core_running_vms, "headroom_additional_vms": headroom,
+            "estimated_safe_max_vms": core_running_vms + headroom,
+            "per_vm_budget_mib": 922, "host_reserve_mib": 2048}
+
+
+class LD5Runtime:
+    def __init__(self, paths, ops, kit, *, hidden=lambda: False, breakaway=lambda: True,
+                 global_settings=lambda: None, run=async_run_exec):
+        self.paths, self.ops, self.kit = paths, ops, kit
+        self.global_settings = global_settings
+        self.hidden, self.breakaway, self.run = hidden, breakaway, run
+        self.launch_lock = asyncio.Lock()
+        self.tuning = set()
+        self.running_vm_count = 0
+        self._boot_cache = {}
+
+    def console(self, command, *args):
+        return [self.paths().ldconsole.strip('"'), command, *map(str, args)]
+
+    @staticmethod
+    def _vm_not_registered(error: CommandExecutionError) -> bool:
+        message = f"{error}\n{getattr(error, 'stdout', '')}\n{getattr(error, 'stderr', '')}".casefold()
+        return any(marker in message for marker in (
+            "not found", "does not exist", "not registered", "could not find a registered machine",
+        ))
+
+    @staticmethod
+    def _vboxmanage(kit) -> Path:
+        stock_tool = STOCK / "VBoxManage.exe"
+        if stock_tool.is_file():
+            return stock_tool
+        install_tool = kit.install / "VBoxManage.exe"
+        if install_tool.is_file():
+            return install_tool
+        return stock_tool
+
+    async def list2(self):
+        rows = await read_list2(self.console("list2"), self.run, timeout=3)
+        states = load_states(self.kit().work)
+        if not states:
+            return rows
+        processes = await self.processes()
+        adb = self.paths().adb.strip('"')
+        for index, state in states.items():
+            process = self._matching_headless_process(index, state, processes)
+            if process is None:
+                continue
+            pid = int(state["headless_pid"])
+            key = (index, pid)
+            if self._boot_cache.get(key) == "1":
+                booted = True
+            else:
+                serial = f"127.0.0.1:{state.get('adb_port', 5555 + 2 * index)}"
+                try:
+                    await self.run([adb, "connect", serial], timeout=3, log_output=False)
+                    value = (await self.run([adb, "-s", serial, "shell",
+                                             "getprop", "sys.boot_completed"], timeout=3, log_output=False)).strip()
+                except (CommandExecutionError, OSError, TimeoutError):
+                    value = ""
+                self._boot_cache[key] = value
+                booted = value == "1"
+            rows[index] = LDPlayerProcessRecord(index, state.get("vm_name", f"leidian{index}"),
+                                                booted, None, pid, starting=not booted)
+        return rows
+
+    def _matching_headless_process(self, index, state, processes):
+        kit = self.kit()
+        if (kit.root is None or not state.get("headless_pid") or not state.get("headless_start_ticks")
+                or not state.get("install_dir")
+                or Path(state["install_dir"]).resolve() != kit.install.resolve()):
+            return None
+        expected_path = kit.root / "runtime" / "LdVBoxHeadless.exe"
+        for process in processes:
+            if (process.get("name", "").casefold() == "ldvboxheadless.exe"
+                    and process.get("pid") == state.get("headless_pid")
+                    and process.get("start_ticks") == state.get("headless_start_ticks")
+                    and process.get("path") and Path(process["path"]).resolve() == expected_path.resolve()
+                    and f"--comment leidian{index}".casefold() in str(process.get("command_line", "")).casefold()):
+                return process
+        return None
+
+    async def is_headless_instance(self, index) -> bool:
+        state = load_states(self.kit().work).get(int(index))
+        if state is None:
+            return False
+        return self._matching_headless_process(int(index), state, await self.processes()) is not None
+
+    async def is_booted(self, index) -> bool:
+        if await self.is_headless_instance(index):
+            port = 5555 + 2 * int(index)
+            adb = self.paths().adb.strip('"')
+            await self.run([adb, "connect", f"127.0.0.1:{port}"], timeout=5, log_output=False)
+            return (await self.run([adb, "-s", f"127.0.0.1:{port}", "shell", "getprop",
+                                    "sys.boot_completed"], timeout=5, log_output=False)).strip() == "1"
+        result = await self.run([self.paths().ldexe.strip('"'), "-s", str(index), "getprop",
+                                 "sys.boot_completed"], timeout=5, log_output=False)
+        return result.strip() == "1"
+
+    async def processes(self):
+        if os.name != "nt":
+            raise ValueError("LD5 进程归属核验需要 Windows")
+        return json.loads(await self.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", _PROCESS_QUERY],
+                                         timeout=5, log_output=False))
+
+    async def unknown_vms(self, *, sample=None, processes=None):
+        install = Path(self.paths().ldconsole.strip('"')).absolute().parent
+        kit = self.kit()
+        allowed = {"dnplayer.exe": {install / "dnplayer.exe"},
+                   "ldvboxheadless.exe": {STOCK / "LdVBoxHeadless.exe"}}
+        if kit.root is not None:
+            allowed["ldvboxheadless.exe"].add(kit.root / "runtime" / "LdVBoxHeadless.exe")
+        states = load_states(kit.work)
+        sample = await self.list2() if sample is None else sample
+        self.running_vm_count = sum(is_non_idle(row) for row in sample.values())
+        known = {pid: name for row in sample.values()
+                 for pid, name in ((row.dnplayer_pid, "dnplayer.exe"), (row.vbox_pid, "ldvboxheadless.exe")) if pid}
+        found = {}
+        process_rows = await self.processes() if processes is None else processes
+        for process in process_rows:
+            name = process["name"].lower()
+            if name == "ld5_headless_broker.exe":
+                broker_ok = kit.root is not None and Path(process.get("path") or "").resolve() == (kit.root / "bin" / "ld5_headless_broker.exe").resolve()
+                state_ok = broker_ok and any(
+                    process.get("pid") == state.get("broker_pid")
+                    and process.get("start_ticks") == state.get("broker_start_ticks")
+                    for index, state in states.items() if self._matching_headless_process(index, state, process_rows)
+                )
+                if not state_ok:
+                    return True
+                continue
+            if name in allowed:
+                found[process["pid"]] = name
+                if (known.get(process["pid"]) != name or not process["path"]
+                        or Path(process["path"]) not in allowed[name] or not process["start_ticks"]):
+                    return True
+        return found != known
+
+    def _matching_broker_process(self, state, processes):
+        kit = self.kit()
+        if kit.root is None or not state.get("broker_pid") or not state.get("broker_start_ticks"):
+            return None
+        expected = (kit.root / "bin" / "ld5_headless_broker.exe").resolve()
+        for process in processes:
+            if (process.get("name", "").casefold() == "ld5_headless_broker.exe"
+                    and process.get("pid") == state.get("broker_pid")
+                    and process.get("start_ticks") == state.get("broker_start_ticks")
+                    and process.get("path") and Path(process["path"]).resolve() == expected):
+                return process
+        return None
+
+    async def shutdown(self, index):
+        state = load_states(self.kit().work).get(int(index))
+        if state:
+            processes = await self.processes()
+            headless_alive = self._matching_headless_process(int(index), state, processes) is not None
+            broker_alive = self._matching_broker_process(state, processes) is not None
+            if headless_alive or broker_alive:
+                return await self._shutdown_headless(int(index), state)
+            # Clean up stale headless state after crash/reboot, then fall through to regular shutdown.
+            kit = self.kit()
+            vboxmanage = self._vboxmanage(kit)
+            try:
+                await self.run([str(vboxmanage), "unregistervm", state["vm_uuid"]], timeout=10, log_output=False)
+            except CommandExecutionError as error:
+                if not self._vm_not_registered(error):
+                    raise
+            Path(state["stop_file"]).unlink(missing_ok=True)
+            clear_state(kit.work, int(index))
+            self._boot_cache.pop((int(index), state.get("headless_pid")), None)
+        loop = asyncio.get_running_loop()
+        retry_at = loop.time() + 15
+        output = None
+        async with asyncio.timeout(35):
+            row = (await self.list2()).get(index)
+            if row is None or not is_non_idle(row):
+                return None
+            pids = {row.dnplayer_pid, row.vbox_pid} - {None}
+            paths = self.paths()
+            adb = paths.adb.strip('"')
+            serial = f"127.0.0.1:{5555 + 2 * index}"
+            try:
+                await self.run([adb, "-s", serial, "shell", "sync; setprop sys.powerctl shutdown"], timeout=5)
+            except CommandExecutionError as error:
+                log.warning("VM {} 客机退场请求失败，继续正常退出：{}", index, error)
+            quit_cmd = self.console("quit", "--index", index)
+            while True:
+                try:
+                    output = await self.run(quit_cmd, timeout=5)
+                except CommandExecutionError as error:
+                    log.warning("VM {} 退出命令失败，继续确认进程：{}", index, error)
+                while True:
+                    row = (await self.list2()).get(index)
+                    if row is None:
+                        raise ValueError(f"实例 {index} 在退出时消失，无法确认状态")
+                    if not is_non_idle(row):
+                        if not pids or not any(p["pid"] in pids for p in await self.processes()):
+                            return output
+                    else:
+                        pids.update(pid for pid in (row.dnplayer_pid, row.vbox_pid) if pid)
+                    if retry_at is not None and loop.time() >= retry_at:
+                        retry_at = None
+                        break
+                    await asyncio.sleep(0.5)
+
+    async def _terminate_verified_headless_processes(self, index: int, state: dict) -> None:
+        if os.name != "nt":
+            return
+        processes = await self.processes()
+        targets = []
+        headless = self._matching_headless_process(index, state, processes)
+        if headless is not None:
+            targets.append(int(headless["pid"]))
+        broker = self._matching_broker_process(state, processes)
+        if broker is not None:
+            targets.append(int(broker["pid"]))
+        for pid in targets:
+            handle = ctypes.windll.kernel32.OpenProcess(0x0001, False, pid)
+            if handle:
+                try:
+                    ctypes.windll.kernel32.TerminateProcess(handle, 1)
+                finally:
+                    ctypes.windll.kernel32.CloseHandle(handle)
+
+    async def _shutdown_headless(self, index, state):
+        kit = self.kit()
+        stop_file = Path(state["stop_file"])
+        stop_file.parent.mkdir(parents=True, exist_ok=True)
+        stop_file.write_text("stop\n", encoding="ascii")
+        headless_pid, broker_pid = state["headless_pid"], state["broker_pid"]
+
+        async def wait_exit(seconds):
+            deadline = asyncio.get_running_loop().time() + seconds
+            while asyncio.get_running_loop().time() < deadline:
+                pids = {row.get("pid") for row in await self.processes()}
+                if headless_pid not in pids and broker_pid not in pids:
+                    return True
+                await asyncio.sleep(0.5)
+            pids = {row.get("pid") for row in await self.processes()}
+            return headless_pid not in pids and broker_pid not in pids
+
+        if not await wait_exit(12):
+            serial = f"127.0.0.1:{state.get('adb_port', 5555 + 2 * index)}"
+            adb = self.paths().adb.strip('"')
+            try:
+                await self.run([adb, "-s", serial, "shell", "sync; setprop sys.powerctl shutdown"],
+                               timeout=5, log_output=False)
+            except (CommandExecutionError, OSError, TimeoutError) as error:
+                log.warning("VM {} headless ADB fallback failed: {}", index, error)
+            if not await wait_exit(10):
+                vboxmanage = self._vboxmanage(kit)
+                try:
+                    await self.run([str(vboxmanage), "controlvm", state["vm_uuid"], "poweroff"], timeout=10,
+                                   log_output=False)
+                except CommandExecutionError as error:
+                    log.warning("VM {} headless poweroff failed, terminating verified processes: {}", index, error)
+                    await self._terminate_verified_headless_processes(int(index), state)
+                if not await wait_exit(5):
+                    await self._terminate_verified_headless_processes(int(index), state)
+                    if not await wait_exit(5):
+                        raise ValueError(f"无头实例 {index} 进程未退出，保留注册状态以待恢复")
+        vboxmanage = self._vboxmanage(kit)
+        try:
+            await self.run([str(vboxmanage), "unregistervm", state["vm_uuid"]], timeout=10, log_output=False)
+        except CommandExecutionError as error:
+            if not self._vm_not_registered(error):
+                raise
+        stop_file.unlink(missing_ok=True)
+        clear_state(kit.work, index)
+        self._boot_cache.pop((index, headless_pid), None)
+        return None
+
+    async def wait_idle_service(self, kit, *, stock=False, timeout=12):
+        if not stock and kit.root is None:
+            return True
+        exe = (STOCK if stock else kit.root / "runtime") / "LdVBoxSVC.exe"
+        try:
+            async with asyncio.timeout(timeout):
+                while any(p["path"] and Path(p["path"]) == exe for p in await self.processes()):
+                    await asyncio.sleep(0.5)
+        except TimeoutError:
+            return False
+        return True
+
+    @staticmethod
+    def _only_idle_stock_service(processes):
+        return (len(processes) == 1 and processes[0]["name"].lower() == "ldvboxsvc.exe"
+                and processes[0]["path"] and Path(processes[0]["path"]) == STOCK / "LdVBoxSVC.exe")
+
+    async def _start(self, kit, mode, *, release_idle_stock=False):
+        flags = ["-EtcToBc", str(int(mode.etc_to_bc)), "-DownsampleFormat", mode.downsample_format,
+                 "-SkipMinimizedPresent", str(int(mode.skip_minimized_present))]
+        if mode.hidden_active_fps > 0 or mode.hidden_idle_fps > 0:
+            flags += ["-HiddenActiveFps", str(mode.hidden_active_fps), "-HiddenIdleFps", str(mode.hidden_idle_fps),
+                      "-HiddenIdleDelayMs", str(mode.hidden_idle_delay_ms)]
+        if mode.allow_third_party_layers:
+            flags.append("-AllowThirdPartyVulkanLayers")
+        if release_idle_stock:
+            flags.append("-ReleaseIdleStockService")
+        started = await kit.invoke(FLEET, "StartRuntime", *flags, timeout=30, checked=True)
+        if not started["ok"]:
+            raise ValueError(started["error"])
+        status = await kit.status(checked=True)
+        record = status["service_owner_record"]
+        if status["verified_runtime_mode"] != "vulkan" or record["pid"] != started["data"]["ServicePid"]:
+            raise ValueError("隔离运行时启动后未能确认归属")
+        atomic_write_bytes(kit.work / "runtime-options.json", serialize_json({"owner": record, "mode": asdict(mode)}))
+        return status
+
+    async def _prepare_launch(self, kit, mode):
+        probe = await kit.probe()
+        feature = probe["features"]["runtime_vulkan"]
+        if not feature["available"]:
+            if not probe["active_service"] and not probe["running_instances"]:
+                # A failed toolkit probe must not affect the ordinary stock scheduler.
+                if not any(p["name"].lower() == "ldvboxsvc.exe" and
+                           (not p["path"] or Path(p["path"]) != STOCK / "LdVBoxSVC.exe") for p in await self.processes()):
+                    log.warning("Vulkan 不可用，使用原版启动：{}", feature["reason"])
+                    return False
+            if probe["verified_runtime_mode"] == "stock":
+                log.warning("Vulkan 不可用，使用原版启动：{}", feature["reason"])
+                return False
+            raise ValueError(feature["reason"])
+        status = await kit.status(checked=True)
+        if status["verified_runtime_mode"] == "vulkan":
+            options = json.loads((kit.work / "runtime-options.json").read_bytes())
+            recorded = asdict(parse_performance_mode(options["mode"]))
+            expected = asdict(mode)
+            recorded.pop("tune_running")
+            expected.pop("tune_running")
+            recorded.pop("affinity_mode")
+            expected.pop("affinity_mode")
+            if options["owner"] != status["service_owner_record"] or recorded != expected:
+                raise ValueError("活跃 Vulkan 服务的参数与 Core 配置不一致")
+            return True
+        if status["Instances"] or any(is_non_idle(r) for r in (await self.list2()).values()):
+            raise ValueError("已有原版或归属不明的 LD5 进程，拒绝混跑 Vulkan")
+        release_idle_stock = False
+        if status["ServicePids"]:
+            processes = await self.processes()
+            if not self._only_idle_stock_service(processes):
+                raise ValueError("已有原版或归属不明的 LD5 进程，拒绝混跑 Vulkan")
+            if not await self.wait_idle_service(kit, stock=True, timeout=5):
+                if not self._only_idle_stock_service(await self.processes()):
+                    raise ValueError("原版 LD5 服务退出等待期间出现活动或未知进程，拒绝混跑 Vulkan")
+                release_idle_stock = True
+        if release_idle_stock:
+            await self._start(kit, mode, release_idle_stock=True)
+        else:
+            await self._start(kit, mode)
+        return True
+
+    async def launch(self, index, *, hidden=False, command="launch"):
+        async with self.launch_lock:
+            kit, ops = self.kit(), self.ops()
+            if ops.launch_mode == "headless":
+                if not ops.performance_mode.enabled:
+                    raise ValueError("纯无头启动必须启用性能模式")
+                probe = await kit.probe()
+                if not probe["features"]["headless_broker"]["available"]:
+                    raise ValueError("纯无头启动需要包含 headless_broker 的工具包")
+                if not await self._prepare_launch(kit, ops.performance_mode):
+                    raise ValueError("纯无头启动需要成功准备隔离 Vulkan 运行时")
+                spec = prepare_ephemeral_vbox(kit.install, kit.work, int(index))
+                vboxmanage = self._vboxmanage(kit)
+                try:
+                    await self.run([str(vboxmanage), "unregistervm", spec.vm_uuid], timeout=10, log_output=False)
+                except CommandExecutionError as error:
+                    if not self._vm_not_registered(error):
+                        raise
+                await self.run([str(vboxmanage), "registervm", str(spec.vbox_path)], timeout=15, log_output=False)
+                spec.stop_file.unlink(missing_ok=True)
+                settings = self.global_settings()
+                fps = ops.performance_mode.hidden_active_fps or (getattr(settings, "fps", None) if settings else None)
+                if not isinstance(fps, int) or fps <= 0:
+                    fps = 24
+                atomic_write_bytes(spec.broker_config_path, serialize_json({
+                    "instances": [{
+                        "tag": f"leidian{index}",
+                        "index": int(index),
+                        "width": spec.width,
+                        "height": spec.height,
+                        "fps": fps,
+                        "framePacer": True,
+                    }],
+                }))
+                env_mode = {**asdict(ops.performance_mode), "index": int(index)}
+                env = build_headless_env(kit, env_mode, kit.work)
+                broker = kit.root / "bin" / "ld5_headless_broker.exe"
+                runtime_dir = kit.root / "runtime"
+                broker_pid = broker_ticks = None
+                try:
+                    broker_pid, broker_ticks = spawn_detached(
+                        [str(broker), "--serve", "--config", str(spec.broker_config_path), "--stop-file",
+                         str(spec.stop_file), "--duration-ms", "0"], cwd=runtime_dir, env=env,
+                        breakaway_from_job=self.breakaway())
+                    headless_pid, headless_ticks = spawn_detached(
+                        [str(runtime_dir / "LdVBoxHeadless.exe"), "--startvm", spec.vm_uuid,
+                         "--comment", f"leidian{index}", "--vrde", "off"], cwd=runtime_dir, env=env,
+                        breakaway_from_job=self.breakaway())
+                except BaseException:
+                    spec.stop_file.write_text("stop\n", encoding="ascii")
+                    try:
+                        await self.run([str(vboxmanage), "unregistervm", spec.vm_uuid], timeout=10, log_output=False)
+                    except CommandExecutionError as error:
+                        if not self._vm_not_registered(error):
+                            raise
+                    raise
+                save_state(kit.work, {"index": int(index), "vm_uuid": spec.vm_uuid, "vm_name": spec.vm_name,
+                                      "vbox_path": str(spec.vbox_path), "stop_file": str(spec.stop_file),
+                                      "broker_config_path": str(spec.broker_config_path), "adb_port": spec.adb_port,
+                                      "headless_pid": headless_pid, "headless_start_ticks": headless_ticks,
+                                      "broker_pid": broker_pid, "broker_start_ticks": broker_ticks,
+                                      "install_dir": str(kit.install)})
+                if ops.performance_mode.tune_running:
+                    task = asyncio.create_task(self._tune(kit, index))
+                    self.tuning.add(task)
+                    task.add_done_callback(self.tuning.discard)
+                return None
+            vulkan = ops.performance_mode.enabled and await self._prepare_launch(kit, ops.performance_mode)
+            argv = self.console(command, "--index", index)
+            if hidden or self.hidden() or ops.hide_window_enabled or ops.launch_mode == "hidden":
+                argv.append("--hide")
+            detach_job = self.breakaway()
+            output = await self.run(argv, breakaway_from_job=detach_job, inherit_job=not detach_job, detach_stdio=True)
+            if vulkan and ops.performance_mode.tune_running:
+                task = asyncio.create_task(self._tune(kit, index))
+                self.tuning.add(task)
+                task.add_done_callback(self.tuning.discard)
+            return output
+
+    async def _tune(self, kit, index):
+        try:
+            async with asyncio.timeout(90):
+                while not (row := (await self.list2()).get(index)) or not row.android_started:
+                    await asyncio.sleep(1)
+                affinity_mode = self.ops().performance_mode.affinity_mode
+                headless = await self.is_headless_instance(index)
+                if headless or row.dnplayer_pid is None:
+                    flags = ["--apply", "--only-index", str(index)]
+                    if affinity_mode != "none":
+                        flags += ["--affinity", affinity_mode]
+                    await self.run([str(kit.root / "bin" / "ld5_host_tuner.exe"), *flags], timeout=30,
+                                   log_output=False)
+                else:
+                    flags = ["-Indices", str(index)]
+                    if affinity_mode != "none":
+                        flags += ["-AffinityMode", affinity_mode]
+                    result = await kit.invoke(FLEET, "TuneRunning", *flags)
+                    if not result["ok"]:
+                        raise ValueError(result["error"])
+        except (CommandExecutionError, OSError, ValueError, TimeoutError) as error:
+            log.warning("VM {} 运行中调优失败：{}", index, error)
+
+    async def switch(self, mode, *, allow_drain):
+        async with self.launch_lock:
+            kit = self.kit()
+            probe = await kit.probe()
+            if probe["verified_runtime_mode"] in ("conflict", "unknown"):
+                return {"ok": False, "error": "无法确认宿主运行时归属"}
+            if mode.enabled and not probe["features"]["runtime_vulkan"]["available"]:
+                return {"ok": False, "error": probe["features"]["runtime_vulkan"]["reason"]}
+            if await self.unknown_vms():
+                return {"ok": False, "error": "宿主机存在归属不明的 LD5 实例"}
+            running = [index for index, row in (await self.list2()).items() if is_non_idle(row)]
+            if running and not allow_drain:
+                return {"ok": False, "error": "现在有运行实例，请确认后提交切换任务"}
+            for index in running:
+                await self.shutdown(index)
+            if any(is_non_idle(row) for row in (await self.list2()).values()) or await self.unknown_vms():
+                return {"ok": False, "error": "未确认宿主机实例全部停止"}
+            release_idle_stock = False
+            if mode.enabled and not await self.wait_idle_service(kit, stock=True, timeout=5):
+                if not self._only_idle_stock_service(await self.processes()):
+                    return {"ok": False, "error": "原版 LD5 服务未自退且宿主存在活动或未知 LD5 进程"}
+                release_idle_stock = True
+            try:
+                if probe["verified_runtime_mode"] == "vulkan" or not mode.enabled:
+                    await self.wait_idle_service(kit)
+                    rolled = await kit.invoke(FLEET, "StopAndRollback", checked=True)
+                    if not rolled["ok"]:
+                        raise ValueError(rolled["error"])
+                if mode.enabled:
+                    result = (await self._start(kit, mode, release_idle_stock=True) if release_idle_stock
+                              else await self._start(kit, mode))
+                else:
+                    result = await kit.status(checked=True)
+                expected = "vulkan" if mode.enabled else "stock"
+                if result["verified_runtime_mode"] != expected or result["Instances"]:
+                    raise ValueError("切换后的运行模式与目标不一致")
+            except (CommandExecutionError, OSError, ValueError, TimeoutError, KeyError) as error:
+                return {"ok": False, "recovery_required": True, "error": str(error)}
+            return {"ok": True, "verified_runtime_mode": expected, "performance_mode": asdict(mode)}

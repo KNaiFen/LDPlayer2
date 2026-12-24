@@ -60,7 +60,64 @@
         "fastplay": 1,
         "cleanmode": 1
       },
-      "cpu_affinity_enabled": false
+      "cpu_affinity_enabled": false,
+      "ops": {
+        "toolkit_dir": "",
+        "hide_window_enabled": false,
+        "launch_mode": "standard",
+        "graceful_shutdown_enabled": false,
+        "maintenance_concurrency": 4,
+        "boot_flow": {
+          "mode": "record",
+          "proxy_enabled": true,
+          "proxy_package": "com.github.shadowsocks",
+          "proxy_connect_mode": "quick_toggle",
+          "proxy_tap_x": 0,
+          "proxy_tap_y": 0,
+          "proxy_verify_vpn": true,
+          "proxy_timeout_seconds": 20,
+          "executor_enabled": true,
+          "executor_package": "com.xxexecutor.app",
+          "executor_ready_delay_seconds": 3,
+          "game_package": "com.tanyu.cjhwy",
+          "game_activity": "",
+          "game_wait_mode": "delay",
+          "game_wait_seconds": 15,
+          "game_ready_region": "",
+          "game_ready_hashes": [],
+          "game_ready_max_distance": 10,
+          "game_ready_timeout_seconds": 45,
+          "game_ready_fallback_start": true,
+          "script_trigger_mode": "executor_intent",
+          "script_auto_confirm_ui": true,
+          "script_tap_steps": []
+        },
+        "performance_mode": {
+          "enabled": false,
+          "etc_to_bc": true,
+          "downsample_format": "16f",
+          "skip_minimized_present": true,
+          "tune_running": true,
+          "allow_third_party_layers": false,
+          "hidden_active_fps": 0,
+          "hidden_idle_fps": 0,
+          "hidden_idle_delay_ms": 3000,
+          "affinity_mode": "none"
+        },
+        "disk_compact_schedule": {
+          "enabled": false,
+          "interval_days": 30,
+          "window_start": "05:00",
+          "window_end": "07:00",
+          "drain_timeout_minutes": 45,
+          "target_node_ids": null,
+          "min_savings_mib": 64,
+          "repair_duplicate_gte": true,
+          "repair_ext4": true,
+          "keep_backup": true,
+          "compress_system": false
+        }
+      }
     }
   ],
   "click_targets": {

@@ -8,9 +8,10 @@ from datetime import date, datetime, timedelta
 import hashlib
 import json
 import math
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, ContextManager, Iterable, Mapping
 
 from .actor import NodeActor
+from .admission import UnifiedAdmission
 from .command_base import EmulatorCommandAPI
 from .config import (
     ActiveTask,
@@ -26,7 +27,7 @@ from .config import (
     load_config,
     screenshot_detection_to_raw,
 )
-from .events import NodeActionResult, NodeEventType, NodeState
+from .events import LaunchDeferred, NodeActionResult, NodeEventType, NodeState
 from .identity import NodeKey
 from .logger import log
 from .metrics import DailyMetricsStore, NodeDailyMetrics, ProxyRouteSnapshot
@@ -34,6 +35,7 @@ from .node import EmulatorNode
 from .node_stability import HYDRATION_WINDOW, NodeStabilityTracker
 from .runtime_state import RuntimeWindowOccurrence, TaskCenterRuntimeSnapshot, TaskCenterRuntimeStore
 from .safe_command_api import LDPlayerCommandAPI
+from .supervision import Progress
 from .utils import random_time
 
 
@@ -101,6 +103,7 @@ class PreparedTaskCenterConfigUpdate:
 
 TaskCenterEventRecorder = Callable[..., None]
 RUNNING_LIST_SYNC_GRACE_SECONDS = 120
+DRAIN_SYNC_GRACE_SECONDS = 10
 BURST_WINDOW_MINUTES = 20
 BURST_WINDOW = timedelta(minutes=BURST_WINDOW_MINUTES)
 BURST_MIN_NODES = 4
@@ -121,7 +124,7 @@ class TaskCenterStoppingError(RuntimeError):
 
 
 class MaintenanceConflict(TaskCenterStoppingError):
-    """An emulator operation conflicts with proxy binding maintenance."""
+    """An emulator operation conflicts with maintenance."""
 
 
 class TaskCenter:
@@ -133,14 +136,14 @@ class TaskCenter:
         indexes: Iterable[str] | None = None,
         config: AppConfig | None = None,
         proxy_route_resolver: Callable[[str, int], dict[str, str] | None] | None = None,
+        admission: UnifiedAdmission | None = None,
     ) -> None:
         self.config = config or (commands.config if commands else load_config())
         self.commands = commands or LDPlayerCommandAPI(config=self.config)
         self.runtime = self.config.runtime
         self.proxy_route_resolver = proxy_route_resolver
-        self.maintenance_active = False
-        self.maintenance_core_id: str | None = None
-        self.maintenance_target_node_key: str | None = None
+        self.admission = admission if admission is not None else UnifiedAdmission()
+        self.admission.bind(lambda: self.runtime.max_running_nodes, self._admission_sources, self._admission_connections)
         self.metrics = DailyMetricsStore(
             self.config.console.metrics_db,
             timeline_event_retention_days=self.config.console.timeline_event_retention_days,
@@ -180,6 +183,8 @@ class TaskCenter:
         self.stop_requested = False
         self.worker_task: asyncio.Task | None = None
         self.reconciler_task: asyncio.Task | None = None
+        self._worker_progress: Progress | None = None
+        self._reconciler_progress: Progress | None = None
         self.current_window: ActiveWindow | None = None
         self.current_windows: tuple[ActiveWindow, ...] = ()
         self.current_window_keys: tuple[str, ...] = ()
@@ -192,6 +197,7 @@ class TaskCenter:
         self._window_progress_generation: dict[str, int] = {}
         self._window_metric_recovery_blocked: set[str] = set()
         self._pending_window_exit_stops: set[str] = set()
+        self._admission_resample = False
         self._window_entry_reset_in_progress = False
         self.retry_sequence = 0
         self.current_times = 0
@@ -393,10 +399,16 @@ class TaskCenter:
         return [self._node_to_dict(node) for node in changed_nodes]
 
     async def launch_node(self, index: int, mode: Mode = Mode.Run, core_id: str = "default") -> dict[str, Any]:
-        self.require_no_maintenance()
         self._require_node_actions_allowed()
         node = self._require_node(index, core_id)
-        if not await self._run_node(node, self.get_death_time(node, mode), mode=mode):
+        if blocked := self.admission.launch_block(node.key):
+            raise MaintenanceConflict(blocked.reason)
+        await self._running_indexes_by_core()
+        result = await self._run_node(node, self.get_death_time(node, mode), mode=mode)
+        if isinstance(result, LaunchDeferred):
+            raise MaintenanceConflict(result.reason)
+        if not result:
+            self.require_no_maintenance(node_key=node.key)
             raise TaskCenterStoppingError("task center is stopping")
         self.request_replan(f"node {node.key} manually launched")
         return self._node_to_dict(node)
@@ -407,14 +419,20 @@ class TaskCenter:
         self.require_no_maintenance(node_key=node.key)
         if not await self._quit_node(node, mode=mode):
             raise TaskCenterStoppingError("task center is stopping")
+        await self._running_indexes_by_core()
         self.request_replan(f"node {node.key} manually quit")
         return self._node_to_dict(node)
 
     async def reboot_node(self, index: int, mode: Mode = Mode.ReBoot, core_id: str = "default") -> dict[str, Any]:
-        self.require_no_maintenance()
         self._require_node_actions_allowed()
         node = self._require_node(index, core_id)
-        if not await self._reboot_node(node, mode=mode):
+        if blocked := self.admission.launch_block(node.key):
+            raise MaintenanceConflict(blocked.reason)
+        result = await self._reboot_node(node, mode=mode, refresh_sample=True)
+        if isinstance(result, LaunchDeferred):
+            raise MaintenanceConflict(result.reason)
+        if not result:
+            self.require_no_maintenance(node_key=node.key)
             raise TaskCenterStoppingError("task center is stopping")
         self.request_replan(f"node {node.key} manually rebooted")
         return self._node_to_dict(node)
@@ -450,31 +468,20 @@ class TaskCenter:
     def _hard_stop_in_progress(self) -> bool:
         return self._lifecycle_operation == "stop"
 
-    def set_maintenance_guard(
-        self, active: bool, *, core_id: str | None = None, target_node_key: str | None = None,
-    ) -> None:
-        self.maintenance_active = active
-        self.maintenance_core_id = core_id if active else None
-        self.maintenance_target_node_key = target_node_key if active else None
-
     def is_maintenance_target(self, node_key: str) -> bool:
-        return self.maintenance_active and node_key == self.maintenance_target_node_key
+        return self.admission.is_node_owned(node_key)
 
-    def require_no_maintenance(self, *, node_key: str | None = None) -> None:
-        if self.maintenance_active and (node_key is None or self.is_maintenance_target(node_key)):
-            raise MaintenanceConflict("proxy binding maintenance is active")
+    def require_no_maintenance(self, *, node_key: str | None = None, core_id: str | None = None) -> None:
+        if self.admission.maintenance_conflicts(key=node_key, core_id=core_id):
+            raise MaintenanceConflict("maintenance is active")
+
+    def set_drain(self, active: bool) -> None:
+        self.admission.set_drain(active)
+        self.request_replan("regular launch drain changed")
 
     def check_maintenance_admission(self) -> None:
-        self.require_no_maintenance()
         if self.lifecycle_state == "starting" or self._lifecycle_operation is not None:
             raise MaintenanceConflict("TaskCenter is changing lifecycle state")
-
-    async def settle_for_maintenance(self) -> None:
-        # The guard prevents new launch/reboot commands while existing work settles.
-        while any(actor.launch_in_flight or actor.state == NodeState.REBOOTING for actor in self.actors.values()):
-            await asyncio.sleep(0.1)
-        if self.lifecycle_state == "running":
-            await self.pause()
 
     def _proxy_route_snapshot(self, node: EmulatorNode) -> ProxyRouteSnapshot:
         route = self.proxy_route_resolver(node.core_id, node.node_id) if self.proxy_route_resolver else None
@@ -524,7 +531,35 @@ class TaskCenter:
         if next_state not in allowed_states:
             raise RuntimeError(f"illegal task center lifecycle transition: {current_state} -> {next_state}")
         self.lifecycle_state = next_state
+        if next_state in {"paused", "stopped"}:
+            for progress in (self._worker_progress, self._reconciler_progress):
+                if progress is not None:
+                    progress.state = "stopped"
+                    progress.idle(detail=next_state)
         return True
+
+    def supervise_progress(self, worker: Progress | None, reconciler: Progress | None) -> None:
+        self._worker_progress, self._reconciler_progress = worker, reconciler
+
+    def _advance_worker(self, detail: str, *, wait: float | None = None, budget: float = 120) -> None:
+        if self._worker_progress is not None and asyncio.current_task() is self.worker_task:
+            self._worker_progress.advance(detail=detail, wait=wait, budget=budget, queue_depth=len(self.launch_queue))
+
+    def _track_runtime_task(self, task: asyncio.Task, progress: Progress | None, generation: int) -> asyncio.Task:
+        if progress is not None:
+            progress.state, progress.generation, progress.last_error = "healthy", generation, None
+            progress.advance(budget=300, detail="starting")
+
+            def done(completed: asyncio.Task) -> None:
+                if generation != self._lifecycle_generation or completed.cancelled() or self.stop_requested:
+                    return
+                error = completed.exception()
+                progress.state = "failed"
+                progress.last_error = str(error) if error else "subsystem exited"
+                log.bind(subsystem=progress.name).opt(exception=error).error("{} exited unexpectedly", progress.name)
+
+            task.add_done_callback(done)
+        return task
 
     def _next_lifecycle_generation(self) -> int:
         self._lifecycle_generation += 1
@@ -584,14 +619,15 @@ class TaskCenter:
                 await self._settle_owned_task("worker_task")
                 await self._settle_owned_task("reconciler_task")
                 self.stop_requested = False
-                self.worker_task = asyncio.create_task(self.run_forever(generation=generation))
+                self.worker_task = self._track_runtime_task(
+                    asyncio.create_task(self.run_forever(generation=generation)), self._worker_progress, generation,
+                )
             finally:
                 self._lifecycle_operation = None
             return True
 
     async def stop(self) -> bool:
         async with self._lifecycle_lock:
-            self.require_no_maintenance()
             if (
                 self.lifecycle_state == "stopped"
                 and not self._task_is_running(self.worker_task)
@@ -604,30 +640,50 @@ class TaskCenter:
             generation = self._next_lifecycle_generation()
             self.stop_requested = True
             confirmed_cores: set[str] = set()
-            launching_tombstones = {
-                key for key in self.node_tombstones if self._actor_for(key).launch_in_flight
-            }
+            confirmed_nodes: set[str] = set()
+            protected_cores: set[str] = set()
+            launching = {key for key, actor in self.actors.items() if actor.launch_in_flight}
             try:
                 await self._settle_runtime_workers()
                 cores = self._available_core_ids()
                 for core_id in cores:
-                    if await self._run_hard_stop_command("quitall", self.commands.quitall, core_id):
-                        confirmed_cores.add(core_id)
+                    with self.admission.core_action(core_id) as allowed:
+                        if allowed:
+                            if await self._run_hard_stop_command("quitall", self.commands.quitall, core_id):
+                                confirmed_cores.add(core_id)
+                        else:
+                            protected_cores.add(core_id)
+                            for node in self.nodes.values():
+                                if (node.core_id != core_id or self.is_maintenance_target(node.key)
+                                        or (node.run_source == "manual" and self.admission.is_intercepted(node.key))):
+                                    continue
+                                if (node.status or node.key in launching) and await self._run_hard_stop_command(
+                                    "quit", lambda *, core_id: self.commands.quit(node.index, core_id=core_id), core_id,
+                                ):
+                                    confirmed_nodes.add(node.key)
                 for core_id in cores:
-                    await self._run_hard_stop_command("adb_restart", self.commands.adb_restart, core_id)
+                    if core_id not in protected_cores:
+                        with self.admission.core_action(core_id) as allowed:
+                            if allowed:
+                                await self._run_hard_stop_command("adb_restart", self.commands.adb_restart, core_id)
             finally:
                 try:
                     for node in list(self.nodes.values()):
+                        if self.is_maintenance_target(node.key):
+                            continue
                         tombstone = self.node_tombstones.get(node.key)
-                        if node.core_id in confirmed_cores:
+                        if node.core_id in confirmed_cores or node.key in confirmed_nodes:
+                            if node.status or node.key in launching or (tombstone and tombstone.requires_quit):
+                                self.admission.notify_regular_stopped(node.key)
                             self._actor_for(node.key).reset_after_quitall()
                             if tombstone:
                                 tombstone.requires_quit = False
-                        elif tombstone and tombstone.requires_quit and node.key in launching_tombstones:
+                        elif tombstone and tombstone.requires_quit and node.key in launching:
                             node.status = True
                         elif not node.status:
                             self._actor_for(node.key).reset_after_quitall()
                     self._reset_runtime_tracking()
+                    self._admission_resample = True
                     self._transition_lifecycle_state("stopped", generation=generation)
                     if self.node_tombstones:
                         self._save_runtime_snapshot("stopped")
@@ -635,6 +691,8 @@ class TaskCenter:
                         self.runtime_store.clear()
                 finally:
                     self._lifecycle_operation = None
+            if self._any_core_available():
+                await self._running_indexes_by_core()
             return True
 
     async def pause(self) -> bool:
@@ -702,8 +760,9 @@ class TaskCenter:
                 await self._settle_owned_task("reconciler_task")
                 self.stop_requested = False
                 self._transition_lifecycle_state("running", generation=generation)
-                self.worker_task = asyncio.create_task(
-                    self.run_forever(reset_on_window_entry=False, generation=generation)
+                self.worker_task = self._track_runtime_task(
+                    asyncio.create_task(self.run_forever(reset_on_window_entry=False, generation=generation)),
+                    self._worker_progress, generation,
                 )
             finally:
                 self._lifecycle_operation = None
@@ -736,8 +795,9 @@ class TaskCenter:
         if not self._lifecycle_generation_is_active(generation):
             return
         if self.reconciler_task is None or self.reconciler_task.done():
-            self.reconciler_task = asyncio.create_task(
-                self.reconcile_emulator_status_forever(generation=generation)
+            self.reconciler_task = self._track_runtime_task(
+                asyncio.create_task(self.reconcile_emulator_status_forever(generation=generation)),
+                self._reconciler_progress, generation,
             )
 
         log.info("task center running...")
@@ -748,9 +808,7 @@ class TaskCenter:
         try:
             while self._lifecycle_generation_is_active(generation):
                 try:
-                    if self.maintenance_active:
-                        await asyncio.sleep(0.1)
-                        continue
+                    self._advance_worker("evaluating active windows")
                     active_windows = self.get_active_windows()
                     if active_windows:
                         await self.running(active_windows, reset_on_entry=reset_on_window_entry)
@@ -912,7 +970,7 @@ class TaskCenter:
     async def running(self, active_windows: tuple[ActiveWindow, ...], *, reset_on_entry: bool = True) -> None:
         occurrences = self._window_occurrences(active_windows)
         await self.reconcile_node_tombstones()
-        if self.maintenance_active or active_windows != self.get_active_windows():
+        if active_windows != self.get_active_windows():
             return
         old_ids = {window.identity for window in self.current_windows}
         new_ids = {window.identity for window in active_windows}
@@ -923,13 +981,22 @@ class TaskCenter:
             protected_plans = {window.plan_config.id for window in active_windows if window.identity in continuous}
 
             def core_is_protected(core_id: str) -> bool:
-                return any(
+                return self.admission.core_is_protected(core_id) or any(
                     node.core_id == core_id
                     and self.node_plan_by_index.get(node.key) in protected_plans
                     and node.key not in self.node_tombstones
-                    and (node.status or self._actor_for(node.key).current_action is not None)
+                    and (node.status or self._actor_for(node.key).current_action is not None
+                         or self._actor_for(node.key).has_pending_launch)
                     for node in self.nodes.values()
                 )
+
+            def mark_policy_stops(core_id: str) -> None:
+                for node in entry_nodes:
+                    if (
+                        node.core_id == core_id and node.status and not self.is_maintenance_target(node.key)
+                        and (not continuous or self._should_stop_for_policy(node, self._active_window_for_node(node.key, active_windows)))
+                    ):
+                        self._pending_window_exit_stops.add(node.key)
 
             self._window_entry_reset_in_progress = True
             try:
@@ -938,22 +1005,33 @@ class TaskCenter:
                 target_cores = [
                     core_id for core_id in self._available_core_ids() if not core_is_protected(core_id)
                 ]
-                entry_cores = set(target_cores) if continuous else {node.core_id for node in entry_nodes}
+                entry_cores = set(target_cores) if continuous else {
+                    node.core_id for node in entry_nodes if not core_is_protected(node.core_id)
+                }
+                for core_id in {node.core_id for node in entry_nodes}:
+                    if core_is_protected(core_id):
+                        mark_policy_stops(core_id)
                 confirmed_cores: set[str] = set()
                 for core_id in target_cores:
-                    if self.maintenance_active:
-                        break
+                    self._advance_worker("waiting for window entry stop", budget=300)
                     if core_is_protected(core_id):
                         entry_cores.discard(core_id)
+                        mark_policy_stops(core_id)
                         continue
-                    try:
-                        await self.commands.quitall(core_id=core_id)
-                    except Exception as error:
-                        log.warning(f"task center quitall before window entry failed for core {core_id}: {error}")
-                    else:
-                        confirmed_cores.add(core_id)
+                    with self.admission.core_action(core_id) as allowed:
+                        if not allowed:
+                            entry_cores.discard(core_id)
+                            mark_policy_stops(core_id)
+                            continue
+                        try:
+                            await self.commands.quitall(core_id=core_id)
+                        except Exception as error:
+                            log.warning(f"task center quitall before window entry failed for core {core_id}: {error}")
+                        else:
+                            confirmed_cores.add(core_id)
                 for node in list(self.nodes.values()):
-                    if node.key in self.node_tombstones or node.core_id not in entry_cores:
+                    if (node.key in self.node_tombstones or node.core_id not in entry_cores
+                            or self.is_maintenance_target(node.key)):
                         continue
                     actor = self._actor_for(node.key)
                     if (
@@ -966,19 +1044,23 @@ class TaskCenter:
                         self._pending_window_exit_stops.discard(node.key)
                         if was_running:
                             self._mark_running_list_stop_grace(node)
+                            self.admission.notify_regular_stopped(node.key)
+                            self._admission_resample = True
                     elif node.status:
                         self._detach_node_scheduler_context(node)
                         self._pending_window_exit_stops.add(node.key)
                 for core_id in target_cores:
-                    if self.maintenance_active:
-                        break
+                    self._advance_worker("preparing ADB for window entry", budget=300)
                     if core_is_protected(core_id):
                         continue
-                    try:
-                        await self.commands.adb_restart(core_id=core_id)
-                    except Exception as error:
-                        log.warning(f"task center adb restart before window entry failed for core {core_id}: {error}")
-                    if continuous and not self.maintenance_active and not core_is_protected(core_id):
+                    with self.admission.core_action(core_id) as allowed:
+                        if not allowed:
+                            continue
+                        try:
+                            await self.commands.adb_restart(core_id=core_id)
+                        except Exception as error:
+                            log.warning(f"task center adb restart before window entry failed for core {core_id}: {error}")
+                    if continuous and not core_is_protected(core_id):
                         try:
                             await self.commands.delete_all_temp_files(core_id=core_id)
                         except Exception as error:
@@ -992,12 +1074,13 @@ class TaskCenter:
             await self.reconcile_emulator_status_once(refresh_windows=True)
             self.rebuild_launch_queue(active_windows)
 
-        while not self.stop_requested and not self.maintenance_active:
+        while not self.stop_requested:
             try:
                 active_windows = self.get_active_windows()
                 if self._window_occurrences(active_windows) != occurrences:
                     break
                 for node in list(self.nodes.values()):
+                    self._advance_worker("inspecting screenshots")
                     if node.key in self.node_tombstones:
                         continue
                     if self._should_request_status_screenshot(node):
@@ -1013,7 +1096,10 @@ class TaskCenter:
                                     and n.key not in self.node_tombstones and n.key not in self._pending_window_exit_stops
                                 ),
                             )
-                        except Exception:
+                        except Exception as error:
+                            log.bind(subsystem="task_center", core_id=node.core_id, node_id=node.node_id).opt(
+                                exception=error,
+                            ).warning("scheduled screenshot inspection failed")
                             continue
                 active_windows = self.get_active_windows()
                 if self._window_occurrences(active_windows) != occurrences:
@@ -1046,21 +1132,38 @@ class TaskCenter:
         self._save_runtime_snapshot()
 
     async def _running_indexes_by_core(self) -> dict[str, set[int]]:
+        self._admission_resample = False
         running_by_core: dict[str, set[int]] = {}
-        for core_id in sorted({node.core_id for node in self.nodes.values()}):
-            if not self._core_available(core_id):
-                continue
-            try:
-                running_list = await self.commands.get_running_list(core_id=core_id)
-            except Exception as error:
-                log.warning(f"failed to query running list for core {core_id}: {error}")
-                continue
-            if not isinstance(running_list, list):
-                continue
-            try:
-                running_by_core[core_id] = {int(index) for index in running_list}
-            except (TypeError, ValueError):
-                log.warning(f"invalid running list for core {core_id}")
+        connections = self._admission_connections()
+        version = self.admission.begin_sample()
+        sample = getattr(self.commands, "get_admission_sample", None)
+
+        async def read(core_id: str, connection: object | None) -> None:
+            non_idle = None
+            if connection is not None:
+                try:
+                    if sample is None:
+                        # Local command substitutes implement the running-list contract directly.
+                        running = await self.commands.get_running_list(core_id=core_id)
+                        non_idle = running
+                    else:
+                        running, non_idle = await sample(core_id)
+                    if isinstance(running, list) and all(type(index) is int and index >= 0 for index in running):
+                        if self._admission_connections().get(core_id) is connection:
+                            running_by_core[core_id] = set(running)
+                    if not isinstance(non_idle, list) or not all(type(index) is int and index >= 0 for index in non_idle):
+                        non_idle = None
+                    elif core_id not in running_by_core or not running_by_core[core_id].issubset(non_idle):
+                        non_idle = None
+                except Exception as error:
+                    log.warning(f"failed to query running list for core {core_id}: {error}")
+            self.admission.record_sample(core_id, connection, version, non_idle)
+
+        if len(connections) == 1:
+            core_id, connection = next(iter(connections.items()))
+            await read(core_id, connection)
+        else:
+            await asyncio.gather(*(read(core, connections[core]) for core in sorted(connections)))
         return running_by_core
 
     async def status_check(self, active_windows: tuple[ActiveWindow, ...]) -> None:
@@ -1075,6 +1178,7 @@ class TaskCenter:
             active_windows = self.get_active_windows(now)
 
         for node in list(self.nodes.values()):
+            self._advance_worker("checking node status")
             if node.key in self.node_tombstones:
                 continue
             try:
@@ -1093,7 +1197,10 @@ class TaskCenter:
                     sampled_at=now,
                     handle_detection_actions=True,
                 )
-            except Exception:
+            except Exception as error:
+                log.bind(subsystem="task_center", core_id=node.core_id, node_id=node.node_id).opt(
+                    exception=error,
+                ).warning("scheduled node status check failed")
                 continue
 
     async def _evaluate_node_status(
@@ -1109,8 +1216,12 @@ class TaskCenter:
         policy_only: bool = False,
         refresh_windows: bool = False,
     ) -> None:
+        if self.is_maintenance_target(node.key):
+            return
         scheduler_mode = active_window.mode if active_window else self.scheduler.modes.get("Run")
         if node.status and self._should_stop_for_policy(node, active_window):
+            if node.run_source == "manual" and self.admission.is_intercepted(node.key):
+                return
             if handle_detection_actions:
                 await self._settle_scheduled_quit(node, progress_window, expected_state_version, "policy_stop")
             else:
@@ -1171,6 +1282,15 @@ class TaskCenter:
             if node.node_id not in running_indexes:
                 self._running_list_stop_grace_until.pop(node.key, None)
             if node.status and node.node_id not in running_indexes:
+                if self.admission.is_intercepted(node.key) or self.admission.host_is_draining(node.core_id):
+                    if self._within_running_list_sync_grace(node, sampled_at, seconds=DRAIN_SYNC_GRACE_SECONDS):
+                        return
+                    actor = self._actor_for(node.key)
+                    if (actor.state_version == expected_state_version and actor.current_action is None
+                            and self.admission.confirm_sampled_idle(node.key)):
+                        actor.reset_after_quitall()
+                        self._confirm_node_quit(node)
+                    return
                 if self._within_running_list_sync_grace(node, sampled_at):
                     return
                 await self._relaunch_unexpected_stopped_node(
@@ -1190,7 +1310,7 @@ class TaskCenter:
     async def _run_due_active_tasks(self) -> None:
         now = datetime.now()
         for node in list(self.nodes.values()):
-            if node.key in self.node_tombstones:
+            if node.key in self.node_tombstones or self.is_maintenance_target(node.key):
                 continue
             if not node.status or not node.run_action_epoch_started_at or not node.run_active_tasks:
                 continue
@@ -1271,7 +1391,9 @@ class TaskCenter:
         try:
             if action.get("type") == "invalid":
                 raise ValueError(str(action.get("error") or "invalid active task action"))
-            await self._actor_for(node.key).ask(NodeEventType.ACTIVE_TASK_ACTION_REQUESTED, action=action)
+            result = await self._actor_for(node.key).ask(NodeEventType.ACTIVE_TASK_ACTION_REQUESTED, action=action)
+            if not result.accepted:
+                return
         except Exception as error:
             node.run_active_task_results[action_key] = {
                 "status": "failed",
@@ -1315,10 +1437,13 @@ class TaskCenter:
         if not self.indexes:
             self.rebuild_launch_queue(active_windows)
             return False
+        if self._admission_resample or self.admission.needs_initial_sample():
+            await self._running_indexes_by_core()
         n = 0
-        while sum(node.status for node in self.nodes.values()) < self.runtime.max_running_nodes and n < len(self.nodes) + 1:
+        deferred_keys: set[str] = set()
+        while self.admission.regular_slots() and n < len(self.nodes) + 1:
             n += 1
-            candidate = self._select_next_launch_candidate(active_windows)
+            candidate = self._select_next_launch_candidate(active_windows, skip=deferred_keys)
             if candidate is None:
                 break
             try:
@@ -1337,6 +1462,11 @@ class TaskCenter:
                 self._save_runtime_snapshot()
                 continue
             dispatch_current = can_dispatch()
+            if isinstance(accepted, LaunchDeferred):
+                if not dispatch_current:
+                    return True
+                deferred_keys.add(candidate.node.key)
+                continue
             if not accepted or not dispatch_current:
                 return True
             delay = await random_time(self.runtime.random_sleep_base_seconds, self.runtime.random_sleep_extra_seconds)
@@ -1347,7 +1477,7 @@ class TaskCenter:
                 return True
         self.rebuild_launch_queue(active_windows)
         try:
-            await self.commands.sort_window()
+            await self.sort_windows()
         except Exception as error:
             log.warning(f"task center sort window failed: {error}")
         return not can_dispatch()
@@ -1652,6 +1782,7 @@ class TaskCenter:
             config_generation=lambda: self._config_generation,
             stability_event_recorder=self._record_stability_event,
             core_available=self._core_available,
+            admission=self.admission,
         )
 
     def _actor_for(self, index: str) -> NodeActor:
@@ -1670,23 +1801,21 @@ class TaskCenter:
         **payload: Any,
     ) -> NodeActionResult | None:
         actor = self._actor_for(node.key)
+        if self.is_maintenance_target(node.key):
+            return None
+        if event_type == NodeEventType.UNEXPECTED_RUNNING and self.admission.is_intercepted(node.key):
+            return None
+        if event_type in (NodeEventType.UNEXPECTED_STOPPED, NodeEventType.REBOOT_REQUESTED):
+            if blocked := self.admission.launch_block(node.key):
+                return NodeActionResult(False, event_type, node.index, actor.state, deferred=blocked)
         if event_type in (
             NodeEventType.UNEXPECTED_STOPPED, NodeEventType.REBOOT_REQUESTED,
             NodeEventType.QUIT_REQUESTED, NodeEventType.TIMEOUT_REACHED,
         ):
             previous_check = payload.get("can_dispatch")
 
-            def maintenance_allows() -> bool:
-                if self.maintenance_active:
-                    if event_type in (NodeEventType.UNEXPECTED_STOPPED, NodeEventType.REBOOT_REQUESTED):
-                        return False
-                    if node.key == self.maintenance_target_node_key or payload.get("event_source") == "scheduler":
-                        return False
-                return True
-
-            if not maintenance_allows():
-                return None
-            payload["can_dispatch"] = lambda: maintenance_allows() and (previous_check is None or previous_check())
+            payload["can_dispatch"] = lambda: not self.is_maintenance_target(node.key) and (
+                previous_check is None or previous_check())
         if expected_state_version is None:
             if before_ask is not None:
                 before_ask()
@@ -2015,19 +2144,24 @@ class TaskCenter:
         generation = self._lifecycle_generation if generation is None else generation
         interval = max(self.runtime.loop_interval_seconds, self.runtime.screenshot_interval_seconds)
         while self._lifecycle_generation_is_active(generation):
+            progress = self._reconciler_progress
+            if progress is not None:
+                progress.advance(budget=180, detail="sampling running nodes")
             try:
                 await self.reconcile_emulator_status_once(refresh_windows=True)
                 self._save_runtime_snapshot_if_due()
             except asyncio.CancelledError:
                 raise
             except Exception as error:
-                log.warning(f"reconcile emulator status loop failed: {error}")
+                log.bind(subsystem="reconciler").opt(exception=error).warning("reconcile emulator status loop failed")
+            if progress is not None:
+                progress.advance(wait=interval, detail="waiting for next reconcile round")
             await asyncio.sleep(interval)
 
     async def reconcile_emulator_status_once(
         self, *, refresh_windows: bool = False, policy_only: bool = False
     ) -> None:
-        if self.maintenance_active or self._hard_stop_in_progress() or self._window_entry_reset_in_progress:
+        if self._hard_stop_in_progress() or self._window_entry_reset_in_progress:
             return
         lifecycle_generation = self._lifecycle_generation
         await self.reconcile_node_tombstones()
@@ -2038,8 +2172,10 @@ class TaskCenter:
         running_by_core = None if policy_only else await self._running_indexes_by_core()
         now = datetime.now()
         for node in list(self.nodes.values()):
+            if self._reconciler_progress is not None and asyncio.current_task() is self.reconciler_task:
+                self._reconciler_progress.advance(budget=120, detail="reconciling node status")
             if (
-                self.maintenance_active or self._hard_stop_in_progress() or self._window_entry_reset_in_progress
+                self._hard_stop_in_progress() or self._window_entry_reset_in_progress
                 or lifecycle_generation != self._lifecycle_generation
             ):
                 return
@@ -2071,7 +2207,10 @@ class TaskCenter:
                     policy_only=policy_only,
                     refresh_windows=refresh_windows,
                 )
-            except Exception:
+            except Exception as error:
+                log.bind(subsystem="reconciler", core_id=node.core_id, node_id=node.node_id).opt(
+                    exception=error,
+                ).warning("node reconciliation failed")
                 continue
 
     def rebuild_launch_queue(self, active_windows: tuple[ActiveWindow, ...] | None) -> list[str]:
@@ -2083,7 +2222,8 @@ class TaskCenter:
         for active_window in active_windows:
             for key in self._node_keys_for_plan(active_window.plan_config.id):
                 node = self.nodes.get(key)
-                if node is None or node.status or not self._core_available(node.core_id):
+                if (node is None or node.status or not self._core_available(node.core_id)
+                        or self.admission.launch_block(node.key)):
                     continue
                 plan = self._resolve_run_plan(node, active_window.mode, active_window, now)
                 if plan is None:
@@ -2382,6 +2522,8 @@ class TaskCenter:
     def _select_next_launch_candidate(
         self,
         active_windows: tuple[ActiveWindow, ...],
+        *,
+        skip: set[str] | None = None,
     ) -> LaunchCandidate | None:
         if not self.indexes:
             self.launch_queue = []
@@ -2389,6 +2531,8 @@ class TaskCenter:
         self.rebuild_launch_queue(active_windows)
         active_by_plan = {window.plan_config.id: window for window in active_windows}
         for key in list(self.launch_queue):
+            if skip and key in skip:
+                continue
             node = self.nodes.get(key)
             active_window = active_by_plan.get(self.node_plan_by_index.get(key, ""))
             if node is None or node.status or active_window is None:
@@ -2453,9 +2597,11 @@ class TaskCenter:
             return True
         return node.need_quit_detected_at is not None and node.need_quit_detected_at < node.death_time
 
-    def _within_running_list_sync_grace(self, node: EmulatorNode, now: datetime | None = None) -> bool:
+    def _within_running_list_sync_grace(
+        self, node: EmulatorNode, now: datetime | None = None, *, seconds: int = RUNNING_LIST_SYNC_GRACE_SECONDS,
+    ) -> bool:
         now = now or datetime.now()
-        grace = timedelta(seconds=RUNNING_LIST_SYNC_GRACE_SECONDS)
+        grace = timedelta(seconds=seconds)
         if node.start_times is not None:
             started_at = datetime.fromtimestamp(node.start_times)
             if now - started_at < grace:
@@ -2592,6 +2738,43 @@ class TaskCenter:
             if self._core_available(core_id)
         ]
 
+    def _admission_connections(self) -> dict[str, object | None]:
+        registry = getattr(self.commands, "registry", None)
+        cores = dict.fromkeys([
+            *(core.id for core in self.config.cores), *(node.core_id for node in self.nodes.values()),
+        ])
+        if registry is None:
+            return {core_id: self.commands if self._core_available(core_id) else None for core_id in cores}
+        return {
+            core_id: registry.connections.get(core_id) if self._core_available(core_id) else None
+            for core_id in cores
+        }
+
+    def _admission_sources(self) -> set[str]:
+        return {
+            key for key, node in self.nodes.items()
+            if node.status or self.actors[key].launch_in_flight
+            or self.actors[key].state in {NodeState.REBOOTING, NodeState.STOPPING}
+        } | self._pending_window_exit_stops | {
+            key for key, tombstone in self.node_tombstones.items() if tombstone.requires_quit
+        }
+
+    async def sort_windows(self, command: Callable[..., Any] | None = None) -> str | None:
+        command = self.commands.sort_window if command is None else command
+        cores = self._available_core_ids()
+        if not cores:
+            return await command()
+        outputs = []
+        for core_id in cores:
+            with self.admission.core_action(core_id, sort=True) as allowed:
+                if allowed and (output := await command(core_id=core_id)):
+                    outputs.append(output)
+        return "\n".join(outputs) if outputs else None
+
+    def core_quitall(self, core_id: str) -> ContextManager[bool]:
+        self.require_no_maintenance(core_id=core_id)
+        return self.admission.core_action(core_id)
+
     def _node_key(self, core_id: str, index: int) -> str:
         from .identity import node_key
 
@@ -2607,6 +2790,7 @@ class TaskCenter:
             raise KeyError(f"unknown emulator node: {key}") from exc
 
     async def _sleep(self, seconds: float) -> bool:
+        self._advance_worker("waiting for scheduler work", wait=seconds)
         if self.replan_event.is_set():
             self.replan_event.clear()
             return True
@@ -2676,13 +2860,15 @@ class TaskCenter:
         *,
         can_dispatch: Callable[[], bool] | None = None,
         active_window: ActiveWindow | None = None,
-    ) -> bool:
-        if self.maintenance_active:
-            return False
+    ) -> bool | LaunchDeferred:
+        if blocked := self.admission.launch_block(node.key):
+            return blocked
+        if self._admission_resample or self.admission.needs_initial_sample():
+            await self._running_indexes_by_core()
         payload: dict[str, Any] = {
             "death_time": death_time,
             "mode": mode,
-            "run_source": "manual", "can_dispatch": lambda: not self.maintenance_active,
+            "run_source": "manual",
         }
         if plan is not None:
             event_payload = self._node_event_payload(node, plan=plan, source="scheduler", reason="scheduler_launch", mode=Mode.Run)
@@ -2691,8 +2877,7 @@ class TaskCenter:
 
             def can_launch() -> bool:
                 return (
-                    not self.maintenance_active
-                    and (can_dispatch is None or can_dispatch())
+                    (can_dispatch is None or can_dispatch())
                     and (window_is_current is None or window_is_current())
                     and not node.status and node.can_run_now()
                 )
@@ -2724,6 +2909,8 @@ class TaskCenter:
                     payload={**event_payload, "error": str(error)},
                 )
             raise
+        if result.deferred:
+            return result.deferred
         if not result.accepted:
             if plan is not None and not self._hard_stop_in_progress():
                 self.request_replan("scheduled launch superseded")
@@ -2740,6 +2927,12 @@ class TaskCenter:
         *,
         expected_state_version: int | None = None,
     ) -> bool:
+        if self.admission.launch_block(node.key):
+            return False
+        confirmed = await self._running_indexes_by_core()
+        if (node.core_id not in confirmed or node.node_id in confirmed[node.core_id]
+                or not self.admission.confirm_sampled_idle(node.key)):
+            return False
         plan = self._running_run_plan_for_node(node)
         preserved_death_time = node.death_time
         if plan is not None:
@@ -2886,6 +3079,8 @@ class TaskCenter:
         self._pending_window_exit_stops.discard(node.key)
         if tombstone := self.node_tombstones.get(node.key):
             tombstone.requires_quit = False
+        self._admission_resample = True
+        self.admission.notify_regular_stopped(node.key)
         self._save_runtime_snapshot()
 
     async def _quit_node(
@@ -2958,7 +3153,10 @@ class TaskCenter:
         event_source: str = "manual",
         reason: str | None = None,
         expected_state_version: int | None = None,
-    ) -> bool:
+        refresh_sample: bool = False,
+    ) -> bool | LaunchDeferred:
+        if (refresh_sample or not node.status) and not self.admission.launch_block(node.key):
+            await self._running_indexes_by_core()
         event_payload = self._node_event_payload(node, source=event_source, reason=reason, mode=mode)
         before_ask = None
         if event_source == "scheduler":
@@ -2993,6 +3191,8 @@ class TaskCenter:
                     payload={**event_payload, "error": str(error)},
                 )
             raise
+        if result is not None and result.deferred:
+            return result.deferred
         if result is None or not result.accepted:
             return False
         self._save_runtime_snapshot()
@@ -3977,7 +4177,7 @@ class TaskCenter:
                     break
                 if self.node_tombstones.get(key) is not tombstone:
                     continue
-                if self.maintenance_active and key == self.maintenance_target_node_key:
+                if self.is_maintenance_target(key):
                     continue
                 node = self.nodes.get(key)
                 actor = self.actors.get(key)
@@ -4035,7 +4235,7 @@ class TaskCenter:
                         f"attempt={tombstone.attempts} error={error}"
                     )
                     continue
-                if self.node_tombstones.get(key) is not tombstone:
+                if self.node_tombstones.get(key) is not tombstone or self.is_maintenance_target(key):
                     continue
                 self.node_tombstones.pop(key, None)
                 self.actors.pop(key, None)

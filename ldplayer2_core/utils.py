@@ -7,18 +7,29 @@ import random
 import signal
 import shutil
 import subprocess
+from contextlib import ExitStack
 from datetime import datetime
 from os import PathLike
+from tempfile import TemporaryFile
 from typing import Any, Awaitable, Callable, Sequence
 
 from .logger import log
+from .supervisor_job import ShortLivedToolJob, windows_creation_flags
 
 
 class CommandExecutionError(RuntimeError):
-    def __init__(self, message: str, *, signed_return_code: int | None = None, stdout: str = "") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        signed_return_code: int | None = None,
+        stdout: str = "",
+        stderr: str = "",
+    ) -> None:
         super().__init__(message)
         self.signed_return_code = signed_return_code
         self.stdout = stdout
+        self.stderr = stderr
 
 
 class CommandTimeoutError(CommandExecutionError):
@@ -175,7 +186,8 @@ async def _reap_process(
     communicate_task: asyncio.Task[tuple[bytes, bytes]],
 ) -> tuple[bytes, bytes]:
     try:
-        return await asyncio.wait_for(asyncio.shield(communicate_task), 10)
+        stdout, stderr = await asyncio.wait_for(asyncio.shield(communicate_task), 10)
+        return stdout or b"", stderr or b""
     except asyncio.TimeoutError:
         if proc.returncode is None:
             try:
@@ -194,6 +206,9 @@ async def _async_run_process(
     timeout: float,
     encoding: str,
     log_output: bool = True,
+    *,
+    breakaway_from_job: bool = False,
+    enforce_kill_on_close_job: bool = False,
 ) -> str:
     if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not math.isfinite(timeout):
         raise ValueError("command timeout must be a finite number")
@@ -206,19 +221,34 @@ async def _async_run_process(
     except asyncio.CancelledError:
         result, = await asyncio.gather(start, return_exceptions=True)
         if not isinstance(result, BaseException):
-            await _terminate_process_tree(result, _attach_windows_job(result))
+            if enforce_kill_on_close_job:
+                result.kill()
+            elif breakaway_from_job:
+                if result.returncode is None:
+                    result.kill()
+            else:
+                await _terminate_process_tree(result, _attach_windows_job(result))
             await _reap_process(result, asyncio.create_task(result.communicate()))
         raise
     except Exception as error:
         log.error(f"Async_Run_Cmd exception error={error!r} timeout={timeout}s command={command_label!r}")
         raise CommandExecutionError(f"command failed to start: {type(error).__name__}") from error
 
-    windows_job = _attach_windows_job(proc)
+    windows_job = None if breakaway_from_job or enforce_kill_on_close_job else _attach_windows_job(proc)
+
+    async def terminate() -> None:
+        if enforce_kill_on_close_job:
+            proc.kill()
+        elif breakaway_from_job:
+            if proc.returncode is None:
+                proc.kill()
+        else:
+            await _terminate_process_tree(proc, windows_job)
     communicate_task = asyncio.create_task(proc.communicate())
     try:
         stdout, stderr = await asyncio.wait_for(asyncio.shield(communicate_task), timeout)
     except asyncio.TimeoutError as error:
-        await _terminate_process_tree(proc, windows_job)
+        await terminate()
         stdout, stderr = await _reap_process(proc, communicate_task)
         if not log_output:
             stdout = stderr = b""
@@ -229,18 +259,20 @@ async def _async_run_process(
         )
         raise CommandTimeoutError(f"command timed out after {timeout}s") from error
     except asyncio.CancelledError:
-        await _terminate_process_tree(proc, windows_job)
+        await terminate()
         await _reap_process(proc, communicate_task)
         log.warning(f"Async_Run_Cmd cancelled timeout={timeout}s command={command_label!r}")
         raise
     except Exception as error:
-        await _terminate_process_tree(proc, windows_job)
+        await terminate()
         await _reap_process(proc, communicate_task)
         log.error(f"Async_Run_Cmd exception error={error!r} timeout={timeout}s command={command_label!r}")
         raise CommandExecutionError(f"command execution failed: {type(error).__name__}") from error
 
+    stdout, stderr = stdout or b"", stderr or b""
     if proc.returncode != 0:
-        await _terminate_process_tree(proc, windows_job)
+        await terminate()
+        err_stderr = _short_command_output(stderr, encoding)
         if not log_output:
             stdout = stderr = b""
         log.error(_command_failure_message(command_label, proc.returncode, stdout, stderr, encoding, timeout))
@@ -249,6 +281,7 @@ async def _async_run_process(
             f"command exited with exit code {signed_return_code}",
             signed_return_code=signed_return_code,
             stdout=_short_command_output(stdout, encoding),
+            stderr=err_stderr,
         )
 
     if windows_job is not None:
@@ -256,28 +289,34 @@ async def _async_run_process(
     return _decode_command_output(stdout, encoding)
 
 
-def _subprocess_kwargs() -> dict[str, Any]:
+def _subprocess_kwargs(*, breakaway_from_job: bool = False, detach_stdio: bool = False) -> dict[str, Any]:
     process_kwargs: dict[str, Any] = {
         "stdout": asyncio.subprocess.PIPE,
         "stderr": asyncio.subprocess.PIPE,
     }
+    if detach_stdio:
+        process_kwargs.update(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if os.name == "nt":
-        process_kwargs["creationflags"] = (
-            getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        )
+        process_kwargs["creationflags"] = windows_creation_flags(breakaway_from_job=breakaway_from_job)
     else:
         process_kwargs["start_new_session"] = True
     return process_kwargs
 
 
-async def async_run_cmd(command: str, timeout: float = 10, encoding: str = "utf-8") -> str:
-    return await _async_run_process(
-        lambda: asyncio.create_subprocess_shell(command, **_subprocess_kwargs()),
-        command,
-        timeout,
-        encoding,
-    )
+async def async_run_cmd(command: str, timeout: float = 10, encoding: str = "utf-8", *,
+                        enforce_kill_on_close_job: bool = False, breakaway_from_job: bool = False,
+                        detach_stdio: bool = False) -> str:
+    if enforce_kill_on_close_job and os.name == "nt":
+        shell = os.environ.get("ComSpec") or os.path.join(os.environ["SystemRoot"], "System32", "cmd.exe")
+        if not os.path.isabs(shell):
+            raise ValueError("command shell path must be absolute")
+        spawn = lambda: _spawn_short_tool(shell, f'"{shell}" /c "{command}"')
+    else:
+        spawn = lambda: asyncio.create_subprocess_shell(command, **_subprocess_kwargs(
+            breakaway_from_job=breakaway_from_job, detach_stdio=detach_stdio,
+        ))
+    return await _run_track(spawn, command, timeout, encoding, True,
+                            enforce_kill_on_close_job, breakaway_from_job, detach_stdio)
 
 
 async def async_run_exec(
@@ -286,6 +325,10 @@ async def async_run_exec(
     encoding: str = "utf-8",
     *,
     log_output: bool = True,
+    enforce_kill_on_close_job: bool = False,
+    breakaway_from_job: bool = False,
+    detach_stdio: bool = False,
+    inherit_job: bool = False,
 ) -> str:
     if isinstance(argv, (str, bytes)) or not argv:
         raise ValueError("command argv must be a non-empty sequence")
@@ -296,13 +339,104 @@ async def async_run_exec(
             raise ValueError("command argv must contain text values and a non-empty executable")
         normalized.append(item)
     command_label = repr(tuple(normalized))
-    return await _async_run_process(
-        lambda: asyncio.create_subprocess_exec(*normalized, **_subprocess_kwargs()),
-        command_label,
-        timeout,
-        encoding,
-        log_output,
-    )
+    if enforce_kill_on_close_job and os.name == "nt":
+        spawn = lambda: _spawn_short_tool(None, subprocess.list2cmdline(normalized))
+    else:
+        spawn = lambda: asyncio.create_subprocess_exec(*normalized, **_subprocess_kwargs(
+            breakaway_from_job=breakaway_from_job, detach_stdio=detach_stdio,
+        ))
+    if inherit_job:
+        if enforce_kill_on_close_job or breakaway_from_job or not detach_stdio:
+            raise ValueError("inherited job runs must use detached stdio without other Job options")
+        # Reap only the launcher, leaving the inherited supervisor Job unchanged.
+        return await _async_run_process(spawn, command_label, timeout, encoding, log_output, breakaway_from_job=True)
+    return await _run_track(spawn, command_label, timeout, encoding, log_output,
+                            enforce_kill_on_close_job, breakaway_from_job, detach_stdio)
+
+
+async def _run_track(spawn: Callable[[], Awaitable[asyncio.subprocess.Process | _SuspendedTool]], label: str,
+                     timeout: float, encoding: str, log_output: bool, short_job: bool, breakaway: bool, detach: bool) -> str:
+    if (short_job and (breakaway or detach)) or (breakaway and not detach):
+        raise ValueError("short tool jobs and detached breakaway launches are separate paths")
+    return await _async_run_process(spawn, label, timeout, encoding, log_output,
+                                    breakaway_from_job=breakaway, enforce_kill_on_close_job=short_job and os.name == "nt")
+
+
+class _SuspendedTool:
+    def __init__(self, process, pid, job, files, stdout, stderr):
+        self.handle, self.pid, self.job, self.files = process, pid, job, files
+        self.stdout, self.stderr = stdout, stderr
+        self.returncode = None
+
+    def kill(self) -> None:
+        if self.job is not None:
+            self.job.close()
+            self.job = None
+
+    async def communicate(self) -> tuple[bytes, bytes]:
+        import _winapi
+
+        try:
+            while _winapi.WaitForSingleObject(self.handle, 0) == _winapi.WAIT_TIMEOUT:
+                await asyncio.sleep(0.02)
+            self.returncode = _winapi.GetExitCodeProcess(self.handle)
+            self.kill()
+            self.stdout.seek(0)
+            self.stderr.seek(0)
+            return self.stdout.read(), self.stderr.read()
+        finally:
+            self.kill()
+            _winapi.CloseHandle(self.handle)
+            self.files.close()
+
+
+async def _spawn_short_tool(executable: str | None, command: str) -> _SuspendedTool:
+    import _winapi
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes as win
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.ResumeThread.argtypes = [win.HANDLE]
+    kernel.ResumeThread.restype = win.DWORD
+    with ExitStack() as files:
+        stdin = files.enter_context(open(os.devnull, "rb"))
+        stdout = files.enter_context(TemporaryFile())
+        stderr = files.enter_context(TemporaryFile())
+        handles = []
+        for file in (stdin, stdout, stderr):
+            handle = _winapi.DuplicateHandle(
+                _winapi.GetCurrentProcess(), msvcrt.get_osfhandle(file.fileno()), _winapi.GetCurrentProcess(),
+                0, True, _winapi.DUPLICATE_SAME_ACCESS,
+            )
+            handles.append(handle)
+            files.callback(_winapi.CloseHandle, handle)
+        startup = subprocess.STARTUPINFO(
+            dwFlags=subprocess.STARTF_USESTDHANDLES, hStdInput=handles[0], hStdOutput=handles[1],
+            hStdError=handles[2], lpAttributeList={"handle_list": handles},
+        )
+        job = ShortLivedToolJob()
+        try:
+            process, thread, pid, _ = _winapi.CreateProcess(
+                executable, command, None, None, True, windows_creation_flags(suspended=True), None, None, startup,
+            )
+            try:
+                job.assign(process)
+                if kernel.ResumeThread(thread) == 0xFFFFFFFF:
+                    raise ctypes.WinError(ctypes.get_last_error())
+            except BaseException:
+                try:
+                    _winapi.TerminateProcess(process, 1)
+                    _winapi.WaitForSingleObject(process, 5000)
+                finally:
+                    _winapi.CloseHandle(process)
+                raise
+            finally:
+                _winapi.CloseHandle(thread)
+        except BaseException:
+            job.close()
+            raise
+        return _SuspendedTool(process, pid, job, files.pop_all(), stdout, stderr)
 
 
 async def async_path_exists(path: str) -> bool:

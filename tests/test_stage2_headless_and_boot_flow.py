@@ -1,0 +1,619 @@
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+import xml.etree.ElementTree as ET
+from uuid import NAMESPACE_DNS, uuid5
+
+import numpy as np
+from fastapi import HTTPException
+
+from backend import api
+from ldplayer2_core.boot_flow import BootFlowRunner
+from ldplayer2_core.config import (
+    BootFlowConfig,
+    CoreOpsConfig,
+    PerformanceModeConfig,
+    core_ops_to_raw,
+    parse_boot_flow,
+    parse_core_ops,
+)
+from ldplayer2_core.cpu_affinity import CPUAffinityController, LDPlayerProcessRecord
+from ldplayer2_core.ld5_headless import load_states, prepare_ephemeral_vbox, save_state
+from ldplayer2_core.ld5_runtime import LD5Runtime
+from ldplayer2_core.remote_commands import RemoteCoreRegistry
+from ldplayer2_core.safe_command_api import LDPlayerCommandAPI
+from ldplayer2_core.utils import CommandExecutionError
+from run_core_agent import CoreAgent
+from tests.helpers import make_config
+from tests.test_core_agent_test_mode import test_config, test_paths
+from tests.test_settings_transaction import config_to_raw
+
+
+class Stage2ConfigTests(unittest.TestCase):
+    def test_launch_mode_compatibility_and_boot_flow_validation(self):
+        legacy = parse_core_ops({"hide_window_enabled": True})
+        self.assertEqual(legacy.launch_mode, "hidden")
+        explicit = parse_core_ops({"launch_mode": "headless", "hide_window_enabled": True})
+        self.assertEqual((explicit.launch_mode, explicit.hide_window_enabled), ("headless", False))
+        raw = core_ops_to_raw(explicit)
+        self.assertEqual(raw["launch_mode"], "headless")
+        self.assertFalse(raw["hide_window_enabled"])
+        self.assertEqual(parse_core_ops(raw), explicit)
+        with self.assertRaisesRegex(ValueError, "launch_mode"):
+            parse_core_ops({"launch_mode": "windowless-ish"})
+
+        default = parse_boot_flow({})
+        self.assertEqual(default, BootFlowConfig())
+        for key, minimum, maximum in (
+            ("proxy_tap_x", 0, 4096), ("proxy_tap_y", 0, 4096),
+            ("proxy_timeout_seconds", 3, 120), ("executor_ready_delay_seconds", 0, 60),
+            ("game_wait_seconds", 0, 180), ("game_ready_max_distance", 0, 64),
+            ("game_ready_timeout_seconds", 5, 300),
+        ):
+            for edge in (minimum, maximum):
+                self.assertEqual(getattr(parse_boot_flow({key: edge}), key), edge)
+        self.assertEqual(parse_boot_flow({"game_ready_hashes": [str(i) for i in range(16)]}).game_ready_hashes,
+                         tuple(str(i) for i in range(16)))
+        self.assertEqual(len(parse_boot_flow({"script_tap_steps": [{"x": 0, "y": 4096, "delay_ms": 30000}]
+                                             * 8}).script_tap_steps), 8)
+        self.assertEqual(len(parse_boot_flow({"game_activity": "A" * 192}).game_activity), 192)
+        ready = parse_boot_flow({"mode": "managed", "game_wait_mode": "screen_match",
+                                 "game_ready_region": "ready", "game_ready_hashes": ["H", "H"],
+                                 "script_trigger_mode": "tap_sequence", "script_tap_steps": [
+                                     {"x": 4096, "y": 0, "delay_ms": 30000}]})
+        self.assertEqual(ready.game_ready_hashes, ("H",))
+        self.assertEqual(ready.script_tap_steps[0].x, 4096)
+        invalid = [
+            {"proxy_tap_x": True}, {"proxy_tap_x": -1}, {"proxy_tap_y": 4097},
+            {"proxy_timeout_seconds": 2}, {"proxy_timeout_seconds": 121},
+            {"executor_ready_delay_seconds": True}, {"executor_ready_delay_seconds": 61},
+            {"game_wait_seconds": -1}, {"game_wait_seconds": 181},
+            {"game_ready_max_distance": 65}, {"game_ready_timeout_seconds": 4},
+            {"script_tap_steps": [{"x": True, "y": 0}]},
+            {"script_tap_steps": [{"x": 0, "y": 0, "delay_ms": 30001}]},
+            {"proxy_package": "bad;package"}, {"executor_package": "a.b && shell"},
+            {"game_activity": "Activity ; pm grant"}, {"game_ready_hashes": [""]},
+            {"game_ready_hashes": [str(i) for i in range(17)]},
+            {"script_tap_steps": [{"x": 0, "y": 0}] * 9},
+            {"mode": "managed", "proxy_enabled": True, "proxy_package": ""},
+            {"mode": "managed", "script_trigger_mode": "tap_sequence"},
+            {"mode": "managed", "game_package": "", "game_wait_mode": "screen_match",
+             "game_ready_region": "", "game_ready_hashes": []},
+        ]
+        for raw_flow in invalid:
+            with self.subTest(raw_flow=raw_flow), self.assertRaises(ValueError):
+                parse_boot_flow(raw_flow)
+
+    def test_backend_screen_match_assets_are_required_and_protected(self):
+        config = make_config("data/test-stage2.sqlite3")
+        current = config_to_raw(config)
+        incoming = json.loads(json.dumps(current))
+        flow = incoming["cores"][0]["ops"]["boot_flow"]
+        flow.update(mode="managed", game_wait_mode="screen_match", game_ready_region="ready",
+                    game_ready_hashes=["H"])
+        incoming["screenshot_detection"]["regions"] = {"ready": [0, 0, 10, 10]}
+        incoming["hash_list"]["H"] = "0" * 64
+        with patch.object(api, "config", config):
+            _, normalized, _, _, _, _ = api._validate_settings_raw(incoming, current)
+            self.assertIn("ready", normalized["screenshot_detection"]["regions"])
+            missing_hash = json.loads(json.dumps(incoming))
+            missing_hash["hash_list"].pop("H")
+            with self.assertRaisesRegex(ValueError, "哈希不存在"):
+                api._validate_settings_raw(missing_hash, current)
+            incoming["screenshot_detection"]["regions"] = {}
+            with self.assertRaisesRegex(ValueError, "就绪区域不存在"):
+                api._validate_settings_raw(incoming, current)
+
+        with self.assertRaises(HTTPException) as error:
+            api._ensure_screenshot_detection_deletions_allowed(
+                {"regions": {"ready": [0, 0, 10, 10]}, "rules": []},
+                {"regions": {}, "rules": []}, {"H": "0" * 64}, {}, {}, {},
+                [{"id": "core-a", "ops": {"boot_flow": flow}}],
+            )
+        self.assertEqual(error.exception.status_code, 409)
+
+    def test_remote_config_sends_resolved_screen_match_context(self):
+        config = make_config("data/test-stage2-context.sqlite3")
+        flow = parse_boot_flow({"mode": "managed", "game_wait_mode": "screen_match",
+                                "game_ready_region": "ready", "game_ready_hashes": ["H"]})
+        core = replace(config.cores[0], ops=replace(config.cores[0].ops, boot_flow=flow))
+        config = replace(config, cores=(core,), hash_list={"H": "0123456789abcdef" * 4},
+                         screenshot_detection=replace(config.screenshot_detection, regions={"ready": (1, 2, 30, 40)}))
+        with patch("ldplayer2_core.remote_commands.PROJECT_ROOT", Path(tempfile.gettempdir())):
+            payload = RemoteCoreRegistry(config=config).core_config_payload(core.id)
+        self.assertEqual(payload["boot_flow_match_context"],
+                         {"region_rect": [1, 2, 30, 40], "hashes": {"H": "0123456789abcdef" * 4}})
+
+
+class HeadlessPreparationTests(unittest.TestCase):
+    def test_ephemeral_vbox_preserves_source_disks_and_adds_only_existing_shared_folders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install = root / "install"
+            vm = install / "vms" / "leidian7"
+            vm.mkdir(parents=True)
+            source = vm / "leidian.vbox"
+            source.write_text('''<?xml version="1.0"?><VirtualBox xmlns="http://www.virtualbox.org/" version="1.15-windows">
+              <Machine uuid="{old}" name="leidian7">
+              <MediaRegistry><HardDisks><HardDisk uuid="{sys}" location="system.vmdk" format="VMDK" type="Normal"/>
+              <HardDisk uuid="{data}" location="data.vmdk" format="VMDK" type="Normal"/></HardDisks></MediaRegistry>
+              <Hardware><Network><Adapter slot="0" enabled="true" type="virtio"><NAT>
+              <Forwarding name="Rule 1" proto="1" hostport="2222" guestport="2222"/></NAT></Adapter></Network>
+              <SharedFolders><SharedFolder name="old" hostPath="missing"/></SharedFolders></Hardware>
+              <StorageControllers><StorageController name="SATA" type="AHCI" PortCount="3">
+              <AttachedDevice type="HardDisk" port="0" device="0"><Image uuid="{sys}"/></AttachedDevice>
+              <AttachedDevice type="HardDisk" port="1" device="0"><Image uuid="{data}"/></AttachedDevice>
+              </StorageController></StorageControllers></Machine></VirtualBox>''', encoding="utf-8")
+            system = vm / "system.vmdk"
+            data = vm / "data.vmdk"
+            sdcard = vm / "sdcard.vmdk"
+            system.write_text('ddb.uuid.image = "system-uuid"\n', encoding="ascii")
+            data.write_text('ddb.uuid.image = "data-uuid"\n', encoding="ascii")
+            sdcard.write_text('ddb.uuid.image = "sdcard-uuid"\n', encoding="ascii")
+            pictures = root / "Pictures"
+            pictures.mkdir()
+            missing = root / "Missing"
+            config = install / "vms" / "config" / "leidian7.config"
+            config.parent.mkdir(parents=True)
+            config.write_text(json.dumps({
+                "statusSettings.sharedPictures": str(pictures),
+                "statusSettings.sharedMisc": str(missing),
+                "statusSettings.sharedApplications": str(missing),
+                "advancedSettings.resolution": {"width": 1600, "height": 900},
+            }), encoding="utf-8")
+            originals = {path: path.read_bytes() for path in (source, system, data, sdcard, config)}
+
+            spec = prepare_ephemeral_vbox(install, root / "work", 7)
+            raw_xml = spec.vbox_path.read_text(encoding="utf-8")
+            self.assertNotIn("ns0:", raw_xml)
+            tree = ET.parse(spec.vbox_path)
+            machine = next(item for item in tree.getroot().iter() if item.tag.endswith("Machine"))
+            registry = [item for item in machine.iter() if item.tag.endswith("HardDisk")]
+            disks = {Path(item.get("location")).name: item for item in registry}
+            attached = [item for item in machine.iter() if item.tag.endswith("AttachedDevice")]
+            forwardings = [item for item in machine.iter() if item.tag.endswith("Forwarding")]
+            self.assertEqual(len(forwardings), 1)
+            forwarding = forwardings[0]
+            folders = [item for item in machine.iter() if item.tag.endswith("SharedFolder")]
+            self.assertEqual(spec.vm_uuid, str(uuid5(NAMESPACE_DNS, f"ld5-headless:{install.resolve()}:7")))
+            self.assertEqual((spec.adb_port, spec.width, spec.height), (5569, 1600, 900))
+            self.assertEqual({name: item.get("uuid") for name, item in disks.items()},
+                             {"system.vmdk": "{sys}", "data.vmdk": "{data}", "sdcard.vmdk": "{sdcard-uuid}"})
+            self.assertTrue(all(Path(item.get("location")).is_absolute() for item in registry))
+            self.assertEqual(next(item.get("port") for item in attached if item.get("port") == "2"), "2")
+            self.assertEqual((forwarding.get("hostip"), forwarding.get("hostport"), forwarding.get("guestport")),
+                             ("127.0.0.1", "5569", "5555"))
+            self.assertEqual([(item.get("name"), item.get("hostPath")) for item in folders],
+                             [("Pictures", str(pictures.resolve()))])
+            self.assertEqual({path: path.read_bytes() for path in originals}, originals)
+
+
+class HeadlessRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.work = Path(self.temp.name)
+        root = self.work / "kit"
+        install = self.work / "install"
+        (root / "runtime").mkdir(parents=True)
+        (root / "bin").mkdir()
+        self.kit = SimpleNamespace(root=root, install=install, work=self.work,
+                                   probe=AsyncMock(return_value={"features": {"headless_broker": {"available": True}}}),
+                                   invoke=AsyncMock())
+        self.ops = CoreOpsConfig(launch_mode="headless", performance_mode=PerformanceModeConfig(enabled=True))
+        self.run = AsyncMock(return_value="")
+        self.runtime = LD5Runtime(test_paths, lambda: self.ops, lambda: self.kit,
+                                  global_settings=lambda: SimpleNamespace(fps=27), run=self.run)
+
+    async def test_headless_gates_and_launch_persist_state(self):
+        self.runtime._prepare_launch = AsyncMock(return_value=True)
+        self.kit.install.mkdir()
+        with patch("ldplayer2_core.ld5_runtime.prepare_ephemeral_vbox") as prepare, \
+                patch("ldplayer2_core.ld5_runtime.spawn_detached", side_effect=[(101, 1001), (102, 1002)]):
+            from ldplayer2_core.ld5_headless import HeadlessSpec
+            folder = self.work / "headless" / "leidian2"
+            folder.mkdir(parents=True)
+            spec = HeadlessSpec(2, "uuid", "ld5_headless_2", folder / "leidian.vbox", folder / "stop.flag",
+                                folder / "broker-config.json", 5559, 1280, 720)
+            prepare.return_value = spec
+            await self.runtime.launch(2)
+        state = load_states(self.work)[2]
+        self.assertEqual((state["headless_pid"], state["broker_pid"], state["adb_port"]), (102, 101, 5559))
+        expected_vboxmanage = str(self.runtime._vboxmanage(self.kit))
+        self.assertIn([expected_vboxmanage, "registervm", str(spec.vbox_path)],
+                      [call.args[0] for call in self.run.await_args_list])
+        broker_json = json.loads(spec.broker_config_path.read_text())
+        self.assertEqual(broker_json, {"instances": [{
+            "tag": "leidian2", "index": 2, "width": 1280, "height": 720, "fps": 27, "framePacer": True,
+        }]})
+
+        self.ops = replace(self.ops, performance_mode=PerformanceModeConfig(enabled=False))
+        with self.assertRaisesRegex(ValueError, "必须启用性能模式"):
+            await self.runtime.launch(2)
+        self.ops = replace(self.ops, performance_mode=PerformanceModeConfig(enabled=True))
+        self.kit.probe.return_value["features"]["headless_broker"]["available"] = False
+        with self.assertRaisesRegex(ValueError, "headless_broker"):
+            await self.runtime.launch(2)
+
+    async def test_list_fusion_and_unknown_process_ownership(self):
+        state = {"index": 4, "vm_uuid": "uuid", "vm_name": "ld5_headless_4", "vbox_path": "vbox",
+                 "stop_file": "stop", "broker_config_path": "broker", "adb_port": 5563,
+                 "headless_pid": 41, "headless_start_ticks": 140, "broker_pid": 42,
+                 "broker_start_ticks": 240, "install_dir": str(self.kit.install)}
+        save_state(self.work, state)
+        processes = [
+            {"name": "LdVBoxHeadless.exe", "pid": 41, "start_ticks": 140,
+             "path": str(self.kit.root / "runtime" / "LdVBoxHeadless.exe"),
+             "command_line": '"LdVBoxHeadless.exe" --startvm uuid --comment leidian4 --vrde off'},
+            {"name": "ld5_headless_broker.exe", "pid": 42, "start_ticks": 240,
+             "path": str(self.kit.root / "bin" / "ld5_headless_broker.exe"), "command_line": "broker"},
+        ]
+        self.runtime.processes = AsyncMock(return_value=processes)
+        with patch("ldplayer2_core.ld5_runtime.read_list2", new=AsyncMock(return_value={})), \
+                patch.object(self.runtime, "run", new=AsyncMock(return_value="1")):
+            rows = await self.runtime.list2()
+            self.assertEqual(rows[4], LDPlayerProcessRecord(4, "ld5_headless_4", True, None, 41))
+            self.assertFalse(await self.runtime.unknown_vms(sample=rows, processes=processes))
+            wild_broker = [*processes, {**processes[1], "pid": 99}]
+            self.assertTrue(await self.runtime.unknown_vms(sample=rows, processes=wild_broker))
+            wild_vm = [processes[1], {**processes[0], "pid": 99}]
+            self.assertTrue(await self.runtime.unknown_vms(sample={}, processes=wild_vm))
+
+    async def test_shutdown_stops_and_unregisters_without_deleting_disks(self):
+        state = {"index": 1, "vm_uuid": "uuid", "vm_name": "ld5_headless_1", "vbox_path": "vbox",
+                 "stop_file": str(self.work / "headless" / "leidian1" / "stop.flag"),
+                 "broker_config_path": "broker", "adb_port": 5557, "headless_pid": 41,
+                 "headless_start_ticks": 140, "broker_pid": 42, "broker_start_ticks": 240,
+                 "install_dir": str(self.kit.install)}
+        save_state(self.work, state)
+        state["stop_file"] and Path(state["stop_file"]).parent.mkdir(parents=True, exist_ok=True)
+        process = {"name": "LdVBoxHeadless.exe", "pid": 41, "start_ticks": 140,
+                   "path": str(self.kit.root / "runtime" / "LdVBoxHeadless.exe"),
+                   "command_line": "--comment leidian1"}
+        self.runtime.processes = AsyncMock(side_effect=[[process], [], []])
+        await self.runtime.shutdown(1)
+        args = [call.args[0] for call in self.run.await_args_list]
+        self.assertEqual(args, [[str(self.runtime._vboxmanage(self.kit)), "unregistervm", "uuid"]])
+        self.assertNotIn("--delete", args[0])
+        self.assertFalse(load_states(self.work))
+
+    async def test_headless_tune_uses_host_tuner_directly(self):
+        self.ops = replace(self.ops, performance_mode=PerformanceModeConfig(enabled=True, tune_running=True,
+                                                                              affinity_mode="ccd"))
+        self.runtime.list2 = AsyncMock(return_value={0: LDPlayerProcessRecord(0, "vm", True, None, 44)})
+        self.runtime.is_headless_instance = AsyncMock(return_value=True)
+        await self.runtime._tune(self.kit, 0)
+        self.assertEqual(self.run.await_args.args[0], [str(self.kit.root / "bin" / "ld5_host_tuner.exe"),
+                                                       "--apply", "--only-index", "0", "--affinity", "ccd"])
+        self.kit.invoke.assert_not_awaited()
+
+    async def test_shutdown_uses_adb_fallback_after_stop_file(self):
+        stop_file = self.work / "headless" / "leidian3" / "stop.flag"
+        state = {"index": 3, "vm_uuid": "uuid3", "vm_name": "ld5_headless_3", "vbox_path": "vbox",
+                 "stop_file": str(stop_file), "broker_config_path": "broker", "adb_port": 5561,
+                 "headless_pid": 43, "headless_start_ticks": 143, "broker_pid": 44,
+                 "broker_start_ticks": 244, "install_dir": str(self.kit.install)}
+        save_state(self.work, state)
+        active = {"name": "LdVBoxHeadless.exe", "pid": 43, "start_ticks": 143,
+                  "path": str(self.kit.root / "runtime" / "LdVBoxHeadless.exe"),
+                  "command_line": "--comment leidian3"}
+        broker_active = {"name": "ld5_headless_broker.exe", "pid": 44, "start_ticks": 244,
+                         "path": str(self.kit.root / "bin" / "ld5_headless_broker.exe"), "command_line": "broker"}
+        adb_called = False
+        calls = []
+
+        async def run(argv, **kwargs):
+            nonlocal adb_called
+            calls.append(argv)
+            if "shell" in argv:
+                adb_called = True
+            return ""
+
+        async def processes():
+            return [] if adb_called else [active, broker_active]
+
+        self.runtime.run = run
+        self.runtime.processes = processes
+        loop = asyncio.get_running_loop()
+        clock = [0]
+
+        def advance_clock():
+            clock[0] += 5
+            return clock[0]
+
+        with patch.object(loop, "time", side_effect=advance_clock), \
+                patch("ldplayer2_core.ld5_runtime.asyncio.sleep", new=AsyncMock()):
+            await self.runtime.shutdown(3)
+        self.assertTrue(stop_file.is_file() is False)
+        self.assertIn([test_paths().adb.strip('"'), "-s", "127.0.0.1:5561", "shell",
+                       "sync; setprop sys.powerctl shutdown"], calls)
+        self.assertEqual(calls[-1], [str(self.runtime._vboxmanage(self.kit)), "unregistervm", "uuid3"])
+        self.assertFalse(any("--delete" in call for call in calls))
+
+    async def test_stale_headless_state_cleans_up_and_still_shuts_down_windowed_vm(self):
+        stop_file = self.work / "headless" / "leidian5" / "stop.flag"
+        stop_file.parent.mkdir(parents=True, exist_ok=True)
+        stop_file.write_text("stale\n", encoding="ascii")
+        state = {"index": 5, "vm_uuid": "stale-uuid-5", "vm_name": "ld5_headless_5", "vbox_path": "vbox",
+                 "stop_file": str(stop_file), "broker_config_path": "broker", "adb_port": 5565,
+                 "headless_pid": 9991, "headless_start_ticks": 111, "broker_pid": 9992,
+                 "broker_start_ticks": 222, "install_dir": str(self.kit.install)}
+        save_state(self.work, state)
+        windowed_row = LDPlayerProcessRecord(5, "leidian5", True, 501, 502)
+        idle_row = LDPlayerProcessRecord(5, "leidian5", False, None, None)
+        self.runtime.processes = AsyncMock(return_value=[])
+        self.runtime.list2 = AsyncMock(side_effect=[{5: windowed_row}, {5: idle_row}])
+        await self.runtime.shutdown(5)
+        calls = [call.args[0] for call in self.run.await_args_list]
+        self.assertIn([str(self.runtime._vboxmanage(self.kit)), "unregistervm", "stale-uuid-5"], calls)
+        self.assertIn([test_paths().ldconsole.strip('"'), "quit", "--index", "5"], calls)
+        self.assertNotIn(5, load_states(self.work))
+        self.assertFalse(stop_file.exists())
+
+    async def test_vm_not_registered_checks_stderr_and_poweroff_failure_falls_back_to_kill(self):
+        err = CommandExecutionError(
+            "command exited with exit code 1",
+            signed_return_code=1,
+            stdout="",
+            stderr="VBoxManage.exe: error: Could not find a registered machine with UUID {abc}",
+        )
+        self.assertTrue(self.runtime._vm_not_registered(err))
+        self.assertFalse(self.runtime._vm_not_registered(CommandExecutionError("command exited with exit code 1")))
+
+        stop_file = self.work / "headless" / "leidian4" / "stop.flag"
+        state = {"index": 4, "vm_uuid": "uuid4", "vm_name": "ld5_headless_4", "vbox_path": "vbox",
+                 "stop_file": str(stop_file), "broker_config_path": "broker", "adb_port": 5563,
+                 "headless_pid": 44, "headless_start_ticks": 144, "broker_pid": 45,
+                 "broker_start_ticks": 245, "install_dir": str(self.kit.install)}
+        save_state(self.work, state)
+        active = {"name": "LdVBoxHeadless.exe", "pid": 44, "start_ticks": 144,
+                  "path": str(self.kit.root / "runtime" / "LdVBoxHeadless.exe"),
+                  "command_line": "--comment leidian4"}
+        killed = False
+
+        async def fake_kill(_idx, _state):
+            nonlocal killed
+            killed = True
+
+        async def run(argv, **kwargs):
+            if "controlvm" in argv:
+                raise CommandExecutionError("command exited with exit code 1", signed_return_code=1,
+                                            stderr="Invalid machine state: Starting")
+            return ""
+
+        async def processes():
+            return [] if killed else [active]
+
+        self.runtime.run = run
+        self.runtime.processes = processes
+        self.runtime._terminate_verified_headless_processes = fake_kill
+        loop = asyncio.get_running_loop()
+        clock = [0]
+
+        def advance_clock():
+            clock[0] += 6
+            return clock[0]
+
+        with patch.object(loop, "time", side_effect=advance_clock), \
+                patch("ldplayer2_core.ld5_runtime.asyncio.sleep", new=AsyncMock()):
+            await self.runtime.shutdown(4)
+        self.assertTrue(killed)
+        self.assertNotIn(4, load_states(self.work))
+
+
+class BootFlowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_proxy_up_skips_toggle_and_executor_intent_runs(self):
+        calls = []
+
+        async def run(argv, **kwargs):
+            calls.append(argv)
+            if argv[-2:] == ["getprop", "sys.boot_completed"]:
+                return "1"
+            if argv[-4:] == ["ip", "link", "show", "tun0"]:
+                return "tun0: <POINTOPOINT,UP,LOWER_UP>"
+            return ""
+
+        flow = parse_boot_flow({"mode": "managed", "proxy_enabled": True, "executor_enabled": True,
+                                "executor_ready_delay_seconds": 0, "game_package": "",
+                                "script_auto_confirm_ui": False})
+        result = await BootFlowRunner("adb.exe", run=run, sleep=AsyncMock()).run_for_node(0, flow)
+        self.assertTrue(result["ok"])
+        self.assertIn("proxy_already_up", result["steps"])
+        self.assertFalse(any("QuickToggleShortcut" in str(call) for call in calls))
+        self.assertTrue(any("RUN_SELECTED" in str(call) for call in calls))
+        self.assertTrue(any("auto_confirm_ui" in call and "false" in call for call in calls))
+        self.assertEqual(calls[0], ["adb.exe", "connect", "127.0.0.1:5555"])
+
+    async def test_quick_toggle_verification_and_vpn_timeout(self):
+        calls = []
+        link_values = iter(["tun0: DOWN", "tun0: UP"])
+
+        async def run(argv, **kwargs):
+            calls.append(argv)
+            if argv[-2:] == ["getprop", "sys.boot_completed"]:
+                return "1"
+            if argv[-4:] == ["ip", "link", "show", "tun0"]:
+                return next(link_values)
+            return ""
+
+        flow = parse_boot_flow({"mode": "managed", "proxy_timeout_seconds": 3, "executor_enabled": False,
+                                "game_package": "", "script_trigger_mode": "tap_sequence",
+                                "script_tap_steps": [{"x": 4, "y": 5, "delay_ms": 0}]})
+        result = await BootFlowRunner("adb.exe", run=run, sleep=AsyncMock()).run_for_node(0, flow)
+        self.assertTrue(result["ok"])
+        self.assertTrue(any("QuickToggleShortcut" in str(call) for call in calls))
+
+        calls.clear()
+        link_values = iter(["tun0: DOWN", "tun0: UP"])
+        tap_flow = replace(flow, proxy_connect_mode="tap", proxy_tap_x=12, proxy_tap_y=34)
+        result = await BootFlowRunner("adb.exe", run=run, sleep=AsyncMock()).run_for_node(0, tap_flow)
+        self.assertTrue(result["ok"])
+        self.assertTrue(any("monkey" in call for call in calls))
+        self.assertTrue(any(call[-4:] == ["input", "tap", "12", "34"] for call in calls))
+
+        tick = [0]
+        async def advance(seconds):
+            tick[0] += seconds
+        async def down(argv, **kwargs):
+            if argv[-2:] == ["getprop", "sys.boot_completed"]:
+                return "1"
+            if argv[-4:] == ["ip", "link", "show", "tun0"]:
+                return "tun0: DOWN"
+            return ""
+        result = await BootFlowRunner("adb.exe", run=down, sleep=advance, clock=lambda: tick[0]).run_for_node(0, flow)
+        self.assertFalse(result["ok"])
+        self.assertIn("tun0", result["error"])
+
+    async def test_delay_screen_match_fallback_and_cancellation(self):
+        image = np.arange(16, dtype=np.uint8).reshape(4, 4)
+        image = np.repeat(image[:, :, None], 3, axis=2)
+        from ldplayer2_core.image_hash import phash_image
+        expected = phash_image(image, 0, 0, 4, 4)
+        calls = []
+        async def run(argv, **kwargs):
+            calls.append(argv)
+            return "1" if argv[-2:] == ["getprop", "sys.boot_completed"] else ""
+        sleeps = []
+        async def sleep(seconds):
+            sleeps.append(seconds)
+        flow = parse_boot_flow({"mode": "managed", "proxy_enabled": False, "executor_enabled": False,
+                                "game_wait_mode": "screen_match", "game_package": "com.example.game",
+                                "game_ready_region": "r", "game_ready_hashes": ["H"],
+                                "script_trigger_mode": "tap_sequence", "script_tap_steps": [{"x": 1, "y": 2}]})
+        result = await BootFlowRunner("adb", run=run, capture_frame=AsyncMock(return_value=image),
+                                      sleep=sleep).run_for_node(0, flow,
+                                      match_context={"region_rect": [0, 0, 4, 4], "hashes": {"H": expected}})
+        self.assertTrue(result["ok"])
+        self.assertIn("game_ready_matched", result["steps"])
+        self.assertEqual(sleeps[0], 3)
+
+        tick = [0]
+        async def advance(seconds):
+            tick[0] += seconds
+        mismatch = np.zeros_like(image)
+        result = await BootFlowRunner("adb", run=run, capture_frame=AsyncMock(return_value=mismatch),
+                                      sleep=advance, clock=lambda: tick[0]).run_for_node(
+            0, replace(flow, game_ready_timeout_seconds=5, game_ready_fallback_start=True,
+                        game_ready_max_distance=0),
+            match_context={"region_rect": [0, 0, 4, 4], "hashes": {"H": expected}})
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["warnings"])
+        stopped = await BootFlowRunner("adb", run=run, capture_frame=AsyncMock(return_value=mismatch),
+                                       sleep=advance, clock=lambda: tick[0]).run_for_node(
+            0, replace(flow, game_ready_timeout_seconds=5, game_ready_fallback_start=False,
+                        game_ready_max_distance=0),
+            match_context={"region_rect": [0, 0, 4, 4], "hashes": {"H": expected}})
+        self.assertFalse(stopped["ok"])
+        self.assertIn("匹配超时", stopped["error"])
+
+        delay_sleeps = []
+        async def record_sleep(seconds):
+            delay_sleeps.append(seconds)
+        delayed = await BootFlowRunner("adb", run=run, sleep=record_sleep).run_for_node(
+            0, replace(flow, game_wait_mode="delay", game_wait_seconds=9))
+        self.assertTrue(delayed["ok"])
+        self.assertIn(9, delay_sleeps)
+
+        entered = asyncio.Event()
+        async def blocked(_seconds):
+            entered.set()
+            await asyncio.Future()
+        task = asyncio.create_task(BootFlowRunner("adb", run=run, sleep=blocked).run_for_node(
+            0, replace(flow, game_wait_mode="delay", game_wait_seconds=10)))
+        await entered.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+    async def test_boot_flow_retries_initial_adb_connect_timeout_and_disconnects(self):
+        calls = []
+        connect_attempts = [0]
+
+        async def run(argv, **kwargs):
+            calls.append(argv)
+            if argv[1:2] == ["connect"]:
+                connect_attempts[0] += 1
+                if connect_attempts[0] == 1:
+                    raise CommandExecutionError("command timed out after 5s")
+                return "connected"
+            if argv[-2:] == ["getprop", "sys.boot_completed"]:
+                return "1" if connect_attempts[0] >= 2 else ""
+            return ""
+
+        flow = parse_boot_flow({"mode": "managed", "proxy_enabled": False, "executor_enabled": False,
+                                "game_package": "", "script_trigger_mode": "executor_intent"})
+        result = await BootFlowRunner("adb.exe", run=run, sleep=AsyncMock()).run_for_node(1, flow)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(connect_attempts[0], 2)
+        self.assertIn(["adb.exe", "disconnect", "127.0.0.1:5557"], calls)
+        self.assertEqual(result["steps"], ["android_booted", "script_triggered"])
+
+
+class SharedRuntimeConsumersTests(unittest.IsolatedAsyncioTestCase):
+    async def test_safe_api_uses_runtime_for_lists_and_direct_adb_for_headless_commands(self):
+        commands = object.__new__(LDPlayerCommandAPI)
+        commands.paths = test_paths()
+        commands.runtime = SimpleNamespace(
+            ops=lambda: CoreOpsConfig(launch_mode="headless"), hidden=lambda: False,
+            run=AsyncMock(return_value="ok"), list2=AsyncMock(return_value={
+                0: LDPlayerProcessRecord(0, "headless", True, None, 7)}),
+            is_headless_instance=AsyncMock(return_value=True), shutdown=AsyncMock(),
+            launch=AsyncMock(return_value="launched"), kit=lambda: SimpleNamespace(root=None),
+            wait_idle_service=AsyncMock(),
+        )
+        self.assertTrue(commands._hidden())
+        self.assertEqual(await commands.get_running_list(), [0])
+        self.assertEqual(await commands.get_admission_sample(), ([0], [0]))
+        await commands.tap(0, 2, 3)
+        await commands.start_app(0, "com.example.app")
+        await commands.screencap_to_shared_pictures(0, "shot")
+        self.assertEqual(commands.runtime.run.await_count, 6)
+        self.assertEqual(commands.runtime.run.await_args_list[1].args[0][1:], ["-s", "127.0.0.1:5555", "shell", "input", "tap", "2", "3"])
+        self.assertIsNone(await commands.sort_window())
+        await commands.quit(0)
+        commands.runtime.shutdown.assert_awaited_once_with(0)
+
+    async def test_ops_gate_and_cpu_affinity_use_runtime_list(self):
+        runtime = SimpleNamespace(list2=AsyncMock(return_value={0: LDPlayerProcessRecord(0, "v", True, None, 3)}),
+                                  ops=lambda: CoreOpsConfig(launch_mode="headless"),
+                                  is_headless_instance=AsyncMock(return_value=True),
+                                  shutdown=AsyncMock(return_value="stopped"), is_booted=AsyncMock(return_value=True))
+        from ldplayer2_core.ops_executor import OpsExecutor
+        executor = OpsExecutor("c", Path(tempfile.mkdtemp()), Mock(paths=test_paths()), runtime=runtime)
+        gate = executor.gate
+        await gate.list2()
+        await gate.quit_node(0)
+        self.assertTrue(await gate.booted(0))
+        runtime.list2.assert_awaited_once()
+        runtime.shutdown.assert_awaited_once_with(0)
+        runtime.is_booted.assert_awaited_once_with(0)
+
+        record = LDPlayerProcessRecord(0, "v", True, None, 55)
+        provider = AsyncMock(return_value={0: record})
+        controller = CPUAffinityController(records_provider=provider)
+        self.assertEqual(await controller.current_vbox_pid(0, "unused"), 55)
+        self.assertEqual(provider.await_args.args[0], controller.list2_timeout_seconds)
+
+        class ProcessApi:
+            mask_width = 64
+            def total_logical_processors(self): return 8
+            def read_process(self, pid): return SimpleNamespace(process_mask=4, system_mask=255)
+            def set_single_cpu(self, pid, cpu): return SimpleNamespace(process_mask=1 << cpu, system_mask=255)
+
+        provider.reset_mock(return_value=True)
+        provider.return_value = {0: record}
+        controller = CPUAffinityController(ProcessApi(), records_provider=provider)
+        result = await controller.apply_after_start(0, "unused")
+        self.assertEqual(result["status"], "already_bound")
+        self.assertEqual(provider.await_count, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,696 @@
+import type { DiskCompactScheduleConfig } from "../../types";
+
+export type SubsystemState = "healthy" | "degraded" | "restarting" | "failed" | "stopped";
+
+export type BreakawayStatus = "verified" | "not_required" | "blocked";
+export type StartRuntimeSvcStatus = BreakawayStatus | "not_configured";
+
+export type JobBreakawayVerified = {
+  status: BreakawayStatus;
+  core_vm_launch: BreakawayStatus;
+  start_runtime_svc: StartRuntimeSvcStatus;
+};
+
+export type SubsystemHealth = {
+  name: string;
+  generation: number;
+  state: SubsystemState;
+  last_progress_utc: string | null;
+  expected_wake_at: string | null;
+  restart_count: number;
+  last_error: string | null;
+  queue_depth: number;
+  detail: string;
+};
+
+export type CoreHostMemorySnapshot = {
+  phys_total_mib: number;
+  phys_avail_mib: number;
+  phys_used_mib: number;
+  commit_total_mib: number;
+  commit_limit_mib: number;
+  core_running_vms: number;
+  headroom_additional_vms: number;
+  estimated_safe_max_vms: number;
+  per_vm_budget_mib: number;
+  host_reserve_mib: number;
+};
+
+export type CoreHealthSnapshot = {
+  online: boolean;
+  subsystems: SubsystemHealth[];
+  job_breakaway_verified: JobBreakawayVerified;
+  unknown_running_vms?: boolean | null;
+  performance_mode_enabled?: boolean;
+  host_memory?: CoreHostMemorySnapshot | null;
+};
+
+export type OpsOverallStatus = "healthy" | "degraded" | "failed";
+
+export type OpsHealthResponse = {
+  status: OpsOverallStatus;
+  unread_baseline_latest_id: number;
+  error_count_since?: number;
+  faulted_subsystems: number;
+  recovery_required_jobs: number;
+  core_process_restart_enabled: boolean;
+  backend: SubsystemHealth[];
+  cores: Record<string, CoreHealthSnapshot>;
+};
+
+export type OpsRestartResponse = {
+  accepted: boolean;
+  scope: string;
+  component: string;
+};
+
+export type DiagnosticOrigin = "backend" | "core";
+export type DiagnosticLevel = "WARNING" | "ERROR" | "CRITICAL";
+
+export type DiagnosticLogItem = {
+  id: number;
+  event_id: string;
+  timestamp_utc: string;
+  origin: DiagnosticOrigin;
+  core_id: string;
+  node_id: number | null;
+  job_id: string | null;
+  item_id: string | null;
+  subsystem: string;
+  level: DiagnosticLevel;
+  error_code: string;
+  message: string;
+  exception_type: string | null;
+  traceback: string | null;
+  request_id: string | null;
+  dedup_key: string;
+};
+
+export type AggregatedLogItem = {
+  dedup_key: string;
+  count: number;
+  first_utc: string;
+  last_utc: string;
+  sample: DiagnosticLogItem;
+};
+
+export type OpsLogsQuery = {
+  origin?: DiagnosticOrigin | "";
+  core_id?: string;
+  level?: DiagnosticLevel | "";
+  subsystem?: string;
+  node_id?: string | number;
+  job_id?: string;
+  q?: string;
+  aggregate?: boolean;
+  limit?: number;
+  cursor?: string | null;
+};
+
+export type OpsLogsResponse = {
+  items: DiagnosticLogItem[];
+  next_cursor: string | null;
+  total_dropped_core_events: number;
+  aggregated?: AggregatedLogItem[];
+};
+
+export type OpsExportRequest = {
+  hours?: number;
+  core_ids?: string[];
+  include_logs?: boolean;
+};
+
+export type OpsSubTab = "health" | "jobs" | "disk" | "tuning" | "artifacts";
+
+export type OpsErrorBoundaryState = {
+  hasError: boolean;
+  message: string;
+};
+
+export type OpsState =
+  | "queued"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "cancelled"
+  | "recovery_required";
+
+export type OpsMode = "host_exclusive" | "node_online" | "slotless";
+export type OpsSource = "manual" | "schedule";
+export type OpsLaunchGate = "idle" | "draining_regular" | "holding_maintenance" | "conflict";
+export type OpsRecoveryScope = "all" | "records" | "instances";
+
+export type OpsCoreSummary = {
+  online: boolean;
+  B: number;
+  C: number;
+  M: number;
+  K: number;
+  extra_slot_active: boolean;
+  launch_gate: OpsLaunchGate;
+  sample_trusted: boolean;
+};
+
+export type OpsSummaryResponse = {
+  active_jobs: number;
+  recovery_required_jobs: number;
+  cores: Record<string, OpsCoreSummary>;
+};
+
+export type OpsTarget = {
+  core_id: string;
+  node_id: number;
+};
+
+export type OpsRequest = {
+  kind: string;
+  targets?: OpsTarget[];
+  core_ids?: string[];
+  params?: Record<string, unknown>;
+};
+
+export type OpsAffectedNode = {
+  core_id: string;
+  node_id: number;
+  node_key: string;
+};
+
+export type OpsPreviewConflict = {
+  core_id: string;
+  code: string;
+  node_id?: number;
+  disk_type?: string;
+  backup_id?: string;
+  target_key?: string;
+  job_id?: string;
+  required?: number;
+  actual?: number | null;
+  detail?: unknown;
+};
+
+export type OpsPreviewResponse = {
+  ok: boolean;
+  split_cores: string[];
+  affected_running_nodes: OpsAffectedNode[];
+  conflicts: OpsPreviewConflict[];
+  warnings: string[];
+  mode?: OpsMode;
+  artifact?: OpsArtifact;
+  prefetch_cores?: string[];
+  disks?: DiskEntryRow[];
+  backups?: DiskBackupRow[];
+};
+
+export type OpsJob = {
+  id: string;
+  batch_group_id: string | null;
+  kind: string;
+  mode: OpsMode;
+  core_id: string;
+  source: OpsSource;
+  schedule_cycle_key: string | null;
+  params: Record<string, unknown>;
+  status: OpsState;
+  cancel_requested: boolean;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+};
+
+export type OpsJobItem = {
+  id: string;
+  job_id: string;
+  target_key: string;
+  state: OpsState;
+  phase: string;
+  wait_reason: string | null;
+  cancel_requested: boolean;
+  attempt: number;
+  last_seq: number;
+  result: Record<string, unknown> | null;
+  error_code: string | null;
+  error_message: string | null;
+  started_at: string | null;
+  updated_at: string;
+  finished_at: string | null;
+};
+
+export type OpsJobDetail = OpsJob & {
+  items: OpsJobItem[];
+};
+
+export type OpsJobsQuery = {
+  core_id?: string;
+  kind?: string;
+  status?: OpsState | "";
+  limit?: number;
+  cursor?: number | null;
+};
+
+export type OpsJobsListResponse = {
+  items: OpsJob[];
+  next_cursor: number | null;
+};
+
+export type OpsCreateJobsResponse = {
+  batch_group_id: string;
+  jobs: OpsJob[];
+};
+
+export type OpsRecoverRequest = {
+  scope?: OpsRecoveryScope;
+};
+
+export type OpsRecoverResponse = {
+  ok: boolean;
+  recovered: boolean;
+  pending_recovery: boolean;
+  job: OpsJobDetail | null;
+};
+
+/* -------------------------------------------------------------------------- */
+/* Stage 5B — Toolkit Probe, Optimizer, Adblock & Guest Trim                  */
+/* -------------------------------------------------------------------------- */
+
+export type OpsVerifiedRuntimeMode = "stock" | "vulkan" | "conflict" | "unknown";
+
+export type OpsProbeCheckItem = {
+  name: string;
+  ok: boolean;
+  reason?: string;
+  version?: string | null;
+  path?: string | null;
+  drive_type?: number | null;
+  free_bytes?: number | null;
+  mismatches?: unknown[];
+  manifests?: string[];
+};
+
+export type OpsProbeFeature = {
+  available: boolean;
+  reason?: string;
+};
+
+export type OpsProbeRunningInstance = {
+  node_id: number;
+  dnplayer_pid?: number | null;
+  vbox_pid?: number | null;
+  backend?: string;
+  com?: string;
+};
+
+export type OpsCoreProbeResponse = {
+  ok: boolean;
+  toolkit_configured: boolean;
+  bundle_version: string | null;
+  protocol_version: number | null;
+  disk_tx_protocol_version: number | null;
+  python_version: string | null;
+  python_version_ok: boolean;
+  com_baseline_matched: boolean | null;
+  job_breakaway_verified: BreakawayStatus | string;
+  checks: OpsProbeCheckItem[];
+  features: Record<string, OpsProbeFeature>;
+  verified_runtime_mode: OpsVerifiedRuntimeMode;
+  active_service: Record<string, unknown> | null;
+  running_instances: OpsProbeRunningInstance[];
+  pending_recovery: string[];
+};
+
+export type OpsAdblockKeyStatus = {
+  key: string;
+  present: boolean;
+  value: unknown;
+  expected: unknown;
+  match: boolean;
+};
+
+export type OpsFirewallRuleStatus = {
+  name: string;
+  expectedProgram: string;
+  program: string[];
+  exists: boolean;
+  programMatched: boolean;
+  enabled: boolean;
+  direction: string;
+  action: string;
+  match: boolean;
+};
+
+export type OpsAdblockAuditResponse = {
+  config_applied: boolean;
+  keys: Array<Record<string, unknown>>;
+  ledger_present: boolean;
+  firewall: {
+    supported: boolean;
+    rules: Array<Record<string, unknown>>;
+    apply_uac_command: string;
+    remove_uac_command: string;
+  };
+  boundary_note: string;
+  verified_runtime_mode: OpsVerifiedRuntimeMode;
+};
+
+export type OpsAdblockConflictItem = {
+  key: string;
+  present?: boolean;
+  current_json?: string | null;
+  applied_json?: string | null;
+};
+
+export type GuestTrimAction = "audit" | "apply" | "restore" | "reenforce";
+export type GuestTrimTier = 1 | 2 | 3;
+
+export type NodeGuestTrimSummary = {
+  jobId: string;
+  targetKey: string;
+  nodeId: number;
+  action: string;
+  tier: number | null;
+  state: OpsState;
+  timestamp: string;
+  errorMessage: string | null;
+};
+
+/* -------------------------------------------------------------------------- */
+/* Stage 6B — Artifact Library, Distribution & Quick Maintenance              */
+/* -------------------------------------------------------------------------- */
+
+export type ArtifactKind = "apk" | "xsp" | "lua";
+
+export type ApkToolsStatus = {
+  available: boolean;
+  missing: string[];
+};
+
+export type ArtifactApkMetadata = {
+  package_name: string;
+  version_code: number;
+  version_name: string;
+  min_sdk: number;
+  supported_abis: string[];
+  requested_permissions: string[];
+  signing_certificate_digest: string;
+  verified_for_api: number;
+};
+
+export type ArtifactScriptMetadata = {
+  script_ext: ".xsp" | ".lua";
+};
+
+export type ArtifactLatestDeployment = {
+  artifact_id: string;
+  core_id: string;
+  kind: string;
+  job_id: string;
+  target_key: string;
+  finished_at: string;
+  success_count: number;
+};
+
+export type OpsArtifact = {
+  id: string;
+  kind: ArtifactKind;
+  display_name: string;
+  filename: string;
+  sha256: string;
+  size_bytes: number;
+  metadata: ArtifactApkMetadata | ArtifactScriptMetadata | Record<string, unknown>;
+  note: string;
+  uploaded_at: string;
+  latest_deployment: ArtifactLatestDeployment | null;
+};
+
+export type OpsArtifactsListResponse = {
+  items: OpsArtifact[];
+  apk_tools: ApkToolsStatus;
+};
+
+export type OpsArtifactUploadParams = {
+  file: Blob;
+  filename: string;
+  kind: ArtifactKind;
+  display_name?: string;
+  note?: string;
+  signal?: AbortSignal;
+};
+
+export type ArtifactPrefetchResult = {
+  ok: boolean;
+  artifact_id: string;
+  sha256: string;
+  size_bytes: number;
+  cache_hit: boolean;
+};
+
+export type ApkPermissionStatus =
+  | "granted"
+  | "skipped_not_requested"
+  | "skipped_unsupported_api"
+  | "failed";
+
+export type ApkPermissionEntry = {
+  status: ApkPermissionStatus;
+  message?: string;
+};
+
+export type ApkInstallRequestOptions = {
+  grant_basic_permissions?: boolean;
+  check_or_enable_root?: boolean;
+  confirm_enable_instance_root?: boolean;
+  auto_grant_root_dialog?: boolean;
+  concurrency?: number;
+};
+
+export type AppSuGrantStatus =
+  | "instance_root_disabled"
+  | "requires_first_manual_confirm"
+  | "remembered_unverified"
+  | "auto_granted_and_remembered"
+  | "auto_grant_failed";
+
+export type AutoGrantRootOutcome =
+  | "instance_root_disabled"
+  | "adb_root_unavailable"
+  | "budget_exhausted"
+  | "cancelled"
+  | "launcher_not_found"
+  | "dialog_not_triggered"
+  | "dialog_mismatch"
+  | "timed_out"
+  | "command_failed"
+  | "verification_failed"
+  | "granted_and_remembered"
+  | "allow_clicked_unverified";
+
+export type ApkRootState = {
+  instance_root_mode: boolean;
+  adb_root_uid0: boolean;
+  app_su_grant_status: AppSuGrantStatus | (string & {});
+  executor_preferred_backend: string | null;
+  auto_grant_attempted?: boolean;
+  auto_grant_outcome?: AutoGrantRootOutcome | (string & {}) | null;
+  auto_grant_detail?: string | null;
+};
+
+export type OpsRootReceipt = ApkRootState;
+
+export type ApkInstallResult = {
+  ok: boolean;
+  artifact_id: string;
+  sha256: string;
+  package_name: string;
+  version_code: number;
+  version_name: string;
+  last_update_time: string | null;
+  device_api: number;
+  device_abis: string[];
+  signing_certificate_digest: string;
+  reinstalled: boolean;
+  permissions: Record<string, ApkPermissionEntry>;
+  root: ApkRootState | null;
+};
+
+export type ExecutorScriptVerificationChannel = "run_as" | "adb_root";
+export type ExecutorSelinuxMode = "disabled" | "enforcing" | "permissive" | "unknown";
+
+export type ExecutorScriptPushResult = {
+  ok: boolean;
+  artifact_id: string;
+  sha256: string;
+  target_path: string;
+  selected_script: string | null;
+  selection_changed: boolean;
+  duplicate_copies_preserved: string[];
+  duplicate_copies_removed: string[];
+  verification_channel: ExecutorScriptVerificationChannel;
+  uid_gid: string;
+  mode: string;
+  selinux_mode: ExecutorSelinuxMode;
+  selinux_context: string | null;
+};
+
+export type OpsCreatorMode = "apk" | "script" | "guest_trim" | "disk_compact";
+
+/* -------------------------------------------------------------------------- */
+/* Stage 8B — Disk Audit, Compact, Schedule & Controlled Backup Cleanup       */
+/* -------------------------------------------------------------------------- */
+
+export type DiskType = "data.vmdk" | "sdcard.vmdk" | "system.vmdk";
+export type CompactableDiskType = "data.vmdk" | "sdcard.vmdk";
+export type DiskShutdownMode = "soft_drain" | "graceful_now";
+export type DiskActionMode = "disk_audit" | "disk_compact";
+export type DiskBackupKind = "compact_bak" | "pre_fsck";
+export type DiskBackupStatus = "retained" | "cleaned" | "missing";
+
+export type DiskIdentity = {
+  size: number;
+  mtime_ns: number;
+  vbox_creation_uuid?: string | null;
+  vbox_mod_uuid?: string | null;
+  header_sha256?: string | null;
+};
+
+export type DiskLastAudit = {
+  audited_at: string;
+  projected_savings_bytes: number | null;
+  status: string;
+  refusal_code?: string | null;
+  error?: string | null;
+  bytes_before?: number | null;
+  bytes_after?: number | null;
+  savings_bytes?: number | null;
+  ext4_dirty?: boolean | null;
+  duplicate_gte_sectors?: number | null;
+  duplicate_gte_proven_single_live?: boolean | null;
+  decision_point?: string | null;
+  tx_id?: string | null;
+  [key: string]: unknown;
+};
+
+export type DiskEntryRow = {
+  node_id: number;
+  vm_uuid: string;
+  disk_type: DiskType | string;
+  disk_path: string;
+  size_bytes: number;
+  last_audit?: DiskLastAudit | null;
+};
+
+export type NodeDiskRow = {
+  node_id: number;
+  vm_uuid: string;
+  running: boolean | null;
+  disks: DiskEntryRow[];
+};
+
+export type DiskVolumeInfo = {
+  free_bytes: number | null;
+  total_bytes: number | null;
+  fs_type: string | null;
+};
+
+export type DiskKpiSummary = {
+  total_disk_bytes: number | null;
+  last_projected_savings_bytes: number | null;
+  logical_saved_bytes: number;
+  retained_backup_bytes: number;
+  cumulative_net_freed_bytes: number;
+};
+
+export type DiskScheduleState = {
+  next_window: string | null;
+  last_cycle_key: string | null;
+  blocked_reason: string | null;
+  active_job_id: string | null;
+};
+
+export type DiskBackupRow = {
+  id: string;
+  source_item_id: string;
+  core_id: string;
+  node_id: number;
+  vm_uuid: string;
+  disk_type: CompactableDiskType | string;
+  source_disk_path: string;
+  source_identity: DiskIdentity | Record<string, unknown>;
+  replaced_identity: DiskIdentity | Record<string, unknown>;
+  post_replace_boot_verified: boolean;
+  post_replace_boot_verified_at: string | null;
+  backup_kind: DiskBackupKind | string;
+  host_rel_key: string;
+  size_bytes: number;
+  allocated_bytes: number;
+  verified: boolean;
+  status: DiskBackupStatus | string;
+  created_at: string;
+  cleaned_at: string | null;
+};
+
+export type CoreDisksResponse = {
+  core_id: string;
+  online: boolean;
+  toolkit_disk_tx_protocol_version: number | null;
+  volume: DiskVolumeInfo;
+  kpi: DiskKpiSummary;
+  schedule: DiskCompactScheduleConfig;
+  schedule_state: DiskScheduleState;
+  nodes: NodeDiskRow[];
+  backups: DiskBackupRow[];
+};
+
+export type DiskLedger = {
+  logical_saved_bytes: number;
+  retained_backup_bytes: number;
+  net_volume_freed_bytes: number;
+  system_allocated_saved_bytes: number;
+};
+
+export type DiskResultRow = {
+  node_id?: number;
+  vm_uuid?: string;
+  disk_type?: string;
+  disk_path?: string;
+  status: string;
+  refusal_code?: string | null;
+  error?: string | null;
+  bytes_before?: number | null;
+  bytes_after?: number | null;
+  savings_bytes?: number | null;
+  ext4_dirty?: boolean | null;
+  duplicate_gte_sectors?: number | null;
+  duplicate_gte_proven_single_live?: boolean | null;
+  decision_point?: string | null;
+  tx_id?: string | null;
+};
+
+export type DiskCompactResult = {
+  schema_version: number;
+  tool: string;
+  action: "Audit" | "Compact" | "Recover" | string;
+  ok: boolean;
+  summary?: Record<string, unknown>;
+  disks: DiskResultRow[];
+  backups_created: Array<Record<string, unknown>>;
+  ledger: DiskLedger;
+  error_code?: string | null;
+  error?: string | null;
+  recovery_required: boolean;
+  disk_publication_at?: string | null;
+};
+
+export type DiskBackupCleanupResult = {
+  ok: boolean;
+  backup_id: string;
+  status: "cleaned" | "missing" | string;
+  freed_bytes: number;
+};
+
+export type DiskFrozenTarget = {
+  node_id?: number;
+  vm_uuid?: string;
+  disk_type?: string;
+  disk_path?: string;
+  host_rel_key?: string;
+  backup_kind?: string;
+};

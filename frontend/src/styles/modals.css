@@ -704,6 +704,39 @@
   border-bottom: 1px solid var(--line);
 }
 
+/* NodeModal Quick Maintenance Entry Group (Stage 6B) */
+.node-quick-ops-target {
+  font-size: 11px;
+  color: var(--faint);
+}
+
+.node-quick-ops-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 138px), 1fr));
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.node-quick-ops-btn {
+  width: 100%;
+  justify-content: center;
+  white-space: nowrap;
+  font-size: 12.5px;
+  min-height: 34px;
+  padding: 0 10px;
+}
+
+.node-quick-ops-btn.is-placeholder {
+  border-style: dashed;
+  color: var(--faint);
+}
+
+.node-quick-ops-note {
+  margin: 7px 0 0;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
 .node-route-switch-current {
   padding: 9px 11px;
   border: 1px solid var(--line);

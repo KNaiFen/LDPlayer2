@@ -13,7 +13,7 @@ from ldplayer2_core.config import ScheduleWindow
 from ldplayer2_core.events import NodeEventType
 from ldplayer2_core.remote_commands import RemoteCoreError
 from ldplayer2_core.sqlite_helpers import flush_sqlite_background_writes
-from ldplayer2_core.task_center import NodeTombstone, TaskCenter
+from ldplayer2_core.task_center import MaintenanceConflict, NodeTombstone, TaskCenter
 from tests.helpers import FakeCommands, fast_node_sleep, frozen_datetime, make_config
 
 
@@ -194,7 +194,11 @@ class SchedulerExitTests(unittest.IsolatedAsyncioTestCase):
                 raise RuntimeError("other core stopped responding")
             available.add("late")
             await center.reconcile_emulator_status_once(refresh_windows=True)
-            await center.reboot_node(2)
+            with self.assertRaisesRegex(MaintenanceConflict, "core_action"):
+                await center.reboot_node(2)
+            # Simulate a late state notification while the batch stop is in flight.
+            center.actors["default:2"].reset_after_quitall()
+            self.mark_running(center, "default:2")
             await quitall(core_id=core_id)
 
         center.stop_requested = True
@@ -366,6 +370,7 @@ class SchedulerExitTests(unittest.IsolatedAsyncioTestCase):
                     deadline = NOW + timedelta(minutes=30)
                     if action == "patch":
                         self.mark_running(center)
+                        self.commands.running.discard((node.core_id, node.node_id))
                         node.update_state(
                             death_time=deadline, run_window_key=window.key, run_occurrence_date=window.occurrence_date.isoformat(),
                             run_active_tasks=list(active_tasks),
@@ -451,7 +456,7 @@ class SchedulerExitTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(("quit", "default", 2), self.commands.calls)
                     self.assertTrue(center.nodes["default:1"].status)
                     await check()
-                self.assertEqual(sampled, ["other", "default", "other"])
+                    self.assertEqual(sampled, ["other", "default", "other", "default", "other"])
                 self.assertEqual(self.commands.calls.count(("launch", "default", 1)), 1)
 
     async def test_missing_scheduled_emulator_releases_slot_without_execution_error(self) -> None:

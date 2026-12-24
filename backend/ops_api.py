@@ -1,0 +1,385 @@
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime
+from hashlib import sha256
+import re
+import sqlite3
+from typing import Any, Callable, Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from pydantic import BaseModel, Field, ValidationError, field_validator
+from starlette.websockets import WebSocketDisconnect
+
+from ldplayer2_core.android_sdk import AndroidSDK, ArtifactError
+from ldplayer2_core.diagnostics import BATCH_LIMIT, DiagnosticStore, committed, diagnostic_event, utc_text
+from ldplayer2_core.identity import validate_core_id
+from ldplayer2_core.logger import log
+from ldplayer2_core.remote_commands import CoreConnection, RemoteCoreError, RemoteCoreRegistry
+from ldplayer2_core.supervision import FAULT_STATES, SubsystemSupervisor
+from .artifacts import CORE_DOWNLOAD_ROUTE
+from .ops_service import JobStatus, OpsRequest, OpsService, RecoverRequest
+
+
+CORE_PROCESS_RESTART_ENABLED = True
+PROCESS_RESTART_DISABLED = "Core 进程重启尚未开放：实验机 VM 与 Vulkan SVC 脱离监督 Job 的存活验收未通过"
+CoreState = Literal["healthy", "degraded", "restarting", "failed", "stopped"]
+_HOST_MEMORY_KEYS = ("phys_total_mib", "phys_avail_mib", "phys_used_mib", "commit_total_mib",
+                     "commit_limit_mib", "core_running_vms", "headroom_additional_vms",
+                     "estimated_safe_max_vms", "per_vm_budget_mib", "host_reserve_mib")
+
+
+def _validated_host_memory(value: Any) -> dict | None:
+    if not isinstance(value, dict) or any(type(value.get(key)) is not int or value[key] < 0
+                                           for key in _HOST_MEMORY_KEYS):
+        return None
+    total, available, used = (value[key] for key in ("phys_total_mib", "phys_avail_mib", "phys_used_mib"))
+    if available > total or used != total - available or value["per_vm_budget_mib"] <= 0:
+        return None
+    return {key: value[key] for key in _HOST_MEMORY_KEYS}
+
+
+class SubsystemHealth(BaseModel):
+    name: str = Field(max_length=80, pattern=r"^[a-z][a-z0-9_]*$")
+    generation: int = Field(ge=0)
+    state: CoreState
+    last_progress_utc: str | None = Field(max_length=40)
+    expected_wake_at: str | None = Field(max_length=40)
+    restart_count: int = Field(ge=0)
+    last_error: str | None = Field(max_length=16384)
+    queue_depth: int = Field(ge=0)
+    detail: str = Field(max_length=4096)
+
+    @field_validator("last_progress_utc", "expected_wake_at")
+    @classmethod
+    def require_zoned_time(cls, value: str | None) -> str | None:
+        if value is not None and datetime.fromisoformat(value).utcoffset() is None:
+            raise ValueError("health timestamp must include an offset")
+        return value
+
+
+class RestartRequest(BaseModel):
+    confirm: Literal[True]
+    reason: str | None = Field(default=None, max_length=500)
+
+    @field_validator("confirm", mode="before")
+    @classmethod
+    def require_true(cls, value: Any) -> bool:
+        if value is not True:
+            raise ValueError("confirm must be true")
+        return True
+
+
+class ExportRequest(BaseModel):
+    hours: int = Field(default=24, ge=1, le=168)
+    core_ids: list[str] | None = Field(default=None, max_length=200)
+    include_logs: bool = True
+
+
+class OpsRuntime:
+    def __init__(self, store: DiagnosticStore, supervisor: SubsystemSupervisor, jobs: OpsService | None = None) -> None:
+        self.store = store
+        self.supervisor = supervisor
+        self.jobs = jobs
+        self.dropped: dict[str, tuple[str, int, int]] = {}
+
+    def core_health(self, registry: RemoteCoreRegistry) -> dict:
+        cores = {}
+        for core in registry.config.cores:
+            connection = registry.connections.get(core.id)
+            online = connection is not None and registry.is_current_connection(connection)
+            heartbeat = connection.capabilities.get("heartbeat") if online else None
+            heartbeat = heartbeat if isinstance(heartbeat, dict) else {}
+            host_memory = _validated_host_memory(heartbeat.get("host_memory"))
+            checks = heartbeat.get("job_breakaway_verified")
+            checks = checks if isinstance(checks, dict) else {}
+            probe = checks.get("core_vm_launch")
+            if probe not in ("verified", "not_required", "blocked"):
+                probe = "blocked"
+            svc = checks.get("start_runtime_svc", "not_configured")
+            if svc not in ("verified", "not_required", "blocked", "not_configured"):
+                svc = "blocked"
+            aggregate = "blocked" if core.ops.performance_mode.enabled and svc not in (
+                "verified", "not_required") else probe
+            subsystems = []
+            raw = heartbeat.get("subsystems")
+            if isinstance(raw, list):
+                for item in raw[:32]:
+                    try:
+                        health = SubsystemHealth.model_validate(item).model_dump()
+                    except ValidationError:
+                        continue
+                    for key in ("last_error", "detail", "last_progress_utc", "expected_wake_at"):
+                        if health[key]:
+                            health[key] = self.store.redact.text(health[key])
+                    subsystems.append(health)
+            cores[core.id] = {"online": online, "subsystems": subsystems,
+                              "host_memory": host_memory,
+                              "unknown_running_vms": heartbeat.get("unknown_running_vms"),
+                              "last_boot_flow": heartbeat.get("last_boot_flow"),
+                              "performance_mode_enabled": core.ops.performance_mode.enabled,
+                              "job_breakaway_verified": {
+                "status": aggregate, "core_vm_launch": probe, "start_runtime_svc": svc,
+            }}
+        return cores
+
+    async def health(self, registry: RemoteCoreRegistry, since_id: int | None = None) -> dict:
+        backend, cores = self.supervisor.snapshots(), self.core_health(registry)
+        for item in backend:
+            if item["name"] == "diagnostics":
+                item.update(state="healthy" if self.store.healthy else "degraded", queue_depth=self.store.queue_depth(),
+                            generation=1, last_progress_utc=self.store.last_progress_utc, last_error=self.store.last_error,
+                            detail=f"write_errors={self.store.write_errors}")
+        statuses = [item["state"] for item in backend]
+        for core in cores.values():
+            statuses.extend(item["state"] for item in core["subsystems"])
+        faults = sum(state in FAULT_STATES for state in statuses)
+        try:
+            latest, errors = await asyncio.to_thread(self.store.health_counts, since_id)
+        except (OSError, sqlite3.Error):
+            latest, errors = 0, 0
+        status = "failed" if "failed" in statuses else "degraded" if faults or any(
+            not core["online"] or core["job_breakaway_verified"]["status"] == "blocked" for core in cores.values()
+        ) else "healthy"
+        result = {"status": status, "unread_baseline_latest_id": latest, "faulted_subsystems": faults,
+                  "recovery_required_jobs": self.jobs.store.counts()["recovery_required_jobs"] if self.jobs else 0,
+                  "core_process_restart_enabled": CORE_PROCESS_RESTART_ENABLED, "backend": backend, "cores": cores}
+        if since_id is not None:
+            result["error_count_since"] = errors
+        return result
+
+    async def receive_batch(self, registry: RemoteCoreRegistry, connection: CoreConnection, payload: Any) -> None:
+        if not registry.is_current_connection(connection) or not isinstance(payload, dict):
+            return
+        core_id = connection.core_id
+        raw = payload.get("events")
+        dropped_count = payload.get("dropped_count")
+        if (payload.get("core_id") != core_id or not isinstance(raw, list) or not 1 <= len(raw) <= BATCH_LIMIT
+                or type(dropped_count) is not int or not 0 <= dropped_count <= 2**63 - 1):
+            return
+        try:
+            window = payload.get("dropped_window")
+            if dropped_count:
+                if not isinstance(window, dict):
+                    return
+                first = datetime.fromisoformat(window["first_utc"])
+                last = datetime.fromisoformat(window["last_utc"])
+                if first.utcoffset() is None or last.utcoffset() is None or first > last:
+                    return
+            elif window is not None:
+                return
+            if any(not isinstance(event, dict) for event in raw):
+                return
+            events = [diagnostic_event(event, self.store.redact, origin="core", core_id=core_id) for event in raw]
+        except (TypeError, KeyError, ValueError, OverflowError):
+            return
+        last_event_id = raw[-1]["event_id"]
+        for event in events:
+            if self.store.redact.text(event["event_id"]) != event["event_id"]:
+                event["event_id"] = sha256(event["event_id"].encode()).hexdigest()
+        session = last_event_id.partition(":")[0]
+        if not await committed(self.store.enqueue(events)):
+            return
+        try:
+            async with asyncio.timeout(5), connection.send_lock:
+                if not registry.is_current_connection(connection):
+                    return
+                previous_session, previous_count, total = self.dropped.get(core_id, (session, 0, 0))
+                if previous_session != session:
+                    previous_count = 0
+                current_count = max(previous_count, dropped_count)
+                self.dropped[core_id] = (session, current_count, total + current_count - previous_count)
+                await connection.websocket.send_json({"type": "core.diagnostics.ack", "payload": {"last_event_id": last_event_id}})
+        except (OSError, RuntimeError, WebSocketDisconnect) as error:
+            log.bind(subsystem="diagnostics", core_id=core_id, local_only=True).warning(
+                "could not ACK Core diagnostic batch: {}", type(error).__name__,
+            )
+
+
+def make_artifact_download_router(runtime, registry):
+    router = APIRouter()
+
+    @router.get(CORE_DOWNLOAD_ROUTE)
+    async def core_download(core_id: str, artifact_id: str, request: Request) -> Response:
+        token = request.headers.get("X-Core-Token", "")
+        if not token or not token.isascii() or not registry().authenticate(core_id, token):
+            raise ArtifactError("invalid_core_token", "Core Token 无效", 401)
+        service = runtime()
+        if service is None or service.jobs is None:
+            raise HTTPException(503, "maintenance service unavailable")
+        return service.jobs.artifacts.download(core_id, artifact_id)
+
+    return router
+
+
+def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable[[], RemoteCoreRegistry], auth: Callable):
+    router = APIRouter(prefix="/ops", dependencies=[Depends(auth)])
+
+    def active() -> OpsRuntime:
+        if (service := runtime()) is None:
+            raise HTTPException(503, "diagnostics unavailable")
+        return service
+
+    def jobs() -> OpsService:
+        if (service := active().jobs) is None:
+            raise HTTPException(503, "maintenance service unavailable")
+        return service
+
+    @router.get("/artifacts")
+    async def list_artifacts() -> dict:
+        return {"items": jobs().store.list_artifacts(), "apk_tools": AndroidSDK.discover().status}
+
+    @router.post("/artifacts", status_code=201)
+    async def upload_artifact(
+        request: Request, filename: str = Query(min_length=1, max_length=180),
+        kind: Literal["apk", "xsp", "lua"] = Query(),
+        note: str = Query("", max_length=500),
+        display_name: str | None = Query(None, min_length=1, max_length=120),
+    ) -> dict:
+        return await jobs().artifacts.upload(request, filename=filename, kind=kind, note=note, display_name=display_name)
+
+    @router.delete("/artifacts/{artifact_id}", status_code=204)
+    async def delete_artifact(artifact_id: str) -> Response:
+        jobs().artifacts.delete(artifact_id)
+        return Response(status_code=204)
+
+    @router.get("/summary")
+    async def summary() -> dict:
+        return jobs().summary()
+
+    @router.post("/cores/{core_id}/probe")
+    async def probe_core(core_id: str) -> dict:
+        return await jobs().inspect(core_id, "probe")
+
+    @router.get("/cores/{core_id}/adblock")
+    async def audit_adblock(core_id: str) -> dict:
+        return await jobs().inspect(core_id, "adblock")
+
+    @router.get("/cores/{core_id}/disks")
+    async def core_disks(core_id: str) -> dict:
+        return await jobs().disks(core_id)
+
+    @router.post("/jobs/preview")
+    async def preview(payload: OpsRequest) -> dict:
+        return await jobs().preview(payload)
+
+    @router.post("/jobs", status_code=202)
+    async def submit(payload: OpsRequest) -> dict:
+        return await jobs().submit(payload)
+
+    @router.get("/jobs")
+    async def list_jobs(core_id: str | None = None, kind: str | None = None, status: JobStatus | None = None,
+                        limit: int = Query(50, ge=1, le=200),
+                        cursor: int | None = Query(None, ge=1, le=2**63 - 1)) -> dict:
+        return jobs().store.list(core_id=core_id, kind=kind, status=status, limit=limit, cursor=cursor)
+
+    @router.get("/jobs/{job_id}")
+    async def get_job(job_id: str) -> dict:
+        return jobs().get(job_id)
+
+    @router.post("/jobs/{job_id}/cancel", status_code=202)
+    async def cancel_job(job_id: str) -> dict:
+        return jobs().cancel(job_id)
+
+    @router.post("/jobs/{job_id}/recover")
+    async def recover_job(job_id: str, payload: RecoverRequest = RecoverRequest()) -> dict:
+        return await jobs().recover(job_id, payload.scope)
+
+    @router.post("/jobs/{job_id}/retry", status_code=202)
+    async def retry_job(job_id: str) -> dict:
+        return await jobs().retry(job_id)
+
+    @router.get("/health")
+    async def health(since_id: int | None = Query(None, ge=0, le=2**63 - 1)) -> dict:
+        return await active().health(registry(), since_id)
+
+    @router.post("/health/{scope}/{component}/restart", status_code=202)
+    async def restart(scope: str, component: str, payload: RestartRequest) -> dict:
+        if component == "process" and not CORE_PROCESS_RESTART_ENABLED:
+            raise HTTPException(409, PROCESS_RESTART_DISABLED)
+        service = active()
+        if scope == "backend":
+            if not service.supervisor.restartable(component):
+                raise HTTPException(404, "unknown or non-restartable subsystem")
+            accepted = service.supervisor.restart(component)
+        else:
+            cores = registry()
+            entry = service.core_health(cores).get(scope)
+            if entry is None:
+                raise HTTPException(404, "unknown core")
+            if not entry["online"]:
+                raise HTTPException(409, "core is offline")
+            if component == "process":
+                probe = entry["job_breakaway_verified"]
+                eligible = ("verified", "not_required")
+                if probe["core_vm_launch"] not in eligible:
+                    raise HTTPException(409, "Core 虚拟机启动路径未通过 Breakaway 核验")
+                if entry["performance_mode_enabled"] and probe["start_runtime_svc"] not in eligible:
+                    raise HTTPException(409, "Vulkan SVC 启动路径未通过 Breakaway 核验")
+                unknown = entry["unknown_running_vms"]
+                if unknown is not False:
+                    raise HTTPException(409, "存在归属不明的运行中实例，拒绝重启" if unknown is True else
+                                        "尚未确认运行中实例归属状态，拒绝重启")
+            if not re.fullmatch(r"[a-z][a-z0-9_]{0,79}", component):
+                raise HTTPException(404, "unknown or non-restartable subsystem")
+            try:
+                result = await cores.request(scope, "ops_restart_subsystem", {"component": component},
+                                             timeout=60 if component == "process" else 10,
+                                             allow_test_mode=True)
+            except RemoteCoreError as error:
+                raise HTTPException(503, "core did not accept subsystem restart") from error
+            if not isinstance(result, dict) or "accepted" not in result:
+                raise HTTPException(503, "core did not accept subsystem restart")
+            if result.get("unknown"):
+                raise HTTPException(404, "unknown or non-restartable subsystem")
+            if component == "process" and result.get("reason"):
+                raise HTTPException(409, result["reason"])
+            accepted = result.get("accepted") is True
+        if not accepted:
+            raise HTTPException(409, "subsystem replacement already in progress or previous generation still running")
+        service.store.emit({"level": "WARNING", "timestamp_utc": utc_text(), "subsystem": component,
+                            "core_id": "" if scope == "backend" else scope,
+                            "message": f"manual subsystem restart accepted: {payload.reason or '(no reason)'}"})
+        return {"accepted": True, "scope": scope, "component": component}
+
+    @router.get("/logs")
+    async def logs(origin: Literal["backend", "core"] | None = None, core_id: str | None = None,
+                   level: Literal["WARNING", "ERROR", "CRITICAL"] | None = None,
+                   subsystem: str | None = None, node_id: int | None = Query(None, ge=0, le=2**63 - 1),
+                   job_id: str | None = None, q: str | None = Query(None, max_length=500),
+                   aggregate: bool = False, limit: int = Query(50, ge=1, le=200), cursor: str | None = None) -> dict:
+        service = active()
+        filters = dict(origin=origin, core_id=core_id, level=level, subsystem=subsystem, node_id=node_id, job_id=job_id, q=q)
+        try:
+            result = await asyncio.to_thread(service.store.query, filters=filters, limit=limit, cursor=cursor, aggregate=aggregate)
+        except ValueError as error:
+            raise HTTPException(422, "invalid diagnostic cursor") from error
+        except (OSError, sqlite3.Error) as error:
+            raise HTTPException(503, "diagnostic log storage unavailable") from error
+        result["total_dropped_core_events"] = sum(total for _, _, total in service.dropped.values())
+        return result
+
+    @router.post("/diagnostics/export")
+    async def export(payload: ExportRequest = ExportRequest()) -> Response:
+        service = active()
+        try:
+            core_ids = None if payload.core_ids is None else [validate_core_id(item) for item in payload.core_ids]
+        except ValueError as error:
+            raise HTTPException(422, "invalid core_id") from error
+        snapshot = await service.health(registry())
+        if core_ids is not None:
+            snapshot["cores"] = {key: value for key, value in snapshot["cores"].items() if key in core_ids}
+        try:
+            data = await asyncio.to_thread(
+                service.store.export, snapshot, hours=payload.hours, core_ids=core_ids, include_logs=payload.include_logs,
+                recent_jobs=service.jobs.recent(payload.hours, core_ids) if service.jobs else None,
+                toolkit_probes={key: value for key, value in service.jobs.toolkit_probes.items()
+                                if core_ids is None or key in core_ids} if service.jobs else None,
+            )
+        except (OSError, sqlite3.Error) as error:
+            raise HTTPException(503, "diagnostic log storage unavailable") from error
+        return Response(data, media_type="application/zip", headers={
+            "Content-Disposition": 'attachment; filename="ldplayer2-diagnostics.zip"', "Cache-Control": "no-store",
+        })
+
+    return router

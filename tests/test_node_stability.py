@@ -245,6 +245,7 @@ class NodeStabilityTaskCenterTests(unittest.IsolatedAsyncioTestCase):
     async def test_cancelled_reboot_has_no_confirmed_stability_event(self) -> None:
         commands = FakeCommands(self.config)
         center = TaskCenter(commands=commands, config=self.config)
+        await center._running_indexes_by_core()
         actor = center.actors[NODE]
         started = asyncio.Event()
 

@@ -178,7 +178,8 @@ class CoreAgentLoggingTests(unittest.IsolatedAsyncioTestCase):
         })
         if agent._cpu_affinity_tasks:
             await asyncio.gather(*agent._cpu_affinity_tasks.values())
-        await agent._send_heartbeat(websocket)
+        with patch.object(agent.runtime, "unknown_vms", return_value=False):
+            await agent._send_heartbeat(websocket)
 
         self.assertEqual(websocket.sent[0]["payload"]["cpu_affinity"]["status"], "scheduled")  # type: ignore[index]
         self.assertEqual(agent.last_command_status["cpu_affinity"]["status"], "applied")

@@ -267,6 +267,30 @@
   margin: 0;
 }
 
+/* Intermediate desktop widths: keep 5 tabs + health badge + sync status on one crisp line */
+@media (max-width: 1120px) and (min-width: 768px) {
+  .topbar-inner {
+    padding: 0 18px;
+    gap: 12px;
+  }
+
+  .topbar-leading {
+    gap: 18px;
+  }
+
+  .console-nav {
+    gap: 18px;
+  }
+
+  .sync-status-full {
+    display: none;
+  }
+
+  .sync-status-compact {
+    display: inline;
+  }
+}
+
 /* Mobile Bottom Tab Bar (< 768px) */
 @media (max-width: 767px) {
   .main-panel {
@@ -274,12 +298,12 @@
   }
 
   .topbar-inner {
-    padding: 0 16px;
-    gap: 10px;
+    padding: 0 12px;
+    gap: 8px;
   }
 
   .topbar-leading {
-    gap: 10px;
+    gap: 8px;
   }
 
   .brand-wordmark {
@@ -295,7 +319,7 @@
     bottom: 0;
     z-index: 60;
     display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-template-columns: repeat(6, minmax(0, 1fr));
     height: calc(56px + env(safe-area-inset-bottom));
     padding-bottom: env(safe-area-inset-bottom);
     background: var(--topbar-bg-solid);
@@ -368,9 +392,15 @@
   }
 }
 
-@media (max-width: 389px) {
+@media (max-width: 540px) {
+  .brand-wordmark > span {
+    display: none;
+  }
+}
+
+@media (max-width: 420px) {
   .sync-status {
-    padding: 0 8px;
+    padding: 0 7px;
   }
 
   .sync-status-compact {

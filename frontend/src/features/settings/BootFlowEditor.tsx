@@ -289,15 +289,15 @@ export function BootFlowEditor({
             <div className="boot-flow-step-fields">
               <div className="boot-flow-grid">
                 <TextField
-                  label="游戏包名"
+                  label="游戏包名（多渠道逗号分隔）"
                   value={bootFlow.game_package}
-                  placeholder="com.tanyu.cjhwy"
+                  placeholder="com.tanyu.cjhwy, com.tanyu.cjhwy.*"
                   onChange={(value) => onChange({ game_package: value })}
                 />
                 <TextField
                   label="启动 Activity（可选）"
                   value={bootFlow.game_activity}
-                  placeholder="留空自动解析"
+                  placeholder="留空自动解析（多渠道建议留空）"
                   onChange={(value) => onChange({ game_activity: value })}
                 />
                 <label className="field-line compact-field">

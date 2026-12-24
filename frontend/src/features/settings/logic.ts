@@ -172,9 +172,64 @@ const VALID_BOOT_FLOW_SCRIPT_TRIGGER_MODES = new Set<string>(
 
 export const BOOT_FLOW_MAX_TAP_STEPS = 8;
 export const BOOT_FLOW_MAX_READY_HASHES = 16;
+export const BOOT_FLOW_MAX_GAME_PACKAGES = 16;
 
 const ANDROID_PACKAGE_PATTERN = /^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+$/;
+const ANDROID_PACKAGE_WILDCARD_PATTERN = /^[A-Za-z0-9_.*]+$/;
+const GAME_PACKAGE_SPLIT_PATTERN = /[,，\r\n]+/;
 const ANDROID_ACTIVITY_PATTERN = /^[A-Za-z0-9_./$]{1,192}$/;
+
+function isValidGamePackageToken(token: string): boolean {
+  if (!token || token.length > 128) return false;
+  if (token.includes("*")) {
+    if (
+      !ANDROID_PACKAGE_WILDCARD_PATTERN.test(token)
+      || token.includes("..")
+      || token.includes("**")
+      || token.startsWith(".")
+      || token.endsWith(".")
+    ) {
+      return false;
+    }
+    const alnumCount = (token.match(/[A-Za-z0-9]/g) ?? []).length;
+    return alnumCount >= 3;
+  }
+  return ANDROID_PACKAGE_PATTERN.test(token);
+}
+
+export function parseGamePackagePatterns(raw: string): {
+  patterns: string[];
+  invalid: string[];
+  tooMany: boolean;
+} {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { patterns: [], invalid: [], tooMany: false };
+  }
+  const patterns: string[] = [];
+  const seen = new Set<string>();
+  const invalid: string[] = [];
+  for (const part of trimmed.split(GAME_PACKAGE_SPLIT_PATTERN)) {
+    const token = part.trim();
+    if (!token) continue;
+    if (!isValidGamePackageToken(token)) {
+      invalid.push(token);
+      continue;
+    }
+    if (!seen.has(token)) {
+      seen.add(token);
+      patterns.push(token);
+    }
+  }
+  if (patterns.length === 0 && invalid.length === 0) {
+    invalid.push(trimmed);
+  }
+  return {
+    patterns,
+    invalid,
+    tooMany: patterns.length > BOOT_FLOW_MAX_GAME_PACKAGES,
+  };
+}
 
 export type BootFlowWarningCode =
   | "headless_requires_perf_and_toolkit"
@@ -372,7 +427,14 @@ export function normalizeBootFlowConfig(raw?: Partial<BootFlowConfig> | null): B
       src.executor_ready_delay_seconds,
       defaults.executor_ready_delay_seconds,
     ),
-    game_package: typeof src.game_package === "string" ? src.game_package.trim() : defaults.game_package,
+    game_package: typeof src.game_package === "string"
+      ? (() => {
+        const parsed = parseGamePackagePatterns(src.game_package);
+        return parsed.invalid.length === 0 && !parsed.tooMany
+          ? parsed.patterns.join(", ")
+          : src.game_package.trim();
+      })()
+      : defaults.game_package,
     game_activity: typeof src.game_activity === "string" ? src.game_activity.trim() : defaults.game_activity,
     game_wait_mode: gameWaitMode,
     game_wait_seconds: finiteNumberOr(src.game_wait_seconds, defaults.game_wait_seconds),
@@ -495,11 +557,19 @@ export function validateBootFlowConfig(
     "执行器包名",
     isManaged && (bootFlow.executor_enabled || bootFlow.script_trigger_mode === "executor_intent"),
   );
-  checkPkg(
-    bootFlow.game_package,
-    "游戏包名",
-    isManaged && bootFlow.game_wait_mode === "screen_match",
-  );
+  const trimmedGamePackage = bootFlow.game_package.trim();
+  if (!trimmedGamePackage) {
+    if (isManaged && bootFlow.game_wait_mode === "screen_match") {
+      errors.push("游戏包名不能为空");
+    }
+  } else {
+    const parsedGamePackages = parseGamePackagePatterns(trimmedGamePackage);
+    if (parsedGamePackages.invalid.length > 0) {
+      errors.push(`游戏包名格式不合法：${parsedGamePackages.invalid[0]}`);
+    } else if (parsedGamePackages.tooMany) {
+      errors.push(`游戏包名最多 ${BOOT_FLOW_MAX_GAME_PACKAGES} 项`);
+    }
+  }
 
   const trimmedActivity = bootFlow.game_activity.trim();
   if (trimmedActivity && !ANDROID_ACTIVITY_PATTERN.test(trimmedActivity)) {

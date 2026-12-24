@@ -64,6 +64,13 @@ class Stage2ConfigTests(unittest.TestCase):
         self.assertEqual(len(parse_boot_flow({"script_tap_steps": [{"x": 0, "y": 4096, "delay_ms": 30000}]
                                              * 8}).script_tap_steps), 8)
         self.assertEqual(len(parse_boot_flow({"game_activity": "A" * 192}).game_activity), 192)
+        multi = parse_boot_flow({
+            "game_package": "com.tanyu.cjhwy，com.tanyu.cjhwy.aligames\ncom.tanyu.cjhwy.* , com.tanyu.cjhwy",
+        })
+        self.assertEqual(
+            multi.game_package,
+            "com.tanyu.cjhwy, com.tanyu.cjhwy.aligames, com.tanyu.cjhwy.*",
+        )
         ready = parse_boot_flow({"mode": "managed", "game_wait_mode": "screen_match",
                                  "game_ready_region": "ready", "game_ready_hashes": ["H", "H"],
                                  "script_trigger_mode": "tap_sequence", "script_tap_steps": [
@@ -79,6 +86,9 @@ class Stage2ConfigTests(unittest.TestCase):
             {"script_tap_steps": [{"x": True, "y": 0}]},
             {"script_tap_steps": [{"x": 0, "y": 0, "delay_ms": 30001}]},
             {"proxy_package": "bad;package"}, {"executor_package": "a.b && shell"},
+            {"game_package": "*"}, {"game_package": "a.*"},
+            {"game_package": "com.tanyu.**"}, {"game_package": "com.tanyu..cjhwy"},
+            {"game_package": ", ,"}, {"game_package": ",".join(f"com.a.p{i}" for i in range(17))},
             {"game_activity": "Activity ; pm grant"}, {"game_ready_hashes": [""]},
             {"game_ready_hashes": [str(i) for i in range(17)]},
             {"script_tap_steps": [{"x": 0, "y": 0}] * 9},
@@ -265,6 +275,42 @@ class HeadlessRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await self.runtime.unknown_vms(sample=rows, processes=wild_broker))
             wild_vm = [processes[1], {**processes[0], "pid": 99}]
             self.assertTrue(await self.runtime.unknown_vms(sample={}, processes=wild_vm))
+
+    async def test_headless_list2_disconnects_offline_adb_before_next_probe(self):
+        state = {"index": 4, "vm_uuid": "uuid", "vm_name": "ld5_headless_4", "vbox_path": "vbox",
+                 "stop_file": "stop", "broker_config_path": "broker", "adb_port": 5563,
+                 "headless_pid": 41, "headless_start_ticks": 140, "broker_pid": 42,
+                 "broker_start_ticks": 240, "install_dir": str(self.kit.install)}
+        save_state(self.work, state)
+        processes = [
+            {"name": "LdVBoxHeadless.exe", "pid": 41, "start_ticks": 140,
+             "path": str(self.kit.root / "runtime" / "LdVBoxHeadless.exe"),
+             "command_line": '"LdVBoxHeadless.exe" --startvm uuid --comment leidian4 --vrde off'},
+        ]
+        self.runtime.processes = AsyncMock(return_value=processes)
+        calls = []
+        disconnected = [False]
+
+        async def fake_run(argv, **kwargs):
+            calls.append(argv)
+            if argv[1:3] == ["disconnect", "127.0.0.1:5563"]:
+                disconnected[0] = True
+                return "disconnected 127.0.0.1:5563"
+            if argv[-2:] == ["getprop", "sys.boot_completed"]:
+                if not disconnected[0]:
+                    raise CommandExecutionError("error: device offline")
+                return "1"
+            return "connected"
+
+        with patch("ldplayer2_core.ld5_runtime.read_list2", new=AsyncMock(return_value={})), \
+                patch.object(self.runtime, "run", side_effect=fake_run):
+            first = await self.runtime.list2()
+            self.assertFalse(first[4].android_started)
+            self.assertTrue(first[4].starting)
+            self.assertTrue(disconnected[0])
+            second = await self.runtime.list2()
+            self.assertTrue(second[4].android_started)
+            self.assertFalse(second[4].starting)
 
     async def test_shutdown_stops_and_unregisters_without_deleting_disks(self):
         state = {"index": 1, "vm_uuid": "uuid", "vm_name": "ld5_headless_1", "vbox_path": "vbox",
@@ -554,6 +600,80 @@ class BootFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(connect_attempts[0], 2)
         self.assertIn(["adb.exe", "disconnect", "127.0.0.1:5557"], calls)
         self.assertEqual(result["steps"], ["android_booted", "script_triggered"])
+
+    async def test_boot_flow_multi_channel_resolution_conflict_and_launch_failure(self):
+        # 1. Wildcard + explicit candidate resolves unique channel package and ignores proxy/executor
+        calls = []
+
+        async def run_aligames(argv, **kwargs):
+            calls.append(argv)
+            if argv[-2:] == ["getprop", "sys.boot_completed"]:
+                return "1"
+            if argv[-4:] == ["pm", "list", "packages", "-3"]:
+                return "\n".join([
+                    "package:com.github.shadowsocks",
+                    "package:com.xxexecutor.app",
+                    "package:com.tanyu.cjhwy.aligames",
+                ])
+            return "Events injected: 1"
+
+        flow = parse_boot_flow({
+            "mode": "managed", "proxy_enabled": False, "executor_enabled": False,
+            "game_package": "com.tanyu.cjhwy, com.tanyu.cjhwy.*",
+            "game_activity": "com.tanyu.cjhwy/.SplashActivity",
+            "game_wait_seconds": 0, "script_trigger_mode": "executor_intent",
+        })
+        result = await BootFlowRunner("adb.exe", run=run_aligames, sleep=AsyncMock()).run_for_node(4, flow)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["game_package"], "com.tanyu.cjhwy.aligames")
+        # Cross-channel explicit activity is skipped and monkey launches the resolved channel package
+        self.assertTrue(any(
+            call[-5:] == ["monkey", "-p", "com.tanyu.cjhwy.aligames", "-c", "android.intent.category.LAUNCHER"]
+            or ("monkey" in call and "com.tanyu.cjhwy.aligames" in call)
+            for call in calls
+        ))
+        self.assertFalse(any("com.tanyu.cjhwy/.SplashActivity" in call for call in calls))
+
+        # 2. Multiple matching channel packages abort safely without guessing
+        async def run_conflict(argv, **kwargs):
+            if argv[-2:] == ["getprop", "sys.boot_completed"]:
+                return "1"
+            if argv[-4:] == ["pm", "list", "packages", "-3"]:
+                return "package:com.tanyu.cjhwy\npackage:com.tanyu.cjhwy.m4399\n"
+            return ""
+
+        conflict = await BootFlowRunner("adb.exe", run=run_conflict, sleep=AsyncMock()).run_for_node(73, flow)
+        self.assertFalse(conflict["ok"])
+        self.assertIn("com.tanyu.cjhwy", conflict["error"])
+        self.assertIn("com.tanyu.cjhwy.m4399", conflict["error"])
+
+        # 3. Zero matching channel packages abort cleanly with installed list
+        async def run_missing(argv, **kwargs):
+            if argv[-2:] == ["getprop", "sys.boot_completed"]:
+                return "1"
+            if argv[-4:] == ["pm", "list", "packages", "-3"]:
+                return "package:com.github.shadowsocks\npackage:com.other.game\n"
+            return ""
+
+        missing = await BootFlowRunner("adb.exe", run=run_missing, sleep=AsyncMock()).run_for_node(9, flow)
+        self.assertFalse(missing["ok"])
+        self.assertIn("com.other.game", missing["error"])
+
+        # 4. Single package monkey failure is surfaced instead of silently continuing
+        async def run_monkey_fail(argv, **kwargs):
+            if argv[-2:] == ["getprop", "sys.boot_completed"]:
+                return "1"
+            if "monkey" in argv:
+                return "** No activities found to run, monkey aborted."
+            return ""
+
+        single_flow = parse_boot_flow({
+            "mode": "managed", "proxy_enabled": False, "executor_enabled": False,
+            "game_package": "com.tanyu.cjhwy", "game_wait_seconds": 0,
+        })
+        failed = await BootFlowRunner("adb.exe", run=run_monkey_fail, sleep=AsyncMock()).run_for_node(5, single_flow)
+        self.assertFalse(failed["ok"])
+        self.assertIn("com.tanyu.cjhwy", failed["error"])
 
 
 class SharedRuntimeConsumersTests(unittest.IsolatedAsyncioTestCase):

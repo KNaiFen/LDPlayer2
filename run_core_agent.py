@@ -2506,11 +2506,22 @@ class CoreAgent:
                     is_headless=await self.runtime.is_headless_instance(node_id),
                 )
                 self.last_boot_flow_status = {**status, "updated_at": self._timestamp()}
+                if status.get("ok"):
+                    self.logger.info(
+                        "managed boot_flow succeeded node=%s game_package=%s steps=%s warnings=%s",
+                        node_id, status.get("game_package") or "", status.get("steps"), status.get("warnings"),
+                    )
+                else:
+                    self.logger.warning(
+                        "managed boot_flow failed node=%s game_package=%s error=%s steps=%s",
+                        node_id, status.get("game_package") or "", status.get("error"), status.get("steps"),
+                    )
             except asyncio.CancelledError:
                 raise
             except Exception as error:
                 self.last_boot_flow_status = {"ok": False, "node_id": int(node_id), "status": "failed",
                                               "error": str(error), "updated_at": self._timestamp()}
+                self.logger.warning("managed boot_flow crashed node=%s error=%s", node_id, error)
             finally:
                 if self._boot_flow_tasks.get(int(node_id)) is asyncio.current_task():
                     self._boot_flow_tasks.pop(int(node_id), None)

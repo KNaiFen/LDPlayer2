@@ -904,7 +904,44 @@ def parse_core_ops(raw: Any, *, agent: bool = False) -> CoreOpsConfig:
 
 
 _ANDROID_PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+$")
+_ANDROID_PACKAGE_WILDCARD_RE = re.compile(r"^[A-Za-z0-9_.*]+$")
+_GAME_PACKAGE_SPLIT_RE = re.compile(r"[,，\r\n]+")
 _ANDROID_ACTIVITY_RE = re.compile(r"^[A-Za-z0-9_./$]{1,192}$")
+BOOT_FLOW_MAX_GAME_PACKAGES = 16
+
+
+def parse_game_package_patterns(raw: str) -> tuple[str, ...]:
+    text = raw.strip()
+    if not text:
+        return ()
+    patterns: list[str] = []
+    seen: set[str] = set()
+    for part in _GAME_PACKAGE_SPLIT_RE.split(text):
+        token = part.strip()
+        if not token:
+            continue
+        if len(token) > 128:
+            raise ValueError("ops.boot_flow.game_package is not a valid Android package name")
+        if "*" in token:
+            if (
+                not _ANDROID_PACKAGE_WILDCARD_RE.fullmatch(token)
+                or ".." in token
+                or "**" in token
+                or token.startswith(".")
+                or token.endswith(".")
+                or sum(ch.isalnum() and ch.isascii() for ch in token) < 3
+            ):
+                raise ValueError("ops.boot_flow.game_package is not a valid Android package name")
+        elif not _ANDROID_PACKAGE_RE.fullmatch(token):
+            raise ValueError("ops.boot_flow.game_package is not a valid Android package name")
+        if token not in seen:
+            seen.add(token)
+            patterns.append(token)
+    if not patterns:
+        raise ValueError("ops.boot_flow.game_package is not a valid Android package name")
+    if len(patterns) > BOOT_FLOW_MAX_GAME_PACKAGES:
+        raise ValueError(f"ops.boot_flow.game_package must contain at most {BOOT_FLOW_MAX_GAME_PACKAGES} entries")
+    return tuple(patterns)
 
 
 def parse_boot_flow(raw: Any) -> BootFlowConfig:
@@ -938,10 +975,12 @@ def parse_boot_flow(raw: Any) -> BootFlowConfig:
         if type(item) is not int or not minimum <= item <= maximum:
             raise ValueError(f"ops.boot_flow.{name} must be between {minimum} and {maximum}")
 
-    for name in ("proxy_package", "executor_package", "game_package"):
+    for name in ("proxy_package", "executor_package"):
         package = getattr(value, name)
         if package and (len(package) > 128 or not _ANDROID_PACKAGE_RE.fullmatch(package)):
             raise ValueError(f"ops.boot_flow.{name} is not a valid Android package name")
+    game_patterns = parse_game_package_patterns(value.game_package)
+    value = replace(value, game_package=", ".join(game_patterns))
     if value.game_activity and not _ANDROID_ACTIVITY_RE.fullmatch(value.game_activity):
         raise ValueError("ops.boot_flow.game_activity is invalid")
 

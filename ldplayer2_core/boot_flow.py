@@ -2,15 +2,55 @@
 from __future__ import annotations
 
 import asyncio
+from fnmatch import fnmatchcase
 from pathlib import Path
 from time import monotonic
 from typing import Any, Awaitable, Callable
 
 import numpy as np
 
-from .config import BootFlowConfig
+from .config import _ANDROID_PACKAGE_RE, BootFlowConfig, parse_game_package_patterns
 from .image_hash import get_hanming, phash_image
 from .utils import CommandExecutionError, async_run_exec
+
+
+def _parse_pm_packages(output: str) -> list[str]:
+    packages: list[str] = []
+    seen: set[str] = set()
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("package:"):
+            continue
+        pkg = line[len("package:"):].strip()
+        if pkg and _ANDROID_PACKAGE_RE.fullmatch(pkg) and pkg not in seen:
+            seen.add(pkg)
+            packages.append(pkg)
+    return packages
+
+
+def _resolve_game_package(
+    patterns: tuple[str, ...],
+    installed_packages: list[str],
+    *,
+    excluded_for_wildcard: set[str],
+) -> tuple[str | None, list[str]]:
+    installed_set = set(installed_packages)
+    sorted_installed = sorted(installed_set)
+    matched: list[str] = []
+    seen: set[str] = set()
+    for pattern in patterns:
+        if "*" not in pattern:
+            if pattern in installed_set and pattern not in seen:
+                seen.add(pattern)
+                matched.append(pattern)
+        else:
+            for pkg in sorted_installed:
+                if pkg in excluded_for_wildcard or pkg in seen:
+                    continue
+                if fnmatchcase(pkg, pattern):
+                    seen.add(pkg)
+                    matched.append(pkg)
+    return (matched[0] if len(matched) == 1 else None), matched
 
 
 class BootFlowRunner:
@@ -30,6 +70,7 @@ class BootFlowRunner:
         adb = self._adb()
         steps: list[str] = []
         warnings: list[str] = []
+        resolved_game_package: str | None = None
 
         async def command(*args: str) -> str:
             return await self.run([adb, "-s", serial, "shell", *args], timeout=8, log_output=False)
@@ -44,8 +85,13 @@ class BootFlowRunner:
                 pass
 
         async def failed(message: str) -> dict:
-            return {"ok": False, "node_id": int(node_id), "status": "failed", "steps": steps,
-                    "warnings": warnings, "error": message}
+            result: dict[str, Any] = {
+                "ok": False, "node_id": int(node_id), "status": "failed",
+                "steps": steps, "warnings": warnings, "error": message,
+            }
+            if resolved_game_package:
+                result["game_package"] = resolved_game_package
+            return result
 
         try:
             deadline = self.clock() + 90
@@ -99,13 +145,50 @@ class BootFlowRunner:
                 steps.append("executor_started")
 
             if config.game_package:
+                patterns = parse_game_package_patterns(config.game_package)
+                needs_resolve = len(patterns) > 1 or any("*" in pat for pat in patterns)
+                if needs_resolve:
+                    pm_output = await command("pm", "list", "packages", "-3")
+                    installed = _parse_pm_packages(pm_output)
+                    excluded = {pkg for pkg in (config.proxy_package, config.executor_package) if pkg}
+                    resolved_game_package, matched = _resolve_game_package(
+                        patterns, installed, excluded_for_wildcard=excluded,
+                    )
+                    if len(matched) > 1:
+                        return await failed(
+                            f"节点同时安装了多个匹配的游戏包（{', '.join(matched)}），"
+                            "为避免误启错误渠道服已中止，请先卸载多余包"
+                        )
+                    if resolved_game_package is None:
+                        others = [pkg for pkg in sorted(set(installed)) if pkg not in excluded]
+                        return await failed(
+                            f"未在节点上找到匹配的游戏包名（配置：{config.game_package}；"
+                            f"节点已安装第三方包：{', '.join(others) if others else '无'}）"
+                        )
+                else:
+                    resolved_game_package = patterns[0]
+
+                use_activity = False
+                component = ""
                 if config.game_activity:
-                    component = config.game_activity if "/" in config.game_activity else \
-                        f"{config.game_package}/{config.game_activity}"
+                    if "/" in config.game_activity:
+                        activity_pkg = config.game_activity.split("/", 1)[0]
+                        if not needs_resolve or activity_pkg == resolved_game_package:
+                            component = config.game_activity
+                            use_activity = True
+                    else:
+                        component = f"{resolved_game_package}/{config.game_activity}"
+                        use_activity = True
+                if use_activity:
                     await command("am", "start", "-n", component)
                 else:
-                    await command("monkey", "-p", config.game_package, "-c",
-                                  "android.intent.category.LAUNCHER", "1")
+                    launch_out = await command("monkey", "-p", resolved_game_package, "-c",
+                                               "android.intent.category.LAUNCHER", "1")
+                    lower_out = launch_out.lower()
+                    if "no activities found to run" in lower_out or "monkey aborted" in lower_out:
+                        return await failed(
+                            f"启动游戏失败（{resolved_game_package}）：未找到可启动界面，请确认节点已安装对应包名"
+                        )
                 steps.append("game_started")
                 if config.game_wait_mode == "delay":
                     await self.sleep(config.game_wait_seconds)
@@ -149,8 +232,11 @@ class BootFlowRunner:
                     await command("input", "tap", str(step.x), str(step.y))
                     await self.sleep(step.delay_ms / 1000)
             steps.append("script_triggered")
-            return {"ok": True, "node_id": int(node_id), "status": "succeeded", "steps": steps,
-                    "warnings": warnings}
+            result: dict[str, Any] = {"ok": True, "node_id": int(node_id), "status": "succeeded",
+                                      "steps": steps, "warnings": warnings}
+            if resolved_game_package:
+                result["game_package"] = resolved_game_package
+            return result
         except asyncio.CancelledError:
             raise
         except Exception as error:

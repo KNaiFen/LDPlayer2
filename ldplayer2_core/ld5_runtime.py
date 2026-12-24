@@ -109,6 +109,28 @@ class LD5Runtime:
             return install_tool
         return stock_tool
 
+    async def _probe_headless_record(self, index: int, state: dict, adb: str) -> tuple[int, LDPlayerProcessRecord]:
+        pid = int(state["headless_pid"])
+        key = (index, pid)
+        if self._boot_cache.get(key) == "1":
+            booted = True
+        else:
+            serial = f"127.0.0.1:{state.get('adb_port', 5555 + 2 * index)}"
+            try:
+                await self.run([adb, "connect", serial], timeout=3, log_output=False)
+                value = (await self.run([adb, "-s", serial, "shell",
+                                         "getprop", "sys.boot_completed"], timeout=3, log_output=False)).strip()
+            except (CommandExecutionError, OSError, TimeoutError):
+                value = ""
+                try:
+                    await self.run([adb, "disconnect", serial], timeout=2, log_output=False)
+                except (CommandExecutionError, OSError, TimeoutError):
+                    pass
+            self._boot_cache[key] = value
+            booted = value == "1"
+        return index, LDPlayerProcessRecord(index, state.get("vm_name", f"leidian{index}"),
+                                            booted, None, pid, starting=not booted)
+
     async def list2(self):
         rows = await read_list2(self.console("list2"), self.run, timeout=3)
         states = load_states(self.kit().work)
@@ -116,26 +138,15 @@ class LD5Runtime:
             return rows
         processes = await self.processes()
         adb = self.paths().adb.strip('"')
-        for index, state in states.items():
-            process = self._matching_headless_process(index, state, processes)
-            if process is None:
-                continue
-            pid = int(state["headless_pid"])
-            key = (index, pid)
-            if self._boot_cache.get(key) == "1":
-                booted = True
-            else:
-                serial = f"127.0.0.1:{state.get('adb_port', 5555 + 2 * index)}"
-                try:
-                    await self.run([adb, "connect", serial], timeout=3, log_output=False)
-                    value = (await self.run([adb, "-s", serial, "shell",
-                                             "getprop", "sys.boot_completed"], timeout=3, log_output=False)).strip()
-                except (CommandExecutionError, OSError, TimeoutError):
-                    value = ""
-                self._boot_cache[key] = value
-                booted = value == "1"
-            rows[index] = LDPlayerProcessRecord(index, state.get("vm_name", f"leidian{index}"),
-                                                booted, None, pid, starting=not booted)
+        active = [
+            (index, state)
+            for index, state in states.items()
+            if self._matching_headless_process(index, state, processes) is not None
+        ]
+        if active:
+            probed = await asyncio.gather(*(self._probe_headless_record(index, state, adb) for index, state in active))
+            for index, record in probed:
+                rows[index] = record
         return rows
 
     def _matching_headless_process(self, index, state, processes):
@@ -162,11 +173,18 @@ class LD5Runtime:
 
     async def is_booted(self, index) -> bool:
         if await self.is_headless_instance(index):
-            port = 5555 + 2 * int(index)
+            serial = f"127.0.0.1:{5555 + 2 * int(index)}"
             adb = self.paths().adb.strip('"')
-            await self.run([adb, "connect", f"127.0.0.1:{port}"], timeout=5, log_output=False)
-            return (await self.run([adb, "-s", f"127.0.0.1:{port}", "shell", "getprop",
-                                    "sys.boot_completed"], timeout=5, log_output=False)).strip() == "1"
+            try:
+                await self.run([adb, "connect", serial], timeout=5, log_output=False)
+                return (await self.run([adb, "-s", serial, "shell", "getprop",
+                                        "sys.boot_completed"], timeout=5, log_output=False)).strip() == "1"
+            except (CommandExecutionError, OSError, TimeoutError):
+                try:
+                    await self.run([adb, "disconnect", serial], timeout=2, log_output=False)
+                except (CommandExecutionError, OSError, TimeoutError):
+                    pass
+                raise
         result = await self.run([self.paths().ldexe.strip('"'), "-s", str(index), "getprop",
                                  "sys.boot_completed"], timeout=5, log_output=False)
         return result.strip() == "1"
@@ -381,8 +399,8 @@ class LD5Runtime:
         atomic_write_bytes(kit.work / "runtime-options.json", serialize_json({"owner": record, "mode": asdict(mode)}))
         return status
 
-    async def _prepare_launch(self, kit, mode):
-        probe = await kit.probe()
+    async def _prepare_launch(self, kit, mode, *, probe=None):
+        probe = await kit.probe() if probe is None else probe
         feature = probe["features"]["runtime_vulkan"]
         if not feature["available"]:
             if not probe["active_service"] and not probe["running_instances"]:
@@ -433,7 +451,7 @@ class LD5Runtime:
                 probe = await kit.probe()
                 if not probe["features"]["headless_broker"]["available"]:
                     raise ValueError("纯无头启动需要包含 headless_broker 的工具包")
-                if not await self._prepare_launch(kit, ops.performance_mode):
+                if not await self._prepare_launch(kit, ops.performance_mode, probe=probe):
                     raise ValueError("纯无头启动需要成功准备隔离 Vulkan 运行时")
                 spec = prepare_ephemeral_vbox(kit.install, kit.work, int(index))
                 vboxmanage = self._vboxmanage(kit)

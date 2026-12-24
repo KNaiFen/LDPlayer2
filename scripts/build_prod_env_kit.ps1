@@ -8,7 +8,7 @@
     - payload\jre\            经 jlink 裁剪的 ~32 MB 最小 JRE（免装完整 JDK / Android Studio）
     - payload\ld5_kit_bundle\ 经 72 文件 SHA-256 核验的 LD5 独立只读工具包
     - artifacts\              最新 NF_Executor-x86-debug.apk + 现打校验的 super-evolution.xsp
-    - installers\             官方签名的 PowerShell 7.4 LTS MSI 与 Python 3.13.12 安装包（含 SHA-256 校验）
+    - installers\             官方签名的 Python 3.13.12 安装包（含 SHA-256 校验；可选 -IncludePwshInstaller 附带 PowerShell 7.4 MSI）
     - wheelhouse\             按 requirements.txt 哈希锁预下载的 Windows cp313 离线 wheel 集合
     - 1_一键安装生产环境.bat / 2_生产环境一键体检.bat / README_部署步骤.txt
 #>
@@ -21,6 +21,7 @@ param(
     [string]$ApkPath = "",
     [string]$SuperEvolutionRepo = "",
     [string]$XxScriptRepo = "",
+    [switch]$IncludePwshInstaller,
     [switch]$SkipDownloads,
     [switch]$SkipArtifacts
 )
@@ -318,12 +319,23 @@ if (-not $SkipArtifacts) {
     Write-Host "  [SKIP] 已跳过成品物料准备" -ForegroundColor Yellow
 }
 
-# 5. Offline Installers (PowerShell 7.4 LTS MSI + Python 3.13.12 EXE)
-Write-Stage "5/7 准备离线安装包 (PowerShell 7.4.22 LTS + Python 3.13.12)"
+# 5. Offline Installers (Python 3.13.12 EXE; PowerShell 7.4 LTS MSI optional via -IncludePwshInstaller)
+Write-Stage "5/7 准备离线安装包 (Python 3.13.12；PowerShell 7 留由用户自装)"
 $instSummary = @{}
 if (-not $SkipDownloads) {
+    $selectedInstallers = if ($IncludePwshInstaller) {
+        $OfficialInstallers
+    } else {
+        @($OfficialInstallers | Where-Object { $_.Name -notlike "PowerShell-7.*" })
+    }
+    if (-not $IncludePwshInstaller) {
+        Get-ChildItem -LiteralPath $instOutDir -Filter "PowerShell-7.*-win-x64.msi" -File -ErrorAction SilentlyContinue | ForEach-Object {
+            Remove-Item -LiteralPath $_.FullName -Force
+            Write-Host "  [CLEAN] 已移除默认不打包的 $($_.Name)" -ForegroundColor DarkGray
+        }
+    }
     $instLines = [System.Collections.Generic.List[string]]::new()
-    foreach ($item in $OfficialInstallers) {
+    foreach ($item in $selectedInstallers) {
         $dest = Join-Path $instOutDir $item.Name
         $needDownload = $true
         if (Test-Path -LiteralPath $dest -PathType Leaf) {
@@ -405,7 +417,7 @@ if "%KIT_DIR:~-1%"=="\" set "KIT_DIR=%KIT_DIR:~0,-1%"
 if /I not "%~1"=="--no-elevate" (
     net session >nul 2>&1
     if not "%ERRORLEVEL%"=="0" (
-        echo Requesting Administrator privileges for PowerShell 7 / Python / Environment setup...
+        echo Requesting Administrator privileges for C:\Program Files\LD5_Prod_Env / Python / Environment setup...
         powershell.exe -NoLogo -NoProfile -Command "try { Start-Process -FilePath $env:SELF -Verb RunAs } catch { Write-Host 'UAC cancelled or failed.' -ForegroundColor Red; exit 1 }"
         if errorlevel 1 pause
         exit /b 0
@@ -443,11 +455,11 @@ $readmeTxt = @"
   LDPlayer2 生产机前置环境一键部署包（全离线可用）
 ======================================================================
 
-本目录已打包生产机所需的全部前置组件，无需下载 Android Studio 或完整 JDK：
+本目录已打包生产机所需的离线前置组件（PowerShell 7 留由用户自行安装），无需下载 Android Studio 或完整 JDK：
   1. payload\android-sdk\      便携 Android SDK（aapt2 + apksigner，仅 5.5 MB）
   2. payload\jre\              精简最小 JRE（jlink 裁剪，仅 32 MB）
   3. payload\ld5_kit_bundle\   LD5 独立只读优化工具包（v$($bundleManifest.bundle_version)，72 文件）
-  4. installers\               官方 PowerShell 7.4.22 LTS MSI + Python 3.13.12 安装包
+  4. installers\               官方 Python 3.13.12 安装包（SHA-256 校验）
   5. wheelhouse\               LDPlyaer2 Python 3.13 哈希锁离线依赖包
   6. artifacts\                最新 NF_Executor-x86-debug.apk + super-evolution.xsp
 
@@ -455,14 +467,14 @@ $readmeTxt = @"
 【生产机部署操作顺序（共 4 步）】
 ----------------------------------------------------------------------
 
-第 1 步：在生产机上双击运行 `1_一键安装生产环境.bat`
-  - 会弹 1 次 UAC 管理员确认框（用于静默装 PowerShell 7.4、Python 3.13 与写入系统环境变量）。
-  - 所有文件自动落地到生产机本地目录：D:\Game\LD5_Prod_Env\
+第 1 步：在生产机上自行安装 PowerShell 7.2+（pwsh），并双击运行 `1_一键安装生产环境.bat`
+  - 两者顺序不限；双击 `1_一键安装生产环境.bat` 会弹 1 次 UAC 管理员确认框（用于写入 C:\Program Files\LD5_Prod_Env、安装 Python 3.13 及写入系统环境变量）。
+  - 所有依赖自动落地到标准程序目录：C:\Program Files\LD5_Prod_Env\
   - 自动写入环境变量（绝不污染雷电默认 5037 的 ADB_SERVER_SOCKET）：
-      * LDPLAYER2_ANDROID_SDK_ROOT = D:\Game\LD5_Prod_Env\android-sdk
-      * JAVA_HOME                  = D:\Game\LD5_Prod_Env\jre
+      * LDPLAYER2_ANDROID_SDK_ROOT = C:\Program Files\LD5_Prod_Env\android-sdk
+      * JAVA_HOME                  = C:\Program Files\LD5_Prod_Env\jre
   - 装完后自动跑全项实测体检（含 NF_Executor APK 现场 API 25 验签 + 72 文件 SHA-256 核验）。
-  - 后续随时可双击 `2_生产环境一键体检.bat` 做纯只读复查。
+  - 若是先跑脚本后装 pwsh，装完 pwsh 后双击 `2_生产环境一键体检.bat` 复查全绿即可。
 
 第 2 步：重启生产机上的 LDPlyaer2 后端与核心窗口
   - Windows 已运行中的旧进程不会继承新写入的环境变量；
@@ -470,11 +482,11 @@ $readmeTxt = @"
 
 第 3 步：在控制台完成一次配置与物料上传
   - 打开「设置 -> 模拟器与路径」：
-      ops.toolkit_dir 填入：D:\Game\LD5_Prod_Env\ld5_kit_bundle
+      ops.toolkit_dir 填入：C:\Program Files\LD5_Prod_Env\ld5_kit_bundle
       保存后点击「校验可用性」，核对全部绿灯。
   - 打开「运维 -> 物料与分发」：
-      上传 D:\Game\LD5_Prod_Env\artifacts\NF_Executor-x86-debug.apk
-      上传 D:\Game\LD5_Prod_Env\artifacts\super-evolution.xsp
+      上传 C:\Program Files\LD5_Prod_Env\artifacts\NF_Executor-x86-debug.apk
+      上传 C:\Program Files\LD5_Prod_Env\artifacts\super-evolution.xsp
 
 第 4 步：先灰度 2-3 台再滚完 70 台
   - 在「运维 -> 物料与分发」选中灰度节点执行：安装 APK（自动授权限与 ROOT）-> 推送脚本。

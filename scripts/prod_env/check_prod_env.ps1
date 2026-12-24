@@ -70,14 +70,13 @@ function Resolve-DefaultEnvRoot {
             }
         }
     }
+    if (Test-Path -LiteralPath "C:\Program Files\LD5_Prod_Env" -PathType Container) {
+        return "C:\Program Files\LD5_Prod_Env"
+    }
     if (Test-Path -LiteralPath "D:\Game\LD5_Prod_Env" -PathType Container) {
         return "D:\Game\LD5_Prod_Env"
     }
-    $scriptParent = Split-Path -Parent $PSScriptRoot
-    if ($scriptParent -and (Test-Path -LiteralPath (Join-Path $scriptParent "payload") -PathType Container)) {
-        return "D:\Game\LD5_Prod_Env"
-    }
-    return "D:\Game\LD5_Prod_Env"
+    return "C:\Program Files\LD5_Prod_Env"
 }
 
 function Get-EffectiveEnvVar {
@@ -226,10 +225,10 @@ if ($pwshExe) {
             Add-Check "pwsh" "PowerShell 7.2+" "WARN" "$pwshVer 已安装在 $pwshExe，但当前进程 PATH 未包含它" "重开终端或重启 LDPlyaer2 进程以加载最新 PATH"
         }
     } else {
-        Add-Check "pwsh" "PowerShell 7.2+" "FAIL" "版本过低：$pwshVer" "运行 1_一键安装生产环境.bat 安装 PowerShell 7.4 LTS"
+        Add-Check "pwsh" "PowerShell 7.2+" "FAIL" "版本过低：$pwshVer" "请自行升级至 PowerShell 7.2+ (pwsh)，装完后双击 2_生产环境一键体检.bat 复查"
     }
 } else {
-    Add-Check "pwsh" "PowerShell 7.2+" "FAIL" "未检测到 pwsh.exe" "运行 1_一键安装生产环境.bat 安装 PowerShell 7.4 LTS（ops_kit 全功能依赖）"
+    Add-Check "pwsh" "PowerShell 7.2+" "FAIL" "未检测到 pwsh.exe" "请自行安装 PowerShell 7.2+ (pwsh)（ops_kit 全功能依赖），装完后重启控制台并双击 2_生产环境一键体检.bat 复查"
 }
 
 # 2. Python 3.12-3.13 & LDPlyaer2 依赖

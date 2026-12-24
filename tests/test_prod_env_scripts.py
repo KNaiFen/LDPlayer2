@@ -128,37 +128,38 @@ class ProdEnvScriptsTests(unittest.TestCase):
             self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
             self.assertFalse(install_root.exists())
 
-            # Real sandbox install with EnvScope=None (zero registry mutations)
+            # Real sandbox install inside a spaced Program Files-like path with EnvScope=None
+            # Also omits -SkipPwsh to verify pwsh auto-install is off by default.
+            spaced_install_root = base / "Program Files" / "LD5_Prod_Env"
             real = _run_ps(
                 str(PS51),
                 INSTALL_SCRIPT,
                 "-KitDir", str(kit_dir),
-                "-InstallRoot", str(install_root),
+                "-InstallRoot", str(spaced_install_root),
                 "-AppDir", str(ROOT),
                 "-LdPlayerDir", str(fake_ld),
                 "-EnvScope", "None",
-                "-SkipPwsh",
                 "-SkipPython",
                 "-SkipPip",
                 "-SkipArtifacts",
                 "-NonInteractive",
             )
             # check_prod_env may return 0 or 1 depending on host pwsh/python, so verify installed files & check JSON directly
-            self.assertTrue((install_root / "android-sdk" / "build-tools" / "35.0.0" / "aapt2.exe").is_file(), real.stdout + real.stderr)
-            self.assertTrue((install_root / "jre" / "bin" / "java.exe").is_file(), real.stdout + real.stderr)
-            self.assertTrue((install_root / "ld5_kit_bundle" / "bundle-manifest.json").is_file(), real.stdout + real.stderr)
+            self.assertTrue((spaced_install_root / "android-sdk" / "build-tools" / "35.0.0" / "aapt2.exe").is_file(), real.stdout + real.stderr)
+            self.assertTrue((spaced_install_root / "jre" / "bin" / "java.exe").is_file(), real.stdout + real.stderr)
+            self.assertTrue((spaced_install_root / "ld5_kit_bundle" / "bundle-manifest.json").is_file(), real.stdout + real.stderr)
 
             # Run check_prod_env.ps1 -Json under PS 5.1 against sandbox
             check = _run_ps(
                 str(PS51),
                 CHECK_SCRIPT,
-                "-EnvRoot", str(install_root),
+                "-EnvRoot", str(spaced_install_root),
                 "-AppDir", str(ROOT),
                 "-LdPlayerDir", str(fake_ld),
                 "-Json",
                 env={
-                    "LDPLAYER2_ANDROID_SDK_ROOT": str(install_root / "android-sdk"),
-                    "JAVA_HOME": str(install_root / "jre"),
+                    "LDPLAYER2_ANDROID_SDK_ROOT": str(spaced_install_root / "android-sdk"),
+                    "JAVA_HOME": str(spaced_install_root / "jre"),
                     "ADB_SERVER_SOCKET": "",
                 },
             )
@@ -169,11 +170,11 @@ class ProdEnvScriptsTests(unittest.TestCase):
             self.assertEqual(by_id["adb_socket_guard"]["status"], "PASS", by_id["adb_socket_guard"])
 
             # Tampering with a bundle file must be detected as FAIL
-            (install_root / "ld5_kit_bundle" / "scripts" / "kit_common.ps1").write_bytes(b"corrupted")
+            (spaced_install_root / "ld5_kit_bundle" / "scripts" / "kit_common.ps1").write_bytes(b"corrupted")
             tampered = _run_ps(
                 str(PS51),
                 CHECK_SCRIPT,
-                "-EnvRoot", str(install_root),
+                "-EnvRoot", str(spaced_install_root),
                 "-AppDir", str(ROOT),
                 "-LdPlayerDir", str(fake_ld),
                 "-Json",

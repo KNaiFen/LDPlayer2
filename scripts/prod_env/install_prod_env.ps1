@@ -7,7 +7,7 @@
     1. 便携 Android SDK (aapt2 + apksigner) 与 32 MB 最小精简 JRE（免装 Android Studio / JDK）
     2. LD5 独立只读工具包 ld5_kit_bundle（2026.12.5，含全量 SHA-256 校验）
     3. 成品物料（NF_Executor-x86-debug.apk + super-evolution.xsp）
-    4. PowerShell 7.4 LTS (pwsh)：优先离线 MSI 安装，缺离线包时回退 winget
+    4. PowerShell 7.2+ (pwsh)：默认仅检测不自动安装（留由用户自行安装；显式传 -InstallPwsh 才代装）
     5. Python 3.13.12（若当前 Python < 3.12）+ 从离线 wheelhouse 自动补齐 LDPlyaer2 哈希锁依赖
     6. 写入 LDPLAYER2_ANDROID_SDK_ROOT / JAVA_HOME / PATH 并广播刷新，绝不污染 ADB_SERVER_SOCKET
     7. 自动调用 check_prod_env.ps1 做全项实测体检
@@ -15,10 +15,11 @@
 [CmdletBinding()]
 param(
     [string]$KitDir = "",
-    [string]$InstallRoot = "D:\Game\LD5_Prod_Env",
+    [string]$InstallRoot = "C:\Program Files\LD5_Prod_Env",
     [string]$AppDir = "D:\Game\LDPlyaer2",
     [string]$LdPlayerDir = "D:\Game\LEIDIAN\LDPlayer4",
     [ValidateSet("Auto", "User", "Machine", "None")][string]$EnvScope = "Auto",
+    [switch]$InstallPwsh,
     [switch]$SkipPwsh,
     [switch]$SkipPython,
     [switch]$SkipPip,
@@ -111,7 +112,7 @@ function Test-ReparsePoint {
 function Assert-SafeLocalInstallRoot {
     param([string]$Root)
     if ($Root.StartsWith("\\")) {
-        throw "InstallRoot 不能是 UNC 网络路径：$Root（请指定生产机本地磁盘路径，例如 D:\Game\LD5_Prod_Env）"
+        throw "InstallRoot 不能是 UNC 网络路径：$Root（请指定生产机本地磁盘路径，例如 C:\Program Files\LD5_Prod_Env）"
     }
     $driveRoot = [System.IO.Path]::GetPathRoot($Root)
     if (-not $driveRoot) {
@@ -385,6 +386,17 @@ if ($DryRun) { Write-Host "运行模式   : Dry-Run 仅预览（不会写入磁�
 
 Assert-SafeLocalInstallRoot $InstallRoot
 
+if (-not $DryRun -and -not $isAdmin) {
+    foreach ($pfRoot in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+        if ($pfRoot) {
+            $pfNorm = [System.IO.Path]::GetFullPath($pfRoot).TrimEnd('\') + '\'
+            if ($InstallRoot.StartsWith($pfNorm, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "目标目录位于 Program Files 下（$InstallRoot），需要管理员权限；请双击 1_一键安装生产环境.bat 或以管理员身份运行。"
+            }
+        }
+    }
+}
+
 if (-not $DryRun) {
     New-Item -ItemType Directory -Force -Path $InstallRoot | Out-Null
 }
@@ -416,56 +428,59 @@ if ($SkipArtifacts) {
 $installerHashes = Read-Sha256SumsFile (Join-Path $KitDir "installers\SHA256SUMS.txt")
 
 # Step 4: PowerShell 7.2+ (pwsh)
-Write-Step "4/6 检查并安装 PowerShell 7.4 LTS (pwsh)"
-if ($SkipPwsh) {
-    Write-Host "  [SKIP] 已通过 -SkipPwsh 跳过 PowerShell 7 安装" -ForegroundColor Yellow
-} else {
-    $pwshExe = Find-Pwsh
-    $needPwsh = $true
-    if ($pwshExe) {
-        $verRes = Invoke-NativeCaptured -FilePath $pwshExe -Arguments @("--version")
-        $ver = $verRes.Output.Trim()
-        if ((Compare-MajorMinor (Parse-MajorMinor $ver) @(7, 2)) -ge 0) {
-            Write-Host "  [OK] 已检测到满足要求的 PowerShell：$ver ($pwshExe)" -ForegroundColor Green
-            $needPwsh = $false
-        }
+Write-Step "4/6 检查 PowerShell 7.2+ (pwsh)"
+$pwshExe = Find-Pwsh
+$pwshReady = $false
+if ($pwshExe) {
+    $verRes = Invoke-NativeCaptured -FilePath $pwshExe -Arguments @("--version")
+    $ver = $verRes.Output.Trim()
+    if ((Compare-MajorMinor (Parse-MajorMinor $ver) @(7, 2)) -ge 0) {
+        Write-Host "  [OK] 已检测到满足要求的 PowerShell：$ver ($pwshExe)" -ForegroundColor Green
+        $pwshReady = $true
+    } else {
+        Write-Host "  [WARN] 检测到较旧版本 PowerShell：$ver ($pwshExe)" -ForegroundColor Yellow
     }
-    if ($needPwsh) {
-        $msi = Get-ChildItem -LiteralPath (Join-Path $KitDir "installers") -Filter "PowerShell-7.*-win-x64.msi" -File -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
-        if ($DryRun) {
-            if ($msi) {
-                Write-Host "  [DryRun] 将静默安装离线包：$($msi.FullName)" -ForegroundColor Yellow
-            } else {
-                Write-Host "  [DryRun] 将通过 winget 安装 Microsoft.PowerShell" -ForegroundColor Yellow
-            }
-        } elseif ($msi) {
-            if (-not $isAdmin) {
-                throw "安装 PowerShell 7 MSI 需要管理员权限；请右键以管理员身份运行 1_一键安装生产环境.bat"
-            }
-            if ($installerHashes.ContainsKey($msi.Name)) {
-                Assert-FileSha256 -FilePath $msi.FullName -ExpectedHash $installerHashes[$msi.Name]
-                Write-Host "  [OK] 离线 MSI SHA-256 核验通过：$($msi.Name)" -ForegroundColor Green
-            }
-            Write-Host "  正在静默安装 $($msi.Name)（约 20-40 秒）..."
-            $msiArgs = @("/i", "`"$($msi.FullName)`"", "/qn", "/norestart", "ADD_PATH=1", "ENABLE_PSREMOTING=0", "REGISTER_MANIFEST=1")
-            $proc = Start-Process -FilePath "msiexec.exe" -ArgumentList $msiArgs -Wait -PassThru
-            if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
-                throw "PowerShell 7 MSI 安装失败（退出码 $($proc.ExitCode)）"
-            }
-            Refresh-ProcessPathFromRegistry
-            Write-Host "  [OK] PowerShell 7 安装完成" -ForegroundColor Green
+}
+
+if ($pwshReady) {
+    # Already satisfied
+} elseif ($SkipPwsh -or -not $InstallPwsh) {
+    Write-Host "  [INFO] 未检测到 PowerShell 7.2+，已按默认约定留由用户自行安装 pwsh（如需脚本自动代装可显式传 -InstallPwsh）。" -ForegroundColor Yellow
+} else {
+    $msi = Get-ChildItem -LiteralPath (Join-Path $KitDir "installers") -Filter "PowerShell-7.*-win-x64.msi" -File -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
+    if ($DryRun) {
+        if ($msi) {
+            Write-Host "  [DryRun] 将静默安装离线包：$($msi.FullName)" -ForegroundColor Yellow
         } else {
-            $winget = Get-Command "winget.exe" -CommandType Application -ErrorAction SilentlyContinue
-            if (-not $winget) {
-                throw "缺少离线 PowerShell 7 MSI 且本机无 winget.exe，请先安装 PowerShell 7.4 LTS"
-            }
-            Write-Host "  未找到离线 MSI，尝试通过 winget 安装 Microsoft.PowerShell..."
-            $rcWinget = Invoke-NativeStreaming -FilePath $winget.Source -Arguments @("install", "--id", "Microsoft.PowerShell", "--exact", "--source", "winget", "--accept-package-agreements", "--accept-source-agreements")
-            if ($rcWinget -ne 0) {
-                throw "winget 安装 PowerShell 7 失败（退出码 $rcWinget）"
-            }
-            Refresh-ProcessPathFromRegistry
+            Write-Host "  [DryRun] 将通过 winget 安装 Microsoft.PowerShell" -ForegroundColor Yellow
         }
+    } elseif ($msi) {
+        if (-not $isAdmin) {
+            throw "安装 PowerShell 7 MSI 需要管理员权限；请右键以管理员身份运行 1_一键安装生产环境.bat"
+        }
+        if ($installerHashes.ContainsKey($msi.Name)) {
+            Assert-FileSha256 -FilePath $msi.FullName -ExpectedHash $installerHashes[$msi.Name]
+            Write-Host "  [OK] 离线 MSI SHA-256 核验通过：$($msi.Name)" -ForegroundColor Green
+        }
+        Write-Host "  正在静默安装 $($msi.Name)（约 20-40 秒）..."
+        $msiArgs = @("/i", "`"$($msi.FullName)`"", "/qn", "/norestart", "ADD_PATH=1", "ENABLE_PSREMOTING=0", "REGISTER_MANIFEST=1")
+        $proc = Start-Process -FilePath "msiexec.exe" -ArgumentList $msiArgs -Wait -PassThru
+        if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
+            throw "PowerShell 7 MSI 安装失败（退出码 $($proc.ExitCode)）"
+        }
+        Refresh-ProcessPathFromRegistry
+        Write-Host "  [OK] PowerShell 7 安装完成" -ForegroundColor Green
+    } else {
+        $winget = Get-Command "winget.exe" -CommandType Application -ErrorAction SilentlyContinue
+        if (-not $winget) {
+            throw "缺少离线 PowerShell 7 MSI 且本机无 winget.exe，请先安装 PowerShell 7.4 LTS"
+        }
+        Write-Host "  未找到离线 MSI，尝试通过 winget 安装 Microsoft.PowerShell..."
+        $rcWinget = Invoke-NativeStreaming -FilePath $winget.Source -Arguments @("install", "--id", "Microsoft.PowerShell", "--exact", "--source", "winget", "--accept-package-agreements", "--accept-source-agreements")
+        if ($rcWinget -ne 0) {
+            throw "winget 安装 PowerShell 7 失败（退出码 $rcWinget）"
+        }
+        Refresh-ProcessPathFromRegistry
     }
 }
 

@@ -218,10 +218,15 @@ class NodeActor:
                     result = _STALE_EVENT_RESULT
                 else:
                     if event.type in _LAUNCH_EVENTS and self.admission:
+                        manual_launch = (
+                            (event.type == NodeEventType.LAUNCH_REQUESTED and event.payload.get("run_source") == "manual")
+                            or (event.type == NodeEventType.REBOOT_REQUESTED and event.payload.get("event_source") == "manual")
+                        )
                         result = self.admission.reserve_regular(
                             self.node.key, continuing=self.node.status,
                             relaunch=event.type == NodeEventType.UNEXPECTED_STOPPED,
                             reboot=event.type == NodeEventType.REBOOT_REQUESTED,
+                            allow_over_capacity=manual_launch,
                         )
                         reserved = result is None
                     if result is None:

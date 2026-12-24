@@ -378,3 +378,25 @@ class TaskCenterOpsHooksTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(row.launch_count for row in daily.values()), sum(call[0] == "launch" for call in commands.calls))
         self.assertEqual(sum(row.quit_count for row in daily.values()), sum(call[0] == "quit" for call in commands.calls))
         self.assertEqual(sum(row.reboot_count + row.timeout_count for row in daily.values()), 0)
+
+    async def test_manual_launch_can_exceed_max_running_nodes_without_allowing_extra_scheduled_launches(self) -> None:
+        base_node = self.config.nodes[0]
+        nodes = tuple(replace(base_node, node_id=i, id=i, name=f"node-{i}") for i in range(1, 5))
+        cfg = replace(self.config, nodes=nodes, runtime=replace(self.config.runtime, max_running_nodes=2))
+        center, commands = self.center(cfg)
+        windows = center.get_active_windows()
+        center._set_active_windows(windows)
+        await center.launch(windows)
+        self.assertEqual(len(commands.running), 2)
+        # Manual launch of a 3rd node succeeds even though max_running_nodes == 2
+        await center.launch_node(3)
+        self.assertEqual(len(commands.running), 3)
+        self.assertTrue(center.nodes["default:3"].status)
+        self.assertEqual(center.nodes["default:3"].run_source, "manual")
+        # Scheduled launch must not add a 4th node while running >= max_running_nodes
+        await center.launch(windows)
+        self.assertEqual(len(commands.running), 3)
+        self.assertFalse(center.nodes["default:4"].status)
+        # Reconcile/status_check must not evict the manually launched 3rd node
+        await center.status_check(windows)
+        self.assertTrue(center.nodes["default:3"].status)

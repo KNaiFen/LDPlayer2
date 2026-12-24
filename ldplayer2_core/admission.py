@@ -340,13 +340,16 @@ class UnifiedAdmission:
 
     def reserve_regular(
         self, key: str, *, continuing: bool = False, relaunch: bool = False, reboot: bool = False,
+        allow_over_capacity: bool = False,
     ) -> LaunchDeferred | None:
         with self._lock:
             if blocked := self.launch_block(key):
                 return blocked
             occupancy = self.compute_occupancy()
             core_id = key.split(":", 1)[0]
-            if not occupancy.sample_trusted or not self._core_sample_trusted(core_id):
+            if not self._core_sample_trusted(core_id):
+                return LaunchDeferred("sample_untrusted")
+            if not allow_over_capacity and not occupancy.sample_trusted:
                 return LaunchDeferred("sample_untrusted")
             if key in self._regular or (key in self._uncertain and not reboot):
                 return LaunchDeferred("node_busy")
@@ -355,7 +358,7 @@ class UnifiedAdmission:
             if not continuing and not (reboot and key in occupancy.regular):
                 if key in occupancy.regular:
                     return LaunchDeferred("node_busy")
-                if not self._slots(occupancy).regular:
+                if not allow_over_capacity and not self._slots(occupancy).regular:
                     return LaunchDeferred("capacity")
             self._regular.add(key)
             return None

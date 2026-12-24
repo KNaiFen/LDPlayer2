@@ -10,7 +10,6 @@ import type {
   ProxySettingsConfig,
   ProxySlotBindingConfig,
 } from "../../types";
-import { uniqueId } from "./logic";
 
 export const DEFAULT_PROXY_PUBLIC_IP_URLS = [
   "https://api4.ipify.org",
@@ -82,12 +81,52 @@ export function createDefaultProxySettings(): ProxySettingsConfig {
   };
 }
 
-export function createDefaultProxyEgress(existingIds: string[]): ProxyEgressConfig {
-  const id = uniqueId("exit", existingIds);
+function randomHex(byteLength = 6): string {
+  const bytes = new Uint8Array(byteLength);
+  if (typeof globalThis.crypto?.getRandomValues === "function") {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  return Array.from(bytes, (value) => value.toString(16).padStart(2, "0")).join("");
+}
+
+export function generateProxyStableId(prefix: string, existingIds: readonly string[]): string {
+  const normalizedPrefix = prefix.replace(/[^A-Za-z0-9_-]/g, "").replace(/^[^A-Za-z]+/, "") || "id";
+  const taken = new Set(existingIds.map((item) => item.trim()).filter(Boolean));
+  for (let attempt = 0; attempt < 64; attempt += 1) {
+    const candidate = `${normalizedPrefix}-${randomHex(6)}`;
+    if (!taken.has(candidate)) {
+      return candidate;
+    }
+  }
+  let suffix = taken.size + 1;
+  while (taken.has(`${normalizedPrefix}-${suffix}`)) {
+    suffix += 1;
+  }
+  return `${normalizedPrefix}-${suffix}`;
+}
+
+export function nextProxyDefaultName(prefix: string, existingNames: readonly string[]): string {
+  const taken = new Set(existingNames.map((item) => item.trim()).filter(Boolean));
+  let index = taken.size + 1;
+  while (taken.has(`${prefix} ${index}`)) {
+    index += 1;
+  }
+  return `${prefix} ${index}`;
+}
+
+export function createDefaultProxyEgress(
+  existingIds: readonly string[],
+  existingNames: readonly string[] = [],
+): ProxyEgressConfig {
+  const id = generateProxyStableId("socks", existingIds);
   return {
     id,
-    name: id,
-    host: "127.0.0.1",
+    name: nextProxyDefaultName("SOCKS5 出口", existingNames),
+    host: "",
     port: 1080,
     username: null,
     password: "",
@@ -99,12 +138,16 @@ export function createDefaultProxyEgress(existingIds: string[]): ProxyEgressConf
   };
 }
 
-export function createDefaultProxyReceiver(existingIds: string[], generatedToken = ""): ProxyReceiverConfig {
-  const id = uniqueId("receiver", existingIds);
+export function createDefaultProxyReceiver(
+  existingIds: readonly string[],
+  generatedToken = "",
+  existingNames: readonly string[] = [],
+): ProxyReceiverConfig {
+  const id = generateProxyStableId("receiver", existingIds);
   return {
     id,
-    name: id,
-    host: "127.0.0.1",
+    name: nextProxyDefaultName("Receiver", existingNames),
+    host: "",
     protocol_version: 1,
     ddns_api_port_lan: 9051,
     ddns_api_port_wan: 9051,
@@ -116,6 +159,34 @@ export function createDefaultProxyReceiver(existingIds: string[], generatedToken
     max_clock_skew_seconds: 120,
     api_path: "/sync-source-ip",
     monitor_probe_path: "/monitor-probe",
+  };
+}
+
+export function createDefaultProxyDirectEgress(
+  existingIds: readonly string[],
+  existingNames: readonly string[] = [],
+): ProxyDirectEgressConfig {
+  return {
+    id: generateProxyStableId("direct", existingIds),
+    name: nextProxyDefaultName("直连出口", existingNames),
+    local_host: "0.0.0.0",
+    allow_fallback: false,
+  };
+}
+
+export function createDefaultProxySlot(
+  existingSlotIds: readonly string[],
+  defaultEgressType: "socks5" | "direct",
+  defaultEgressId: string,
+): ProxySlotBindingConfig {
+  return {
+    slot_id: generateProxyStableId("slot", existingSlotIds),
+    egress_type: defaultEgressType,
+    egress_id: defaultEgressId,
+    enabled: true,
+    allow_fallback: false,
+    monitor_enabled: defaultEgressType === "socks5",
+    ddns_enabled: false,
   };
 }
 

@@ -2280,7 +2280,7 @@
 
 .proxy-direct-row {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr)) auto 38px;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) auto 38px;
   gap: 10px 12px;
   align-items: end;
   padding: 12px 0;
@@ -2309,9 +2309,25 @@
 .proxy-slot-fields {
   grid-area: fields;
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: auto repeat(2, minmax(0, 1fr));
   gap: 10px 12px;
+  align-items: end;
   min-width: 0;
+}
+
+.proxy-slot-index-badge {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-xs);
+  background: var(--bg-secondary);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 .proxy-slot-flags {

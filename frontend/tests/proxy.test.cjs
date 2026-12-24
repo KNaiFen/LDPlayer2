@@ -483,3 +483,57 @@ test("runtime and DDNS error texts mask IPv4 when privacyMode is enabled and pre
   assert.equal(logic.maskIpsInText(ddnsErr, true), "DDNS sync failed against http://•••.•••.•••.•••:9051/sync-source-ip");
   assert.equal(logic.maskIpsInText(ddnsErr, false), ddnsErr);
 });
+
+test("proxy default builders auto-generate unique random stable IDs and friendly names", () => {
+  const proxyLogic = loadTsModule("features/settings/proxyLogic.ts");
+  const {
+    createDefaultCoreProxyConfig,
+    createDefaultProxyDirectEgress,
+    createDefaultProxyEgress,
+    createDefaultProxyReceiver,
+    createDefaultProxySlot,
+    validateProxySettings,
+  } = proxyLogic;
+
+  const r1 = createDefaultProxyReceiver([], "tok-1", []);
+  const r2 = createDefaultProxyReceiver([r1.id], "tok-2", [r1.name]);
+  assert.match(r1.id, /^receiver-[0-9a-f]{12}$/);
+  assert.match(r2.id, /^receiver-[0-9a-f]{12}$/);
+  assert.notEqual(r1.id, r2.id);
+  assert.equal(r1.name, "Receiver 1");
+  assert.equal(r2.name, "Receiver 2");
+  assert.equal(r1.host, "");
+
+  const e1 = createDefaultProxyEgress([], []);
+  const e2 = createDefaultProxyEgress([e1.id], [e1.name]);
+  assert.match(e1.id, /^socks-[0-9a-f]{12}$/);
+  assert.match(e2.id, /^socks-[0-9a-f]{12}$/);
+  assert.notEqual(e1.id, e2.id);
+  assert.equal(e1.name, "SOCKS5 出口 1");
+  assert.equal(e2.name, "SOCKS5 出口 2");
+  assert.equal(e1.host, "");
+
+  const d1 = createDefaultProxyDirectEgress([e1.id, e2.id], []);
+  assert.match(d1.id, /^direct-[0-9a-f]{12}$/);
+  assert.equal(d1.name, "直连出口 1");
+
+  const s1 = createDefaultProxySlot([], "socks5", e1.id);
+  const s2 = createDefaultProxySlot([s1.slot_id], "direct", d1.id);
+  assert.match(s1.slot_id, /^slot-[0-9a-f]{12}$/);
+  assert.notEqual(s1.slot_id, s2.slot_id);
+
+  // Filling only hosts (never touching IDs) passes full proxy validation cleanly
+  r1.host = "203.0.113.10";
+  e1.host = "203.0.113.10";
+  e1.receiver_id = r1.id;
+  const coreCfg = createDefaultCoreProxyConfig("Core_1");
+  coreCfg.direct_egresses = [d1];
+  coreCfg.slots = [s1, s2];
+  assert.deepStrictEqual(
+    validateProxySettings(
+      { schema_version: 1, egresses: [e1], receivers: [r1], cores: { Core_1: coreCfg } },
+      [{ id: "Core_1", name: "主机" }],
+    ),
+    [],
+  );
+});

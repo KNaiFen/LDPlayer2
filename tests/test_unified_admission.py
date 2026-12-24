@@ -132,3 +132,31 @@ class UnifiedAdmissionTests(unittest.TestCase):
             self.admission.set_intercept(key, concurrency=12)
         claimed = self.admission.claim_node_group("a", keys=keys, concurrency=12)
         self.assertEqual(claimed, tuple(f"a:{i}" for i in range(1, 13)))
+
+    def test_manual_over_capacity_bypass_still_respects_guards_and_keeps_scheduler_capped(self) -> None:
+        self.business.update(f"a:{i}" for i in range(1, 17))
+        self.sample()
+        # Automated launch is blocked by capacity
+        self.assertEqual(self.admission.reserve_regular("a:17"), LaunchDeferred("capacity"))
+        # Manual launch is allowed over capacity and counted into occupancy
+        self.assertIsNone(self.admission.reserve_regular("a:17", allow_over_capacity=True))
+        self.assertEqual(self.admission.snapshot()["regular_occupied"], 17)
+        self.assertEqual(self.admission.regular_slots(), 0)
+        # Same node cannot double-launch while busy
+        self.assertEqual(self.admission.reserve_regular("a:17", allow_over_capacity=True), LaunchDeferred("node_busy"))
+        self.admission.release_regular("a:17")
+        # Maintenance / drain / target launch gate still block manual over-capacity launch
+        self.admission.set_intercept("a:18")
+        self.assertEqual(self.admission.reserve_regular("a:18", allow_over_capacity=True), LaunchDeferred("maintenance"))
+        self.admission.set_intercept("a:18", False)
+        self.admission.set_drain(True)
+        self.assertEqual(self.admission.reserve_regular("a:18", allow_over_capacity=True), LaunchDeferred("drain"))
+        self.admission.set_drain(False)
+        self.admission.set_launch_gate("a", allows_regular=False)
+        self.assertEqual(self.admission.reserve_regular("a:18", allow_over_capacity=True), LaunchDeferred("launch_gate_busy"))
+        self.admission.set_launch_gate("a", allows_regular=True)
+        # Another unrelated offline core does not block manual launch on an online core with trusted sample
+        self.connections["b"] = None
+        self.assertEqual(self.admission.reserve_regular("a:18"), LaunchDeferred("sample_untrusted"))
+        self.assertIsNone(self.admission.reserve_regular("a:18", allow_over_capacity=True))
+        self.admission.release_regular("a:18")

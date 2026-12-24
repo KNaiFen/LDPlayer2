@@ -14,7 +14,7 @@ import type {
 import { NumberField, SettingCard, TextField } from "../shared/ui";
 import type { ProxySettingsTab } from "./constants";
 import { draftRowKey, keepDraftRowKey } from "./draftRowKey";
-import { generateCoreToken, moveArrayItem, uniqueId } from "./logic";
+import { generateCoreToken, moveArrayItem } from "./logic";
 import {
   assignSequentialNodePorts,
   cloneCoreProxyConfigForCore,
@@ -23,9 +23,11 @@ import {
   collectDraftReceiverReferences,
   collectReceiverDdnsConflicts,
   createDefaultCoreProxyConfig,
+  createDefaultProxyDirectEgress,
   createDefaultProxyEgress,
   createDefaultProxyReceiver,
   createDefaultProxySettings,
+  createDefaultProxySlot,
   findOrphanNodePorts,
   PROXY_ALLOCATION_STRATEGIES,
   PROXY_CIPHER_METHODS,
@@ -115,7 +117,6 @@ export function ProxySettingsSection({
       {activeTab === "egresses" && (
         <SharedEgressesEditor
           proxy={currentProxy}
-          savedEgressIds={new Set((savedProxy?.egresses ?? []).map((item) => item.id))}
           egressRefs={egressRefs}
           onChange={onChange}
         />
@@ -124,7 +125,6 @@ export function ProxySettingsSection({
       {activeTab === "receivers" && (
         <SharedReceiversEditor
           proxy={currentProxy}
-          savedReceiverIds={new Set((savedProxy?.receivers ?? []).map((item) => item.id))}
           receiverRefs={receiverRefs}
           onChange={onChange}
         />
@@ -148,22 +148,22 @@ export function ProxySettingsSection({
 
 function SharedEgressesEditor({
   proxy,
-  savedEgressIds,
   egressRefs,
   onChange,
 }: {
   proxy: ProxySettingsConfig;
-  savedEgressIds: Set<string>;
   egressRefs: Record<string, Array<{ core_id: string; slot_id: string }>>;
   onChange: (proxy: ProxySettingsConfig) => void;
 }) {
-  const idCounts = new Map<string, number>();
-  for (const item of proxy.egresses) {
-    idCounts.set(item.id, (idCounts.get(item.id) ?? 0) + 1);
-  }
-
   function addEgress() {
-    const nextEgress = createDefaultProxyEgress(proxy.egresses.map((item) => item.id));
+    const existingIds = [
+      ...proxy.egresses.map((item) => item.id),
+      ...Object.values(proxy.cores ?? {}).flatMap((core) => (core.direct_egresses ?? []).map((item) => item.id)),
+    ];
+    const nextEgress = createDefaultProxyEgress(
+      existingIds,
+      proxy.egresses.map((item) => item.name),
+    );
     onChange({ ...proxy, egresses: [...proxy.egresses, nextEgress] });
   }
 
@@ -193,7 +193,6 @@ function SharedEgressesEditor({
       ) : (
         proxy.egresses.map((egress, index) => {
           const refs = egressRefs[egress.id] ?? [];
-          const idLocked = savedEgressIds.has(egress.id) && (idCounts.get(egress.id) ?? 0) === 1;
           const canClearAuth = Boolean(egress.password_configured || egress.username || egress.clear_password);
           return (
             <article className="config-card" key={draftRowKey(egress)}>
@@ -201,7 +200,7 @@ function SharedEgressesEditor({
                 <div>
                   <strong>{egress.name || egress.id || "未命名出口"}</strong>
                   <span className="mono">
-                    {egress.id || "未设置 ID"} · {egress.host || "—"}:{egress.port} · 引用 {refs.length} 处
+                    {egress.id} · {egress.host || "未填主机"}:{egress.port} · 引用 {refs.length} 处
                   </span>
                 </div>
                 <button
@@ -221,18 +220,25 @@ function SharedEgressesEditor({
                 </div>
               )}
               <div className="settings-form-grid three">
-                <label className="field-line compact-field">
-                  出口 ID（保存后不可修改）
-                  <input
-                    type="text"
-                    value={egress.id}
-                    readOnly={idLocked}
-                    onChange={(event) => {
-                      if (!idLocked) updateEgress(index, { id: event.target.value.trim() });
-                    }}
-                  />
-                </label>
-                <TextField label="名称" value={egress.name} onChange={(value) => updateEgress(index, { name: value })} />
+                <TextField
+                  label="名称"
+                  value={egress.name}
+                  placeholder="例如：香港线路 1"
+                  onChange={(value) => updateEgress(index, { name: value })}
+                />
+                <TextField
+                  label="主机"
+                  value={egress.host}
+                  placeholder="例如 203.0.113.10"
+                  onChange={(value) => updateEgress(index, { host: value })}
+                />
+                <NumberField
+                  label="端口"
+                  value={egress.port}
+                  min={1}
+                  max={65535}
+                  onChange={(value) => updateEgress(index, { port: value })}
+                />
                 <label className="field-line compact-field">
                   关联 Receiver
                   <select
@@ -247,26 +253,6 @@ function SharedEgressesEditor({
                     ))}
                   </select>
                 </label>
-                <TextField label="主机" value={egress.host} onChange={(value) => updateEgress(index, { host: value })} />
-                <NumberField
-                  label="端口"
-                  value={egress.port}
-                  min={1}
-                  max={65535}
-                  onChange={(value) => updateEgress(index, { port: value })}
-                />
-                <TextField
-                  label="探针覆写主机（可选）"
-                  value={egress.monitor_probe_host ?? ""}
-                  placeholder="默认 127.0.0.1"
-                  onChange={(value) => updateEgress(index, { monitor_probe_host: value.trim() || null })}
-                />
-                <OptionalPortField
-                  label="探针覆写端口（可选）"
-                  value={egress.monitor_probe_port}
-                  placeholder="默认使用 Receiver LAN 端口"
-                  onChange={(value) => updateEgress(index, { monitor_probe_port: value })}
-                />
                 <label className="field-line compact-field">
                   用户名（可选）
                   <input
@@ -304,6 +290,18 @@ function SharedEgressesEditor({
                     </label>
                   )}
                 </div>
+                <TextField
+                  label="探针覆写主机（可选）"
+                  value={egress.monitor_probe_host ?? ""}
+                  placeholder="默认 127.0.0.1"
+                  onChange={(value) => updateEgress(index, { monitor_probe_host: value.trim() || null })}
+                />
+                <OptionalPortField
+                  label="探针覆写端口（可选）"
+                  value={egress.monitor_probe_port}
+                  placeholder="默认使用 Receiver LAN 端口"
+                  onChange={(value) => updateEgress(index, { monitor_probe_port: value })}
+                />
               </div>
             </article>
           );
@@ -315,19 +313,13 @@ function SharedEgressesEditor({
 
 function SharedReceiversEditor({
   proxy,
-  savedReceiverIds,
   receiverRefs,
   onChange,
 }: {
   proxy: ProxySettingsConfig;
-  savedReceiverIds: Set<string>;
   receiverRefs: Record<string, string[]>;
   onChange: (proxy: ProxySettingsConfig) => void;
 }) {
-  const idCounts = new Map<string, number>();
-  for (const item of proxy.receivers) {
-    idCounts.set(item.id, (idCounts.get(item.id) ?? 0) + 1);
-  }
   const receiverDdnsBindings = useMemo(
     () => collectDraftReceiverDdnsBindings(proxy),
     [proxy],
@@ -337,6 +329,7 @@ function SharedReceiversEditor({
     const nextReceiver = createDefaultProxyReceiver(
       proxy.receivers.map((item) => item.id),
       generateCoreToken(),
+      proxy.receivers.map((item) => item.name),
     );
     onChange({ ...proxy, receivers: [...proxy.receivers, nextReceiver] });
   }
@@ -369,14 +362,13 @@ function SharedReceiversEditor({
           const refs = receiverRefs[receiver.id] ?? [];
           const activeDdnsCores = receiverDdnsBindings[receiver.id] ?? [];
           const conflicts = collectReceiverDdnsConflicts(receiver, activeDdnsCores);
-          const idLocked = savedReceiverIds.has(receiver.id) && (idCounts.get(receiver.id) ?? 0) === 1;
           return (
             <article className="config-card" key={draftRowKey(receiver)}>
               <div className="config-card-header">
                 <div>
                   <strong>{receiver.name || receiver.id || "未命名 Receiver"}</strong>
                   <span className="mono">
-                    {receiver.id || "未设置 ID"} · v{receiver.protocol_version} · {receiver.host || "—"} · 关联出口 {refs.length} 个
+                    {receiver.id} · v{receiver.protocol_version} · {receiver.host || "未填主机"} · 关联出口 {refs.length} 个
                     {activeDdnsCores.length > 0
                       ? ` · DDNS 来源：${activeDdnsCores.map((item) => `${item.coreId}(${item.sourceId || "未设"})`).join("、")}`
                       : " · DDNS 来源：暂无"}
@@ -409,18 +401,18 @@ function SharedReceiversEditor({
                 </div>
               )}
               <div className="settings-form-grid three">
-                <label className="field-line compact-field">
-                  Receiver ID（保存后不可修改）
-                  <input
-                    type="text"
-                    value={receiver.id}
-                    readOnly={idLocked}
-                    onChange={(event) => {
-                      if (!idLocked) updateReceiver(index, { id: event.target.value.trim() });
-                    }}
-                  />
-                </label>
-                <TextField label="名称" value={receiver.name} onChange={(value) => updateReceiver(index, { name: value })} />
+                <TextField
+                  label="名称"
+                  value={receiver.name}
+                  placeholder="例如：香港 VPS 1"
+                  onChange={(value) => updateReceiver(index, { name: value })}
+                />
+                <TextField
+                  label="主机地址"
+                  value={receiver.host}
+                  placeholder="例如 203.0.113.10"
+                  onChange={(value) => updateReceiver(index, { host: value })}
+                />
                 <label className="field-line compact-field">
                   协议版本
                   <select
@@ -437,7 +429,6 @@ function SharedReceiversEditor({
                     切换至 v2 前请先升级该 VPS 上的 Receiver 与所有引用它的 Core/网关；零断流迁移请先仅保持原 Core 启用 DDNS 完成首次 v2 登记后再开启其余 Core，并确保各共享 Core 使用不同的 <code className="mono">source_id</code>。
                   </div>
                 )}
-                <TextField label="主机地址" value={receiver.host} onChange={(value) => updateReceiver(index, { host: value })} />
                 <OptionalPortField
                   label="LAN API 端口"
                   value={receiver.ddns_api_port_lan}
@@ -677,12 +668,11 @@ function CoreProxyEditor({
       ...config.direct_egresses.map((item) => item.id),
       ...egresses.map((item) => item.id),
     ];
-    const id = uniqueId("direct", existingIds);
     onChange({
       ...config,
       direct_egresses: [
         ...config.direct_egresses,
-        { id, name: id, local_host: "0.0.0.0", allow_fallback: false },
+        createDefaultProxyDirectEgress(existingIds, config.direct_egresses.map((item) => item.name)),
       ],
     });
   }
@@ -708,20 +698,11 @@ function CoreProxyEditor({
     const defaultEgressId = defaultEgressType === "socks5"
       ? (egresses[0]?.id ?? "")
       : (config.direct_egresses[0]?.id ?? "");
-    const slotId = uniqueId("slot", config.slots.map((item) => item.slot_id));
     onChange({
       ...config,
       slots: [
         ...config.slots,
-        {
-          slot_id: slotId,
-          egress_type: defaultEgressType,
-          egress_id: defaultEgressId,
-          enabled: true,
-          allow_fallback: false,
-          monitor_enabled: defaultEgressType === "socks5",
-          ddns_enabled: false,
-        },
+        createDefaultProxySlot(config.slots.map((item) => item.slot_id), defaultEgressType, defaultEgressId),
       ],
     });
   }
@@ -915,12 +896,7 @@ function CoreProxyEditor({
             {config.direct_egresses.map((direct, index) => {
               const inUse = referencedDirectIds.has(direct.id);
               return (
-                <div className="proxy-direct-row" key={draftRowKey(direct)}>
-                  <TextField
-                    label="直连 ID"
-                    value={direct.id}
-                    onChange={(value) => updateDirectEgress(index, { id: value.trim() })}
-                  />
+                <div className="proxy-direct-row" key={draftRowKey(direct)} title={direct.id}>
                   <TextField
                     label="名称"
                     value={direct.name}
@@ -1002,11 +978,9 @@ function CoreProxyEditor({
                     </button>
                   </div>
                   <div className="proxy-slot-fields">
-                    <TextField
-                      label={`槽位 #${index + 1} ID`}
-                      value={slot.slot_id}
-                      onChange={(value) => updateSlot(index, { slot_id: value.trim() })}
-                    />
+                    <div className="proxy-slot-index-badge mono" title={`自动槽位 ID：${slot.slot_id}`}>
+                      槽位 #{index + 1}
+                    </div>
                     <label className="field-line compact-field">
                       出口类型
                       <select
@@ -1118,9 +1092,16 @@ function CoreProxyEditor({
               {config.slots.length === 0 ? (
                 <option value="">请先添加槽位</option>
               ) : (
-                config.slots.map((slot) => (
-                  <option key={slot.slot_id} value={slot.slot_id}>{slot.slot_id}</option>
-                ))
+                config.slots.map((slot, slotIdx) => {
+                  const targetName = slot.egress_type === "direct"
+                    ? (config.direct_egresses.find((item) => item.id === slot.egress_id)?.name || slot.egress_id)
+                    : (egresses.find((item) => item.id === slot.egress_id)?.name || slot.egress_id);
+                  return (
+                    <option key={slot.slot_id} value={slot.slot_id}>
+                      {`#${slotIdx + 1} · ${targetName || slot.slot_id}`}
+                    </option>
+                  );
+                })
               )}
             </select>
           </label>
@@ -1148,9 +1129,16 @@ function CoreProxyEditor({
                       slot_overrides: { ...config.slot_overrides, [portKey]: event.target.value },
                     })}
                   >
-                    {config.slots.map((slot) => (
-                      <option key={slot.slot_id} value={slot.slot_id}>{slot.slot_id}</option>
-                    ))}
+                    {config.slots.map((slot, slotIdx) => {
+                      const targetName = slot.egress_type === "direct"
+                        ? (config.direct_egresses.find((item) => item.id === slot.egress_id)?.name || slot.egress_id)
+                        : (egresses.find((item) => item.id === slot.egress_id)?.name || slot.egress_id);
+                      return (
+                        <option key={slot.slot_id} value={slot.slot_id}>
+                          {`#${slotIdx + 1} · ${targetName || slot.slot_id}`}
+                        </option>
+                      );
+                    })}
                   </select>
                   <button
                     className="icon-button danger"

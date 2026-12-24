@@ -25,6 +25,7 @@ Safety defaults:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime
 import hashlib
@@ -38,6 +39,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 from uuid import uuid4
@@ -1278,6 +1280,134 @@ def resolve_adb_exe(install_dir: str | None, adb_arg: str | None) -> str:
     raise FileNotFoundError("未找到 adb.exe，请通过 --install-dir 或 --adb 指定")
 
 
+def resolve_ldconsole_exe(install_dir: str | None, adb_exe: str) -> str:
+    candidates: list[Path] = []
+    if install_dir:
+        candidates.append(Path(install_dir) / "ldconsole.exe")
+    adb_path = Path(adb_exe)
+    if adb_path.parent != Path("."):
+        candidates.append(adb_path.parent / "ldconsole.exe")
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    raise FileNotFoundError("开启 --auto-boot 时未找到 ldconsole.exe，请通过 --install-dir 或 --adb 指向雷电安装目录")
+
+
+def parse_ldconsole_list2_running(output: str) -> dict[int, bool]:
+    running: dict[int, bool] = {}
+    for line in output.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 7 or not parts[0].isdigit():
+            continue
+        idx = int(parts[0])
+        try:
+            android_started = int(parts[4])
+            dn_pid = int(parts[5])
+            vbox_pid = int(parts[6])
+        except ValueError:
+            continue
+        running[idx] = (android_started == 1) or (dn_pid > 0) or (vbox_pid > 0)
+    return running
+
+
+class LdConsoleController:
+    """Thread-safe wrapper around ldconsole.exe for --auto-boot rolling migration."""
+
+    def __init__(self, ldconsole_exe: str) -> None:
+        self.ldconsole_exe = ldconsole_exe
+        self._lock = threading.Lock()
+
+    def _run(self, *args: str, timeout: int = 20) -> str:
+        with self._lock:
+            proc = subprocess.run(
+                [self.ldconsole_exe, *args],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+            )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()
+            raise RuntimeError(f"ldconsole {' '.join(args)} 失败（rc={proc.returncode}）：{detail}")
+        return proc.stdout
+
+    def is_running(self, index: int) -> bool:
+        return parse_ldconsole_list2_running(self._run("list2", timeout=15)).get(int(index), False)
+
+    def launch(self, index: int, *, hide: bool = True) -> None:
+        argv = ["launch", "--index", str(index)]
+        if hide:
+            argv.append("--hide")
+        self._run(*argv, timeout=30)
+
+    def quit(self, index: int) -> None:
+        self._run("quit", "--index", str(index), timeout=20)
+
+
+def run_with_auto_boot(
+    controller: LdConsoleController,
+    client: AdbClient,
+    index: int,
+    label: str,
+    *,
+    boot_timeout: float,
+    hide: bool,
+    worker: Any,
+) -> dict[str, Any]:
+    """Boot VM if offline, wait for sys.boot_completed=1, run worker(), then gracefully shut down if we booted it."""
+    was_running = controller.is_running(index)
+    auto_booted = False
+    if not was_running:
+        print(f"[auto-boot] {label}: 启动中...", file=sys.stderr, flush=True)
+        controller.launch(index, hide=hide)
+        auto_booted = True
+
+    try:
+        deadline = time.monotonic() + max(10.0, float(boot_timeout))
+        last_error: Exception | None = None
+        while True:
+            try:
+                client.connect()
+                break
+            except Exception as error:
+                last_error = error
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        f"{label} 在 {int(boot_timeout)}s 内未开机就绪：{last_error}"
+                    ) from last_error
+                time.sleep(1.5)
+        outcome = worker(client)
+        outcome["auto_booted"] = auto_booted
+        return outcome
+    finally:
+        if auto_booted:
+            shutdown_note = "ok"
+            try:
+                try:
+                    client.shell("sync; setprop sys.powerctl shutdown", timeout=8)
+                except Exception:
+                    pass
+                soft_deadline = time.monotonic() + 10.0
+                while time.monotonic() < soft_deadline and controller.is_running(index):
+                    time.sleep(1.0)
+                if controller.is_running(index):
+                    controller.quit(index)
+                    hard_deadline = time.monotonic() + 15.0
+                    while time.monotonic() < hard_deadline and controller.is_running(index):
+                        time.sleep(1.0)
+                if controller.is_running(index):
+                    shutdown_note = "timeout"
+            except Exception as err:
+                shutdown_note = f"error:{err}"
+            finally:
+                try:
+                    client.run("disconnect", client.serial, timeout=5, check=False)
+                except Exception:
+                    pass
+            print(f"[auto-boot] {label}: 已关机 ({shutdown_note})", file=sys.stderr, flush=True)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -1286,11 +1416,19 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     target = parser.add_mutually_exclusive_group(required=True)
-    target.add_argument("--indices", help="在线实例号列表或区间，例如 0 或 0,1,2 或 1-16")
+    target.add_argument("--indices", help="实例号列表或区间，例如 0 或 0,1,2 或 1-71,73")
     target.add_argument("--serial", help="单个 ADB 设备序列号，例如 127.0.0.1:5555")
-    parser.add_argument("--install-dir", help="雷电安装目录（用于定位 adb.exe）")
+    parser.add_argument("--install-dir", help="雷电安装目录（用于定位 adb.exe 与 ldconsole.exe）")
     parser.add_argument("--adb", help="显式指定 adb.exe 路径")
     parser.add_argument("--adb-port", type=int, help="可选独立 ADB 服务端口（默认系统 5037）")
+    parser.add_argument("--auto-boot", action="store_true",
+                        help="自动拉起未开机的目标实例，迁移完成后自动优雅关机（原已开机的实例不关）")
+    parser.add_argument("--concurrency", type=int, default=1,
+                        help="并行处理的实例数（默认 1；配合 --auto-boot 批量迁移建议 2-4）")
+    parser.add_argument("--boot-timeout", type=float, default=90.0,
+                        help="--auto-boot 等待单个实例开机就绪的超时秒数（默认 90）")
+    parser.add_argument("--no-hide", action="store_true",
+                        help="--auto-boot 启动实例时显示窗口（默认使用 --hide 静默隐藏启动）")
     parser.add_argument("--old-package", default=DEFAULT_OLD_PACKAGE, help=f"旧执行器包名（默认 {DEFAULT_OLD_PACKAGE}）")
     parser.add_argument("--old-title", help="可选旧图标名称兜底匹配")
     parser.add_argument("--new-package", default=DEFAULT_NEW_PACKAGE, help=f"新执行器包名（默认 {DEFAULT_NEW_PACKAGE}）")
@@ -1324,18 +1462,27 @@ def main(argv: list[str] | None = None) -> int:
     if args.restore and args.restore_ui_config:
         print("错误：--restore 与 --restore-ui-config 请分开执行", file=sys.stderr)
         return 2
+    if args.concurrency < 1:
+        print("错误：--concurrency 必须为 >= 1 的整数", file=sys.stderr)
+        return 2
+    if args.auto_boot and args.serial:
+        print("错误：--auto-boot 需要配合 --indices 使用（--serial 无法定位雷电实例号）", file=sys.stderr)
+        return 2
 
     adb_exe = resolve_adb_exe(args.install_dir, args.adb)
+    controller: LdConsoleController | None = None
+    if args.auto_boot:
+        controller = LdConsoleController(resolve_ldconsole_exe(args.install_dir, adb_exe))
     slot = parse_target_slot(args.target_slot) if args.target_slot else None
     backup_dir = Path(args.backup_dir) if args.backup_dir else (
         Path("data") / "launcher_icon_backups" / datetime.now().strftime("%Y%m%d-%H%M%S")
     )
 
-    targets: list[tuple[str, str]]
+    targets: list[tuple[int | None, str, str]]
     if args.serial:
-        targets = [(re.sub(r"[^A-Za-z0-9_.-]+", "_", args.serial), args.serial)]
+        targets = [(None, re.sub(r"[^A-Za-z0-9_.-]+", "_", args.serial), args.serial)]
     else:
-        targets = [(f"vm{i}", f"127.0.0.1:{5555 + 2 * i}") for i in parse_indices(args.indices)]
+        targets = [(i, f"vm{i}", f"127.0.0.1:{5555 + 2 * i}") for i in parse_indices(args.indices)]
 
     if args.restore or args.restore_ui_config:
         if len(targets) != 1:
@@ -1344,7 +1491,7 @@ def main(argv: list[str] | None = None) -> int:
         if not args.execute:
             print("错误：恢复操作必须同时传入 --execute 确认写回", file=sys.stderr)
             return 2
-        _, serial = targets[0]
+        _, _, serial = targets[0]
         client = AdbClient(adb_exe, serial, adb_port=args.adb_port)
         if args.restore:
             outcome = restore_instance(client, Path(args.restore))
@@ -1359,13 +1506,13 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(outcome, ensure_ascii=False, indent=2))
         return 0
 
-    results: list[dict[str, Any]] = []
-    failed = 0
-    needs_attention = 0
-    for label, serial in targets:
-        try:
-            outcome = process_instance(
-                AdbClient(adb_exe, serial, adb_port=args.adb_port),
+    def _run_one(item: tuple[int | None, str, str]) -> dict[str, Any]:
+        vm_index, label, serial = item
+        client = AdbClient(adb_exe, serial, adb_port=args.adb_port)
+
+        def _invoke(adb_client: AdbClient) -> dict[str, Any]:
+            return process_instance(
+                adb_client,
                 label,
                 old_package=args.old_package,
                 old_title=args.old_title,
@@ -1385,12 +1532,56 @@ def main(argv: list[str] | None = None) -> int:
                 script_path_override=args.script_path,
                 overwrite_ui_config=args.overwrite_ui_config,
             )
-            if outcome.get("has_blocker"):
-                needs_attention += 1
-            results.append(outcome)
+
+        try:
+            if controller is not None and vm_index is not None:
+                return run_with_auto_boot(
+                    controller,
+                    client,
+                    vm_index,
+                    label,
+                    boot_timeout=args.boot_timeout,
+                    hide=not args.no_hide,
+                    worker=_invoke,
+                )
+            return _invoke(client)
         except Exception as error:
-            failed += 1
-            results.append({"target": label, "serial": serial, "status": "error", "error": str(error)})
+            return {"target": label, "serial": serial, "status": "error", "error": str(error)}
+
+    total = len(targets)
+    completed = 0
+    ordered_results: list[dict[str, Any] | None] = [None] * total
+
+    def _log_progress(outcome: dict[str, Any]) -> None:
+        nonlocal completed
+        completed += 1
+        ui_st = (outcome.get("ui_config") or {}).get("status") if isinstance(outcome.get("ui_config"), dict) else None
+        extra = f" ui={ui_st}" if ui_st else ""
+        print(
+            f"[{completed}/{total}] {outcome.get('target')}: status={outcome.get('status')}{extra}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    workers = min(args.concurrency, max(1, total))
+    if workers == 1:
+        for pos, item in enumerate(targets):
+            outcome = _run_one(item)
+            ordered_results[pos] = outcome
+            if args.auto_boot or total > 1:
+                _log_progress(outcome)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            future_map = {pool.submit(_run_one, item): pos for pos, item in enumerate(targets)}
+            for fut in as_completed(future_map):
+                pos = future_map[fut]
+                outcome = fut.result()
+                ordered_results[pos] = outcome
+                _log_progress(outcome)
+
+    results = [r for r in ordered_results if r is not None]
+    failed = sum(1 for r in results if r.get("status") == "error")
+    needs_attention = sum(1 for r in results if r.get("has_blocker"))
 
     print(
         json.dumps(

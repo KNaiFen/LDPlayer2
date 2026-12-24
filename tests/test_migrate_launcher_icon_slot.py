@@ -692,6 +692,79 @@ class MigrateUiConfigTests(unittest.TestCase):
             rc = cli_main(["--serial", "127.0.0.1:5557", "--adb", "adb.exe", "--restore-ui-config", "b.bak"])
         self.assertEqual(rc, 2)
 
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rc = cli_main(["--serial", "127.0.0.1:5557", "--auto-boot"])
+        self.assertEqual(rc, 2)
+
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rc = cli_main(["--indices", "1", "--concurrency", "0"])
+        self.assertEqual(rc, 2)
+
+    def test_auto_boot_lifecycle_and_list2_parser(self):
+        from scripts.migrate_launcher_icon_slot import (
+            parse_ldconsole_list2_running,
+            run_with_auto_boot,
+        )
+
+        parsed = parse_ldconsole_list2_running(
+            "0,雷电模拟器,0,0,0,-1,-1\n"
+            "1,雷电模拟器-1,123,456,1,9001,9002\n"
+            "2,雷电模拟器-2,0,0,0,0,8888\n"
+        )
+        self.assertEqual(parsed, {0: False, 1: True, 2: True})
+
+        class FakeController:
+            def __init__(self, initially_running: bool):
+                self.running = initially_running
+                self.launched: list[tuple[int, bool]] = []
+                self.quits: list[int] = []
+
+            def is_running(self, index: int) -> bool:
+                return self.running
+
+            def launch(self, index: int, *, hide: bool = True) -> None:
+                self.launched.append((index, hide))
+                self.running = True
+
+            def quit(self, index: int) -> None:
+                self.quits.append(index)
+                self.running = False
+
+        # Case 1: Offline VM is launched hidden, migrated, then gracefully shut down
+        ctrl1 = FakeController(initially_running=False)
+        adb1 = FakeGuestAdb()
+        original_shell = adb1.shell
+
+        def shutdown_shell(cmd: str, *, timeout: int = 15) -> str:
+            if "sys.powerctl shutdown" in cmd:
+                ctrl1.running = False
+                return ""
+            return original_shell(cmd, timeout=timeout)
+
+        adb1.shell = shutdown_shell  # type: ignore[method-assign]
+        res1 = run_with_auto_boot(
+            ctrl1, adb1, 5, "vm5", boot_timeout=10, hide=True,
+            worker=lambda c: {"target": "vm5", "status": "migrated"},
+        )
+        self.assertTrue(res1["auto_booted"])
+        self.assertEqual(ctrl1.launched, [(5, True)])
+        self.assertFalse(ctrl1.running)
+        self.assertEqual(ctrl1.quits, [])  # graceful shutdown succeeded without needing quit
+
+        # Case 2: Already-running VM is NOT shut down afterwards
+        ctrl2 = FakeController(initially_running=True)
+        adb2 = FakeGuestAdb()
+        res2 = run_with_auto_boot(
+            ctrl2, adb2, 6, "vm6", boot_timeout=10, hide=True,
+            worker=lambda c: {"target": "vm6", "status": "migrated"},
+        )
+        self.assertFalse(res2["auto_booted"])
+        self.assertEqual(ctrl2.launched, [])
+        self.assertTrue(ctrl2.running)
+        self.assertEqual(ctrl2.quits, [])
+
 
 if __name__ == "__main__":
     unittest.main()

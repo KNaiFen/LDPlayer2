@@ -799,6 +799,44 @@ class SharedRuntimeConsumersTests(unittest.IsolatedAsyncioTestCase):
                                      timeout=5, log_output=False, log_error=False)
             err_log.assert_not_called()
 
+        # 6. BootFlowRunner reconnects and retries once if ADB transiently drops before RUN_SELECTED
+        retry_calls = []
+        startservice_attempts = [0]
+
+        async def flaky_adb(argv, **kwargs):
+            retry_calls.append(argv)
+            if argv[-2:] == ["getprop", "sys.boot_completed"]:
+                return "1"
+            if "startservice" in argv:
+                startservice_attempts[0] += 1
+                if startservice_attempts[0] == 1:
+                    raise CommandExecutionError("device offline", signed_return_code=1)
+            return ""
+
+        flow = parse_boot_flow({
+            "mode": "managed", "proxy_enabled": False, "executor_enabled": False,
+            "game_package": "com.tanyu.cjhwy", "game_wait_mode": "delay", "game_wait_seconds": 0,
+            "script_trigger_mode": "executor_intent",
+        })
+        res = await BootFlowRunner("adb.exe", run=flaky_adb, sleep=AsyncMock()).run_for_node(10, flow)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(startservice_attempts[0], 2)
+        self.assertIn(["adb.exe", "disconnect", "127.0.0.1:5575"], retry_calls)
+        self.assertEqual(res["steps"], ["android_booted", "game_started", "script_triggered"])
+
+        # 7. build_headless_env forces LD_ANGLE_SKIP_MINIMIZED_PRESENT=1 when hidden FPS pacing is enabled
+        from ldplayer2_core.ld5_headless import build_headless_env
+        work = Path(tempfile.mkdtemp())
+        env_paced = build_headless_env(
+            None, {"index": 3, "skip_minimized_present": False, "hidden_active_fps": 12, "hidden_idle_fps": 6}, work,
+        )
+        self.assertEqual(env_paced["LD_ANGLE_SKIP_MINIMIZED_PRESENT"], "1")
+        self.assertEqual((env_paced["LD_ANGLE_HIDDEN_ACTIVE_FPS"], env_paced["LD_ANGLE_HIDDEN_IDLE_FPS"]), ("12", "6"))
+        env_unpaced = build_headless_env(
+            None, {"index": 3, "skip_minimized_present": False, "hidden_active_fps": 0, "hidden_idle_fps": 0}, work,
+        )
+        self.assertEqual(env_unpaced["LD_ANGLE_SKIP_MINIMIZED_PRESENT"], "0")
+
 
 if __name__ == "__main__":
     unittest.main()

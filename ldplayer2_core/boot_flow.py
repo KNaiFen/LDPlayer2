@@ -93,6 +93,15 @@ class BootFlowRunner:
             except (CommandExecutionError, OSError, TimeoutError):
                 pass
 
+        async def command_retry(*args: str) -> str:
+            try:
+                return await command(*args, quiet=True)
+            except (CommandExecutionError, OSError, TimeoutError):
+                await disconnect()
+                await self.sleep(0.5)
+                await connect()
+                return await command(*args)
+
         async def failed(message: str) -> dict:
             result: dict[str, Any] = {
                 "ok": False, "node_id": int(node_id), "status": "failed",
@@ -157,7 +166,7 @@ class BootFlowRunner:
                 patterns = parse_game_package_patterns(config.game_package)
                 needs_resolve = len(patterns) > 1 or any("*" in pat for pat in patterns)
                 if needs_resolve:
-                    pm_output = await command("pm", "list", "packages", "-3")
+                    pm_output = await command_retry("pm", "list", "packages", "-3")
                     installed = _parse_pm_packages(pm_output)
                     excluded = {pkg for pkg in (config.proxy_package, config.executor_package) if pkg}
                     resolved_game_package, matched = _resolve_game_package(
@@ -189,10 +198,10 @@ class BootFlowRunner:
                         component = f"{resolved_game_package}/{config.game_activity}"
                         use_activity = True
                 if use_activity:
-                    await command("am", "start", "-n", component)
+                    await command_retry("am", "start", "-n", component)
                 else:
-                    launch_out = await command("monkey", "-p", resolved_game_package, "-c",
-                                               "android.intent.category.LAUNCHER", "1")
+                    launch_out = await command_retry("monkey", "-p", resolved_game_package, "-c",
+                                                     "android.intent.category.LAUNCHER", "1")
                     lower_out = launch_out.lower()
                     if "no activities found to run" in lower_out or "monkey aborted" in lower_out:
                         return await failed(
@@ -232,13 +241,13 @@ class BootFlowRunner:
                         steps.append("game_ready_matched")
 
             if config.script_trigger_mode == "executor_intent":
-                await command("am", "startservice", "-n",
-                              f"{config.executor_package}/com.xxexecutor.engine.EngineForegroundService", "-a",
-                              "com.xxexecutor.engine.RUN_SELECTED", "--ez", "auto_confirm_ui",
-                              "true" if config.script_auto_confirm_ui else "false")
+                await command_retry("am", "startservice", "-n",
+                                    f"{config.executor_package}/com.xxexecutor.engine.EngineForegroundService", "-a",
+                                    "com.xxexecutor.engine.RUN_SELECTED", "--ez", "auto_confirm_ui",
+                                    "true" if config.script_auto_confirm_ui else "false")
             else:
                 for step in config.script_tap_steps:
-                    await command("input", "tap", str(step.x), str(step.y))
+                    await command_retry("input", "tap", str(step.x), str(step.y))
                     await self.sleep(step.delay_ms / 1000)
             steps.append("script_triggered")
             result: dict[str, Any] = {"ok": True, "node_id": int(node_id), "status": "succeeded",

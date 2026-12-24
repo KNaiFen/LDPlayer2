@@ -89,6 +89,7 @@ class LD5Runtime:
         self.running_vm_count = 0
         self._boot_cache = {}
         self._last_vm_exit_at: float | None = None
+        self._verified_vulkan: dict | None = None
 
     def console(self, command, *args):
         return [self.paths().ldconsole.strip('"'), command, *map(str, args)]
@@ -406,6 +407,110 @@ class LD5Runtime:
         )
 
     @staticmethod
+    def _vulkan_mode_key(mode) -> dict:
+        key = asdict(mode)
+        key.pop("tune_running", None)
+        key.pop("affinity_mode", None)
+        return key
+
+    @staticmethod
+    def _manifest_sig(kit) -> tuple[int, int] | None:
+        if kit.root is None:
+            return None
+        try:
+            info = (kit.root / "bundle-manifest.json").stat()
+            return (info.st_mtime_ns, info.st_size)
+        except OSError:
+            return None
+
+    def _record_verified_vulkan(self, kit, mode, status, *, headless_available: bool) -> None:
+        if kit.root is None or not isinstance(status, dict) or status.get("verified_runtime_mode") != "vulkan":
+            return
+        owner = status.get("service_owner_record")
+        if not isinstance(owner, dict) or not owner.get("pid"):
+            return
+        ticks = owner.get("startTicks") if owner.get("startTicks") is not None else owner.get("start_ticks")
+        if ticks is None:
+            return
+        self._verified_vulkan = {
+            "verified_at": time.monotonic(),
+            "root": str(kit.root),
+            "install": str(kit.install),
+            "manifest_sig": self._manifest_sig(kit),
+            "mode_key": self._vulkan_mode_key(mode),
+            "owner": dict(owner),
+            "owner_pid": int(owner["pid"]),
+            "owner_ticks": int(ticks),
+            "headless_available": bool(headless_available),
+        }
+
+    async def _try_fast_verified_vulkan(self, kit, mode, *, require_headless: bool) -> bool:
+        cached = self._verified_vulkan
+        if not cached or kit.root is None:
+            return False
+        if time.monotonic() - cached["verified_at"] >= 300.0:
+            self._verified_vulkan = None
+            return False
+        if (cached["root"] != str(kit.root)
+                or cached["install"] != str(kit.install)
+                or cached["mode_key"] != self._vulkan_mode_key(mode)
+                or (require_headless and not cached["headless_available"])):
+            self._verified_vulkan = None
+            return False
+        manifest_sig = self._manifest_sig(kit)
+        if manifest_sig is None or manifest_sig != cached["manifest_sig"]:
+            self._verified_vulkan = None
+            return False
+        try:
+            options = json.loads((kit.work / "runtime-options.json").read_bytes())
+            if (options.get("owner") != cached["owner"]
+                    or self._vulkan_mode_key(parse_performance_mode(options["mode"])) != cached["mode_key"]):
+                self._verified_vulkan = None
+                return False
+        except (OSError, ValueError, KeyError, TypeError):
+            self._verified_vulkan = None
+            return False
+        try:
+            processes = await self.processes()
+        except (CommandExecutionError, OSError, TimeoutError, ValueError):
+            self._verified_vulkan = None
+            return False
+        expected_svc = (kit.root / "runtime" / "LdVBoxSVC.exe").resolve()
+        expected_headless = (kit.root / "runtime" / "LdVBoxHeadless.exe").resolve()
+        expected_dnplayer = (kit.install / "dnplayer.exe").resolve()
+        services = [p for p in processes if str(p.get("name", "")).lower() == "ldvboxsvc.exe"]
+        if len(services) != 1:
+            self._verified_vulkan = None
+            return False
+        svc = services[0]
+        if (svc.get("pid") != cached["owner_pid"]
+                or svc.get("start_ticks") != cached["owner_ticks"]
+                or not svc.get("path")
+                or Path(svc["path"]).resolve() != expected_svc):
+            self._verified_vulkan = None
+            return False
+        has_active_vm = False
+        for proc in processes:
+            name = str(proc.get("name", "")).lower()
+            if name in ("dnmultiplayer.exe", "dnmultiplayerex.exe"):
+                self._verified_vulkan = None
+                return False
+            if name == "ldvboxheadless.exe":
+                if not proc.get("path") or Path(proc["path"]).resolve() != expected_headless:
+                    self._verified_vulkan = None
+                    return False
+                has_active_vm = True
+            elif name == "dnplayer.exe":
+                if not proc.get("path") or Path(proc["path"]).resolve() != expected_dnplayer:
+                    self._verified_vulkan = None
+                    return False
+                has_active_vm = True
+        if not has_active_vm:
+            # 0 active VMs means the isolated LdVBoxSVC may be near its ~5s idle auto-exit cliff.
+            return False
+        return True
+
+    @staticmethod
     def _check_vulkan_options(kit, mode, status):
         options = json.loads((kit.work / "runtime-options.json").read_bytes())
         recorded = asdict(parse_performance_mode(options["mode"]))
@@ -419,8 +524,9 @@ class LD5Runtime:
         return True
 
     async def _start(self, kit, mode, *, release_idle_stock=False):
+        skip_present = bool(mode.skip_minimized_present or mode.hidden_active_fps > 0 or mode.hidden_idle_fps > 0)
         flags = ["-EtcToBc", str(int(mode.etc_to_bc)), "-DownsampleFormat", mode.downsample_format,
-                 "-SkipMinimizedPresent", str(int(mode.skip_minimized_present))]
+                 "-SkipMinimizedPresent", str(int(skip_present))]
         if mode.hidden_active_fps > 0 or mode.hidden_idle_fps > 0:
             flags += ["-HiddenActiveFps", str(mode.hidden_active_fps), "-HiddenIdleFps", str(mode.hidden_idle_fps),
                       "-HiddenIdleDelayMs", str(mode.hidden_idle_delay_ms)]
@@ -442,6 +548,7 @@ class LD5Runtime:
     async def _prepare_launch(self, kit, mode, *, probe=None):
         probe = await kit.probe() if probe is None else probe
         feature = probe["features"]["runtime_vulkan"]
+        headless_available = bool(probe["features"].get("headless_broker", {}).get("available"))
         if not feature["available"]:
             if not probe["active_service"] and not probe["running_instances"]:
                 # A failed toolkit probe must not affect the ordinary stock scheduler.
@@ -453,7 +560,8 @@ class LD5Runtime:
                 log.warning("Vulkan 不可用，使用原版启动：{}", feature["reason"])
                 return False
             raise ValueError(feature["reason"])
-        status = await kit.status(checked=True)
+        cached_status = getattr(kit, "_last_status", None)
+        status = cached_status if isinstance(cached_status, dict) else await kit.status(checked=True)
         if status["verified_runtime_mode"] == "vulkan":
             # After a batch finishes, an idle isolated LdVBoxSVC auto-exits ~5s after its last COM
             # client disconnects. Wait for that dying SVC to exit instead of launching a VM onto it
@@ -463,11 +571,14 @@ class LD5Runtime:
                     and time.monotonic() - self._last_vm_exit_at < 15.0):
                 self._check_vulkan_options(kit, mode, status)
                 if not await self.wait_idle_service(kit, stock=False, timeout=8):
+                    self._record_verified_vulkan(kit, mode, status, headless_available=headless_available)
                     return True
                 self._last_vm_exit_at = None
                 status = {**status, "verified_runtime_mode": "stock"}
             else:
-                return self._check_vulkan_options(kit, mode, status)
+                self._check_vulkan_options(kit, mode, status)
+                self._record_verified_vulkan(kit, mode, status, headless_available=headless_available)
+                return True
         if status["Instances"] or any(is_non_idle(r) for r in (await self.list2()).values()):
             raise ValueError("已有原版或归属不明的 LD5 进程，拒绝混跑 Vulkan")
         release_idle_stock = False
@@ -490,14 +601,17 @@ class LD5Runtime:
                     elif self._only_idle_isolated_service(kit, processes):
                         status = await kit.status(checked=True)
                         if status["verified_runtime_mode"] == "vulkan":
-                            return self._check_vulkan_options(kit, mode, status)
+                            self._check_vulkan_options(kit, mode, status)
+                            self._record_verified_vulkan(kit, mode, status, headless_available=headless_available)
+                            return True
                         raise ValueError("已有原版或归属不明的 LD5 进程，拒绝混跑 Vulkan")
                     else:
                         raise ValueError("已有原版或归属不明的 LD5 进程，拒绝混跑 Vulkan")
         if release_idle_stock:
-            await self._start(kit, mode, release_idle_stock=True)
+            started_status = await self._start(kit, mode, release_idle_stock=True)
         else:
-            await self._start(kit, mode)
+            started_status = await self._start(kit, mode)
+        self._record_verified_vulkan(kit, mode, started_status, headless_available=headless_available)
         return True
 
     async def launch(self, index, *, hidden=False, command="launch", allow_headless=True):
@@ -506,11 +620,12 @@ class LD5Runtime:
             if allow_headless and ops.launch_mode == "headless":
                 if not ops.performance_mode.enabled:
                     raise ValueError("纯无头启动必须启用性能模式")
-                probe = await kit.probe()
-                if not probe["features"]["headless_broker"]["available"]:
-                    raise ValueError("纯无头启动需要包含 headless_broker 的工具包")
-                if not await self._prepare_launch(kit, ops.performance_mode, probe=probe):
-                    raise ValueError("纯无头启动需要成功准备隔离 Vulkan 运行时")
+                if not await self._try_fast_verified_vulkan(kit, ops.performance_mode, require_headless=True):
+                    probe = await kit.probe()
+                    if not probe["features"]["headless_broker"]["available"]:
+                        raise ValueError("纯无头启动需要包含 headless_broker 的工具包")
+                    if not await self._prepare_launch(kit, ops.performance_mode, probe=probe):
+                        raise ValueError("纯无头启动需要成功准备隔离 Vulkan 运行时")
                 spec = prepare_ephemeral_vbox(kit.install, kit.work, int(index))
                 vboxmanage = self._vboxmanage(kit)
                 try:
@@ -569,7 +684,10 @@ class LD5Runtime:
                     self.tuning.add(task)
                     task.add_done_callback(self.tuning.discard)
                 return None
-            vulkan = ops.performance_mode.enabled and await self._prepare_launch(kit, ops.performance_mode)
+            vulkan = ops.performance_mode.enabled and (
+                await self._try_fast_verified_vulkan(kit, ops.performance_mode, require_headless=False)
+                or await self._prepare_launch(kit, ops.performance_mode)
+            )
             argv = self.console(command, "--index", index)
             if hidden or self.hidden() or ops.hide_window_enabled or ops.launch_mode == "hidden":
                 argv.append("--hide")
@@ -606,6 +724,7 @@ class LD5Runtime:
 
     async def switch(self, mode, *, allow_drain):
         async with self.launch_lock:
+            self._verified_vulkan = None
             kit = self.kit()
             probe = await kit.probe()
             if probe["verified_runtime_mode"] in ("conflict", "unknown"):

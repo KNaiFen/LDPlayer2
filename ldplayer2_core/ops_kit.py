@@ -53,6 +53,7 @@ class OpsKit:
         self.install = Path(install).absolute()
         self.work = Path(work_dir).absolute()
         self.run = run
+        self._last_status: dict | None = None
 
     def manifest(self) -> dict:
         if self.root is None or not self.root.is_dir():
@@ -176,7 +177,9 @@ class OpsKit:
             mode = "stock" if all(i["Com"] == "Stock" and i["Backend"] == "WGL" for i in instances) else "conflict"
         else:
             mode = "conflict"
-        return {**data, "verified_runtime_mode": mode}
+        snapshot = {**data, "verified_runtime_mode": mode}
+        self._last_status = snapshot
+        return snapshot
 
     async def probe(self) -> dict:
         recovery = [str(path.relative_to(self.work)) for glob in ("fleet-guest-*.json", "batch-guest-*.json")

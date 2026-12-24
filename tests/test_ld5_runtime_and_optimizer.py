@@ -94,6 +94,8 @@ class LD5RuntimeTests(unittest.IsolatedAsyncioTestCase):
                                      hidden_idle_delay_ms=1200)
         await self.runtime._start(self.kit, mode)
         args = self.kit.invoke.await_args.args
+        self.assertEqual(args[args.index("-SkipMinimizedPresent"):args.index("-SkipMinimizedPresent") + 2],
+                         ("-SkipMinimizedPresent", "1"))
         self.assertEqual(args[args.index("-HiddenActiveFps"):args.index("-HiddenActiveFps") + 6],
                          ("-HiddenActiveFps", "30", "-HiddenIdleFps", "5", "-HiddenIdleDelayMs", "1200"))
 
@@ -146,6 +148,70 @@ class LD5RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.runtime._prepare_launch(self.kit, mode, probe=probe))
         self.runtime.wait_idle_service.assert_awaited_once_with(self.kit, stock=False, timeout=8)
         self.runtime._start.assert_awaited_once_with(self.kit, mode)
+
+    async def test_warm_verified_vulkan_fast_path_reuses_probe_status_and_invalidates_safely(self):
+        mode = PerformanceModeConfig(enabled=True, hidden_active_fps=12, hidden_idle_fps=6)
+        root = self.work / "bundle"
+        (root / "runtime").mkdir(parents=True)
+        manifest_path = root / "bundle-manifest.json"
+        manifest_path.write_text('{"bundle_version":"2026.12.7"}', encoding="utf-8")
+        self.kit.root = root
+        owner = {"pid": 5500, "startTicks": 987654321}
+        (self.kit.work / "runtime-options.json").write_text(
+            json.dumps({"owner": owner, "mode": asdict(mode)}), encoding="utf-8",
+        )
+        status_snapshot = {
+            "verified_runtime_mode": "vulkan",
+            "Instances": [{"Index": 1, "Com": "Isolated", "Backend": "Vulkan"}],
+            "ServicePids": [5500],
+            "service_owner_record": owner,
+        }
+        self.kit._last_status = status_snapshot
+        probe = {
+            "features": {"runtime_vulkan": {"available": True}, "headless_broker": {"available": True}},
+            "active_service": {"pid": 5500},
+            "running_instances": [{"node_id": 1}],
+            "verified_runtime_mode": "vulkan",
+        }
+
+        # 1. _prepare_launch reuses kit._last_status from probe without invoking kit.status() a second time
+        self.assertTrue(await self.runtime._prepare_launch(self.kit, mode, probe=probe))
+        self.kit.status.assert_not_awaited()
+
+        # 2. Warm fast path succeeds when the exact owned SVC + runtime Headless VM are alive
+        svc_proc = {
+            "name": "LdVBoxSVC.exe", "pid": 5500, "start_ticks": 987654321,
+            "path": str(root / "runtime" / "LdVBoxSVC.exe"),
+        }
+        vm_proc = {
+            "name": "LdVBoxHeadless.exe", "pid": 5601, "start_ticks": 111,
+            "path": str(root / "runtime" / "LdVBoxHeadless.exe"),
+        }
+        self.runtime.processes = AsyncMock(return_value=[svc_proc, vm_proc])
+        self.assertTrue(await self.runtime._try_fast_verified_vulkan(self.kit, mode, require_headless=True))
+        # Changing only tune_running / affinity_mode still keeps warm fast path valid
+        self.assertTrue(await self.runtime._try_fast_verified_vulkan(
+            self.kit, replace(mode, tune_running=True, affinity_mode="ccd"), require_headless=True,
+        ))
+
+        # 3. 0 active VMs must fall back to full probe (idle SVC ~5s exit cliff protection)
+        self.runtime.processes = AsyncMock(return_value=[svc_proc])
+        self.assertFalse(await self.runtime._try_fast_verified_vulkan(self.kit, mode, require_headless=True))
+
+        # 4. Foreign LdVBoxHeadless.exe invalidates fast path immediately
+        self.runtime.processes = AsyncMock(return_value=[
+            svc_proc,
+            {"name": "LdVBoxHeadless.exe", "pid": 7777, "start_ticks": 222, "path": r"C:\Program Files\ldplayerbox\LdVBoxHeadless.exe"},
+        ])
+        self.assertFalse(await self.runtime._try_fast_verified_vulkan(self.kit, mode, require_headless=True))
+        self.assertIsNone(self.runtime._verified_vulkan)
+
+        # 5. Bundle manifest update or SVC PID change invalidates fast path
+        self.runtime._record_verified_vulkan(self.kit, mode, status_snapshot, headless_available=True)
+        manifest_path.write_text('{"bundle_version":"2026.12.8","changed":true}', encoding="utf-8")
+        self.runtime.processes = AsyncMock(return_value=[svc_proc, vm_proc])
+        self.assertFalse(await self.runtime._try_fast_verified_vulkan(self.kit, mode, require_headless=True))
+        self.assertIsNone(self.runtime._verified_vulkan)
 
     async def test_guest_trim_audit_waits_for_android_boot_and_adb_registration(self):
         machine = self.work / "vms" / "leidian0" / "leidian.vbox"

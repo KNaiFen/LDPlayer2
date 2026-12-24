@@ -675,6 +675,63 @@ class BootFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(failed["ok"])
         self.assertIn("com.tanyu.cjhwy", failed["error"])
 
+    async def test_boot_flow_quick_toggle_timeout_checks_tun0_before_retry_and_uses_15s_timeout(self):
+        # Case A: First QuickToggleShortcut times out after 15s, but tun0 already came UP -> must NOT double-toggle
+        calls_a: list[tuple[list[str], float | None]] = []
+        tun_checks_a = iter(["tun0: DOWN", "tun0: UP", "tun0: UP"])
+
+        async def run_already_up(argv, **kwargs):
+            calls_a.append((argv, kwargs.get("timeout")))
+            if argv[-2:] == ["getprop", "sys.boot_completed"]:
+                return "1"
+            if argv[-4:] == ["ip", "link", "show", "tun0"]:
+                return next(tun_checks_a)
+            if any("QuickToggleShortcut" in part for part in argv):
+                raise CommandExecutionError("command timed out after 15s")
+            return ""
+
+        flow = parse_boot_flow({
+            "mode": "managed", "proxy_enabled": True, "proxy_connect_mode": "quick_toggle",
+            "executor_enabled": True, "executor_ready_delay_seconds": 0,
+            "game_package": "", "script_trigger_mode": "executor_intent",
+        })
+        res_a = await BootFlowRunner("adb.exe", run=run_already_up, sleep=AsyncMock()).run_for_node(55, flow)
+        self.assertTrue(res_a["ok"], res_a)
+        toggle_calls_a = [(argv, timeout) for argv, timeout in calls_a if any("QuickToggleShortcut" in p for p in argv)]
+        self.assertEqual(len(toggle_calls_a), 1)
+        self.assertEqual(toggle_calls_a[0][1], 15)
+        self.assertIn(["adb.exe", "disconnect", "127.0.0.1:5665"], [argv for argv, _ in calls_a])
+
+        # Case B: First QuickToggleShortcut fails while tun0 is still DOWN -> retries once; executor monkey also retries
+        calls_b: list[list[str]] = []
+        toggle_count = [0]
+        exec_count = [0]
+        tun_checks_b = iter(["tun0: DOWN", "tun0: DOWN", "tun0: UP"])
+
+        async def run_retry(argv, **kwargs):
+            calls_b.append(argv)
+            if argv[-2:] == ["getprop", "sys.boot_completed"]:
+                return "1"
+            if argv[-4:] == ["ip", "link", "show", "tun0"]:
+                return next(tun_checks_b)
+            if any("QuickToggleShortcut" in part for part in argv):
+                toggle_count[0] += 1
+                if toggle_count[0] == 1:
+                    raise CommandExecutionError("command timed out after 15s")
+                return "Starting: Intent"
+            if "monkey" in argv and "com.xxexecutor.app" in argv:
+                exec_count[0] += 1
+                if exec_count[0] == 1:
+                    raise CommandExecutionError("device offline")
+                return "Events injected: 1"
+            return ""
+
+        res_b = await BootFlowRunner("adb.exe", run=run_retry, sleep=AsyncMock()).run_for_node(1, flow)
+        self.assertTrue(res_b["ok"], res_b)
+        self.assertEqual(toggle_count[0], 2)
+        self.assertEqual(exec_count[0], 2)
+        self.assertEqual(res_b["steps"], ["android_booted", "proxy_started", "executor_started", "script_triggered"])
+
 
 class SharedRuntimeConsumersTests(unittest.IsolatedAsyncioTestCase):
     async def test_safe_api_uses_runtime_for_lists_and_direct_adb_for_headless_commands(self):

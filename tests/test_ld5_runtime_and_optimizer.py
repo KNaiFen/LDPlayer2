@@ -385,6 +385,26 @@ class LD5RuntimeTests(unittest.IsolatedAsyncioTestCase):
         logger.warning.assert_called_once()
         self.run.assert_not_awaited()
 
+    async def test_shutdown_cancels_pending_tune_and_timeout_logs_non_empty_reason(self):
+        # 1. TimeoutError with empty str() must still log non-empty reason ("TimeoutError")
+        self.runtime.list2 = AsyncMock(return_value={0: self.active})
+        self.kit.invoke.side_effect = TimeoutError()
+        with patch("ldplayer2_core.ld5_runtime.log") as logger:
+            await self.runtime._tune(self.kit, 0)
+        logger.warning.assert_called_once_with("VM {} 运行中调优失败：{}", 0, "TimeoutError")
+
+        # 2. shutdown(index) cancels a pending _tune task cleanly without logging a warning
+        self.runtime.list2 = AsyncMock(return_value={0: self.idle})
+        self.runtime.processes = AsyncMock(return_value=[])
+        with patch("ldplayer2_core.ld5_runtime.log") as logger:
+            self.runtime._schedule_tune(self.kit, 0)
+            await asyncio.sleep(0)
+            self.assertIn(0, self.runtime._tuning_by_index)
+            await self.runtime.shutdown(0)
+            await asyncio.sleep(0)
+        self.assertNotIn(0, self.runtime._tuning_by_index)
+        logger.warning.assert_not_called()
+
     async def test_trim_changes_tier_by_restoring_first_and_audit_never_writes(self):
         journal = self.work / "fleet-guest-0.json"
         journal.write_text('{"batch_tier":1}')

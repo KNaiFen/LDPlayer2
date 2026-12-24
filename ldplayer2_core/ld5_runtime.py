@@ -86,6 +86,7 @@ class LD5Runtime:
         self.hidden, self.breakaway, self.run = hidden, breakaway, run
         self.launch_lock = asyncio.Lock()
         self.tuning = set()
+        self._tuning_by_index: dict[int, asyncio.Task] = {}
         self.running_vm_count = 0
         self._boot_cache = {}
         self._last_vm_exit_at: float | None = None
@@ -248,7 +249,27 @@ class LD5Runtime:
                 return process
         return None
 
+    def _cancel_tune(self, index: int) -> None:
+        task = self._tuning_by_index.pop(int(index), None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _schedule_tune(self, kit, index: int) -> None:
+        idx = int(index)
+        self._cancel_tune(idx)
+        task = asyncio.create_task(self._tune(kit, idx))
+        self.tuning.add(task)
+        self._tuning_by_index[idx] = task
+
+        def _cleanup(done: asyncio.Task) -> None:
+            self.tuning.discard(done)
+            if self._tuning_by_index.get(idx) is done:
+                self._tuning_by_index.pop(idx, None)
+
+        task.add_done_callback(_cleanup)
+
     async def shutdown(self, index):
+        self._cancel_tune(int(index))
         state = load_states(self.kit().work).get(int(index))
         if state:
             processes = await self.processes()
@@ -680,9 +701,7 @@ class LD5Runtime:
                                       "broker_pid": broker_pid, "broker_start_ticks": broker_ticks,
                                       "install_dir": str(kit.install)})
                 if ops.performance_mode.tune_running:
-                    task = asyncio.create_task(self._tune(kit, index))
-                    self.tuning.add(task)
-                    task.add_done_callback(self.tuning.discard)
+                    self._schedule_tune(kit, index)
                 return None
             vulkan = ops.performance_mode.enabled and (
                 await self._try_fast_verified_vulkan(kit, ops.performance_mode, require_headless=False)
@@ -694,9 +713,7 @@ class LD5Runtime:
             detach_job = self.breakaway()
             output = await self.run(argv, breakaway_from_job=detach_job, inherit_job=not detach_job, detach_stdio=True)
             if vulkan and ops.performance_mode.tune_running:
-                task = asyncio.create_task(self._tune(kit, index))
-                self.tuning.add(task)
-                task.add_done_callback(self.tuning.discard)
+                self._schedule_tune(kit, index)
             return output
 
     async def _tune(self, kit, index):
@@ -719,8 +736,11 @@ class LD5Runtime:
                     result = await kit.invoke(FLEET, "TuneRunning", *flags)
                     if not result["ok"]:
                         raise ValueError(result["error"])
+        except asyncio.CancelledError:
+            raise
         except (CommandExecutionError, OSError, ValueError, TimeoutError) as error:
-            log.warning("VM {} 运行中调优失败：{}", index, error)
+            detail = str(error).strip() or type(error).__name__
+            log.warning("VM {} 运行中调优失败：{}", index, detail)
 
     async def switch(self, mode, *, allow_drain):
         async with self.launch_lock:

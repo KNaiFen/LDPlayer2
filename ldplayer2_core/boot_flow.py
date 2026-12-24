@@ -72,8 +72,8 @@ class BootFlowRunner:
         warnings: list[str] = []
         resolved_game_package: str | None = None
 
-        async def command(*args: str, quiet: bool = False) -> str:
-            kwargs = {"timeout": 8, "log_output": False}
+        async def command(*args: str, quiet: bool = False, timeout: float = 15) -> str:
+            kwargs = {"timeout": timeout, "log_output": False}
             if quiet and self.run is async_run_exec:
                 kwargs["log_error"] = False
             return await self.run([adb, "-s", serial, "shell", *args], **kwargs)
@@ -93,14 +93,14 @@ class BootFlowRunner:
             except (CommandExecutionError, OSError, TimeoutError):
                 pass
 
-        async def command_retry(*args: str) -> str:
+        async def command_retry(*args: str, timeout: float = 15) -> str:
             try:
-                return await command(*args, quiet=True)
+                return await command(*args, quiet=True, timeout=timeout)
             except (CommandExecutionError, OSError, TimeoutError):
                 await disconnect()
                 await self.sleep(0.5)
                 await connect()
-                return await command(*args)
+                return await command(*args, timeout=timeout)
 
         async def failed(message: str) -> dict:
             result: dict[str, Any] = {
@@ -116,7 +116,7 @@ class BootFlowRunner:
             while True:
                 try:
                     await connect()
-                    boot_completed = (await command("getprop", "sys.boot_completed", quiet=True)).strip()
+                    boot_completed = (await command("getprop", "sys.boot_completed", quiet=True, timeout=8)).strip()
                 except (CommandExecutionError, OSError, TimeoutError):
                     boot_completed = ""
                     await disconnect()
@@ -129,24 +129,39 @@ class BootFlowRunner:
 
             if config.proxy_enabled:
                 try:
-                    link = await command("ip", "link", "show", "tun0", quiet=True)
+                    link = await command("ip", "link", "show", "tun0", quiet=True, timeout=8)
                 except (CommandExecutionError, OSError, TimeoutError):
                     link = ""
                 if "UP" in link.upper():
                     steps.append("proxy_already_up")
                 else:
                     if config.proxy_connect_mode == "quick_toggle":
-                        await command("am", "start", "-n", f"{config.proxy_package}/.QuickToggleShortcut")
+                        try:
+                            await command("am", "start", "-n", f"{config.proxy_package}/.QuickToggleShortcut",
+                                          quiet=True, timeout=15)
+                        except (CommandExecutionError, OSError, TimeoutError):
+                            await disconnect()
+                            await self.sleep(0.5)
+                            await connect()
+                            # QuickToggleShortcut is a toggle: check tun0 before retrying so an already-applied
+                            # slow cold-boot toggle is never toggled back OFF.
+                            try:
+                                post_link = await command("ip", "link", "show", "tun0", quiet=True, timeout=8)
+                            except (CommandExecutionError, OSError, TimeoutError):
+                                post_link = ""
+                            if "UP" not in post_link.upper():
+                                await command("am", "start", "-n", f"{config.proxy_package}/.QuickToggleShortcut",
+                                              timeout=15)
                     else:
-                        await command("monkey", "-p", config.proxy_package, "-c",
-                                      "android.intent.category.LAUNCHER", "1")
+                        await command_retry("monkey", "-p", config.proxy_package, "-c",
+                                            "android.intent.category.LAUNCHER", "1")
                         await self.sleep(3)
-                        await command("input", "tap", str(config.proxy_tap_x), str(config.proxy_tap_y))
+                        await command_retry("input", "tap", str(config.proxy_tap_x), str(config.proxy_tap_y))
                     if config.proxy_verify_vpn:
                         deadline = self.clock() + config.proxy_timeout_seconds
                         while True:
                             try:
-                                link = await command("ip", "link", "show", "tun0", quiet=True)
+                                link = await command("ip", "link", "show", "tun0", quiet=True, timeout=8)
                             except (CommandExecutionError, OSError, TimeoutError):
                                 link = ""
                             if "UP" in link.upper():
@@ -157,8 +172,8 @@ class BootFlowRunner:
                     steps.append("proxy_started")
 
             if config.executor_enabled:
-                await command("monkey", "-p", config.executor_package, "-c",
-                              "android.intent.category.LAUNCHER", "1")
+                await command_retry("monkey", "-p", config.executor_package, "-c",
+                                    "android.intent.category.LAUNCHER", "1")
                 await self.sleep(config.executor_ready_delay_seconds)
                 steps.append("executor_started")
 

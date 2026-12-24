@@ -250,16 +250,24 @@ class OpsExecutor:
                             result["recovery_required"] = True
                             result["error"] = detail.get("error") or detail.get("error_code")
                             continue
-                        published = detail["disks"][0].get("decision_point") == "publish_verified"
+                        row = detail["disks"][0]
+                        published = row.get("decision_point") == "publish_verified"
                         if action == "Recover" and not published:
-                            audit = await self.disks.transaction("Audit", entry, entry["disk_params"])
-                            if not audit["ok"]:
-                                result["recovery_required"] = True
-                                result["error"] = audit.get("error") or audit.get("error_code")
-                                continue
+                            # Pre-write read-only refusal (no_transaction) never modified the disk;
+                            # running Audit again would re-trigger the same pre-existing dirty_ext4 refusal
+                            # and deadlock the host queue before the VM can even boot to replay its journal.
+                            if row.get("recovery_status") != "no_transaction":
+                                audit = await self.disks.transaction("Audit", entry, entry["disk_params"])
+                                if not audit["ok"]:
+                                    result["recovery_required"] = True
+                                    result["error"] = audit.get("error") or audit.get("error_code")
+                                    continue
                         resolved = ("succeeded" if published or action == "Audit" else
                                     "cancelled" if entry["cancel_requested"] else "failed")
-                        self._event(entry, resolved, "recovered", result=detail)
+                        err_code = None if resolved == "succeeded" else previous["error_code"]
+                        err_msg = None if resolved == "succeeded" else previous["error_message"]
+                        self._event(entry, resolved, "recovered", result=detail,
+                                    error_code=err_code, error_message=err_msg)
                         result["recovered"] = True
                         continue
                     if previous["error_code"] == "database_rollback_failed":

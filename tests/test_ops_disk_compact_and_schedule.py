@@ -265,6 +265,57 @@ class DiskMaintenanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.db.merge("lab", event), (True, False))
         self.assertEqual(self.db.disks("lab")["kpi"], stored["kpi"])
 
+    async def test_recover_clears_prewrite_dirty_ext4_no_transaction_without_deadlocking_audit(self):
+        self.running(False)
+
+        async def refuse_then_recover(tool, action, *args, **kwargs):
+            disk_path = Path(args[args.index("-DiskPath") + 1])
+            disk_type = args[args.index("-DiskType") + 1]
+            node_id = int(disk_path.parent.name.removeprefix("leidian"))
+            vm_uuid = args[args.index("-VmUuid") + 1]
+            row = {
+                "path": str(disk_path), "disk_path": str(disk_path),
+                "node_id": node_id, "vm_uuid": vm_uuid, "disk_type": disk_type,
+                "bytes_before": 100, "bytes_after": 100, "savings_bytes": 0,
+            }
+            if action == "Compact":
+                return {
+                    "schema_version": 2, "tool": tool, "action": action, "ok": False,
+                    "ledger": {"logical_saved_bytes": 0, "retained_backup_bytes": 0,
+                               "net_volume_freed_bytes": 0, "system_allocated_saved_bytes": 0},
+                    "backups_created": [],
+                    "disks": [{**row, "status": "refused",
+                               "refusal_code": "dirty_ext4_with_unproven_duplicate_gte",
+                               "error": "ext4 has an orphan inode pending recovery"}],
+                    "error_code": "dirty_ext4_with_unproven_duplicate_gte",
+                    "error": "One or more disks were refused; see disk results.",
+                }
+            if action == "Recover":
+                return {
+                    "schema_version": 2, "tool": tool, "action": action, "ok": True,
+                    "ledger": {"logical_saved_bytes": 0, "retained_backup_bytes": 0,
+                               "net_volume_freed_bytes": 0, "system_allocated_saved_bytes": 0},
+                    "backups_created": [],
+                    "disks": [{**row, "status": "skipped", "recovery_status": "no_transaction",
+                               "decision_point": None}],
+                }
+            raise AssertionError(f"Audit should not re-run for no_transaction pre-write refusal: {action}")
+
+        self.kit.invoke.side_effect = refuse_then_recover
+        job, = (await self.ops.submit(self.compact()))["jobs"]
+        await self.tick(finish=True)
+        item = self.ops.get(job["id"])["items"][0]
+        self.assertEqual(item["state"], "recovery_required")
+        self.assertEqual(item["error_code"], "dirty_ext4_with_unproven_duplicate_gte")
+
+        result = await self.ops.recover(job["id"], "all")
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["recovered"])
+        self.assertFalse(result["pending_recovery"])
+        recovered_item = self.ops.get(job["id"])["items"][0]
+        self.assertEqual(recovered_item["state"], "failed")
+        self.assertEqual(recovered_item["error_code"], "dirty_ext4_with_unproven_duplicate_gte")
+
     async def test_cleanup_needs_verified_boot_and_uses_disk_scoped_slotless_admission(self):
         self.running(False)
         job, = (await self.ops.submit(self.compact()))["jobs"]

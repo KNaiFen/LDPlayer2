@@ -1206,8 +1206,8 @@ export function validateSettingsDraft(
         errors.push(`core ${core.id} 启动形态不合法`);
       }
       const concurrency = core.ops.maintenance_concurrency;
-      if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 4) {
-        errors.push(`core ${core.id} 维护并发上限必须是 1 到 4 的整数`);
+      if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 12) {
+        errors.push(`core ${core.id} 维护并发上限必须是 1 到 12 的整数`);
       }
       if (core.ops.performance_mode) {
         const perf = core.ops.performance_mode;

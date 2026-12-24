@@ -235,7 +235,7 @@ class UnifiedAdmission:
         return claimed[0] if claimed else None
 
     def claim_node_group(self, core_id: str | None = None, *, keys: Iterable[str] | None = None,
-                         concurrency: int | None = None, limit: int = 4, invisible: bool = True) -> tuple[str, ...]:
+                         concurrency: int | None = None, limit: int = 12, invisible: bool = True) -> tuple[str, ...]:
         with self._lock:
             occupancy = self.compute_occupancy()
             targets = self._ready_targets(occupancy)
@@ -248,7 +248,7 @@ class UnifiedAdmission:
             active = sum(key.startswith(f"{core_id}:") for key in self._online)
             budget = self._concurrency if concurrency is None else concurrency
             slots = self._slots(occupancy, len(candidates), budget).maintenance
-            claimed = tuple(candidates[:min(4, limit, slots, max(0, budget - active))])
+            claimed = tuple(candidates[:min(12, limit, slots, max(0, budget - active))])
             for key in claimed:
                 self._online[key] = (invisible, None)
             if claimed:

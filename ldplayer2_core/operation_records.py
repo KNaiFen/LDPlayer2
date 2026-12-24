@@ -181,7 +181,7 @@ class OperationRecords:
 
 
 def _valid_members(members: object) -> bool:
-    return (isinstance(members, (tuple, list)) and 1 <= len(members) <= 4
+    return (isinstance(members, (tuple, list)) and 1 <= len(members) <= 12
             and all(type(node) is int and node >= 0 for node in members)
             and len(set(members)) == len(members))
 
@@ -304,7 +304,7 @@ class LaunchGate:
 
     async def enter(self, job_id: str, members: tuple[int, ...]) -> None:
         if not _valid_members(members):
-            raise ValueError("maintenance group requires 1–4 distinct nodes")
+            raise ValueError("maintenance group requires 1–12 distinct nodes")
         loop = asyncio.get_running_loop()
         while (delay := self._turn_until - loop.time()) > 0:
             await asyncio.sleep(delay)

@@ -874,8 +874,8 @@ def parse_core_ops(raw: Any, *, agent: bool = False) -> CoreOpsConfig:
     value = _parse_ops_fields(normalized, CoreOpsConfig(), "ops", exclude=("disk_compact_schedule",) if agent else ())
     if value.launch_mode not in ("standard", "hidden", "headless"):
         raise ValueError("ops.launch_mode must be standard, hidden, or headless")
-    if not 1 <= value.maintenance_concurrency <= 4:
-        raise ValueError("ops.maintenance_concurrency must be between 1 and 4")
+    if not 1 <= value.maintenance_concurrency <= 12:
+        raise ValueError("ops.maintenance_concurrency must be between 1 and 12")
     disk = _parse_ops_fields(raw.get("disk_compact_schedule", {}), DiskCompactScheduleConfig(),
                              "ops.disk_compact_schedule")
     if any(not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", t) for t in (disk.window_start, disk.window_end)):

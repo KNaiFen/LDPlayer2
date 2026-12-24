@@ -318,7 +318,7 @@ class OpsExecutor:
                                         or "disk_audit" not in {kind, other["kind"]}))):
                     raise ValueError("目标磁盘已有未结束的维护或恢复")
         group = [{"item_id": item_id, "attempt": attempt, "target": target}, *params.pop("_group", [])]
-        if (not 1 <= len(group) <= (4 if mode == "node_online" else 1)
+        if (not 1 <= len(group) <= (12 if mode == "node_online" else 1)
                 or len({item["item_id"] for item in group}) != len(group)
                 or any(not isinstance(item["item_id"], str) or item["item_id"] in self.entries
                        or type(item["attempt"]) is not int or item["attempt"] < 1 for item in group)):

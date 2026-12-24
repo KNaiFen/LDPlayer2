@@ -1277,7 +1277,7 @@ export function buildGuestTrimPayload({
     typeof maintenanceConcurrency === "number"
     && Number.isInteger(maintenanceConcurrency)
     && maintenanceConcurrency >= 1
-    && maintenanceConcurrency <= 4
+    && maintenanceConcurrency <= 12
   ) {
     params.maintenance_concurrency = maintenanceConcurrency;
   }
@@ -1787,7 +1787,7 @@ export function buildApkInstallPayload({
     typeof concurrency === "number"
     && Number.isInteger(concurrency)
     && concurrency >= 1
-    && concurrency <= 4
+    && concurrency <= 12
   ) {
     params.concurrency = concurrency;
   }
@@ -1821,7 +1821,7 @@ export function buildExecutorScriptPushPayload({
     typeof concurrency === "number"
     && Number.isInteger(concurrency)
     && concurrency >= 1
-    && concurrency <= 4
+    && concurrency <= 12
   ) {
     params.concurrency = concurrency;
   }

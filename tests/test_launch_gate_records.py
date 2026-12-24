@@ -43,18 +43,20 @@ class LaunchGateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((actual.drain, actual.observe, actual.stagger, actual.boot, actual.operation,
                           actual.quit_retry, actual.quit, actual.group), (60, 4, 5, 90, 120, 15, 35, 330))
 
-    async def test_freeze_at_most_four_and_allow_a_regular_turn(self):
+    async def test_freeze_at_most_twelve_and_allow_a_regular_turn(self):
         with self.assertRaises(ValueError):
-            await self.gate.enter("large", (1, 2, 3, 4, 5))
-        await self.gate.enter("first", (1, 2, 3, 4))
-        self.assertEqual(self.gate.members, (1, 2, 3, 4))
-        self.assertFalse(self.gate.acquire_regular(5))
+            await self.gate.enter("large", tuple(range(1, 14)))
+        for idx in range(1, 13):
+            self.sample.setdefault(idx, LDPlayerProcessRecord(idx, f"vm{idx}", False, None, None))
+        await self.gate.enter("first", tuple(range(1, 13)))
+        self.assertEqual(self.gate.members, tuple(range(1, 13)))
+        self.assertFalse(self.gate.acquire_regular(13))
         self.assertTrue((await self.gate.recover(finishing=True))["ok"])
         next_group = asyncio.create_task(self.gate.enter("second", (1,)))
         await asyncio.sleep(.005)
-        self.assertTrue(self.gate.acquire_regular(5))
+        self.assertTrue(self.gate.acquire_regular(13))
         self.assertEqual(self.record.read_bytes(), ORIGINAL)
-        self.gate.release_regular(5)
+        self.gate.release_regular(13)
         await next_group
         self.assertEqual(self.gate.members, (1,))
         await self.gate.recover(finishing=True)

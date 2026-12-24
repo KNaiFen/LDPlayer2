@@ -159,12 +159,17 @@ test("cores[].ops roundtrips completely and preserves disk_compact_schedule", ()
   assert.equal(legacy.cores[0].global_settings.fps, 75);
   assert.deepStrictEqual(settings.validateSettingsDraft(legacy, ["quick", "normal"]), []);
 
+  const maxConcurrency = makeConfig({
+    ops: { ...settings.defaultCoreOpsConfig(), maintenance_concurrency: 12 },
+  });
+  assert.deepStrictEqual(settings.validateSettingsDraft(maxConcurrency, ["quick", "normal"]), []);
+
   const badConcurrency = makeConfig({
-    ops: { ...settings.defaultCoreOpsConfig(), maintenance_concurrency: 5 },
+    ops: { ...settings.defaultCoreOpsConfig(), maintenance_concurrency: 13 },
   });
   assert.ok(
     settings.validateSettingsDraft(badConcurrency, ["quick", "normal"])
-      .some((msg) => msg.includes("1 到 4")),
+      .some((msg) => msg.includes("1 到 12")),
   );
 
   const badFormat = makeConfig({

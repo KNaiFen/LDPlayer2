@@ -124,3 +124,11 @@ class UnifiedAdmissionTests(unittest.TestCase):
         occupancy = self.admission.compute_occupancy()
         self.assertEqual(occupancy.regular, {"a:1"})
         self.assertFalse(occupancy.sample_trusted)
+
+    def test_claim_node_group_supports_up_to_twelve_when_configured(self) -> None:
+        self.sample()
+        keys = [f"a:{i}" for i in range(1, 15)]
+        for key in keys:
+            self.admission.set_intercept(key, concurrency=12)
+        claimed = self.admission.claim_node_group("a", keys=keys, concurrency=12)
+        self.assertEqual(claimed, tuple(f"a:{i}" for i in range(1, 13)))

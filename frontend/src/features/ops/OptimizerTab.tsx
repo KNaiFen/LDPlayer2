@@ -770,12 +770,12 @@ export function OptimizerTab({
               className="ops-input tabular-nums"
               type="number"
               min={1}
-              max={4}
+              max={12}
               value={trimConcurrency}
               onChange={(event) => {
                 const parsed = Math.floor(Number(event.target.value));
                 if (Number.isFinite(parsed)) {
-                  setTrimConcurrency(Math.min(4, Math.max(1, parsed)));
+                  setTrimConcurrency(Math.min(12, Math.max(1, parsed)));
                 }
               }}
             />

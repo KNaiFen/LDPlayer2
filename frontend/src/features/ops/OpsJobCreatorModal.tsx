@@ -1245,17 +1245,17 @@ export function OpsJobCreatorModal({
 
           {mode !== "disk_compact" && (
             <label className="field-line compact-field ops-creator-concurrency">
-              <span>维护并发上限（1–4）</span>
+              <span>维护并发上限（1–12）</span>
               <input
                 className="ops-input tabular-nums"
                 type="number"
                 min={1}
-                max={4}
+                max={12}
                 value={concurrency}
                 onChange={(event) => {
                   const parsed = Math.floor(Number(event.target.value));
                   if (Number.isFinite(parsed)) {
-                    setConcurrency(Math.min(4, Math.max(1, parsed)));
+                    setConcurrency(Math.min(12, Math.max(1, parsed)));
                   }
                 }}
               />

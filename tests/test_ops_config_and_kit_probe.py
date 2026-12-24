@@ -92,6 +92,11 @@ class OpsConfigTests(unittest.TestCase):
             self.assertFalse(core.ops.performance_mode.enabled)
             self.assertEqual(core.ops.toolkit_dir, "")
             self.assertEqual(core.ops.maintenance_concurrency, 4)
+            legacy[0]["ops"] = {"maintenance_concurrency": 12}
+            self.assertEqual(parse_cores(legacy)[0].ops.maintenance_concurrency, 12)
+            legacy[0]["ops"] = {"maintenance_concurrency": 13}
+            with self.assertRaisesRegex(ValueError, "between 1 and 12"):
+                parse_cores(legacy)
             legacy[0]["ops"] = {
                 "toolkit_dir": "D:/Tools/ld5", "hide_window_enabled": True, "graceful_shutdown_enabled": True,
                 "maintenance_concurrency": 2, "performance_mode": {"enabled": True, "tune_running": True},

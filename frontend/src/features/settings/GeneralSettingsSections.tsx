@@ -705,10 +705,10 @@ export function EmulatorSettingsSection({
                       <div className="emulator-advanced-body">
                         <div className="emulator-advanced-grid">
                           <NumberField
-                            label="维护并发上限（1–4）"
+                            label="维护并发上限（1–12）"
                             value={ops.maintenance_concurrency}
                             min={1}
-                            max={4}
+                            max={12}
                             onChange={(value) => updateCoreOps(index, core, { maintenance_concurrency: value })}
                           />
                           <label className="field-line compact-field">

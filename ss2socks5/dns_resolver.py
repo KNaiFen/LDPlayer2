@@ -193,11 +193,27 @@ async def open_resolved_connection(
                 await dns.resolve_tcp(*local_addr, timeout=deadline - loop.time(), scope=scope)
                 if local_addr is not None else None
             )
-            error = None
+            if local is None:
+                remote = sorted(remote, key=lambda item: 0 if item[0] == socket.AF_INET else 1)
+            attempts: list[tuple[int, tuple, tuple | None]] = []
             for family, _, _, _, addr in remote:
                 bindings = (item[4] for item in local if item[0] == family) if local is not None else (None,)
                 for binding in bindings:
-                    try:
+                    attempts.append((family, addr, binding))
+            error: BaseException | None = None
+            total_attempts = len(attempts)
+            for idx, (family, addr, binding) in enumerate(attempts):
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise TimeoutError
+                remaining_attempts = total_attempts - idx
+                attempt_timeout = (
+                    remaining
+                    if remaining_attempts <= 1
+                    else min(remaining, max(3.0, remaining / remaining_attempts))
+                )
+                try:
+                    async with asyncio.timeout(attempt_timeout):
                         if any(addr[2:]) or (binding is not None and any(binding[2:])):
                             # Pass IPv6 scope IDs through the numeric sockaddr;
                             # host strings containing '%' make asyncio resolve again.
@@ -212,8 +228,8 @@ async def open_resolved_connection(
                                 sock.close()
                                 raise
                         return await asyncio.open_connection(addr[0], addr[1], local_addr=binding)
-                    except OSError as exc:
-                        error = exc
+                except (OSError, TimeoutError) as exc:
+                    error = exc
             if error is not None:
                 raise error
             raise OSError(f"no compatible local address for {host}")

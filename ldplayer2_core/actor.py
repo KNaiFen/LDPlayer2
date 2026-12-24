@@ -465,7 +465,10 @@ class NodeActor:
             now = datetime.now()
             self._emit_stability_event("reboot", self.node.current_reboot_count, now)
             proxy = {}
-            if event.payload.get("event_source") == "scheduler" and event.payload.get("reason") == "detection_reboot":
+            if event.payload.get("event_source") == "scheduler" and event.payload.get("reason") in {
+                "detection_reboot",
+                "script_login_network_error",
+            }:
                 proxy["proxy_route"] = event.payload.get("proxy_route_snapshot") or ProxyRouteSnapshot()
             self._record_metrics("reboot", self.metrics.record_reboot, self.node.key, when=now, **proxy)
 

@@ -644,6 +644,7 @@ class BootFlowTests(unittest.IsolatedAsyncioTestCase):
 
         conflict = await BootFlowRunner("adb.exe", run=run_conflict, sleep=AsyncMock()).run_for_node(73, flow)
         self.assertFalse(conflict["ok"])
+        self.assertFalse(conflict["retryable"])
         self.assertIn("com.tanyu.cjhwy", conflict["error"])
         self.assertIn("com.tanyu.cjhwy.m4399", conflict["error"])
 
@@ -657,6 +658,7 @@ class BootFlowTests(unittest.IsolatedAsyncioTestCase):
 
         missing = await BootFlowRunner("adb.exe", run=run_missing, sleep=AsyncMock()).run_for_node(9, flow)
         self.assertFalse(missing["ok"])
+        self.assertFalse(missing["retryable"])
         self.assertIn("com.other.game", missing["error"])
 
         # 4. Single package monkey failure is surfaced instead of silently continuing
@@ -673,17 +675,24 @@ class BootFlowTests(unittest.IsolatedAsyncioTestCase):
         })
         failed = await BootFlowRunner("adb.exe", run=run_monkey_fail, sleep=AsyncMock()).run_for_node(5, single_flow)
         self.assertFalse(failed["ok"])
+        self.assertFalse(failed["retryable"])
         self.assertIn("com.tanyu.cjhwy", failed["error"])
 
     async def test_boot_flow_quick_toggle_timeout_checks_tun0_before_retry_and_uses_15s_timeout(self):
         # Case A: First QuickToggleShortcut times out after 15s, but tun0 already came UP -> must NOT double-toggle
         calls_a: list[tuple[list[str], float | None]] = []
         tun_checks_a = iter(["tun0: DOWN", "tun0: UP", "tun0: UP"])
+        sleeps_a: list[float] = []
+
+        async def sleep_a(seconds):
+            sleeps_a.append(seconds)
 
         async def run_already_up(argv, **kwargs):
             calls_a.append((argv, kwargs.get("timeout")))
             if argv[-2:] == ["getprop", "sys.boot_completed"]:
                 return "1"
+            if argv[-3:] == ["service", "check", "activity"]:
+                return "Service activity: found"
             if argv[-4:] == ["ip", "link", "show", "tun0"]:
                 return next(tun_checks_a)
             if any("QuickToggleShortcut" in part for part in argv):
@@ -695,42 +704,138 @@ class BootFlowTests(unittest.IsolatedAsyncioTestCase):
             "executor_enabled": True, "executor_ready_delay_seconds": 0,
             "game_package": "", "script_trigger_mode": "executor_intent",
         })
-        res_a = await BootFlowRunner("adb.exe", run=run_already_up, sleep=AsyncMock()).run_for_node(55, flow)
+        res_a = await BootFlowRunner("adb.exe", run=run_already_up, sleep=sleep_a).run_for_node(55, flow)
         self.assertTrue(res_a["ok"], res_a)
         toggle_calls_a = [(argv, timeout) for argv, timeout in calls_a if any("QuickToggleShortcut" in p for p in argv)]
         self.assertEqual(len(toggle_calls_a), 1)
         self.assertEqual(toggle_calls_a[0][1], 15)
+        self.assertEqual(sleeps_a[0], 3.0)
+        self.assertEqual(sleeps_a[1], 2.0)
         self.assertIn(["adb.exe", "disconnect", "127.0.0.1:5665"], [argv for argv, _ in calls_a])
+        self.assertTrue(any(
+            "com.xxexecutor.app/com.xxexecutor.ui.MainActivity" in argv
+            for argv, _ in calls_a
+        ))
+        self.assertTrue(any(
+            argv[-2:] == ["-f", "/storage/emulated/0/Android/data/com.xxexecutor.app/files/public/ldp_signal.json"]
+            for argv, _ in calls_a
+        ))
 
-        # Case B: First QuickToggleShortcut fails while tun0 is still DOWN -> retries once; executor monkey also retries
+        # Case B: QuickToggle fails twice (backoff 2s -> 4s) before succeeding; direct executor launch retries twice;
+        # resolved game activity launches via am start instead of monkey.
         calls_b: list[list[str]] = []
+        sleeps_b: list[float] = []
         toggle_count = [0]
         exec_count = [0]
-        tun_checks_b = iter(["tun0: DOWN", "tun0: DOWN", "tun0: UP"])
+        tun_checks_b = iter(["tun0: DOWN", "tun0: DOWN", "tun0: DOWN", "tun0: UP"])
+
+        async def sleep_b(seconds):
+            sleeps_b.append(seconds)
 
         async def run_retry(argv, **kwargs):
             calls_b.append(argv)
             if argv[-2:] == ["getprop", "sys.boot_completed"]:
                 return "1"
+            if argv[-3:] == ["service", "check", "activity"]:
+                return "Service activity: found"
             if argv[-4:] == ["ip", "link", "show", "tun0"]:
                 return next(tun_checks_b)
             if any("QuickToggleShortcut" in part for part in argv):
                 toggle_count[0] += 1
-                if toggle_count[0] == 1:
+                if toggle_count[0] <= 2:
                     raise CommandExecutionError("command timed out after 15s")
                 return "Starting: Intent"
-            if "monkey" in argv and "com.xxexecutor.app" in argv:
+            if "com.xxexecutor.app/com.xxexecutor.ui.MainActivity" in argv:
                 exec_count[0] += 1
-                if exec_count[0] == 1:
+                if exec_count[0] <= 2:
                     raise CommandExecutionError("device offline")
-                return "Events injected: 1"
+                return "Starting: Intent"
+            if argv[-4:-1] == ["cmd", "package", "resolve-activity"] or (
+                "resolve-activity" in argv and "com.tanyu.cjhwy" in argv
+            ):
+                return "priority=0 preferredOrder=0\ncom.tanyu.cjhwy/com.tanyu.cjhwy.SplashActivity\n"
             return ""
 
-        res_b = await BootFlowRunner("adb.exe", run=run_retry, sleep=AsyncMock()).run_for_node(1, flow)
+        game_flow = replace(flow, game_package="com.tanyu.cjhwy", game_wait_seconds=0)
+        res_b = await BootFlowRunner("adb.exe", run=run_retry, sleep=sleep_b).run_for_node(1, game_flow)
         self.assertTrue(res_b["ok"], res_b)
-        self.assertEqual(toggle_count[0], 2)
-        self.assertEqual(exec_count[0], 2)
-        self.assertEqual(res_b["steps"], ["android_booted", "proxy_started", "executor_started", "script_triggered"])
+        self.assertEqual(toggle_count[0], 3)
+        self.assertEqual(exec_count[0], 3)
+        self.assertEqual(res_b["steps"], ["android_booted", "proxy_started", "executor_started", "game_started", "script_triggered"])
+        self.assertTrue(any("com.tanyu.cjhwy/com.tanyu.cjhwy.SplashActivity" in call for call in calls_b))
+        self.assertFalse(any("monkey" in call for call in calls_b))
+        self.assertIn(2.0, sleeps_b)
+        self.assertIn(4.0, sleeps_b)
+
+        # Case C: All 3 QuickToggleShortcut attempts fail while tun0 stays DOWN -> retryable=True failure
+        async def run_all_fail(argv, **kwargs):
+            if argv[-2:] == ["getprop", "sys.boot_completed"]:
+                return "1"
+            if argv[-4:] == ["ip", "link", "show", "tun0"]:
+                return "tun0: DOWN"
+            if any("QuickToggleShortcut" in part for part in argv):
+                raise CommandExecutionError("command timed out after 15s")
+            return ""
+
+        res_c = await BootFlowRunner("adb.exe", run=run_all_fail, sleep=AsyncMock()).run_for_node(64, flow)
+        self.assertFalse(res_c["ok"])
+        self.assertTrue(res_c["retryable"])
+
+    async def test_core_agent_boot_flow_auto_reboot_and_script_signal_watch(self):
+        cfg = test_config()
+        cfg = replace(cfg, ops=replace(cfg.ops, boot_flow=parse_boot_flow({
+            "mode": "managed", "executor_package": "com.xxexecutor.app",
+        })))
+        agent = CoreAgent(cfg, test_mode=False)
+        sent: list[dict] = []
+
+        async def fake_send(_ws, message):
+            sent.append(message)
+
+        agent._active_websocket = object()
+        agent._send_json = fake_send
+        agent.runtime.is_headless_instance = AsyncMock(return_value=True)
+
+        # 1. Retryable boot_flow failure emits core.node.reboot_request(boot_flow_failed)
+        agent.boot_flow_runner.run_for_node = AsyncMock(return_value={
+            "ok": False, "node_id": 64, "status": "failed", "retryable": True,
+            "steps": ["android_booted"], "warnings": [], "error": "command timed out after 15s",
+        })
+        agent._schedule_boot_flow(64)
+        await agent._boot_flow_tasks[64]
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["type"], "core.node.reboot_request")
+        self.assertEqual(sent[0]["payload"]["node_id"], 64)
+        self.assertEqual(sent[0]["payload"]["reason"], "boot_flow_failed")
+
+        # 2. Non-retryable static package config failure does NOT emit reboot request
+        sent.clear()
+        agent.boot_flow_runner.run_for_node = AsyncMock(return_value={
+            "ok": False, "node_id": 73, "status": "failed", "retryable": False,
+            "steps": ["android_booted"], "warnings": [], "error": "节点同时安装了多个匹配的游戏包",
+        })
+        agent._schedule_boot_flow(73)
+        await agent._boot_flow_tasks[73]
+        self.assertEqual(sent, [])
+
+        # 3. Script signal file triggers rm -f + core.node.reboot_request(script_login_network_error)
+        adb_cmds: list[list[str]] = []
+
+        async def fake_run(argv, **kwargs):
+            adb_cmds.append(argv)
+            if "cat" in argv:
+                return json.dumps({"action": "reboot", "reason": "login_network_error", "ts": 1798140000})
+            return ""
+
+        agent.runtime.run = fake_run
+        triggered = await agent._poll_script_signal_once(37)
+        self.assertTrue(triggered)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["type"], "core.node.reboot_request")
+        self.assertEqual(sent[0]["payload"]["node_id"], 37)
+        self.assertEqual(sent[0]["payload"]["reason"], "script_login_network_error")
+        self.assertTrue(any("rm" in cmd and "ldp_signal.json" in cmd[-1] for cmd in adb_cmds))
+        agent.close()
 
 
 class SharedRuntimeConsumersTests(unittest.IsolatedAsyncioTestCase):

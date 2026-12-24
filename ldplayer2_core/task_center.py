@@ -8,6 +8,7 @@ from datetime import date, datetime, timedelta
 import hashlib
 import json
 import math
+import time
 from typing import Any, Callable, ContextManager, Iterable, Mapping
 
 from .actor import NodeActor
@@ -28,7 +29,7 @@ from .config import (
     screenshot_detection_to_raw,
 )
 from .events import LaunchDeferred, NodeActionResult, NodeEventType, NodeState
-from .identity import NodeKey
+from .identity import NodeKey, node_key
 from .logger import log
 from .metrics import DailyMetricsStore, NodeDailyMetrics, ProxyRouteSnapshot
 from .node import EmulatorNode
@@ -215,6 +216,7 @@ class TaskCenter:
         self._lifecycle_operation: str | None = None
         self.operational_event_recorder: TaskCenterEventRecorder | None = None
         self._node_decision_locks: dict[str, asyncio.Lock] = {}
+        self._core_auto_reboot_state: dict[str, tuple[float | None, int, float]] = {}
         self._running_list_stop_grace_until: dict[str, datetime] = {}
         self.node_tombstones: dict[str, NodeTombstone] = {}
         self._node_tombstone_lock = asyncio.Lock()
@@ -319,6 +321,7 @@ class TaskCenter:
         del self.nodes[node.key]
         self.node_configs.pop(node.key, None)
         self._node_decision_locks.pop(node.key, None)
+        self._core_auto_reboot_state.pop(node.key, None)
         self._running_list_stop_grace_until.pop(node.key, None)
         self.indexes = tuple(item for item in self.indexes if item != node.key)
         self.node_plan_by_index = self._build_node_plan_map()
@@ -3145,6 +3148,105 @@ class TaskCenter:
             raise
         return result is not None and result.accepted
 
+    async def handle_core_node_reboot_request(
+        self,
+        core_id: str,
+        node_id: int,
+        reason: str,
+        detail: str = "",
+        *,
+        max_auto_reboots_per_run: int = 2,
+        cooldown_seconds: float = 30.0,
+    ) -> bool:
+        key = node_key(core_id, int(node_id))
+        node = self.nodes.get(key)
+        if node is None:
+            return False
+        decision_lock = self._node_decision_locks.setdefault(key, asyncio.Lock())
+        async with decision_lock:
+            if not node.status:
+                return False
+            actor = self._actor_for(key)
+            if actor.state in {NodeState.STOPPING, NodeState.REBOOTING, NodeState.STARTING}:
+                return False
+            if node.run_source == "manual":
+                self._emit_node_operational_event(
+                    node,
+                    action="core_reboot_request_ignored_manual",
+                    message=f"node {node.key} core reboot request ({reason}) ignored for manual launch",
+                    severity="warning",
+                    payload=self._node_event_payload(
+                        node,
+                        source="core",
+                        reason=reason,
+                        extra={"detail": detail},
+                    ),
+                )
+                return False
+            now_mono = time.monotonic()
+            prev_start, prev_count, prev_at = self._core_auto_reboot_state.get(key, (None, 0, 0.0))
+            if prev_start != node.start_times:
+                prev_count = 0
+                prev_at = 0.0
+            if prev_at > 0.0 and now_mono - prev_at < max(0.0, float(cooldown_seconds)):
+                return False
+            limit = max(1, int(max_auto_reboots_per_run))
+            if prev_count >= limit:
+                node.health_status = "critical"
+                self._emit_node_operational_event(
+                    node,
+                    action="auto_reboot_limit_reached",
+                    message=(
+                        f"node {node.key} reached auto-reboot limit ({limit}) "
+                        f"for reason={reason}: {detail}"
+                    ),
+                    severity="warning",
+                    payload=self._node_event_payload(
+                        node,
+                        source="core",
+                        reason=reason,
+                        extra={
+                            "detail": detail,
+                            "auto_reboot_count": prev_count,
+                            "auto_reboot_limit": limit,
+                        },
+                    ),
+                )
+                return False
+            self._core_auto_reboot_state[key] = (node.start_times, prev_count + 1, now_mono)
+            self._emit_node_operational_event(
+                node,
+                action="core_auto_reboot",
+                message=f"node {node.key} auto-reboot triggered ({reason}): {detail}" if detail else (
+                    f"node {node.key} auto-reboot triggered ({reason})"
+                ),
+                severity="warning",
+                payload=self._node_event_payload(
+                    node,
+                    source="core",
+                    reason=reason,
+                    extra={
+                        "detail": detail,
+                        "auto_reboot_attempt": prev_count + 1,
+                        "auto_reboot_limit": limit,
+                    },
+                ),
+            )
+            try:
+                outcome = await self._reboot_node(
+                    node,
+                    Mode.ReBoot,
+                    event_source="scheduler",
+                    reason=reason,
+                )
+            except Exception:
+                self._core_auto_reboot_state[key] = (node.start_times, prev_count, now_mono)
+                raise
+            if outcome is not True:
+                self._core_auto_reboot_state[key] = (node.start_times, prev_count, now_mono)
+                return False
+            return True
+
     async def _reboot_node(
         self,
         node: EmulatorNode,
@@ -3178,7 +3280,8 @@ class TaskCenter:
                 reason=reason,
                 proxy_route_snapshot=(
                     self._proxy_route_snapshot(node)
-                    if event_source == "scheduler" and reason == "detection_reboot" else None
+                    if event_source == "scheduler" and reason in {"detection_reboot", "script_login_network_error"}
+                    else None
                 ),
             )
         except Exception as error:

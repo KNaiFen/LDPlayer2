@@ -36,7 +36,7 @@ from ldplayer2_core.config import (
     parse_screenshot_detection,
 )
 from ldplayer2_core.cpu_affinity import CPUAffinityController
-from ldplayer2_core.boot_flow import BootFlowRunner
+from ldplayer2_core.boot_flow import BootFlowRunner, script_signal_remote_path
 from ldplayer2_core.config_recovery import (
     ConfigLoadResult,
     load_json_config,
@@ -77,7 +77,7 @@ from ldplayer2_core.ops_kit import OpsKit
 from ldplayer2_core.ld5_runtime import LD5Runtime, host_memory_snapshot
 from ldplayer2_core.supervision import Progress, SubsystemSupervisor
 from ldplayer2_core.supervisor_job import probe_job_breakaway
-from ldplayer2_core.utils import CommandExecutionError
+from ldplayer2_core.utils import CommandExecutionError, async_run_exec
 
 
 READ_ONLY_TEST_COMMANDS = ("get_running_list",)
@@ -570,8 +570,11 @@ class CoreAgent:
         self.cpu_affinity = CPUAffinityController(records_provider=lambda _timeout: self.runtime.list2())
         self._cpu_affinity_tasks: dict[int, asyncio.Task[dict[str, Any]]] = {}
         self._boot_flow_tasks: dict[int, asyncio.Task] = {}
+        self._signal_watch_tasks: dict[int, asyncio.Task] = {}
         self._boot_flow_match_context: dict | None = None
         self.last_boot_flow_status: dict[str, Any] | None = None
+        self._active_websocket: Any | None = None
+        self._node_reboot_request_tasks: set[asyncio.Task] = set()
         self.boot_flow_runner = BootFlowRunner(lambda: self.config.paths.adb, run=self.runtime.run,
                                                capture_frame=self._capture_boot_flow_frame)
         self.config_applied = True
@@ -641,6 +644,7 @@ class CoreAgent:
 
     def close(self) -> None:
         self._cancel_boot_flows()
+        self._cancel_signal_watches()
         self._cancel_all_cpu_affinity_tasks()
         if self.host_shm_capturer is not None:
             self.host_shm_capturer.close()
@@ -662,6 +666,7 @@ class CoreAgent:
             self.config.backend_ws_url, ssl=self._ssl_context("ws"), logger=CONTROL_WS_LOGGER,
         ) as websocket:
             self._send_lock = asyncio.Lock()
+            self._active_websocket = websocket
             await websocket.send(json.dumps({
                 "type": "core.hello",
                 "payload": {
@@ -729,6 +734,7 @@ class CoreAgent:
                 self._inspect_frame_cache.clear()
                 await self._stop_live_stream()
                 self._pending_commands.clear()
+                self._active_websocket = None
                 self._send_lock = None
 
     async def _own_capture(self, progress: Progress) -> None:
@@ -2368,6 +2374,13 @@ class CoreAgent:
                 screenshot_name,
                 payload.get("previous_screenshot_name"),
             )
+            if (
+                not self.test_mode
+                and self.config.ops.boot_flow.mode == "managed"
+                and self.config.ops.boot_flow.executor_package
+                and int(node_id) not in self._signal_watch_tasks
+            ):
+                await self._poll_script_signal_once(int(node_id))
             try:
                 result = await self._screenshot_inspect(node_id, payload)
             except Exception as error:
@@ -2486,13 +2499,123 @@ class CoreAgent:
         raise ValueError(f"unknown command: {command}")
 
     def _cancel_boot_flow(self, node_id: int) -> None:
-        task = self._boot_flow_tasks.pop(int(node_id), None)
+        idx = int(node_id)
+        task = self._boot_flow_tasks.pop(idx, None)
         if task is not None and not task.done():
             task.cancel()
+        self._cancel_signal_watch(idx)
 
     def _cancel_boot_flows(self) -> None:
         for node_id in tuple(self._boot_flow_tasks):
             self._cancel_boot_flow(node_id)
+        self._cancel_signal_watches()
+
+    def _cancel_signal_watch(self, node_id: int) -> None:
+        task = self._signal_watch_tasks.pop(int(node_id), None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _cancel_signal_watches(self) -> None:
+        for node_id in tuple(self._signal_watch_tasks):
+            self._cancel_signal_watch(node_id)
+
+    async def _send_node_reboot_request(self, node_id: int, *, reason: str, detail: str = "") -> bool:
+        if self.test_mode:
+            return False
+        websocket = self._active_websocket
+        if websocket is None:
+            self.logger.warning(
+                "cannot report node reboot request (backend disconnected) node=%s reason=%s detail=%s",
+                node_id, reason, detail,
+            )
+            return False
+        try:
+            await self._send_json(websocket, {
+                "type": "core.node.reboot_request",
+                "payload": {
+                    "core_id": self.config.core_id,
+                    "node_id": int(node_id),
+                    "reason": str(reason or "core_reboot_request"),
+                    "detail": str(detail or "")[:500],
+                    "timestamp": self._timestamp(),
+                },
+            })
+            return True
+        except Exception as error:
+            self.logger.warning(
+                "failed to send node reboot request node=%s reason=%s error=%s",
+                node_id, reason, error,
+            )
+            return False
+
+    async def _poll_script_signal_once(self, node_id: int) -> bool:
+        executor_package = self.config.ops.boot_flow.executor_package
+        if not executor_package:
+            return False
+        serial = f"127.0.0.1:{5555 + 2 * int(node_id)}"
+        adb = self.config.paths.adb.strip('"')
+        remote_path = script_signal_remote_path(executor_package)
+        quiet = {"log_error": False} if self.runtime.run is async_run_exec else {}
+        try:
+            raw = await self.runtime.run(
+                [adb, "-s", serial, "shell", "cat", remote_path],
+                timeout=5, log_output=False, **quiet,
+            )
+        except (CommandExecutionError, OSError, TimeoutError):
+            return False
+        text = str(raw or "").strip()
+        if not text:
+            return False
+        try:
+            data = json.loads(text)
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(data, dict) or str(data.get("action") or "").strip().lower() != "reboot":
+            return False
+        raw_reason = str(data.get("reason") or "login_network_error").strip() or "login_network_error"
+        detail = str(data.get("detail") or f"script signaled reboot ({raw_reason})").strip()
+        try:
+            await self.runtime.run(
+                [adb, "-s", serial, "shell", "rm", "-f", remote_path],
+                timeout=5, log_output=False, **quiet,
+            )
+        except (CommandExecutionError, OSError, TimeoutError):
+            pass
+        reason_code = raw_reason if raw_reason.startswith("script_") else f"script_{raw_reason}"
+        self.logger.warning(
+            "script signal requested node reboot node=%s reason=%s detail=%s",
+            node_id, reason_code, detail,
+        )
+        await self._send_node_reboot_request(node_id, reason=reason_code, detail=detail)
+        return True
+
+    def _schedule_signal_watch(
+        self,
+        node_id: int,
+        *,
+        duration_seconds: float = 240.0,
+        interval_seconds: float = 10.0,
+    ) -> None:
+        if self.test_mode or not self.config.ops.boot_flow.executor_package:
+            return
+        idx = int(node_id)
+        self._cancel_signal_watch(idx)
+
+        async def watch() -> None:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + max(1.0, float(duration_seconds))
+            try:
+                while loop.time() < deadline:
+                    await asyncio.sleep(min(max(0.5, float(interval_seconds)), max(0.1, deadline - loop.time())))
+                    if await self._poll_script_signal_once(idx):
+                        return
+            except asyncio.CancelledError:
+                raise
+            finally:
+                if self._signal_watch_tasks.get(idx) is asyncio.current_task():
+                    self._signal_watch_tasks.pop(idx, None)
+
+        self._signal_watch_tasks[idx] = asyncio.create_task(watch(), name=f"script-signal-{idx}")
 
     def _schedule_boot_flow(self, node_id: int) -> None:
         if self.test_mode or self.config.ops.boot_flow.mode != "managed":
@@ -2511,17 +2634,28 @@ class CoreAgent:
                         "managed boot_flow succeeded node=%s game_package=%s steps=%s warnings=%s",
                         node_id, status.get("game_package") or "", status.get("steps"), status.get("warnings"),
                     )
+                    self._schedule_signal_watch(int(node_id))
                 else:
+                    error_text = str(status.get("error") or "")
                     self.logger.warning(
-                        "managed boot_flow failed node=%s game_package=%s error=%s steps=%s",
-                        node_id, status.get("game_package") or "", status.get("error"), status.get("steps"),
+                        "managed boot_flow failed node=%s game_package=%s error=%s steps=%s retryable=%s",
+                        node_id, status.get("game_package") or "", error_text, status.get("steps"),
+                        status.get("retryable", True),
                     )
+                    if status.get("retryable", True):
+                        await self._send_node_reboot_request(
+                            int(node_id), reason="boot_flow_failed", detail=error_text,
+                        )
             except asyncio.CancelledError:
                 raise
             except Exception as error:
+                error_text = str(error).strip() or type(error).__name__
                 self.last_boot_flow_status = {"ok": False, "node_id": int(node_id), "status": "failed",
-                                              "error": str(error), "updated_at": self._timestamp()}
-                self.logger.warning("managed boot_flow crashed node=%s error=%s", node_id, error)
+                                              "retryable": True, "error": error_text, "updated_at": self._timestamp()}
+                self.logger.warning("managed boot_flow crashed node=%s error=%s", node_id, error_text)
+                await self._send_node_reboot_request(
+                    int(node_id), reason="boot_flow_failed", detail=error_text,
+                )
             finally:
                 if self._boot_flow_tasks.get(int(node_id)) is asyncio.current_task():
                     self._boot_flow_tasks.pop(int(node_id), None)

@@ -1304,6 +1304,35 @@ class DNSResolverTests(unittest.IsolatedAsyncioTestCase):
             ("socks.test", socket.SOCK_STREAM), ("relay.test", socket.SOCK_DGRAM),
         ])
 
+    async def test_open_resolved_connection_prefers_ipv4_and_fails_over_on_attempt_timeout(self):
+        from ss2socks5.dns_resolver import open_resolved_connection
+
+        resolver = self.new_resolver()
+        attempted: list[tuple[str, int]] = []
+
+        async def fake_resolve_tcp(host, port, *, timeout, scope=None):
+            return [
+                (socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("240e::1", port, 0, 0)),
+                (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("198.51.100.1", port)),
+                (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("198.51.100.2", port)),
+            ]
+
+        async def fake_open_connection(host=None, port=None, **kwargs):
+            attempted.append((host, port))
+            if host == "198.51.100.1":
+                raise TimeoutError("simulated blackholed first IP")
+            return ("reader", "writer")
+
+        resolver.resolve_tcp = fake_resolve_tcp
+        loop = asyncio.get_running_loop()
+        with patch("asyncio.open_connection", side_effect=fake_open_connection):
+            reader, writer = await open_resolved_connection(
+                "dualstack.example", 443, deadline=loop.time() + 10.0, local_addr=None, resolver=resolver,
+            )
+        self.assertEqual((reader, writer), ("reader", "writer"))
+        # IPv4 candidates are tried before IPv6 when local_addr is None, and timeout fails over cleanly.
+        self.assertEqual(attempted, [("198.51.100.1", 443), ("198.51.100.2", 443)])
+
 
 class GatewayLoggingTests(unittest.TestCase):
     def test_full_queue_does_not_block_producers_or_shutdown(self):

@@ -1236,6 +1236,8 @@ class RemoteCoreRegistry:
         self.connections: dict[str, CoreConnection] = {}
         self.last_proxy_status_by_core: dict[str, dict[str, Any]] = {}
         self.proxy_status_listener: ProxyStatusListener | None = None
+        self.node_reboot_request_listener: Callable[[str, int, str, str], Any] | None = None
+        self._node_reboot_tasks: set[asyncio.Task[Any]] = set()
         self._published_generations: dict[str, int] = {}
         self.preview_dir = PROJECT_ROOT / "data" / "previews"
         self.preview_dir.mkdir(parents=True, exist_ok=True)
@@ -1473,6 +1475,35 @@ class RemoteCoreRegistry:
         if message_type == "core.config.error":
             connection.config_status = "error"
             connection.last_error = str(message.get("error") or "core config apply failed")
+            return
+        if message_type == "core.node.reboot_request":
+            payload = message.get("payload")
+            if (
+                self.is_current_connection(connection)
+                and not connection.capabilities.get("test_mode")
+                and isinstance(payload, dict)
+                and self.node_reboot_request_listener is not None
+            ):
+                raw_node_id = payload.get("node_id")
+                if isinstance(raw_node_id, int) and not isinstance(raw_node_id, bool) and raw_node_id >= 0:
+                    reason = str(payload.get("reason") or "core_reboot_request").strip() or "core_reboot_request"
+                    detail = str(payload.get("detail") or "").strip()[:500]
+                    listener = self.node_reboot_request_listener
+
+                    async def _dispatch() -> None:
+                        try:
+                            outcome = listener(connection.core_id, raw_node_id, reason, detail)
+                            if asyncio.iscoroutine(outcome):
+                                await outcome
+                        except Exception as error:
+                            log.warning(
+                                f"failed to handle core node reboot request "
+                                f"{connection.core_id}:{raw_node_id} ({reason}): {error}"
+                            )
+
+                    task = asyncio.create_task(_dispatch())
+                    self._node_reboot_tasks.add(task)
+                    task.add_done_callback(self._node_reboot_tasks.discard)
             return
 
     def is_test_mode(self, core_id: str) -> bool:

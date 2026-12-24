@@ -1030,6 +1030,7 @@ def _initialize_backend_runtime() -> None:
         next_core_registry.proxy_status_listener = ProxyStatusObserver(
             _record_event, next_notification_service.request_evaluate,
         )
+        next_core_registry.node_reboot_request_listener = next_task_center.handle_core_node_reboot_request
         next_config_backups = ConfigBackupStore(PROJECT_ROOT / "data" / "config_backups")
         binding_state = BindingState(PROJECT_ROOT / "data" / "proxy_bindings_state.json")
         binding_state.retain_nodes(next_config.node_keys)

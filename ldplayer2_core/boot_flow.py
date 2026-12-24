@@ -9,9 +9,32 @@ from typing import Any, Awaitable, Callable
 
 import numpy as np
 
-from .config import _ANDROID_PACKAGE_RE, BootFlowConfig, parse_game_package_patterns
+from .config import _ANDROID_ACTIVITY_RE, _ANDROID_PACKAGE_RE, BootFlowConfig, parse_game_package_patterns
 from .image_hash import get_hanming, phash_image
 from .utils import CommandExecutionError, async_run_exec
+
+DEFAULT_EXECUTOR_PACKAGE = "com.xxexecutor.app"
+DEFAULT_EXECUTOR_MAIN_ACTIVITY = "com.xxexecutor.app/com.xxexecutor.ui.MainActivity"
+POST_BOOT_SETTLE_SECONDS = 3.0
+POST_BOOT_AMS_READY_TIMEOUT_SECONDS = 15.0
+COMMAND_RETRY_BACKOFFS = (2.0, 4.0)
+
+
+def script_signal_remote_path(executor_package: str) -> str:
+    pkg = str(executor_package or DEFAULT_EXECUTOR_PACKAGE).strip() or DEFAULT_EXECUTOR_PACKAGE
+    return f"/storage/emulated/0/Android/data/{pkg}/files/public/ldp_signal.json"
+
+
+def _parse_resolved_activity(output: str, package_name: str) -> str | None:
+    prefix = f"{package_name}/"
+    for raw_line in reversed(output.splitlines()):
+        line = raw_line.strip()
+        if not line.startswith(prefix):
+            continue
+        activity = line[len(prefix):].strip()
+        if activity and _ANDROID_ACTIVITY_RE.fullmatch(line):
+            return line
+    return None
 
 
 def _parse_pm_packages(output: str) -> list[str]:
@@ -56,9 +79,11 @@ def _resolve_game_package(
 class BootFlowRunner:
     def __init__(self, adb_path: str | Path | Callable[[], str], *, run=async_run_exec,
                  capture_frame: Callable[[int], Awaitable[np.ndarray]] | None = None,
-                 sleep=asyncio.sleep, clock=monotonic):
+                 sleep=asyncio.sleep, clock=monotonic,
+                 post_boot_settle_seconds: float = POST_BOOT_SETTLE_SECONDS):
         self.adb_path, self.run, self.capture_frame = adb_path, run, capture_frame
         self.sleep, self.clock = sleep, clock
+        self.post_boot_settle_seconds = max(0.0, float(post_boot_settle_seconds))
 
     def _adb(self) -> str:
         value = self.adb_path() if callable(self.adb_path) else self.adb_path
@@ -93,18 +118,32 @@ class BootFlowRunner:
             except (CommandExecutionError, OSError, TimeoutError):
                 pass
 
-        async def command_retry(*args: str, timeout: float = 15) -> str:
+        async def reconnect_with_backoff(delay: float) -> None:
+            await disconnect()
+            await self.sleep(delay)
             try:
-                return await command(*args, quiet=True, timeout=timeout)
-            except (CommandExecutionError, OSError, TimeoutError):
-                await disconnect()
-                await self.sleep(0.5)
                 await connect()
-                return await command(*args, timeout=timeout)
+                await command("getprop", "sys.boot_completed", quiet=True, timeout=5)
+            except (CommandExecutionError, OSError, TimeoutError):
+                pass
 
-        async def failed(message: str) -> dict:
+        async def command_retry(*args: str, timeout: float = 15,
+                                backoffs: tuple[float, ...] = COMMAND_RETRY_BACKOFFS) -> str:
+            total_attempts = 1 + len(backoffs)
+            for attempt in range(total_attempts):
+                is_last = attempt == total_attempts - 1
+                try:
+                    return await command(*args, quiet=not is_last, timeout=timeout)
+                except (CommandExecutionError, OSError, TimeoutError):
+                    if is_last:
+                        raise
+                    await reconnect_with_backoff(backoffs[attempt])
+            raise RuntimeError("unreachable")
+
+        async def failed(message: str, *, retryable: bool = True) -> dict:
             result: dict[str, Any] = {
                 "ok": False, "node_id": int(node_id), "status": "failed",
+                "retryable": bool(retryable),
                 "steps": steps, "warnings": warnings, "error": message,
             }
             if resolved_game_package:
@@ -124,8 +163,28 @@ class BootFlowRunner:
                     steps.append("android_booted")
                     break
                 if self.clock() >= deadline:
-                    return await failed("等待 Android 启动完成超时（90 秒）")
+                    return await failed("等待 Android 启动完成超时（90 秒）", retryable=True)
                 await self.sleep(1)
+
+            ams_deadline = min(deadline, self.clock() + POST_BOOT_AMS_READY_TIMEOUT_SECONDS)
+            while True:
+                try:
+                    ams_out = await command("service", "check", "activity", quiet=True, timeout=8)
+                except (CommandExecutionError, OSError, TimeoutError):
+                    ams_out = "not found"
+                    await disconnect()
+                    try:
+                        await connect()
+                    except (CommandExecutionError, OSError, TimeoutError):
+                        pass
+                if "not found" not in ams_out.lower():
+                    break
+                if self.clock() >= ams_deadline:
+                    return await failed("等待 Android ActivityManager 服务就绪超时", retryable=True)
+                await self.sleep(1)
+
+            if self.post_boot_settle_seconds > 0:
+                await self.sleep(self.post_boot_settle_seconds)
 
             if config.proxy_enabled:
                 try:
@@ -136,22 +195,34 @@ class BootFlowRunner:
                     steps.append("proxy_already_up")
                 else:
                     if config.proxy_connect_mode == "quick_toggle":
-                        try:
-                            await command("am", "start", "-n", f"{config.proxy_package}/.QuickToggleShortcut",
-                                          quiet=True, timeout=15)
-                        except (CommandExecutionError, OSError, TimeoutError):
-                            await disconnect()
-                            await self.sleep(0.5)
-                            await connect()
-                            # QuickToggleShortcut is a toggle: check tun0 before retrying so an already-applied
-                            # slow cold-boot toggle is never toggled back OFF.
+                        total_toggle_attempts = 1 + len(COMMAND_RETRY_BACKOFFS)
+                        for attempt in range(total_toggle_attempts):
+                            is_last = attempt == total_toggle_attempts - 1
+                            if attempt > 0:
+                                await reconnect_with_backoff(COMMAND_RETRY_BACKOFFS[attempt - 1])
+                                # QuickToggleShortcut is a toggle: check tun0 before retrying so an already-applied
+                                # slow cold-boot toggle is never toggled back OFF.
+                                try:
+                                    post_link = await command("ip", "link", "show", "tun0", quiet=True, timeout=8)
+                                except (CommandExecutionError, OSError, TimeoutError):
+                                    post_link = ""
+                                if "UP" in post_link.upper():
+                                    break
                             try:
-                                post_link = await command("ip", "link", "show", "tun0", quiet=True, timeout=8)
-                            except (CommandExecutionError, OSError, TimeoutError):
-                                post_link = ""
-                            if "UP" not in post_link.upper():
                                 await command("am", "start", "-n", f"{config.proxy_package}/.QuickToggleShortcut",
-                                              timeout=15)
+                                              quiet=not is_last, timeout=15)
+                                break
+                            except (CommandExecutionError, OSError, TimeoutError):
+                                if is_last:
+                                    # Final check in case the last toggle succeeded right as ADB timed out.
+                                    await reconnect_with_backoff(1.0)
+                                    try:
+                                        final_link = await command("ip", "link", "show", "tun0", quiet=True, timeout=8)
+                                    except (CommandExecutionError, OSError, TimeoutError):
+                                        final_link = ""
+                                    if "UP" in final_link.upper():
+                                        break
+                                    raise
                     else:
                         await command_retry("monkey", "-p", config.proxy_package, "-c",
                                             "android.intent.category.LAUNCHER", "1")
@@ -167,13 +238,16 @@ class BootFlowRunner:
                             if "UP" in link.upper():
                                 break
                             if self.clock() >= deadline:
-                                return await failed("代理 VPN tun0 在限定时间内未进入 UP 状态")
+                                return await failed("代理 VPN tun0 在限定时间内未进入 UP 状态", retryable=True)
                             await self.sleep(1)
                     steps.append("proxy_started")
 
             if config.executor_enabled:
-                await command_retry("monkey", "-p", config.executor_package, "-c",
-                                    "android.intent.category.LAUNCHER", "1")
+                if config.executor_package == DEFAULT_EXECUTOR_PACKAGE:
+                    await command_retry("am", "start", "-n", DEFAULT_EXECUTOR_MAIN_ACTIVITY)
+                else:
+                    await command_retry("monkey", "-p", config.executor_package, "-c",
+                                        "android.intent.category.LAUNCHER", "1")
                 await self.sleep(config.executor_ready_delay_seconds)
                 steps.append("executor_started")
 
@@ -190,13 +264,15 @@ class BootFlowRunner:
                     if len(matched) > 1:
                         return await failed(
                             f"节点同时安装了多个匹配的游戏包（{', '.join(matched)}），"
-                            "为避免误启错误渠道服已中止，请先卸载多余包"
+                            "为避免误启错误渠道服已中止，请先卸载多余包",
+                            retryable=False,
                         )
                     if resolved_game_package is None:
                         others = [pkg for pkg in sorted(set(installed)) if pkg not in excluded]
                         return await failed(
                             f"未在节点上找到匹配的游戏包名（配置：{config.game_package}；"
-                            f"节点已安装第三方包：{', '.join(others) if others else '无'}）"
+                            f"节点已安装第三方包：{', '.join(others) if others else '无'}）",
+                            retryable=False,
                         )
                 else:
                     resolved_game_package = patterns[0]
@@ -212,6 +288,16 @@ class BootFlowRunner:
                     else:
                         component = f"{resolved_game_package}/{config.game_activity}"
                         use_activity = True
+                if not use_activity:
+                    try:
+                        resolved_out = await command("cmd", "package", "resolve-activity", "--brief",
+                                                     resolved_game_package, quiet=True, timeout=8)
+                    except (CommandExecutionError, OSError, TimeoutError):
+                        resolved_out = ""
+                    resolved_component = _parse_resolved_activity(resolved_out, resolved_game_package)
+                    if resolved_component:
+                        component = resolved_component
+                        use_activity = True
                 if use_activity:
                     await command_retry("am", "start", "-n", component)
                 else:
@@ -220,14 +306,15 @@ class BootFlowRunner:
                     lower_out = launch_out.lower()
                     if "no activities found to run" in lower_out or "monkey aborted" in lower_out:
                         return await failed(
-                            f"启动游戏失败（{resolved_game_package}）：未找到可启动界面，请确认节点已安装对应包名"
+                            f"启动游戏失败（{resolved_game_package}）：未找到可启动界面，请确认节点已安装对应包名",
+                            retryable=False,
                         )
                 steps.append("game_started")
                 if config.game_wait_mode == "delay":
                     await self.sleep(config.game_wait_seconds)
                 else:
                     if not match_context or not self.capture_frame:
-                        return await failed("screen_match 缺少就绪区域、哈希上下文或截图采集器")
+                        return await failed("screen_match 缺少就绪区域、哈希上下文或截图采集器", retryable=False)
                     rect = match_context["region_rect"]
                     expected_hashes = match_context["hashes"]
                     await self.sleep(3)
@@ -251,9 +338,17 @@ class BootFlowRunner:
                         if config.game_ready_fallback_start:
                             warnings.append("游戏就绪画面匹配超时，按配置继续触发脚本")
                         else:
-                            return await failed("游戏就绪画面匹配超时")
+                            return await failed("游戏就绪画面匹配超时", retryable=True)
                     else:
                         steps.append("game_ready_matched")
+
+            # Remove any stale script reboot signal before starting a fresh script run.
+            if config.executor_package:
+                try:
+                    await command("rm", "-f", script_signal_remote_path(config.executor_package),
+                                  quiet=True, timeout=8)
+                except (CommandExecutionError, OSError, TimeoutError):
+                    pass
 
             if config.script_trigger_mode == "executor_intent":
                 await command_retry("am", "startservice", "-n",
@@ -273,4 +368,4 @@ class BootFlowRunner:
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            return await failed(str(error))
+            return await failed(str(error), retryable=True)

@@ -294,11 +294,15 @@ class DiskMaintenance:
 
     async def _booted(self, node):
         try:
-            if self.ops.runtime is not None and (
-                self.ops.runtime.ops().launch_mode == "headless"
-                or await self.ops.runtime.is_headless_instance(node)
+            runtime = self.ops.runtime
+            ops_getter = getattr(runtime, "ops", None)
+            is_headless_fn = getattr(runtime, "is_headless_instance", None)
+            is_booted_fn = getattr(runtime, "is_booted", None)
+            if runtime is not None and callable(is_booted_fn) and (
+                (callable(ops_getter) and ops_getter().launch_mode == "headless")
+                or (callable(is_headless_fn) and await is_headless_fn(node))
             ):
-                return node if await self.ops.runtime.is_booted(node) else None
+                return node if await is_booted_fn(node) else None
             result = await self.ops.run([self.ops.paths().ldexe.strip('"'), "-s", str(node),
                                          "getprop sys.boot_completed"], timeout=4, log_output=False)
         except (CommandExecutionError, OSError, TimeoutError) as error:

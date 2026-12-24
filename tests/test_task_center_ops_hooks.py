@@ -400,3 +400,72 @@ class TaskCenterOpsHooksTests(unittest.IsolatedAsyncioTestCase):
         # Reconcile/status_check must not evict the manually launched 3rd node
         await center.status_check(windows)
         self.assertTrue(center.nodes["default:3"].status)
+
+    async def test_core_node_reboot_request_respects_manual_guard_cooldown_and_per_run_cap(self) -> None:
+        base_node = self.config.nodes[0]
+        nodes = tuple(replace(base_node, node_id=i, id=i, name=f"node-{i}") for i in range(1, 4))
+        cfg = replace(self.config, nodes=nodes, runtime=replace(self.config.runtime, max_running_nodes=2))
+        center, commands = self.center(cfg)
+        events: list[dict] = []
+        center.set_operational_event_recorder(lambda **kwargs: events.append(kwargs))
+        windows = center.get_active_windows()
+        center._set_active_windows(windows)
+        await center.launch(windows)
+        # Simulate a non-require-success run (like Run_PIG_Once) on node 1: must STILL auto-reboot!
+        center.nodes["default:1"].run_require_success = False
+        # Manual launch on node 3: must NOT auto-reboot
+        await center.launch_node(3)
+        self.assertEqual(center.nodes["default:3"].run_source, "manual")
+
+        self.assertFalse(
+            await center.handle_core_node_reboot_request(
+                "default", 3, "boot_flow_failed", "timeout", cooldown_seconds=0,
+            )
+        )
+        self.assertTrue(any(e.get("action") == "core_reboot_request_ignored_manual" for e in events))
+
+        # Scheduled node 1 allows 2 auto-reboots per run, rejects the 3rd with critical health + limit event
+        self.assertTrue(
+            await center.handle_core_node_reboot_request(
+                "default", 1, "boot_flow_failed", "quick_toggle timeout", cooldown_seconds=0,
+            )
+        )
+        # Cooldown blocks immediate duplicate within 30s
+        self.assertFalse(
+            await center.handle_core_node_reboot_request(
+                "default", 1, "boot_flow_failed", "duplicate", cooldown_seconds=30,
+            )
+        )
+        self.assertTrue(
+            await center.handle_core_node_reboot_request(
+                "default", 1, "script_login_network_error", "horn stuck 15s", cooldown_seconds=0,
+            )
+        )
+        self.assertFalse(
+            await center.handle_core_node_reboot_request(
+                "default", 1, "script_login_network_error", "third attempt", cooldown_seconds=0,
+            )
+        )
+        self.assertEqual(center.nodes["default:1"].health_status, "critical")
+        self.assertTrue(any(e.get("action") == "auto_reboot_limit_reached" for e in events))
+        self.assertEqual(sum(1 for call in commands.calls if call == ("reboot", "default", 1)), 2)
+        self.assertEqual(center.nodes["default:1"].current_reboot_count, 2)
+
+        # RemoteCoreRegistry dispatches core.node.reboot_request asynchronously to listener
+        from ldplayer2_core.remote_commands import RemoteCoreRegistry
+        registry = RemoteCoreRegistry(config=cfg)
+        dispatched: list[tuple[str, int, str, str]] = []
+        done = asyncio.Event()
+
+        async def listener(core_id: str, node_id: int, reason: str, detail: str) -> None:
+            dispatched.append((core_id, node_id, reason, detail))
+            done.set()
+
+        registry.node_reboot_request_listener = listener
+        conn = await registry.register("default", SimpleNamespace(send_text=AsyncMock()), capabilities={})
+        await registry.handle_message(conn, {
+            "type": "core.node.reboot_request",
+            "payload": {"node_id": 1, "reason": "boot_flow_failed", "detail": "timed out"},
+        })
+        await asyncio.wait_for(done.wait(), timeout=2.0)
+        self.assertEqual(dispatched, [("default", 1, "boot_flow_failed", "timed out")])

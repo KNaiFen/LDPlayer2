@@ -18,6 +18,7 @@ param(
     [string]$InstallRoot = "C:\Program Files\LD5_Prod_Env",
     [string]$AppDir = "D:\Game\LDPlyaer2",
     [string]$LdPlayerDir = "D:\Game\LEIDIAN\LDPlayer4",
+    [string]$PipIndexUrl = "https://pypi.tuna.tsinghua.edu.cn/simple",
     [ValidateSet("Auto", "User", "Machine", "None")][string]$EnvScope = "Auto",
     [switch]$InstallPwsh,
     [switch]$SkipPwsh,
@@ -73,8 +74,8 @@ function Invoke-NativeStreaming {
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        & $FilePath @Arguments
-        return $LASTEXITCODE
+        & $FilePath @Arguments 2>&1 | ForEach-Object { Write-Host ($_.ToString()) }
+        return [int]$LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prevEap
     }
@@ -357,17 +358,34 @@ function Ensure-LdpPythonPackages {
     $installed = $false
     if ((Test-Path -LiteralPath $wheelDir -PathType Container) -and ($pyVer -eq "3.13")) {
         Write-Host "  正在从本地离线 wheelhouse 极速安装（--require-hashes）..."
-        $rcOff = Invoke-NativeStreaming -FilePath $PythonExe -Arguments @("-m", "pip", "install", "--no-index", "--find-links", $wheelDir, "--require-hashes", "-r", $reqPath)
+        $rcOff = Invoke-NativeStreaming -FilePath $PythonExe -Arguments @(
+            "-m", "pip", "install",
+            "--disable-pip-version-check",
+            "--no-index",
+            "--find-links", $wheelDir,
+            "--require-hashes",
+            "-r", $reqPath
+        )
         if ($rcOff -eq 0) {
             $installed = $true
         } else {
-            Write-Host "  [WARN] 离线 wheelhouse 安装返回非零 ($rcOff)，尝试在线 --require-hashes 回退..." -ForegroundColor Yellow
+            Write-Host "  [WARN] 离线 wheelhouse 安装返回非零 ($rcOff)，尝试走国内镜像（$PipIndexUrl）回退..." -ForegroundColor Yellow
         }
     }
     if (-not $installed) {
-        $rcOn = Invoke-NativeStreaming -FilePath $PythonExe -Arguments @("-m", "pip", "install", "--require-hashes", "-r", $reqPath)
+        $onlineArgs = @(
+            "-m", "pip", "install",
+            "--disable-pip-version-check",
+            "--require-hashes"
+        )
+        if ($PipIndexUrl) {
+            $onlineArgs += @("-i", $PipIndexUrl)
+        }
+        $onlineArgs += @("-r", $reqPath)
+        Write-Host "  正在通过国内镜像安装哈希锁依赖 ($PipIndexUrl)..."
+        $rcOn = Invoke-NativeStreaming -FilePath $PythonExe -Arguments $onlineArgs
         if ($rcOn -ne 0) {
-            throw "Python 依赖安装失败（退出码 $rcOn），请检查网络或使用离线 Python 3.13 wheelhouse"
+            throw "Python 依赖安装失败（退出码 $rcOn），请检查网络/镜像源或离线 Python 3.13 wheelhouse"
         }
     }
     Write-Host "  [OK] LDPlyaer2 哈希锁依赖安装完成 ($PythonExe)" -ForegroundColor Green

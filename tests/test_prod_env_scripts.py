@@ -201,6 +201,33 @@ class ProdEnvScriptsTests(unittest.TestCase):
                 )
                 self.assertNotEqual(proc.returncode, 0, f"expected rejection for InstallRoot={bad_root}")
 
+    @unittest.skipUnless(os.name == "nt" and PS51.is_file(), "Windows PowerShell 5.1 required")
+    def test_invoke_native_streaming_returns_scalar_exit_code_not_stdout(self):
+        """Regression: native stdout/stderr must never leak into Invoke-NativeStreaming return value."""
+        ps_code = f"""
+$src = Get-Content -Raw -LiteralPath '{INSTALL_SCRIPT}' -Encoding UTF8
+$ast = [System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$null, [ref]$null)
+$fn = $ast.FindAll({{ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-NativeStreaming' }}, $true) | Select-Object -First 1
+if (-not $fn) {{ throw 'Invoke-NativeStreaming not found' }}
+Invoke-Expression $fn.Extent.Text
+$rc0 = Invoke-NativeStreaming -FilePath 'cmd.exe' -Arguments @('/c', 'echo line1 & echo err1 1>&2 & exit /b 0')
+if (-not ($rc0 -is [int]) -or $rc0 -ne 0) {{ throw ("expected scalar int 0, got: " + $rc0.GetType().FullName + " = " + ($rc0 -join '|')) }}
+$rc2 = Invoke-NativeStreaming -FilePath 'cmd.exe' -Arguments @('/c', 'echo fail1 & exit /b 2')
+if (-not ($rc2 -is [int]) -or $rc2 -ne 2) {{ throw ("expected scalar int 2, got: " + $rc2.GetType().FullName + " = " + ($rc2 -join '|')) }}
+Write-Output 'STREAMING_OK'
+"""
+        proc = subprocess.run(
+            [str(PS51), "-NoLogo", "-NoProfile", "-Command", ps_code],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("STREAMING_OK", proc.stdout)
+
     @unittest.skipUnless(os.name == "nt" and shutil.which("pwsh") is not None, "pwsh required")
     def test_deploy_to_prod_defaults_to_dry_run_without_writing_target(self):
         with tempfile.TemporaryDirectory(prefix="ldp-deploy-dryrun-") as tmp:

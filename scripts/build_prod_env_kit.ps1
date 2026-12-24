@@ -21,6 +21,7 @@ param(
     [string]$ApkPath = "",
     [string]$SuperEvolutionRepo = "",
     [string]$XxScriptRepo = "",
+    [string]$PipIndexUrl = "https://pypi.tuna.tsinghua.edu.cn/simple",
     [switch]$IncludePwshInstaller,
     [switch]$SkipDownloads,
     [switch]$SkipArtifacts
@@ -376,17 +377,20 @@ Write-Stage "6/7 准备 LDPlyaer2 离线 Python 3.13 Wheelhouse (--require-hashe
 Copy-Item -LiteralPath (Join-Path $RepoRoot "requirements.txt") -Destination (Join-Path $OutputDir "requirements.txt") -Force
 if (-not $SkipDownloads) {
     $existingWhls = @(Get-ChildItem -LiteralPath $wheelOutDir -Filter "*.whl" -File -ErrorAction SilentlyContinue)
-    Write-Host "  正在通过 pip download 拉取/校验 cp313 Windows x64 哈希锁 wheel..."
+    Write-Host "  正在通过国内镜像 ($PipIndexUrl) 拉取/校验 cp313 Windows x64 哈希锁 wheel..."
     $pipArgs = @(
         "-m", "pip", "download",
+        "--disable-pip-version-check",
         "--only-binary=:all:",
         "--require-hashes",
         "--platform", "win_amd64",
         "--python-version", "313",
-        "--implementation", "cp",
-        "-d", $wheelOutDir,
-        "-r", (Join-Path $RepoRoot "requirements.txt")
+        "--implementation", "cp"
     )
+    if ($PipIndexUrl) {
+        $pipArgs += @("-i", $PipIndexUrl)
+    }
+    $pipArgs += @("-d", $wheelOutDir, "-r", (Join-Path $RepoRoot "requirements.txt"))
     & $pythonExe @pipArgs
     if ($LASTEXITCODE -ne 0) {
         throw "pip download 离线 wheelhouse 失败（退出码 $LASTEXITCODE）"

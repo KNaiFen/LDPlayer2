@@ -294,9 +294,14 @@ class DiskMaintenance:
 
     async def _booted(self, node):
         try:
+            if self.ops.runtime is not None and (
+                self.ops.runtime.ops().launch_mode == "headless"
+                or await self.ops.runtime.is_headless_instance(node)
+            ):
+                return node if await self.ops.runtime.is_booted(node) else None
             result = await self.ops.run([self.ops.paths().ldexe.strip('"'), "-s", str(node),
                                          "getprop sys.boot_completed"], timeout=4, log_output=False)
-        except CommandExecutionError as error:
+        except (CommandExecutionError, OSError, TimeoutError) as error:
             log.debug("实例 {} 暂未通过 Android 验活：{}", node, error)
             return None
         return node if result.strip() == "1" else None

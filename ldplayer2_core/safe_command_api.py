@@ -6,7 +6,7 @@ import os
 from .command_api import LDPlayerCommandAPI as _BaseLDPlayerCommandAPI
 from .cpu_affinity import is_non_idle, read_list2
 from .temp_cleanup import delete_all_managed_temp_files, delete_managed_temp_files_for_node
-from .utils import async_run_exec
+from .utils import CommandExecutionError, async_run_exec
 
 
 class LDPlayerCommandAPI(_BaseLDPlayerCommandAPI):
@@ -24,8 +24,16 @@ class LDPlayerCommandAPI(_BaseLDPlayerCommandAPI):
     async def _headless_adb(self, index, *args):
         adb = self.paths.adb.strip('"')
         serial = f"127.0.0.1:{5555 + 2 * int(index)}"
-        await self.runtime.run([adb, "connect", serial], timeout=5, log_output=False)
-        return await self.runtime.run([adb, "-s", serial, *args], timeout=10, log_output=False)
+        try:
+            await self.runtime.run([adb, "connect", serial], timeout=5, log_output=False)
+            return await self.runtime.run([adb, "-s", serial, *args], timeout=10, log_output=False)
+        except (CommandExecutionError, OSError, TimeoutError):
+            quiet = {"log_error": False} if self.runtime.run is async_run_exec else {}
+            try:
+                await self.runtime.run([adb, "disconnect", serial], timeout=2, log_output=False, **quiet)
+            except (CommandExecutionError, OSError, TimeoutError):
+                pass
+            raise
 
     async def launch(self, index, core_id=None):
         if self.runtime is not None and os.name == "nt":

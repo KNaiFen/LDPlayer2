@@ -97,6 +97,56 @@ class LD5RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(args[args.index("-HiddenActiveFps"):args.index("-HiddenActiveFps") + 6],
                          ("-HiddenActiveFps", "30", "-HiddenIdleFps", "5", "-HiddenIdleDelayMs", "1200"))
 
+    async def test_prepare_launch_handles_exiting_idle_isolated_service_transition(self):
+        from ldplayer2_core.ops_kit import STOCK
+        mode = PerformanceModeConfig(enabled=True)
+        self.kit.root = self.work / "bundle"
+        probe = {"features": {"runtime_vulkan": {"available": True}}, "active_service": None,
+                 "running_instances": [], "verified_runtime_mode": "conflict"}
+        self.runtime.list2 = AsyncMock(return_value={0: self.idle})
+        self.runtime._start = AsyncMock(return_value={"verified_runtime_mode": "vulkan"})
+
+        # Case 1: Idle isolated LdVBoxSVC finished exiting between Status and processes() check
+        self.kit.status.return_value = {"verified_runtime_mode": "conflict", "Instances": [], "ServicePids": [18024]}
+        self.runtime.processes = AsyncMock(return_value=[])
+        self.assertTrue(await self.runtime._prepare_launch(self.kit, mode, probe=probe))
+        self.runtime._start.assert_awaited_once_with(self.kit, mode)
+
+        # Case 2: Exiting isolated SVC coexisted briefly with idle stock SVC; after isolated exits, release stock
+        self.runtime._start.reset_mock()
+        isolated_svc = {"name": "LdVBoxSVC.exe", "pid": 18024, "path": str(self.kit.root / "runtime" / "LdVBoxSVC.exe")}
+        stock_svc = {"name": "LdVBoxSVC.exe", "pid": 9999, "path": str(STOCK / "LdVBoxSVC.exe")}
+        self.runtime.processes = AsyncMock(side_effect=[[isolated_svc, stock_svc], [stock_svc], [stock_svc]])
+        self.runtime.wait_idle_service = AsyncMock(side_effect=[True, False])
+        self.assertTrue(await self.runtime._prepare_launch(self.kit, mode, probe=probe))
+        self.runtime._start.assert_awaited_once_with(self.kit, mode, release_idle_stock=True)
+
+        # Case 3: Real VM process still running must fail closed
+        self.runtime._start.reset_mock()
+        self.runtime.processes = AsyncMock(return_value=[
+            {"name": "dnplayer.exe", "pid": 4242, "path": str(self.work / "dnplayer.exe")},
+        ])
+        with self.assertRaisesRegex(ValueError, "拒绝混跑 Vulkan"):
+            await self.runtime._prepare_launch(self.kit, mode, probe=probe)
+        self.runtime._start.assert_not_awaited()
+
+        # Case 4: Idle vulkan SVC right after previous batch exit waits for auto-exit then starts fresh SVC
+        self.runtime._start.reset_mock()
+        owner = {"pid": 18024, "startTicks": 99}
+        (self.kit.work / "runtime-options.json").write_text(
+            json.dumps({"owner": owner, "mode": asdict(mode)}), encoding="utf-8",
+        )
+        self.runtime._last_vm_exit_at = monotonic()
+        self.kit.status.return_value = {
+            "verified_runtime_mode": "vulkan", "Instances": [], "ServicePids": [18024],
+            "service_owner_record": owner,
+        }
+        self.runtime.wait_idle_service = AsyncMock(return_value=True)
+        self.runtime.processes = AsyncMock(return_value=[])
+        self.assertTrue(await self.runtime._prepare_launch(self.kit, mode, probe=probe))
+        self.runtime.wait_idle_service.assert_awaited_once_with(self.kit, stock=False, timeout=8)
+        self.runtime._start.assert_awaited_once_with(self.kit, mode)
+
     async def test_guest_trim_audit_waits_for_android_boot_and_adb_registration(self):
         machine = self.work / "vms" / "leidian0" / "leidian.vbox"
         machine.parent.mkdir(parents=True)

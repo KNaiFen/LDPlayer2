@@ -734,6 +734,71 @@ class SharedRuntimeConsumersTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "already_bound")
         self.assertEqual(provider.await_count, 1)
 
+    async def test_headless_maintenance_helpers_and_quiet_exec(self):
+        from ldplayer2_core.disk_maintenance import DiskMaintenance
+        from ldplayer2_core.ld5_runtime import LD5Runtime
+        from ldplayer2_core.live_capture import AdbRawScreencapCapturer
+        from ldplayer2_core.utils import async_run_exec
+        import sys
+
+        # 1. DiskMaintenance._booted() uses runtime.is_booted in headless mode (never ld.exe)
+        run_mock = AsyncMock(side_effect=AssertionError("ld.exe should not be called in headless mode"))
+        runtime = SimpleNamespace(
+            ops=lambda: CoreOpsConfig(launch_mode="headless"),
+            is_headless_instance=AsyncMock(return_value=True),
+            is_booted=AsyncMock(return_value=True),
+        )
+        ops_stub = SimpleNamespace(data_dir=Path(tempfile.mkdtemp()), runtime=runtime, run=run_mock, paths=test_paths)
+        disks = DiskMaintenance(ops_stub)
+        self.assertEqual(await disks._booted(4), 4)
+        runtime.is_booted.assert_awaited_once_with(4)
+
+        # 2. LD5Runtime.launch(..., allow_headless=False) uses windowed --hide even in headless mode
+        launch_run = AsyncMock(return_value="")
+        kit = SimpleNamespace(root=None, install=Path(tempfile.mkdtemp()), work=Path(tempfile.mkdtemp()))
+        rt = LD5Runtime(test_paths, lambda: CoreOpsConfig(launch_mode="headless"), lambda: kit, run=launch_run)
+        await rt.launch(3, hidden=True, allow_headless=False)
+        self.assertEqual(launch_run.await_args.args[0][1:], ["launch", "--index", "3", "--hide"])
+
+        # 3. LDPlayerCommandAPI._headless_adb disconnects serial on failure
+        adb_calls = []
+
+        async def fail_adb(argv, **kwargs):
+            adb_calls.append(argv)
+            if "shell" in argv:
+                raise CommandExecutionError("device offline", signed_return_code=1)
+            return ""
+
+        commands = object.__new__(LDPlayerCommandAPI)
+        commands.paths = test_paths()
+        commands.runtime = SimpleNamespace(
+            ops=lambda: CoreOpsConfig(launch_mode="headless"),
+            is_headless_instance=AsyncMock(return_value=True),
+            run=fail_adb,
+        )
+        with self.assertRaises(CommandExecutionError):
+            await commands.tap(2, 10, 20)
+        self.assertIn([test_paths().adb.strip('"'), "disconnect", "127.0.0.1:5559"], adb_calls)
+
+        # 4. AdbRawScreencapCapturer._find_serial disconnects offline network transport before reconnecting
+        capturer = AdbRawScreencapCapturer()
+        capturer._list_online_devices = AsyncMock(side_effect=[
+            ["127.0.0.1:5559\toffline"],
+            ["127.0.0.1:5559\tdevice"],
+        ])
+        capturer._try_disconnect_network_serial = AsyncMock()
+        capturer._try_connect_network_serial = AsyncMock(return_value=True)
+        self.assertEqual(await capturer._find_serial(2), "127.0.0.1:5559")
+        capturer._try_disconnect_network_serial.assert_awaited_once_with("127.0.0.1:5559")
+        capturer._try_connect_network_serial.assert_awaited_once_with("127.0.0.1:5559")
+
+        # 5. async_run_exec(log_error=False) suppresses log.error on non-zero exit while still raising
+        with patch("ldplayer2_core.utils.log.error") as err_log:
+            with self.assertRaises(CommandExecutionError):
+                await async_run_exec([sys.executable, "-c", "import sys; sys.exit(1)"],
+                                     timeout=5, log_output=False, log_error=False)
+            err_log.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

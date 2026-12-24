@@ -72,15 +72,24 @@ class BootFlowRunner:
         warnings: list[str] = []
         resolved_game_package: str | None = None
 
-        async def command(*args: str) -> str:
-            return await self.run([adb, "-s", serial, "shell", *args], timeout=8, log_output=False)
+        async def command(*args: str, quiet: bool = False) -> str:
+            kwargs = {"timeout": 8, "log_output": False}
+            if quiet and self.run is async_run_exec:
+                kwargs["log_error"] = False
+            return await self.run([adb, "-s", serial, "shell", *args], **kwargs)
 
         async def connect() -> None:
-            await self.run([adb, "connect", serial], timeout=5, log_output=False)
+            kwargs = {"timeout": 5, "log_output": False}
+            if self.run is async_run_exec:
+                kwargs["log_error"] = False
+            await self.run([adb, "connect", serial], **kwargs)
 
         async def disconnect() -> None:
+            kwargs = {"timeout": 3, "log_output": False}
+            if self.run is async_run_exec:
+                kwargs["log_error"] = False
             try:
-                await self.run([adb, "disconnect", serial], timeout=3, log_output=False)
+                await self.run([adb, "disconnect", serial], **kwargs)
             except (CommandExecutionError, OSError, TimeoutError):
                 pass
 
@@ -98,7 +107,7 @@ class BootFlowRunner:
             while True:
                 try:
                     await connect()
-                    boot_completed = (await command("getprop", "sys.boot_completed")).strip()
+                    boot_completed = (await command("getprop", "sys.boot_completed", quiet=True)).strip()
                 except (CommandExecutionError, OSError, TimeoutError):
                     boot_completed = ""
                     await disconnect()
@@ -111,7 +120,7 @@ class BootFlowRunner:
 
             if config.proxy_enabled:
                 try:
-                    link = await command("ip", "link", "show", "tun0")
+                    link = await command("ip", "link", "show", "tun0", quiet=True)
                 except (CommandExecutionError, OSError, TimeoutError):
                     link = ""
                 if "UP" in link.upper():
@@ -128,7 +137,7 @@ class BootFlowRunner:
                         deadline = self.clock() + config.proxy_timeout_seconds
                         while True:
                             try:
-                                link = await command("ip", "link", "show", "tun0")
+                                link = await command("ip", "link", "show", "tun0", quiet=True)
                             except (CommandExecutionError, OSError, TimeoutError):
                                 link = ""
                             if "UP" in link.upper():

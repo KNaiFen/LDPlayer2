@@ -543,6 +543,19 @@ class AdbRawScreencapCapturer:
             with suppress(OSError, RuntimeError):
                 writer.close()
 
+    async def _try_disconnect_network_serial(self, network_serial: str) -> None:
+        reader, writer = await asyncio.open_connection(self.host, self.port)
+        self._configure_socket(writer)
+        try:
+            await self._request(reader, writer, f"host:disconnect:{network_serial}")
+            size = int(await reader.readexactly(4), 16)
+            await reader.readexactly(size)
+        except (AdbRawCaptureError, OSError, EOFError, ValueError):
+            pass
+        finally:
+            with suppress(OSError, RuntimeError):
+                writer.close()
+
     async def _find_serial(self, node_id: int) -> str:
         emulator_serial = f"emulator-{5554 + node_id * 2}"
         network_serial = f"127.0.0.1:{5555 + node_id * 2}"
@@ -552,6 +565,8 @@ class AdbRawScreencapCapturer:
             if f"{serial}\tdevice" in devices:
                 self._serial_cache[node_id] = serial
                 return serial
+        if f"{network_serial}\toffline" in devices:
+            await self._try_disconnect_network_serial(network_serial)
         # ADB auto-scans only ports 5555..5585 (indices 0..15); connect higher LDPlayer indices explicitly.
         if await self._try_connect_network_serial(network_serial):
             for attempt in range(3):

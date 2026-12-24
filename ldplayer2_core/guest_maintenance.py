@@ -23,7 +23,7 @@ import httpx
 from .android_sdk import AndroidSDK, ArtifactError, PACKAGE_NAME
 from .config_recovery import atomic_write_bytes, serialize_json
 from .cpu_affinity import is_non_idle
-from .utils import CommandExecutionError, CommandTimeoutError
+from .utils import CommandExecutionError, CommandTimeoutError, async_run_exec
 
 
 DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -161,9 +161,10 @@ class GuestMaintenance:
     async def connect(self):
         await self.run([self.adb[0], "start-server"], timeout=10, log_output=False,
                        detach_stdio=True, inherit_job=True)
+        quiet = {"log_error": False} if self.run is async_run_exec else {}
         while True:
             try:
-                await self.run([*self.adb, "connect", self.serial], timeout=10, log_output=False)
+                await self.run([*self.adb, "connect", self.serial], timeout=10, log_output=False, **quiet)
             except CommandExecutionError:
                 pass  # The transport may still appear in devices during guest startup.
             devices = await self.run([*self.adb, "devices"], timeout=5, log_output=False)
@@ -171,7 +172,7 @@ class GuestMaintenance:
             if [self.serial, "device"] in peers:
                 return
             if [self.serial, "offline"] in peers:
-                await self.run([*self.adb, "disconnect", self.serial], timeout=5, log_output=False)
+                await self.run([*self.adb, "disconnect", self.serial], timeout=5, log_output=False, **quiet)
             await asyncio.sleep(0.5)
 
     async def command(self, *args, timeout=10, log_output=False):

@@ -207,6 +207,7 @@ async def _async_run_process(
     encoding: str,
     log_output: bool = True,
     *,
+    log_error: bool = True,
     breakaway_from_job: bool = False,
     enforce_kill_on_close_job: bool = False,
 ) -> str:
@@ -252,7 +253,7 @@ async def _async_run_process(
         stdout, stderr = await _reap_process(proc, communicate_task)
         if not log_output:
             stdout = stderr = b""
-        log.error(
+        (log.error if log_error else log.trace)(
             f"Async_Run_Cmd timeout timeout={timeout}s command={command_label!r} "
             f"stdout={_short_command_output(stdout, encoding)!r} "
             f"stderr={_short_command_output(stderr, encoding)!r}"
@@ -275,7 +276,9 @@ async def _async_run_process(
         err_stderr = _short_command_output(stderr, encoding)
         if not log_output:
             stdout = stderr = b""
-        log.error(_command_failure_message(command_label, proc.returncode, stdout, stderr, encoding, timeout))
+        (log.error if log_error else log.trace)(
+            _command_failure_message(command_label, proc.returncode, stdout, stderr, encoding, timeout)
+        )
         signed_return_code = _signed_return_code(proc.returncode)
         raise CommandExecutionError(
             f"command exited with exit code {signed_return_code}",
@@ -325,6 +328,7 @@ async def async_run_exec(
     encoding: str = "utf-8",
     *,
     log_output: bool = True,
+    log_error: bool = True,
     enforce_kill_on_close_job: bool = False,
     breakaway_from_job: bool = False,
     detach_stdio: bool = False,
@@ -349,16 +353,20 @@ async def async_run_exec(
         if enforce_kill_on_close_job or breakaway_from_job or not detach_stdio:
             raise ValueError("inherited job runs must use detached stdio without other Job options")
         # Reap only the launcher, leaving the inherited supervisor Job unchanged.
-        return await _async_run_process(spawn, command_label, timeout, encoding, log_output, breakaway_from_job=True)
+        return await _async_run_process(spawn, command_label, timeout, encoding, log_output,
+                                        log_error=log_error, breakaway_from_job=True)
     return await _run_track(spawn, command_label, timeout, encoding, log_output,
-                            enforce_kill_on_close_job, breakaway_from_job, detach_stdio)
+                            enforce_kill_on_close_job, breakaway_from_job, detach_stdio,
+                            log_error=log_error)
 
 
 async def _run_track(spawn: Callable[[], Awaitable[asyncio.subprocess.Process | _SuspendedTool]], label: str,
-                     timeout: float, encoding: str, log_output: bool, short_job: bool, breakaway: bool, detach: bool) -> str:
+                     timeout: float, encoding: str, log_output: bool, short_job: bool, breakaway: bool, detach: bool,
+                     *, log_error: bool = True) -> str:
     if (short_job and (breakaway or detach)) or (breakaway and not detach):
         raise ValueError("short tool jobs and detached breakaway launches are separate paths")
     return await _async_run_process(spawn, label, timeout, encoding, log_output,
+                                    log_error=log_error,
                                     breakaway_from_job=breakaway, enforce_kill_on_close_job=short_job and os.name == "nt")
 
 

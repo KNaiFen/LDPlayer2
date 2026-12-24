@@ -441,6 +441,85 @@ class CoreProvisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.script.read_bytes(), _SCRIPT)
         self.assertFalse(legacy.recovery_path.exists())
 
+    async def test_headless_provision_waits_for_adb_without_ld_exe_and_disconnects_offline(self):
+        from ldplayer2_core.config import CoreOpsConfig
+        from ldplayer2_core.cpu_affinity import LDPlayerProcessRecord
+        self.seed()
+        network = "127.0.0.1:5557"
+        calls = []
+        running = [False]
+        device_replies = iter([
+            f"List of devices attached\n{network}\toffline\n",
+            f"List of devices attached\n{network}\tdevice\n",
+        ])
+
+        async def headless_exec(argv, **kwargs):
+            args = tuple(str(value) for value in argv)
+            calls.append(args)
+            self.assertNotIn("ld.exe", args[0].lower())
+            if args[1] == "start-server":
+                return ""
+            if args[1] in ("connect", "disconnect"):
+                return ""
+            if args[1] == "devices":
+                return next(device_replies)
+            if args[-2:] == ("getprop", "sys.boot_completed"):
+                return "1"
+            self.assertEqual(args[1:3], ("-s", network))
+            if args[3] == "pull":
+                filename = args[4].rsplit("/", 1)[-1]
+                shutil.copyfile(self.device / filename, args[-1])
+            elif args[3] == "push":
+                shutil.copyfile(args[4], self.device / "profile.db.ldp_tmp")
+            elif args[4] == "stat":
+                return "10008:10008\n"
+            elif args[4].startswith("if test -f"):
+                return "1" if (self.device / args[4].split()[3].rstrip(";").rsplit("/", 1)[-1]).is_file() else "0"
+            elif args[4].startswith("mv "):
+                (self.device / "profile.db.ldp_tmp").replace(self.device / "profile.db")
+                for suffix in ("-wal", "-shm"):
+                    (self.device / ("profile.db" + suffix)).unlink(missing_ok=True)
+            return ""
+
+        launched = []
+        stopped = []
+
+        async def fake_launch(node_id, *, hidden=False):
+            launched.append((node_id, hidden))
+            running[0] = True
+
+        async def fake_shutdown(node_id):
+            stopped.append(node_id)
+            running[0] = False
+
+        async def fake_list2():
+            return {1: LDPlayerProcessRecord(1, "ld5_headless_1", running[0], None, 9001 if running[0] else None)}
+
+        runtime = SimpleNamespace(
+            ops=lambda: CoreOpsConfig(launch_mode="headless"),
+            list2=fake_list2,
+            launch=fake_launch,
+            shutdown=fake_shutdown,
+            is_headless_instance=AsyncMock(return_value=True),
+            is_booted=AsyncMock(return_value=True),
+        )
+        ops = OpsExecutor("default", self.root / "ops_headless", self.ops.commands, bridge=self.bridge,
+                          run=headless_exec, runtime=runtime,
+                          budget=GateBudget(quit=.11, quit_retry=.03, poll=.005, regular_turn=0))
+        with patch("ldplayer2_core.shadowsocks_provision.asyncio.sleep", new=AsyncMock()):
+            await ops.command("ops_begin", {"job_id": "job", "item_id": "headless-1", "attempt": 1,
+                                            "kind": "proxy_bind", "mode": "node_online", "target": 1,
+                                            "params": {"bindings": {"1": self.payload.copy()}}})
+            await asyncio.gather(*ops._active)
+        result = ops.entries["headless-1"]["event"]["result"]
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["database_verified"])
+        self.assertEqual(launched, [(1, True)])
+        self.assertIn(1, stopped)
+        self.assertFalse(running[0])
+        self.assertIn((self.ops.commands.paths.adb.strip('"'), "disconnect", network), calls)
+        self.assertFalse(any("ld.exe" in call[0].lower() for call in calls))
+
     async def test_test_mode_reports_and_skips_all_provision_commands(self):
         agent = CoreAgent(test_config(), config_path=self.root / "core_agent.json", test_mode=True)
         self.assertNotIn("ops_v1", agent._capabilities())

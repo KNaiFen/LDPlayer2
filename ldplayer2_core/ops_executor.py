@@ -479,7 +479,8 @@ class OpsExecutor:
             raise ValueError("未找到维护实例的 VM UUID")
         gate.mark_launch(node)
         async with asyncio.timeout(gate.budget.boot):
-            await self.runtime.launch(node, hidden=True)
+            # guest_safe_trim.ps1 verifies a windowed dnplayer.exe + original leidian.vbox UUID.
+            await self.runtime.launch(node, hidden=True, allow_headless=False)
             while not (row := (await gate.list2()).get(node)) or not row.android_started:
                 await asyncio.sleep(1)
             while True:
@@ -495,15 +496,16 @@ class OpsExecutor:
                            detach_stdio=True, inherit_job=True)
             adb = [executable, "-H", "127.0.0.1", "-P", "5037"]
             serial = f"127.0.0.1:{5555 + 2 * node}"
+            quiet = {"log_error": False} if self.run is async_run_exec else {}
             while True:
                 try:
-                    await self.run([*adb, "connect", serial], timeout=10, log_output=False)
+                    await self.run([*adb, "connect", serial], timeout=10, log_output=False, **quiet)
                     devices = await self.run([*adb, "devices"], timeout=5, log_output=False)
                     peers = [line.split()[:2] for line in devices.splitlines()]
                     if [serial, "device"] in peers:
                         break
                     if [serial, "offline"] in peers:
-                        await self.run([*adb, "disconnect", serial], timeout=5, log_output=False)
+                        await self.run([*adb, "disconnect", serial], timeout=5, log_output=False, **quiet)
                 except CommandExecutionError:
                     pass
                 await asyncio.sleep(0.5)
@@ -563,8 +565,9 @@ class OpsExecutor:
         from .shadowsocks_provision import ShadowsocksProvision
 
         paths = next(paths for candidate, paths in self._gates.values() if candidate is gate)
+        headless = bool(self.runtime and self.runtime.ops().launch_mode == "headless")
         provision = ShadowsocksProvision(paths, self.bridge, coordinator=self.coordinator, run=self.run, gate=gate,
-                                         launch=self.runtime.launch if self.runtime else None)
+                                         launch=self.runtime.launch if self.runtime else None, headless=headless)
         node = entry["target"]
         return await provision.provision({"job_id": entry["job_id"], "node_id": node, **params["bindings"][str(node)]})
 

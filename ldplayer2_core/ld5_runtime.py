@@ -88,6 +88,7 @@ class LD5Runtime:
         self.tuning = set()
         self.running_vm_count = 0
         self._boot_cache = {}
+        self._last_vm_exit_at: float | None = None
 
     def console(self, command, *args):
         return [self.paths().ldconsole.strip('"'), command, *map(str, args)]
@@ -109,6 +110,11 @@ class LD5Runtime:
             return install_tool
         return stock_tool
 
+    def _quiet(self, **kwargs):
+        if self.run is async_run_exec:
+            kwargs["log_error"] = False
+        return kwargs
+
     async def _probe_headless_record(self, index: int, state: dict, adb: str) -> tuple[int, LDPlayerProcessRecord]:
         pid = int(state["headless_pid"])
         key = (index, pid)
@@ -117,13 +123,13 @@ class LD5Runtime:
         else:
             serial = f"127.0.0.1:{state.get('adb_port', 5555 + 2 * index)}"
             try:
-                await self.run([adb, "connect", serial], timeout=3, log_output=False)
+                await self.run([adb, "connect", serial], **self._quiet(timeout=3, log_output=False))
                 value = (await self.run([adb, "-s", serial, "shell",
-                                         "getprop", "sys.boot_completed"], timeout=3, log_output=False)).strip()
+                                         "getprop", "sys.boot_completed"], **self._quiet(timeout=3, log_output=False))).strip()
             except (CommandExecutionError, OSError, TimeoutError):
                 value = ""
                 try:
-                    await self.run([adb, "disconnect", serial], timeout=2, log_output=False)
+                    await self.run([adb, "disconnect", serial], **self._quiet(timeout=2, log_output=False))
                 except (CommandExecutionError, OSError, TimeoutError):
                     pass
             self._boot_cache[key] = value
@@ -176,17 +182,17 @@ class LD5Runtime:
             serial = f"127.0.0.1:{5555 + 2 * int(index)}"
             adb = self.paths().adb.strip('"')
             try:
-                await self.run([adb, "connect", serial], timeout=5, log_output=False)
+                await self.run([adb, "connect", serial], **self._quiet(timeout=5, log_output=False))
                 return (await self.run([adb, "-s", serial, "shell", "getprop",
-                                        "sys.boot_completed"], timeout=5, log_output=False)).strip() == "1"
+                                        "sys.boot_completed"], **self._quiet(timeout=5, log_output=False))).strip() == "1"
             except (CommandExecutionError, OSError, TimeoutError):
                 try:
-                    await self.run([adb, "disconnect", serial], timeout=2, log_output=False)
+                    await self.run([adb, "disconnect", serial], **self._quiet(timeout=2, log_output=False))
                 except (CommandExecutionError, OSError, TimeoutError):
                     pass
                 raise
         result = await self.run([self.paths().ldexe.strip('"'), "-s", str(index), "getprop",
-                                 "sys.boot_completed"], timeout=5, log_output=False)
+                                 "sys.boot_completed"], **self._quiet(timeout=5, log_output=False))
         return result.strip() == "1"
 
     async def processes(self):
@@ -253,7 +259,8 @@ class LD5Runtime:
             kit = self.kit()
             vboxmanage = self._vboxmanage(kit)
             try:
-                await self.run([str(vboxmanage), "unregistervm", state["vm_uuid"]], timeout=10, log_output=False)
+                await self.run([str(vboxmanage), "unregistervm", state["vm_uuid"]],
+                               **self._quiet(timeout=10, log_output=False))
             except CommandExecutionError as error:
                 if not self._vm_not_registered(error):
                     raise
@@ -287,6 +294,7 @@ class LD5Runtime:
                         raise ValueError(f"实例 {index} 在退出时消失，无法确认状态")
                     if not is_non_idle(row):
                         if not pids or not any(p["pid"] in pids for p in await self.processes()):
+                            self._last_vm_exit_at = time.monotonic()
                             return output
                     else:
                         pids.update(pid for pid in (row.dnplayer_pid, row.vbox_pid) if pid)
@@ -353,13 +361,15 @@ class LD5Runtime:
                         raise ValueError(f"无头实例 {index} 进程未退出，保留注册状态以待恢复")
         vboxmanage = self._vboxmanage(kit)
         try:
-            await self.run([str(vboxmanage), "unregistervm", state["vm_uuid"]], timeout=10, log_output=False)
+            await self.run([str(vboxmanage), "unregistervm", state["vm_uuid"]],
+                           **self._quiet(timeout=10, log_output=False))
         except CommandExecutionError as error:
             if not self._vm_not_registered(error):
                 raise
         stop_file.unlink(missing_ok=True)
         clear_state(kit.work, index)
         self._boot_cache.pop((index, headless_pid), None)
+        self._last_vm_exit_at = time.monotonic()
         return None
 
     async def wait_idle_service(self, kit, *, stock=False, timeout=12):
@@ -379,6 +389,35 @@ class LD5Runtime:
         return (len(processes) == 1 and processes[0]["name"].lower() == "ldvboxsvc.exe"
                 and processes[0]["path"] and Path(processes[0]["path"]) == STOCK / "LdVBoxSVC.exe")
 
+    @staticmethod
+    def _only_idle_isolated_service(kit, processes):
+        return (kit.root is not None and len(processes) == 1
+                and processes[0]["name"].lower() == "ldvboxsvc.exe"
+                and processes[0]["path"] and Path(processes[0]["path"]) == kit.root / "runtime" / "LdVBoxSVC.exe")
+
+    @staticmethod
+    def _only_idle_known_services(kit, processes):
+        allowed = {STOCK / "LdVBoxSVC.exe"}
+        if kit.root is not None:
+            allowed.add(kit.root / "runtime" / "LdVBoxSVC.exe")
+        return bool(processes) and all(
+            p["name"].lower() == "ldvboxsvc.exe" and p["path"] and Path(p["path"]) in allowed
+            for p in processes
+        )
+
+    @staticmethod
+    def _check_vulkan_options(kit, mode, status):
+        options = json.loads((kit.work / "runtime-options.json").read_bytes())
+        recorded = asdict(parse_performance_mode(options["mode"]))
+        expected = asdict(mode)
+        recorded.pop("tune_running")
+        expected.pop("tune_running")
+        recorded.pop("affinity_mode")
+        expected.pop("affinity_mode")
+        if options["owner"] != status["service_owner_record"] or recorded != expected:
+            raise ValueError("活跃 Vulkan 服务的参数与 Core 配置不一致")
+        return True
+
     async def _start(self, kit, mode, *, release_idle_stock=False):
         flags = ["-EtcToBc", str(int(mode.etc_to_bc)), "-DownsampleFormat", mode.downsample_format,
                  "-SkipMinimizedPresent", str(int(mode.skip_minimized_present))]
@@ -397,6 +436,7 @@ class LD5Runtime:
         if status["verified_runtime_mode"] != "vulkan" or record["pid"] != started["data"]["ServicePid"]:
             raise ValueError("隔离运行时启动后未能确认归属")
         atomic_write_bytes(kit.work / "runtime-options.json", serialize_json({"owner": record, "mode": asdict(mode)}))
+        self._last_vm_exit_at = None
         return status
 
     async def _prepare_launch(self, kit, mode, *, probe=None):
@@ -415,37 +455,55 @@ class LD5Runtime:
             raise ValueError(feature["reason"])
         status = await kit.status(checked=True)
         if status["verified_runtime_mode"] == "vulkan":
-            options = json.loads((kit.work / "runtime-options.json").read_bytes())
-            recorded = asdict(parse_performance_mode(options["mode"]))
-            expected = asdict(mode)
-            recorded.pop("tune_running")
-            expected.pop("tune_running")
-            recorded.pop("affinity_mode")
-            expected.pop("affinity_mode")
-            if options["owner"] != status["service_owner_record"] or recorded != expected:
-                raise ValueError("活跃 Vulkan 服务的参数与 Core 配置不一致")
-            return True
+            # After a batch finishes, an idle isolated LdVBoxSVC auto-exits ~5s after its last COM
+            # client disconnects. Wait for that dying SVC to exit instead of launching a VM onto it
+            # right at the 5s cliff (which would make COM auto-spawn an unowned LdVBoxSVC).
+            if (not status.get("Instances")
+                    and self._last_vm_exit_at is not None
+                    and time.monotonic() - self._last_vm_exit_at < 15.0):
+                self._check_vulkan_options(kit, mode, status)
+                if not await self.wait_idle_service(kit, stock=False, timeout=8):
+                    return True
+                self._last_vm_exit_at = None
+                status = {**status, "verified_runtime_mode": "stock"}
+            else:
+                return self._check_vulkan_options(kit, mode, status)
         if status["Instances"] or any(is_non_idle(r) for r in (await self.list2()).values()):
             raise ValueError("已有原版或归属不明的 LD5 进程，拒绝混跑 Vulkan")
         release_idle_stock = False
         if status["ServicePids"]:
             processes = await self.processes()
-            if not self._only_idle_stock_service(processes):
-                raise ValueError("已有原版或归属不明的 LD5 进程，拒绝混跑 Vulkan")
-            if not await self.wait_idle_service(kit, stock=True, timeout=5):
-                if not self._only_idle_stock_service(await self.processes()):
-                    raise ValueError("原版 LD5 服务退出等待期间出现活动或未知进程，拒绝混跑 Vulkan")
-                release_idle_stock = True
+            if processes:
+                if not self._only_idle_known_services(kit, processes):
+                    raise ValueError("已有原版或归属不明的 LD5 进程，拒绝混跑 Vulkan")
+                if not self._only_idle_stock_service(processes):
+                    # An idle isolated LdVBoxSVC exits ~5s after the previous headless batch stops;
+                    # wait for it to finish exiting rather than misclassifying the transition as conflict.
+                    await self.wait_idle_service(kit, stock=False, timeout=8)
+                    processes = await self.processes()
+                if processes:
+                    if self._only_idle_stock_service(processes):
+                        if not await self.wait_idle_service(kit, stock=True, timeout=5):
+                            if not self._only_idle_stock_service(await self.processes()):
+                                raise ValueError("原版 LD5 服务退出等待期间出现活动或未知进程，拒绝混跑 Vulkan")
+                            release_idle_stock = True
+                    elif self._only_idle_isolated_service(kit, processes):
+                        status = await kit.status(checked=True)
+                        if status["verified_runtime_mode"] == "vulkan":
+                            return self._check_vulkan_options(kit, mode, status)
+                        raise ValueError("已有原版或归属不明的 LD5 进程，拒绝混跑 Vulkan")
+                    else:
+                        raise ValueError("已有原版或归属不明的 LD5 进程，拒绝混跑 Vulkan")
         if release_idle_stock:
             await self._start(kit, mode, release_idle_stock=True)
         else:
             await self._start(kit, mode)
         return True
 
-    async def launch(self, index, *, hidden=False, command="launch"):
+    async def launch(self, index, *, hidden=False, command="launch", allow_headless=True):
         async with self.launch_lock:
             kit, ops = self.kit(), self.ops()
-            if ops.launch_mode == "headless":
+            if allow_headless and ops.launch_mode == "headless":
                 if not ops.performance_mode.enabled:
                     raise ValueError("纯无头启动必须启用性能模式")
                 probe = await kit.probe()
@@ -456,7 +514,8 @@ class LD5Runtime:
                 spec = prepare_ephemeral_vbox(kit.install, kit.work, int(index))
                 vboxmanage = self._vboxmanage(kit)
                 try:
-                    await self.run([str(vboxmanage), "unregistervm", spec.vm_uuid], timeout=10, log_output=False)
+                    await self.run([str(vboxmanage), "unregistervm", spec.vm_uuid],
+                                   **self._quiet(timeout=10, log_output=False))
                 except CommandExecutionError as error:
                     if not self._vm_not_registered(error):
                         raise
@@ -493,7 +552,8 @@ class LD5Runtime:
                 except BaseException:
                     spec.stop_file.write_text("stop\n", encoding="ascii")
                     try:
-                        await self.run([str(vboxmanage), "unregistervm", spec.vm_uuid], timeout=10, log_output=False)
+                        await self.run([str(vboxmanage), "unregistervm", spec.vm_uuid],
+                                       **self._quiet(timeout=10, log_output=False))
                     except CommandExecutionError as error:
                         if not self._vm_not_registered(error):
                             raise

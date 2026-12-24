@@ -99,16 +99,24 @@ def _verify_profile(path: Path, profile_id: int, host: str, port: int, method: s
 
 class ShadowsocksProvision:
     def __init__(self, paths, bridge, *, gate: LaunchGate,
-                 coordinator: AdbServerCoordinator | None = None, run=async_run_exec, launch=None) -> None:
+                 coordinator: AdbServerCoordinator | None = None, run=async_run_exec, launch=None,
+                 headless: bool = False) -> None:
         self.paths = paths
         self.bridge = bridge
         self.gate = gate
         self._coordinator = coordinator or AdbServerCoordinator()
         self._run = run
         self._launch = launch
+        self._headless = headless
 
-    async def _adb(self, *argv: str, timeout: float = 15) -> str:
-        return await self._run([self.paths.adb.strip('"'), *argv], timeout=timeout, log_output=False)
+    def _quiet(self, **kwargs):
+        if self._run is async_run_exec:
+            kwargs["log_error"] = False
+        return kwargs
+
+    async def _adb(self, *argv: str, timeout: float = 15, quiet: bool = False) -> str:
+        kwargs = self._quiet(timeout=timeout, log_output=False) if quiet else {"timeout": timeout, "log_output": False}
+        return await self._run([self.paths.adb.strip('"'), *argv], **kwargs)
 
     async def _wait_boot(self, node_id: int, timeout: float) -> str:
         emulator, network = f"emulator-{5554 + 2 * node_id}", f"127.0.0.1:{5555 + 2 * node_id}"
@@ -118,29 +126,58 @@ class ShadowsocksProvision:
                 async with self._coordinator.lock():
                     await self._adb("start-server")
                 while True:
+                    if self._headless:
+                        try:
+                            await self._adb("connect", network, timeout=5, quiet=True)
+                            devices = [line.split()[:2] for line in (await self._adb("devices", timeout=5, quiet=True)).splitlines()]
+                        except (CommandExecutionError, OSError, TimeoutError):
+                            devices = []
+                        if [network, "device"] in devices:
+                            try:
+                                boot = await self._adb("-s", network, "shell", "getprop", "sys.boot_completed", timeout=5, quiet=True)
+                            except (CommandExecutionError, OSError, TimeoutError):
+                                boot = ""
+                                try:
+                                    await self._adb("disconnect", network, timeout=3, quiet=True)
+                                except (CommandExecutionError, OSError, TimeoutError):
+                                    pass
+                            if boot.strip() == "1":
+                                return network
+                        elif [network, "offline"] in devices:
+                            try:
+                                await self._adb("disconnect", network, timeout=3, quiet=True)
+                            except (CommandExecutionError, OSError, TimeoutError):
+                                pass
+                        await asyncio.sleep(0.5)
+                        continue
                     try:
                         boot = await self._run(
                             [ld, "-s", str(node_id), "getprop sys.boot_completed"],
-                            timeout=5, log_output=False,
+                            **self._quiet(timeout=5, log_output=False),
                         )
                     except CommandExecutionError:
                         boot = ""
                     if boot.strip() == "1":
                         try:
-                            devices = [line.split()[:2] for line in (await self._adb("devices")).splitlines()]
+                            devices = [line.split()[:2] for line in (await self._adb("devices", quiet=True)).splitlines()]
                         except CommandExecutionError:
                             devices = []
                         for serial in (emulator, network):
                             if [serial, "device"] in devices:
                                 return serial
-                        if any([serial, "offline"] in devices for serial in (emulator, network)):
+                        if [network, "offline"] in devices:
                             try:
-                                await self._adb("reconnect", "offline")
+                                await self._adb("disconnect", network, timeout=3, quiet=True)
+                            except (CommandExecutionError, OSError, TimeoutError):
+                                pass
+                        elif any([serial, "offline"] in devices for serial in (emulator, network)):
+                            try:
+                                await self._adb("reconnect", "offline", quiet=True)
                             except CommandExecutionError:
                                 pass
                         elif node_id >= 16 or not any(line and line[0] == emulator for line in devices):
                             try:
-                                await self._adb("connect", network)
+                                await self._adb("connect", network, quiet=True)
                             except CommandExecutionError:
                                 pass
                     await asyncio.sleep(0.5)

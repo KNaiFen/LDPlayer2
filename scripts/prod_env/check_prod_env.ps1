@@ -70,13 +70,16 @@ function Resolve-DefaultEnvRoot {
             }
         }
     }
-    if (Test-Path -LiteralPath "C:\Program Files\LD5_Prod_Env" -PathType Container) {
-        return "C:\Program Files\LD5_Prod_Env"
+    foreach ($candidateRoot in @(
+        "D:\Program\LD5_Prod_Env",
+        "C:\Program Files\LD5_Prod_Env",
+        "D:\Game\LD5_Prod_Env"
+    )) {
+        if (Test-Path -LiteralPath $candidateRoot -PathType Container) {
+            return $candidateRoot
+        }
     }
-    if (Test-Path -LiteralPath "D:\Game\LD5_Prod_Env" -PathType Container) {
-        return "D:\Game\LD5_Prod_Env"
-    }
-    return "C:\Program Files\LD5_Prod_Env"
+    return "D:\Program\LD5_Prod_Env"
 }
 
 function Get-EffectiveEnvVar {
@@ -443,6 +446,60 @@ if ((Test-Path -LiteralPath $apkArt -PathType Leaf) -and (Test-Path -LiteralPath
     Add-Check "artifacts" "成品分发物料 (APK + XSP)" "WARN" "尚未在 $artDir 找到完整成品物料" "运行 1_一键安装生产环境.bat 自动复制最新 APK 与 XSP"
 }
 
+# 7. 雷电 5 系统 COM 注册表基线
+$stockBoxDir = "C:\Program Files\ldplayerbox"
+$activeRuntimeDir = Join-Path $bundleDir "runtime"
+if (Test-Path -LiteralPath (Join-Path $stockBoxDir "LdVBoxSVC.exe") -PathType Leaf) {
+    $comMismatches = New-Object System.Collections.Generic.List[string]
+    $hkcr = [Microsoft.Win32.RegistryKey]::OpenBaseKey("ClassesRoot", "Registry64")
+    try {
+        foreach ($spec in @(
+            @{ Clsid = "{20190809-26c0-4fe1-bf6f-67f633265bba}"; Dll = "VBoxC.dll"; Threading = "Free" },
+            @{ Clsid = "{20190809-c9d2-4f11-a384-53f0cf917214}"; Dll = "VBoxC.dll"; Threading = "Free" },
+            @{ Clsid = "{20190809-1807-4249-5ba5-ea42d66af0bf}"; Dll = "VBoxProxyStub.dll"; Threading = "Both" }
+        )) {
+            $wantStock = Join-Path $stockBoxDir $spec.Dll
+            $wantRuntime = Join-Path $activeRuntimeDir $spec.Dll
+            $k = $hkcr.OpenSubKey("CLSID\$($spec.Clsid)\InprocServer32")
+            if ($null -eq $k) {
+                $comMismatches.Add("$($spec.Clsid) 缺失")
+                continue
+            }
+            try {
+                $p = [string]$k.GetValue("")
+                $tm = [string]$k.GetValue("ThreadingModel")
+                $pathOk = ($p -ieq $wantStock) -or ((Test-Path -LiteralPath $wantRuntime -PathType Leaf) -and ($p -ieq $wantRuntime))
+                if ((-not $pathOk) -or ($tm -ine $spec.Threading)) {
+                    $comMismatches.Add("$($spec.Clsid)=>$p")
+                }
+            } finally {
+                $k.Dispose()
+            }
+        }
+        $lk = $hkcr.OpenSubKey("CLSID\{20190809-47b9-4a1e-82b2-07ccd5323c3f}\LocalServer32")
+        if ($null -ne $lk) {
+            try {
+                $lp = ([string]$lk.GetValue("")).Trim().Trim('"')
+                $wantSvc = Join-Path $stockBoxDir "LdVBoxSVC.exe"
+                $wantRtSvc = Join-Path $activeRuntimeDir "LdVBoxSVC.exe"
+                $svcOk = ($lp -ieq $wantSvc) -or ((Test-Path -LiteralPath $wantRtSvc -PathType Leaf) -and ($lp -ieq $wantRtSvc))
+                if (-not $svcOk) {
+                    $comMismatches.Add("{20190809-47b9-4a1e-82b2-07ccd5323c3f}=>$lp")
+                }
+            } finally {
+                $lk.Dispose()
+            }
+        }
+    } finally {
+        $hkcr.Dispose()
+    }
+    if ($comMismatches.Count -eq 0) {
+        Add-Check "ld5_com_baseline" "雷电 5 系统 COM 基线" "PASS" "4 项核心 CLSID 指向正常（原版 ldplayerbox 或当前已验签隔离 runtime）"
+    } else {
+        Add-Check "ld5_com_baseline" "雷电 5 系统 COM 基线" "FAIL" ("COM 基线指向残留/异常路径：" + ($comMismatches.ToArray() -join "; ")) "双击 1_一键安装生产环境.bat 自动修复回原版 C:\Program Files\ldplayerbox"
+    }
+}
+
 $checksArr = $checks.ToArray()
 $failCount = @($checksArr | Where-Object { $_.status -eq "FAIL" }).Count
 $warnCount = @($checksArr | Where-Object { $_.status -eq "WARN" }).Count
@@ -482,8 +539,8 @@ if ($Json) {
     if ($failCount -eq 0) {
         Write-Host ""
         Write-Host "下一步提示：" -ForegroundColor Cyan
-        Write-Host "  1) 若刚安装完环境，请重启生产机上的 LDPlyaer2 后端与核心窗口，使新环境变量生效。"
-        Write-Host "  2) 打开控制台「设置 -> 模拟器与路径」，填入 ops.toolkit_dir = $bundleDir 并保存、点击「校验可用性」。"
+        Write-Host "  1) 请重启生产机上的 LDPlyaer2 后端与核心窗口，使新环境变量生效（管理员账户也可直接正常运行隔离 Vulkan）。"
+        Write-Host "  2) 打开控制台「设置 -> 模拟器与路径」，在「工具包目录（ops.toolkit_dir）」仅填纯路径 $bundleDir，先点保存再点「校验可用性」。"
         Write-Host "  3) 打开控制台「运维 -> 物料与分发」，上传 $artDir 下的 NF_Executor-x86-debug.apk 与 super-evolution.xsp。"
     }
     Write-Host "============================================================" -ForegroundColor Cyan

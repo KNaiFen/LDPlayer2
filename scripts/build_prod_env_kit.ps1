@@ -421,7 +421,7 @@ if "%KIT_DIR:~-1%"=="\" set "KIT_DIR=%KIT_DIR:~0,-1%"
 if /I not "%~1"=="--no-elevate" (
     net session >nul 2>&1
     if not "%ERRORLEVEL%"=="0" (
-        echo Requesting Administrator privileges for C:\Program Files\LD5_Prod_Env / Python / Environment setup...
+        echo Requesting Administrator privileges for D:\Program\LD5_Prod_Env / COM Repair / Environment setup...
         powershell.exe -NoLogo -NoProfile -Command "try { Start-Process -FilePath $env:SELF -Verb RunAs } catch { Write-Host 'UAC cancelled or failed.' -ForegroundColor Red; exit 1 }"
         if errorlevel 1 pause
         exit /b 0
@@ -472,25 +472,24 @@ $readmeTxt = @"
 ----------------------------------------------------------------------
 
 第 1 步：在生产机上自行安装 PowerShell 7.2+（pwsh），并双击运行 `1_一键安装生产环境.bat`
-  - 两者顺序不限；双击 `1_一键安装生产环境.bat` 会弹 1 次 UAC 管理员确认框（用于写入 C:\Program Files\LD5_Prod_Env、安装 Python 3.13 及写入系统环境变量）。
-  - 所有依赖自动落地到标准程序目录：C:\Program Files\LD5_Prod_Env\
+  - 两者顺序不限；双击 `1_一键安装生产环境.bat` 会弹 1 次 UAC 管理员确认框（用于写入系统环境变量、自动清理旧目录并核验/修复雷电 5 系统 COM 基线）。
+  - 所有依赖自动落地到：D:\Program\LD5_Prod_Env\
   - 自动写入环境变量（绝不污染雷电默认 5037 的 ADB_SERVER_SOCKET）：
-      * LDPLAYER2_ANDROID_SDK_ROOT = C:\Program Files\LD5_Prod_Env\android-sdk
-      * JAVA_HOME                  = C:\Program Files\LD5_Prod_Env\jre
-  - 装完后自动跑全项实测体检（含 NF_Executor APK 现场 API 25 验签 + 72 文件 SHA-256 核验）。
+      * LDPLAYER2_ANDROID_SDK_ROOT = D:\Program\LD5_Prod_Env\android-sdk
+      * JAVA_HOME                  = D:\Program\LD5_Prod_Env\jre
+  - 装完后自动跑全项实测体检（含 NF_Executor APK 现场 API 25 验签 + 72 文件 SHA-256 核验 + 雷电 5 COM 基线检查）。
   - 若是先跑脚本后装 pwsh，装完 pwsh 后双击 `2_生产环境一键体检.bat` 复查全绿即可。
 
 第 2 步：重启生产机上的 LDPlyaer2 后端与核心窗口
-  - Windows 已运行中的旧进程不会继承新写入的环境变量；
-  - 同步完新版 LDPlyaer2 代码后，关闭并重新启动后端与核心代理窗口即可生效。
+  - 关闭旧的后端与核心窗口，新开终端重新启动即可生效（已原生兼容管理员账户下的隔离 Vulkan 与回滚还原）。
 
 第 3 步：在控制台完成一次配置与物料上传
   - 打开「设置 -> 模拟器与路径」：
-      ops.toolkit_dir 填入：C:\Program Files\LD5_Prod_Env\ld5_kit_bundle
-      保存后点击「校验可用性」，核对全部绿灯。
+      在「工具包目录（ops.toolkit_dir）」仅填纯路径：D:\Program\LD5_Prod_Env\ld5_kit_bundle
+      先点击「保存」，再点击「校验可用性」，核对全部绿灯。
   - 打开「运维 -> 物料与分发」：
-      上传 C:\Program Files\LD5_Prod_Env\artifacts\NF_Executor-x86-debug.apk
-      上传 C:\Program Files\LD5_Prod_Env\artifacts\super-evolution.xsp
+      上传 D:\Program\LD5_Prod_Env\artifacts\NF_Executor-x86-debug.apk
+      上传 D:\Program\LD5_Prod_Env\artifacts\super-evolution.xsp
 
 第 4 步：先灰度 2-3 台再滚完 70 台
   - 在「运维 -> 物料与分发」选中灰度节点执行：安装 APK（自动授权限与 ROOT）-> 推送脚本。

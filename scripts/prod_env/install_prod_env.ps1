@@ -5,7 +5,7 @@
 .DESCRIPTION
     从离线部署包（prod_deploy_kit）一键落地生产机所需的全部前置运行环境：
     1. 便携 Android SDK (aapt2 + apksigner) 与 32 MB 最小精简 JRE（免装 Android Studio / JDK）
-    2. LD5 独立只读工具包 ld5_kit_bundle（2026.12.5，含全量 SHA-256 校验）
+    2. LD5 独立只读工具包 ld5_kit_bundle（2026.12.6+，含全量 SHA-256 校验，兼容管理员账户）
     3. 成品物料（NF_Executor-x86-debug.apk + super-evolution.xsp）
     4. PowerShell 7.2+ (pwsh)：默认仅检测不自动安装（留由用户自行安装；显式传 -InstallPwsh 才代装）
     5. Python 3.13.12（若当前 Python < 3.12）+ 从离线 wheelhouse 自动补齐 LDPlyaer2 哈希锁依赖
@@ -15,7 +15,7 @@
 [CmdletBinding()]
 param(
     [string]$KitDir = "",
-    [string]$InstallRoot = "C:\Program Files\LD5_Prod_Env",
+    [string]$InstallRoot = "D:\Program\LD5_Prod_Env",
     [string]$AppDir = "D:\Game\LDPlyaer2",
     [string]$LdPlayerDir = "D:\Game\LEIDIAN\LDPlayer4",
     [string]$PipIndexUrl = "https://pypi.tuna.tsinghua.edu.cn/simple",
@@ -25,6 +25,8 @@ param(
     [switch]$SkipPython,
     [switch]$SkipPip,
     [switch]$SkipArtifacts,
+    [switch]$SkipLegacyCleanup,
+    [switch]$SkipComRepair,
     [switch]$SetupVenv,
     [switch]$DryRun,
     [switch]$NonInteractive
@@ -113,7 +115,7 @@ function Test-ReparsePoint {
 function Assert-SafeLocalInstallRoot {
     param([string]$Root)
     if ($Root.StartsWith("\\")) {
-        throw "InstallRoot 不能是 UNC 网络路径：$Root（请指定生产机本地磁盘路径，例如 C:\Program Files\LD5_Prod_Env）"
+        throw "InstallRoot 不能是 UNC 网络路径：$Root（请指定生产机本地磁盘路径，例如 D:\Program\LD5_Prod_Env）"
     }
     $driveRoot = [System.IO.Path]::GetPathRoot($Root)
     if (-not $driveRoot) {
@@ -261,6 +263,201 @@ function Add-PathEntryIdempotent {
         }
         [Environment]::SetEnvironmentVariable("Path", ($items -join ';'), $TargetScope)
     }
+}
+
+function Remove-PathEntryIdempotent {
+    param(
+        [string]$Entry,
+        [ValidateSet("User", "Machine")][string]$TargetScope
+    )
+    $normEntry = $Entry.Trim().TrimEnd('\')
+    if (-not $normEntry) { return }
+    $current = [Environment]::GetEnvironmentVariable("Path", $TargetScope)
+    if (-not $current) { return }
+    $items = New-Object System.Collections.Generic.List[string]
+    $changed = $false
+    foreach ($raw in ($current -split ';')) {
+        $trimmed = $raw.Trim()
+        if (-not $trimmed) { continue }
+        if ($trimmed.TrimEnd('\') -ieq $normEntry) {
+            $changed = $true
+            continue
+        }
+        $items.Add($trimmed)
+    }
+    if ($changed) {
+        [Environment]::SetEnvironmentVariable("Path", ($items -join ';'), $TargetScope)
+    }
+}
+
+function Get-Ld5ComBaselineMismatches {
+    $stockDir = "C:\Program Files\ldplayerbox"
+    $expectedInproc = @(
+        @{ Clsid = "{20190809-26c0-4fe1-bf6f-67f633265bba}"; Dll = "VBoxC.dll"; Threading = "Free" },
+        @{ Clsid = "{20190809-c9d2-4f11-a384-53f0cf917214}"; Dll = "VBoxC.dll"; Threading = "Free" },
+        @{ Clsid = "{20190809-1807-4249-5ba5-ea42d66af0bf}"; Dll = "VBoxProxyStub.dll"; Threading = "Both" }
+    )
+    $mismatches = New-Object System.Collections.Generic.List[string]
+    $root = [Microsoft.Win32.RegistryKey]::OpenBaseKey("ClassesRoot", "Registry64")
+    try {
+        foreach ($spec in $expectedInproc) {
+            $wantPath = Join-Path $stockDir $spec.Dll
+            $key = $root.OpenSubKey("CLSID\$($spec.Clsid)\InprocServer32")
+            if ($null -eq $key) {
+                $mismatches.Add("$($spec.Clsid) InprocServer32 缺失")
+                continue
+            }
+            try {
+                $p = [string]$key.GetValue("")
+                $tm = [string]$key.GetValue("ThreadingModel")
+                if (($p -ine $wantPath) -or ($tm -ine $spec.Threading)) {
+                    $mismatches.Add("$($spec.Clsid) => [$p] ($tm)，期望 [$wantPath] ($($spec.Threading))")
+                }
+            } finally {
+                $key.Dispose()
+            }
+        }
+        $localKey = $root.OpenSubKey("CLSID\{20190809-47b9-4a1e-82b2-07ccd5323c3f}\LocalServer32")
+        if ($null -ne $localKey) {
+            try {
+                $lp = ([string]$localKey.GetValue("")).Trim().Trim('"')
+                $wantSvc = Join-Path $stockDir "LdVBoxSVC.exe"
+                if ($lp -ine $wantSvc) {
+                    $mismatches.Add("{20190809-47b9-4a1e-82b2-07ccd5323c3f} LocalServer32 => [$lp]，期望 [$wantSvc]")
+                }
+            } finally {
+                $localKey.Dispose()
+            }
+        }
+    } finally {
+        $root.Dispose()
+    }
+    return $mismatches.ToArray()
+}
+
+function Invoke-LegacyInstallMigrationCleanup {
+    param([string]$TargetInstallRoot, [bool]$AdminMode, [bool]$IsDryRun)
+    $legacyCandidates = @(
+        "C:\Program Files\LD5_Prod_Env",
+        "D:\Game\LD5_Prod_Env"
+    )
+    $normTarget = [System.IO.Path]::GetFullPath($TargetInstallRoot).TrimEnd('\')
+    foreach ($legacy in $legacyCandidates) {
+        $normLegacy = [System.IO.Path]::GetFullPath($legacy).TrimEnd('\')
+        if ($normLegacy -ieq $normTarget) { continue }
+        if (-not (Test-Path -LiteralPath $normLegacy -PathType Container)) { continue }
+        $looksLikeKitEnv = (Test-Path -LiteralPath (Join-Path $normLegacy "ld5_kit_bundle") -PathType Container) -or
+            (Test-Path -LiteralPath (Join-Path $normLegacy "android-sdk") -PathType Container) -or
+            (Test-Path -LiteralPath (Join-Path $normLegacy "jre") -PathType Container)
+        if (-not $looksLikeKitEnv) { continue }
+
+        Write-Host "  检测到旧版安装目录：$normLegacy，准备迁出并清理..." -ForegroundColor Yellow
+        if ($IsDryRun) {
+            Write-Host "  [DryRun] 将检查空闲状态、释放旧目录内空闲 LdVBoxSVC.exe、删除 $normLegacy 并移除旧 PATH 项" -ForegroundColor Yellow
+            continue
+        }
+        if (-not $AdminMode -and $normLegacy.StartsWith("C:\Program Files\", [StringComparison]::OrdinalIgnoreCase)) {
+            throw "清理旧目录 $normLegacy 需要管理员权限；请双击 1_一键安装生产环境.bat（自动提权）执行。"
+        }
+        $activeLd = @(Get-CimInstance Win32_Process -Filter "Name='dnplayer.exe' OR Name='LdVBoxHeadless.exe' OR Name='dnmultiplayer.exe' OR Name='dnmultiplayerex.exe'" -ErrorAction SilentlyContinue)
+        if ($activeLd.Count -gt 0) {
+            throw "检测到雷电模拟器或多开器仍在运行（共 $($activeLd.Count) 个进程），请先全部关闭后再执行迁移清理。"
+        }
+        $legacyPrefix = $normLegacy + "\"
+        $oldSvcs = @(Get-CimInstance Win32_Process -Filter "Name='LdVBoxSVC.exe'" -ErrorAction SilentlyContinue | Where-Object {
+            $_.ExecutablePath -and $_.ExecutablePath.StartsWith($legacyPrefix, [StringComparison]::OrdinalIgnoreCase)
+        })
+        foreach ($svc in $oldSvcs) {
+            Write-Host "  正在停止旧目录中空闲的隔离 LdVBoxSVC.exe (PID=$($svc.ProcessId))..." -ForegroundColor Yellow
+            Stop-Process -Id ([int]$svc.ProcessId) -Force -ErrorAction SilentlyContinue
+            $deadline = (Get-Date).AddSeconds(5)
+            while ((Get-Date) -lt $deadline) {
+                if (-not (Get-Process -Id ([int]$svc.ProcessId) -ErrorAction SilentlyContinue)) { break }
+                Start-Sleep -Milliseconds 200
+            }
+        }
+        Assert-SubtreeNoReparsePoints $normLegacy
+        Remove-Item -LiteralPath $normLegacy -Recurse -Force
+        Write-Host "  [OK] 已清理旧安装目录：$normLegacy" -ForegroundColor Green
+
+        $oldJreBin = Join-Path $normLegacy "jre\bin"
+        Remove-PathEntryIdempotent -Entry $oldJreBin -TargetScope "User"
+        if ($AdminMode) {
+            Remove-PathEntryIdempotent -Entry $oldJreBin -TargetScope "Machine"
+        }
+        Write-Host "  [OK] 已清理旧 PATH 项：$oldJreBin" -ForegroundColor Green
+    }
+}
+
+function Repair-Ld5ComBaselineIfNeeded {
+    param([bool]$AdminMode, [bool]$IsDryRun)
+    $stockDir = "C:\Program Files\ldplayerbox"
+    $stockSvc = Join-Path $stockDir "LdVBoxSVC.exe"
+    $stockVboxC = Join-Path $stockDir "VBoxC.dll"
+    $stockProxy = Join-Path $stockDir "VBoxProxyStub.dll"
+    if (-not ((Test-Path -LiteralPath $stockSvc -PathType Leaf) -and
+              (Test-Path -LiteralPath $stockVboxC -PathType Leaf) -and
+              (Test-Path -LiteralPath $stockProxy -PathType Leaf))) {
+        Write-Host "  [SKIP] 未检测到原版 C:\Program Files\ldplayerbox，跳过雷电 COM 基线核查" -ForegroundColor Yellow
+        return
+    }
+    $mismatches = @(Get-Ld5ComBaselineMismatches)
+    if ($mismatches.Count -eq 0) {
+        Write-Host "  [OK] 雷电 5 系统 COM 注册表基线正常（指向 C:\Program Files\ldplayerbox）" -ForegroundColor Green
+        return
+    }
+    Write-Host "  [WARN] 检测到雷电 5 COM 基线偏移（可能指向旧工具包残留路径），正在自动恢复为原版 C:\Program Files\ldplayerbox：" -ForegroundColor Yellow
+    foreach ($m in $mismatches) {
+        Write-Host "         - $m" -ForegroundColor Yellow
+    }
+    if ($IsDryRun) {
+        Write-Host "  [DryRun] 将恢复 4 个 {20190809-*} COM 注册表项回原版 C:\Program Files\ldplayerbox" -ForegroundColor Yellow
+        return
+    }
+    if (-not $AdminMode) {
+        throw "修复系统 COM 注册表基线需要管理员权限；请双击 1_一键安装生产环境.bat（自动提权）执行。"
+    }
+    $activeLd = @(Get-CimInstance Win32_Process -Filter "Name='dnplayer.exe' OR Name='LdVBoxHeadless.exe' OR Name='dnmultiplayer.exe' OR Name='dnmultiplayerex.exe'" -ErrorAction SilentlyContinue)
+    if ($activeLd.Count -gt 0) {
+        throw "修复 COM 基线前请先关闭所有雷电模拟器与多开器进程。"
+    }
+    # Clean any polluted per-user HKCU CLSID overrides first
+    $hkcu = [Microsoft.Win32.RegistryKey]::OpenBaseKey("CurrentUser", "Registry64")
+    try {
+        foreach ($clsid in @(
+            "{20190809-26c0-4fe1-bf6f-67f633265bba}",
+            "{20190809-c9d2-4f11-a384-53f0cf917214}",
+            "{20190809-1807-4249-5ba5-ea42d66af0bf}",
+            "{20190809-47b9-4a1e-82b2-07ccd5323c3f}"
+        )) {
+            $sub = $hkcu.OpenSubKey("Software\Classes\CLSID\$clsid")
+            if ($null -ne $sub) {
+                $sub.Dispose()
+                $hkcu.DeleteSubKeyTree("Software\Classes\CLSID\$clsid", $false)
+            }
+        }
+    } finally {
+        $hkcu.Dispose()
+    }
+
+    Write-Host "  正在使用原版 C:\Program Files\ldplayerbox 重新注册 COM 组件..."
+    $pSvc = Start-Process -FilePath $stockSvc -ArgumentList @("/reregserver") -PassThru -WindowStyle Hidden
+    if (-not $pSvc.WaitForExit(15000)) {
+        try { $pSvc.Kill() } catch {}
+        throw "原版 LdVBoxSVC.exe /reregserver 超时（15 秒）"
+    }
+    foreach ($dll in @($stockVboxC, $stockProxy)) {
+        $pReg = Start-Process -FilePath "regsvr32.exe" -ArgumentList @("/s", "`"$dll`"") -Wait -PassThru -WindowStyle Hidden
+        if ($pReg.ExitCode -ne 0) {
+            throw "regsvr32 注册失败（退出码 $($pReg.ExitCode)）：$dll"
+        }
+    }
+
+    $after = @(Get-Ld5ComBaselineMismatches)
+    if ($after.Count -gt 0) {
+        throw ("COM 基线自动恢复后仍有偏移：" + ($after -join "; "))
+    }
+    Write-Host "  [OK] 雷电 5 系统 COM 注册表基线已完全恢复回原版 C:\Program Files\ldplayerbox" -ForegroundColor Green
 }
 
 function Broadcast-EnvironmentChange {
@@ -417,6 +614,21 @@ if (-not $DryRun -and -not $isAdmin) {
 
 if (-not $DryRun) {
     New-Item -ItemType Directory -Force -Path $InstallRoot | Out-Null
+}
+
+# Step 0: Migrate/cleanup legacy directory and repair LD5 COM baseline if drifted
+if ($EnvScope -ne "None") {
+    Write-Step "0/6 检查旧版目录迁移清理与雷电 5 系统 COM 基线"
+    if ($SkipLegacyCleanup) {
+        Write-Host "  [SKIP] 已通过 -SkipLegacyCleanup 跳过旧目录迁移清理" -ForegroundColor Yellow
+    } else {
+        Invoke-LegacyInstallMigrationCleanup -TargetInstallRoot $InstallRoot -AdminMode $isAdmin -IsDryRun ([bool]$DryRun)
+    }
+    if ($SkipComRepair) {
+        Write-Host "  [SKIP] 已通过 -SkipComRepair 跳过雷电 5 COM 基线核查与修复" -ForegroundColor Yellow
+    } else {
+        Repair-Ld5ComBaselineIfNeeded -AdminMode $isAdmin -IsDryRun ([bool]$DryRun)
+    }
 }
 
 # Step 1: Portable Android SDK + Minimal JRE

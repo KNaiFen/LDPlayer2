@@ -168,6 +168,8 @@ class ProdEnvScriptsTests(unittest.TestCase):
             self.assertEqual(by_id["ops_kit_bundle"]["status"], "PASS", by_id["ops_kit_bundle"])
             self.assertIn(by_id["android_sdk"]["status"], ("PASS", "WARN"), by_id["android_sdk"])
             self.assertEqual(by_id["adb_socket_guard"]["status"], "PASS", by_id["adb_socket_guard"])
+            if "ld5_com_baseline" in by_id:
+                self.assertEqual(by_id["ld5_com_baseline"]["status"], "PASS", by_id["ld5_com_baseline"])
 
             # Tampering with a bundle file must be detected as FAIL
             (spaced_install_root / "ld5_kit_bundle" / "scripts" / "kit_common.ps1").write_bytes(b"corrupted")

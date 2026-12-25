@@ -114,15 +114,39 @@ type PendingPointerMove = {
   clientY: number;
 };
 
-export function ScreenshotHistoryPanel({ node, escapeRef }: { node: NodeInfo; escapeRef: React.RefObject<(() => boolean) | null> }) {
+function estimateInitialTimelineWidth(): number {
+  if (typeof window === "undefined") return 632;
+  const drawerWidth = Math.min(680, window.innerWidth);
+  const horizontalPadding = window.innerWidth <= 768 ? 32 : 48;
+  return Math.max(0, drawerWidth - horizontalPadding);
+}
+
+export function ScreenshotHistoryPanel({
+  node,
+  escapeRef,
+  active = true,
+  refreshNonce = 0,
+  privacyMode = false,
+}: {
+  node: NodeInfo;
+  escapeRef: React.RefObject<(() => boolean) | null>;
+  active?: boolean;
+  refreshNonce?: number;
+  privacyMode?: boolean;
+}) {
   const nodeKey = nodeIdentity(node);
   const nodeRef = useRef(node);
   nodeRef.current = node;
 
+  const [pageVisible, setPageVisible] = useState(() => (
+    typeof document === "undefined" ? true : document.visibilityState === "visible"
+  ));
+  const panelActive = active && pageVisible;
+
   const [summary, setSummary] = useState<ScreenshotHistorySummaryResponse | null>(null);
   const [displayedRangeKey, setDisplayedRangeKey] = useState("");
   const [eventSummary, setEventSummary] = useState<NodeTimelineEventSummaryResponse | null>(null);
-  const [bucketCount, setBucketCount] = useState(() => timelineBucketCountForWidth(0));
+  const [bucketCount, setBucketCount] = useState(() => timelineBucketCountForWidth(estimateInitialTimelineWidth()));
   const [relativePreset, setRelativePreset] = useState<TimelineRelativePreset>("6h");
   const [fixedRange, setFixedRange] = useState<TimelineFixedRange | null>(null);
   const [customRangeOpen, setCustomRangeOpen] = useState(false);
@@ -171,6 +195,33 @@ export function ScreenshotHistoryPanel({ node, escapeRef }: { node: NodeInfo; es
   const pendingTimelineMouseClickRef = useRef<PendingTimelineMouseClick | null>(null);
   const pendingTimelineMouseClickTimerRef = useRef<number | null>(null);
   const cancelledPrecisionPointerIdRef = useRef<number | null>(null);
+  const skipNextImmediateLoadKeyRef = useRef("");
+  const lastSummaryLoadedAtRef = useRef(0);
+  const lastRefreshNonceRef = useRef(refreshNonce);
+
+  useEffect(() => {
+    const handleVisibilityChange = () => setPageVisible(document.visibilityState === "visible");
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", handleVisibilityChange);
+  }, []);
+
+  useEffect(() => {
+    if (panelActive) return;
+    cancelPendingMainOpen();
+    cancelPrecisionScrub();
+    clearThumbnailTimer();
+    cancelPointerMoveFrame();
+    setHoveredEventIndex(null);
+    setPreviewItem(null);
+    if (!active) {
+      setFiltersOpen(false);
+      setCustomRangeOpen(false);
+      setCustomRangeError("");
+      setExpanded(false);
+      setLargeItem(null);
+      setLargeItemNavigation(null);
+    }
+  }, [active, panelActive]);
 
   useEffect(() => {
     timelineFiltersRef.current = timelineFilters;
@@ -200,6 +251,8 @@ export function ScreenshotHistoryPanel({ node, escapeRef }: { node: NodeInfo; es
     setExpanded(false);
     setFollowLatest(false);
     setAnchoredWindow(null);
+    skipNextImmediateLoadKeyRef.current = "";
+    lastSummaryLoadedAtRef.current = 0;
     pendingThumbnailIds.current.clear();
     thumbnailCacheRef.current.clear();
     setThumbnailVersion((version) => version + 1);
@@ -241,8 +294,10 @@ export function ScreenshotHistoryPanel({ node, escapeRef }: { node: NodeInfo; es
   displayedRangeKeyRef.current = displayedRangeKey;
 
   useLayoutEffect(() => {
+    if (!panelActive) return undefined;
     let cancelled = false;
     let pendingRequest: AbortController | null = null;
+    let timer: number | null = null;
 
     function commitScreenshotSummary(response: ScreenshotHistorySummaryResponse) {
       summaryRef.current = response;
@@ -302,6 +357,7 @@ export function ScreenshotHistoryPanel({ node, escapeRef }: { node: NodeInfo; es
         }
         commitScreenshotSummary(screenshotResponse);
         commitEventSummary(timelineEventResponse);
+        lastSummaryLoadedAtRef.current = Date.now();
         setError("");
         setEventSummaryError("");
         if (tracksLatest && !followLatest) {
@@ -309,6 +365,12 @@ export function ScreenshotHistoryPanel({ node, escapeRef }: { node: NodeInfo; es
             startMs: screenshotResponse.window_start_ms,
             endMs: screenshotResponse.window_end_ms,
           };
+          skipNextImmediateLoadKeyRef.current = exactTimelineWindowKey(
+            nodeKey,
+            window.startMs,
+            window.endMs,
+            summaryQuery.bucketCount,
+          );
           setDisplayedRangeKey(timelineRangeKey(nodeKey, window));
           setAnchoredWindow(window);
         } else {
@@ -330,23 +392,55 @@ export function ScreenshotHistoryPanel({ node, escapeRef }: { node: NodeInfo; es
       }
     }
 
-    if (displayedRangeKeyRef.current !== requestedRangeKey) {
-      setLoading(true);
-      setError("");
-      setEventSummaryError("");
-      cancelPrecisionScrub();
-      cancelPointerMoveFrame();
-      setHoveredEventIndex(null);
-      setRetryableThumbnail(null);
+    const exactWindowKey = summaryQuery.startMs !== undefined && summaryQuery.endMs !== undefined
+      ? exactTimelineWindowKey(nodeKey, summaryQuery.startMs, summaryQuery.endMs, summaryQuery.bucketCount)
+      : "";
+    const skipForAnchoredCommit = Boolean(exactWindowKey && exactWindowKey === skipNextImmediateLoadKeyRef.current);
+    if (skipForAnchoredCommit) {
+      skipNextImmediateLoadKeyRef.current = "";
     }
-    void loadSummaries();
-    const timer = window.setInterval(() => void loadSummaries(), SCREENSHOT_HISTORY_REFRESH_MS);
+    const refreshForced = refreshNonce !== lastRefreshNonceRef.current;
+    if (refreshForced) {
+      lastRefreshNonceRef.current = refreshNonce;
+      lastSummaryLoadedAtRef.current = 0;
+    }
+    const elapsedSinceLastLoad = lastSummaryLoadedAtRef.current > 0
+      ? Date.now() - lastSummaryLoadedAtRef.current
+      : Number.POSITIVE_INFINITY;
+    const reuseWarmSummary = !refreshForced
+      && displayedRangeKeyRef.current === requestedRangeKey
+      && elapsedSinceLastLoad < SCREENSHOT_HISTORY_REFRESH_MS;
+
+    let initialDelayMs = SCREENSHOT_HISTORY_REFRESH_MS;
+    if (!refreshForced && (skipForAnchoredCommit || reuseWarmSummary)) {
+      initialDelayMs = Math.max(250, SCREENSHOT_HISTORY_REFRESH_MS - Math.max(0, elapsedSinceLastLoad));
+    } else {
+      if (displayedRangeKeyRef.current !== requestedRangeKey) {
+        setLoading(true);
+        setError("");
+        setEventSummaryError("");
+        cancelPrecisionScrub();
+        cancelPointerMoveFrame();
+        setHoveredEventIndex(null);
+        setRetryableThumbnail(null);
+      }
+      void loadSummaries();
+    }
+
+    const scheduleRefresh = (delayMs: number) => {
+      timer = window.setTimeout(() => {
+        if (cancelled) return;
+        void loadSummaries();
+        scheduleRefresh(SCREENSHOT_HISTORY_REFRESH_MS);
+      }, delayMs);
+    };
+    scheduleRefresh(initialDelayMs);
     return () => {
       cancelled = true;
       pendingRequest?.abort();
-      window.clearInterval(timer);
+      if (timer !== null) window.clearTimeout(timer);
     };
-  }, [anchoredWindow, fixedRange, followLatest, nodeKey, requestedRangeKey, summaryQueryKey]);
+  }, [anchoredWindow, fixedRange, followLatest, nodeKey, panelActive, refreshNonce, requestedRangeKey, summaryQueryKey]);
 
   useEffect(() => {
     function handleWindowBlur() {
@@ -357,8 +451,14 @@ export function ScreenshotHistoryPanel({ node, escapeRef }: { node: NodeInfo; es
       if (precisionSessionRef.current) cancelPrecisionScrub();
     }
 
-    function handleWindowScroll() {
-      if (precisionSessionRef.current?.activated) cancelPrecisionScrub();
+    function handleWindowScroll(event: Event) {
+      if (!precisionSessionRef.current?.activated) return;
+      const track = timelineRef.current;
+      const target = event.target;
+      if (!track) return;
+      if (target === window || (target instanceof Node && target.contains(track))) {
+        cancelPrecisionScrub();
+      }
     }
 
     function handleWindowPointerUp(event: PointerEvent) {
@@ -386,6 +486,7 @@ export function ScreenshotHistoryPanel({ node, escapeRef }: { node: NodeInfo; es
   }, [nodeKey]);
 
   function dismissTimelineInteraction() {
+    if (!active) return false;
     if (precisionSessionRef.current) {
       cancelPrecisionScrub();
       return true;
@@ -495,21 +596,34 @@ export function ScreenshotHistoryPanel({ node, escapeRef }: { node: NodeInfo; es
 
   useLayoutEffect(() => {
     const track = timelineRef.current;
-    if (!track) return undefined;
-    const updateTrackMetrics = () => {
+    if (!track || !panelActive) return undefined;
+    let resizeTimer: number | null = null;
+    const measureTrackRect = () => {
       const rect = track.getBoundingClientRect();
       timelineRectRef.current = rect;
-      setBucketCount((current) => {
-        const next = timelineBucketCountForWidth(rect.width);
-        return next === current ? current : next;
-      });
+      return rect;
     };
-    updateTrackMetrics();
+    const commitBucketCount = (rect: DOMRect) => {
+      if (rect.width <= 0) return;
+      const next = timelineBucketCountForWidth(rect.width);
+      setBucketCount((current) => (Math.abs(next - current) < 4 ? current : next));
+    };
+    commitBucketCount(measureTrackRect());
     if (typeof ResizeObserver === "undefined") return undefined;
-    const observer = new ResizeObserver(updateTrackMetrics);
+    const observer = new ResizeObserver(() => {
+      const rect = measureTrackRect();
+      if (resizeTimer !== null) window.clearTimeout(resizeTimer);
+      resizeTimer = window.setTimeout(() => {
+        resizeTimer = null;
+        commitBucketCount(rect);
+      }, 150);
+    });
     observer.observe(track);
-    return () => observer.disconnect();
-  }, [expanded, rangeReady, timelineHasVisibleContent]);
+    return () => {
+      if (resizeTimer !== null) window.clearTimeout(resizeTimer);
+      observer.disconnect();
+    };
+  }, [expanded, panelActive, rangeReady, timelineHasVisibleContent]);
 
   useLayoutEffect(() => {
     if (!precisionSession?.activated) {
@@ -524,6 +638,7 @@ export function ScreenshotHistoryPanel({ node, escapeRef }: { node: NodeInfo; es
 
   useEffect(() => {
     clearThumbnailTimer();
+    if (!panelActive) return undefined;
     const candidate = activePrecisionSession?.selectedTarget?.previewItem ?? activePreviewItem;
     if (!candidate) return undefined;
     thumbnailTimerRef.current = window.setTimeout(() => {
@@ -531,7 +646,7 @@ export function ScreenshotHistoryPanel({ node, escapeRef }: { node: NodeInfo; es
       ensureThumbnail(candidate);
     }, PRECISION_THUMBNAIL_DEBOUNCE_MS);
     return clearThumbnailTimer;
-  }, [activePreviewItem?.id, activePrecisionSession?.selectedTarget?.key, nodeKey]);
+  }, [activePreviewItem?.id, activePrecisionSession?.selectedTarget?.key, nodeKey, panelActive]);
 
   function ensureThumbnail(item: ScreenshotHistoryItem, retry = false) {
     const requestNodeKey = nodeKey;
@@ -1267,6 +1382,15 @@ export function ScreenshotHistoryPanel({ node, escapeRef }: { node: NodeInfo; es
   const activeOptionId = keyboardTarget ? `history-active-option-${safeDomId(keyboardTarget.key)}` : undefined;
   const customRangeActive = (fixedRange !== null && fixedRange.kind !== "today" && fixedRange.kind !== "yesterday")
     || (fixedRange === null && relativePreset === "12h");
+  const tracksLatest = !fixedRange && (followLatest || !anchoredWindow);
+  const hasNewerHistoryRight = Boolean(
+    rangeReady
+    && !tracksLatest
+    && summary
+    && summary.history_end_ms != null
+    && windowEndMs != null
+    && summary.history_end_ms > windowEndMs,
+  );
   const summaryStatusText = rangeReady ? `图片 ${filteredPreviewCount}/${totalPreviewCount} · ${eventTimelineStatus}` : "尚未显示此范围";
   const expandedNodeLabel = node.name ? `${node.name} · ${nodeKey}` : nodeKey;
 
@@ -1442,6 +1566,17 @@ export function ScreenshotHistoryPanel({ node, escapeRef }: { node: NodeInfo; es
 
   const timelineBodyElement = (
     <>
+      {hasNewerHistoryRight && (
+        <div className="history-newer-banner" role="status">
+          <button
+            className="history-newer-button"
+            type="button"
+            onClick={() => applyFixedRange(null)}
+          >
+            右侧有新记录 · 回到最新
+          </button>
+        </div>
+      )}
       {rangeReady && error && <div className="history-empty error" role="status">时间线刷新失败：{error}</div>}
       {!rangeReady && loading ? (
         <div className="history-empty">加载时间线...</div>
@@ -1509,7 +1644,7 @@ export function ScreenshotHistoryPanel({ node, escapeRef }: { node: NodeInfo; es
                     <span>{formatTimelineEventDailyOccurrence(hoveredEvent)}</span>
                   </div>
                   <time className="mono">{formatDateTime(hoveredEvent.created_at)}</time>
-                  <span className="history-event-bubble-summary">{nodeTimelineEventDisplayText(hoveredEvent)}</span>
+                  <span className="history-event-bubble-summary">{nodeTimelineEventDisplayText(hoveredEvent, { privacyMode })}</span>
                   {hoveredEventBucket.count > 1 && (
                     <small>该处共 {hoveredEventBucket.count} 个事件 · 按住上滑精细查看</small>
                   )}
@@ -1692,6 +1827,10 @@ export function ScreenshotHistoryPanel({ node, escapeRef }: { node: NodeInfo; es
 
 function timelineRangeKey(nodeKey: string, query: Omit<ScreenshotHistorySummaryQuery, "bucketCount">): string {
   return JSON.stringify([nodeKey, query.startMs, query.endMs, query.preset]);
+}
+
+function exactTimelineWindowKey(nodeKey: string, startMs: number, endMs: number, bucketCount: number): string {
+  return JSON.stringify([nodeKey, startMs, endMs, bucketCount]);
 }
 
 function representativeItemsFromBuckets(buckets: TimelineScreenshotVisualBucket[]): ScreenshotHistoryItem[] {

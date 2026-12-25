@@ -220,9 +220,11 @@ class NodeStabilityTaskCenterTests(unittest.IsolatedAsyncioTestCase):
         result = await actor.ask(NodeEventType.REBOOT_REQUESTED, expected_state_version=actor.state_version - 1)
         self.assertFalse(result.accepted)
         self.assertEqual(sum(call[0] == "reboot" for call in commands.calls), 1)
+        await center.launch_node(node.index)
         for error in (RemoteCoreError("core disconnected"), RuntimeError("reboot failed")):
             with patch.object(commands, "reboot", side_effect=error), self.assertRaisesRegex(type(error), str(error)):
                 await center.reboot_node(node.index)
+        await center.quit_node(node.index)
 
         self.assertTrue(await center._run_node(node, deadline, plan=plan))
         node.need_quit = True

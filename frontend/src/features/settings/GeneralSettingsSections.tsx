@@ -27,7 +27,7 @@ import {
   TextAreaField,
   TextField,
 } from "../shared/ui";
-import { cascadeCoreIdToNodes } from "./nodeConfigUtils";
+import { renameCoreIdInDraft } from "./nodeConfigUtils";
 import { PATH_FIELDS } from "./constants";
 import { draftRowKey, keepDraftRowKey } from "./draftRowKey";
 import { BootFlowEditor, LaunchModeSelector } from "./BootFlowEditor";
@@ -75,6 +75,101 @@ function HostMemoryConcurrencyWarningNote({
   );
 }
 
+function CoreIdRenameField({
+  coreId,
+  onCommit,
+}: {
+  coreId: string;
+  onCommit: (nextRawId: string) => { ok: true; unchanged: boolean } | { ok: false; error: string };
+}) {
+  const [inputValue, setInputValue] = useState(coreId);
+  const [inlineError, setInlineError] = useState("");
+
+  useEffect(() => {
+    setInputValue(coreId);
+    setInlineError("");
+  }, [coreId]);
+
+  const dirty = inputValue.trim() !== coreId;
+
+  function handleCommit() {
+    const result = onCommit(inputValue);
+    if (result.ok) {
+      setInlineError("");
+      if (result.unchanged) setInputValue(coreId);
+    } else {
+      setInlineError(result.error);
+    }
+  }
+
+  function handleReset() {
+    setInputValue(coreId);
+    setInlineError("");
+  }
+
+  return (
+    <div className="core-id-rename-control">
+      <label className="field-line compact-field">
+        Core ID
+        <input
+          type="text"
+          value={inputValue}
+          aria-invalid={inlineError ? true : undefined}
+          onChange={(event) => {
+            setInputValue(event.target.value);
+            if (inlineError) setInlineError("");
+          }}
+          onBlur={() => {
+            if (!dirty) {
+              handleReset();
+              return;
+            }
+            handleCommit();
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              handleCommit();
+            } else if (event.key === "Escape") {
+              event.preventDefault();
+              handleReset();
+            }
+          }}
+        />
+      </label>
+      {(dirty || inlineError) && (
+        <div className="core-id-rename-footer">
+          {inlineError ? (
+            <span className="core-id-rename-error" role="alert">
+              {inlineError}
+            </span>
+          ) : (
+            <span className="core-id-rename-pending">失焦或点击确认生效</span>
+          )}
+          <span className="core-id-rename-actions">
+            <button
+              className="secondary-button core-id-rename-btn"
+              type="button"
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={handleCommit}
+            >
+              确认
+            </button>
+            <button
+              className="ghost-button core-id-rename-btn"
+              type="button"
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={handleReset}
+            >
+              还原
+            </button>
+          </span>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function CommonSettingsSection({
   draft,
   opsHealth,
@@ -85,32 +180,55 @@ export function CommonSettingsSection({
   onPatch: (patch: Partial<AppSettingsConfig>) => void;
 }) {
   const cores = draft.cores ?? [];
+  const [renamedCoreKeys, setRenamedCoreKeys] = useState<Record<string, boolean>>({});
 
   function updateCore(index: number, patch: Partial<CoreConfig>) {
     const currentCore = cores[index];
     if (!currentCore) {
       return;
     }
-    const nextPatch: Partial<AppSettingsConfig> = {
-      cores: cores.map((core, currentIndex) => currentIndex === index ? keepDraftRowKey(core, { ...core, ...patch }) : core),
-    };
-    if ("id" in patch && patch.id !== currentCore.id) {
-      nextPatch.nodes = cascadeCoreIdToNodes(draft.nodes, currentCore.id, patch.id ?? "");
-      if (draft.proxy?.cores && Object.prototype.hasOwnProperty.call(draft.proxy.cores, currentCore.id)) {
-        const nextId = (patch.id ?? "").trim();
-        const nextProxyCores = { ...draft.proxy.cores };
-        const moved = nextProxyCores[currentCore.id];
-        delete nextProxyCores[currentCore.id];
-        if (nextId && !Object.prototype.hasOwnProperty.call(nextProxyCores, nextId)) {
-          nextProxyCores[nextId] = moved;
-        }
-        nextPatch.proxy = { ...draft.proxy, cores: nextProxyCores };
-      }
+    const rowKey = String(draftRowKey(currentCore));
+    if (typeof patch.token === "string" && patch.token.trim() && renamedCoreKeys[rowKey]) {
+      setRenamedCoreKeys((prev) => {
+        const next = { ...prev };
+        delete next[rowKey];
+        return next;
+      });
     }
-    onPatch(nextPatch);
+    onPatch({
+      cores: cores.map((core, currentIndex) => currentIndex === index ? keepDraftRowKey(core, { ...core, ...patch }) : core),
+    });
+  }
+
+  function commitCoreRename(index: number, nextRawId: string): { ok: true; unchanged: boolean } | { ok: false; error: string } {
+    const currentCore = cores[index];
+    if (!currentCore) {
+      return { ok: false, error: "目标核心不存在" };
+    }
+    const result = renameCoreIdInDraft(draft, index, nextRawId);
+    if (!result.ok) {
+      return { ok: false, error: result.error };
+    }
+    if (result.unchanged) {
+      return { ok: true, unchanged: true };
+    }
+    const rowKey = String(draftRowKey(currentCore));
+    setRenamedCoreKeys((prev) => ({ ...prev, [rowKey]: true }));
+    onPatch(result.patch);
+    return { ok: true, unchanged: false };
   }
 
   function removeCore(index: number) {
+    const target = cores[index];
+    if (target) {
+      const rowKey = String(draftRowKey(target));
+      setRenamedCoreKeys((prev) => {
+        if (!prev[rowKey]) return prev;
+        const next = { ...prev };
+        delete next[rowKey];
+        return next;
+      });
+    }
     onPatch({ cores: cores.filter((_, currentIndex) => currentIndex !== index) });
   }
 
@@ -191,47 +309,57 @@ export function CommonSettingsSection({
           </button>
         </div>
         <div className="settings-grid compact">
-          {cores.length > 0 ? cores.map((core, index) => (
-            <article className="config-card" key={draftRowKey(core)}>
-              <div className="config-card-header">
-                <div>
-                  <strong>{core.id || "未命名 core"}</strong>
-                  <span>{core.name || "未填写名称"}</span>
-                </div>
-                <button className="icon-button danger" type="button" title="删除核心" onClick={() => removeCore(index)}>
-                  <Trash2 size={16} />
-                </button>
-              </div>
-              <div className="settings-form-grid three">
-                <TextField label="Core ID" value={core.id} onChange={(value) => updateCore(index, { id: value.trim() })} />
-                <TextField label="名称" value={core.name} onChange={(value) => updateCore(index, { name: value })} />
-                <div className="core-token-control">
-                  <TextField
-                    label={core.token_configured ? "新 Token" : "Token"}
-                    type="password"
-                    value={core.token ?? ""}
-                    placeholder={core.token_configured ? "留空表示不轮换" : undefined}
-                    onChange={(value) => updateCore(index, { token: value })}
-                  />
-                  <button
-                    className="icon-button"
-                    type="button"
-                    title="生成新 Token"
-                    aria-label="生成新 Token"
-                    onClick={() => updateCore(index, { token: generateCoreToken() })}
-                  >
-                    <KeyRound size={16} />
+          {cores.length > 0 ? cores.map((core, index) => {
+            const rowKey = String(draftRowKey(core));
+            const needsTokenAfterRename = Boolean(renamedCoreKeys[rowKey] && !core.token_configured && !(core.token ?? "").trim());
+            return (
+              <article className="config-card" key={rowKey}>
+                <div className="config-card-header">
+                  <div>
+                    <strong>{core.id || "未命名 core"}</strong>
+                    <span>{core.name || "未填写名称"}</span>
+                  </div>
+                  <button className="icon-button danger" type="button" title="删除核心" aria-label="删除核心" onClick={() => removeCore(index)}>
+                    <Trash2 size={16} />
                   </button>
-                  {core.token_fingerprint && (
-                    <span className="core-token-fingerprint" title="当前 Token 指纹">
-                      {core.token_fingerprint}
-                    </span>
-                  )}
                 </div>
-              </div>
-              <CorePathsAndGlobalsFields core={core} onChange={(patch) => updateCore(index, patch)} />
-            </article>
-          )) : <div className="empty-inline">当前没有远程核心配置</div>}
+                {needsTokenAfterRename && (
+                  <div className="settings-memory-warning core-rename-token-hint" role="alert">
+                    <AlertTriangle size={14} aria-hidden="true" />
+                    <span>Core ID 已变更为「{core.id}」，原配置引用已迁移；请重新填写或生成该核心的 Token 后保存。</span>
+                  </div>
+                )}
+                <div className="settings-form-grid three">
+                  <CoreIdRenameField coreId={core.id} onCommit={(nextRawId) => commitCoreRename(index, nextRawId)} />
+                  <TextField label="名称" value={core.name} onChange={(value) => updateCore(index, { name: value })} />
+                  <div className="core-token-control">
+                    <TextField
+                      label={core.token_configured ? "新 Token" : "Token"}
+                      type="password"
+                      value={core.token ?? ""}
+                      placeholder={core.token_configured ? "留空表示不轮换" : "重命名或新建必填"}
+                      onChange={(value) => updateCore(index, { token: value })}
+                    />
+                    <button
+                      className="icon-button"
+                      type="button"
+                      title="生成新 Token"
+                      aria-label="生成新 Token"
+                      onClick={() => updateCore(index, { token: generateCoreToken() })}
+                    >
+                      <KeyRound size={16} />
+                    </button>
+                    {core.token_fingerprint && (
+                      <span className="core-token-fingerprint" title="当前 Token 指纹">
+                        {core.token_fingerprint}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <CorePathsAndGlobalsFields core={core} onChange={(patch) => updateCore(index, patch)} />
+              </article>
+            );
+          }) : <div className="empty-inline">当前没有远程核心配置</div>}
         </div>
       </SettingCard>
     </div>
@@ -684,7 +812,18 @@ export function EmulatorSettingsSection({
                       />
                       <span>启动前配置守护（严格模式）</span>
                     </label>
+                    <label className="sequence-toggle emulator-affinity-toggle">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(ops.memory_pressure_patrol_enabled)}
+                        onChange={(event) => updateCoreOps(index, core, { memory_pressure_patrol_enabled: event.target.checked })}
+                      />
+                      <span>巡检顺带内存压力预警</span>
+                    </label>
                   </div>
+                  <p className="emulator-memory-patrol-note">
+                    复用现有定时巡检末尾轻读 /proc 与 dmesg LMK 增量（零高频常驻轮询），建议试点调优期开启。
+                  </p>
 
                   {ops.vm_config_guard_enabled && (
                     <div className="emulator-guard-hint" role="note">
@@ -873,6 +1012,9 @@ export function EmulatorSettingsSection({
         </div>
       </SettingCard>
       <SettingCard title="默认路径模板">
+        <p className="emulator-template-note" role="note">
+          仅作新增核心默认模板及旧顶层兼容字段，不会覆盖上方各核心已单独保存的路径。
+        </p>
         <div className="settings-form-grid two emulator-template-path-grid">
           {PATH_FIELDS.map((field) => (
             <div
@@ -885,6 +1027,9 @@ export function EmulatorSettingsSection({
         </div>
       </SettingCard>
       <SettingCard title="默认全局模拟器设置">
+        <p className="emulator-template-note" role="note">
+          仅作新增核心默认模板及旧顶层兼容字段，不会覆盖上方各核心已单独保存的 FPS 与开关。
+        </p>
         <GlobalEmulatorFields
           className="settings-form-grid four emulator-bool-grid emulator-runtime-grid emulator-default-runtime-grid"
           settings={globalSettings}

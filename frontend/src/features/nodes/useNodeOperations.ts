@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { fetchNodeOperations, startNodeOperation } from "../../api";
+import { fetchNodeOperations, isAbortError, startNodeOperation } from "../../api";
 import type {
   NodeInfo,
   NodeOperationAction,
@@ -14,7 +14,9 @@ import {
   getVisibleNodeOperations,
   hasActiveNodeOperations,
   mergeSingleNodeOperation,
+  NODE_OPERATIONS_POLL_ERROR_THRESHOLD,
   NODE_OPERATIONS_POLL_MS,
+  NODE_OPERATIONS_SYNC_ERROR_TEXT,
   readDismissedOperationIds,
   reconcileNodeOperations,
   shouldPollNodeOperations,
@@ -33,7 +35,12 @@ export {
   hasActiveNodeOperations,
   isNodeOperationActive,
   mergeSingleNodeOperation,
+  NODE_OPERATION_LOST_ERROR_CODE,
+  NODE_OPERATION_LOST_MESSAGE,
+  NODE_OPERATION_SUBMIT_TIMEOUT_MESSAGE,
+  NODE_OPERATIONS_POLL_ERROR_THRESHOLD,
   NODE_OPERATIONS_POLL_MS,
+  NODE_OPERATIONS_SYNC_ERROR_TEXT,
   nodeOperationActionLabel,
   nodeOperationPhaseLabel,
   nodeOperationSquareTone,
@@ -55,6 +62,8 @@ export type SubmitNodeOperationResult = {
   alreadyInProgress: boolean;
 };
 
+const NODE_OPERATIONS_WAKE_SYNC_COOLDOWN_MS = 5000;
+
 export function useNodeOperations({
   onOperationSettled,
 }: {
@@ -62,13 +71,17 @@ export function useNodeOperations({
 } = {}) {
   const [operations, setOperations] = useState<NodeOperationRecord[]>([]);
   const [dismissedIds, setDismissedIds] = useState<Set<string>>(() => readDismissedOperationIds());
+  const [syncError, setSyncError] = useState("");
 
   const mountedRef = useRef(true);
   const operationsRef = useRef<NodeOperationRecord[]>([]);
   const onSettledRef = useRef(onOperationSettled);
   onSettledRef.current = onOperationSettled;
   const pollControllerRef = useRef<AbortController | null>(null);
+  const pollInFlightRef = useRef(false);
   const pollSeqRef = useRef(0);
+  const consecutivePollFailuresRef = useRef(0);
+  const lastPollStartedAtRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -76,6 +89,7 @@ export function useNodeOperations({
       mountedRef.current = false;
       pollControllerRef.current?.abort();
       pollControllerRef.current = null;
+      pollInFlightRef.current = false;
     };
   }, []);
 
@@ -90,7 +104,9 @@ export function useNodeOperations({
   }, []);
 
   const pollOperations = useCallback(async () => {
-    pollControllerRef.current?.abort();
+    if (pollInFlightRef.current) return;
+    pollInFlightRef.current = true;
+    lastPollStartedAtRef.current = Date.now();
     const controller = new AbortController();
     pollControllerRef.current = controller;
     const seq = ++pollSeqRef.current;
@@ -100,34 +116,63 @@ export function useNodeOperations({
       if (!mountedRef.current || controller.signal.aborted || seq !== pollSeqRef.current) {
         return;
       }
+      consecutivePollFailuresRef.current = 0;
+      setSyncError("");
       const { operations: nextOps, settled } = reconcileNodeOperations(
         operationsRef.current,
         response.operations,
       );
       applyOperations(nextOps, settled);
     } catch (error) {
-      if (error instanceof DOMException && error.name === "AbortError") return;
-      // Silent background sync: keep existing operations so active polls retry on next tick.
+      if (isAbortError(error)) return;
+      if (!mountedRef.current || seq !== pollSeqRef.current) return;
+      consecutivePollFailuresRef.current += 1;
+      if (consecutivePollFailuresRef.current >= NODE_OPERATIONS_POLL_ERROR_THRESHOLD) {
+        setSyncError(NODE_OPERATIONS_SYNC_ERROR_TEXT);
+      }
     } finally {
       if (pollControllerRef.current === controller) {
         pollControllerRef.current = null;
+        pollInFlightRef.current = false;
       }
     }
   }, [applyOperations]);
 
   useEffect(() => {
     void pollOperations();
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== "visible") return;
+      if (hasActiveNodeOperations(operationsRef.current)) return;
+      if (Date.now() - lastPollStartedAtRef.current < NODE_OPERATIONS_WAKE_SYNC_COOLDOWN_MS) return;
+      void pollOperations();
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
   }, [pollOperations]);
 
   const pollingActive = shouldPollNodeOperations(operations);
 
   useEffect(() => {
     if (!pollingActive) return undefined;
-    const timer = window.setInterval(() => {
-      void pollOperations();
-    }, NODE_OPERATIONS_POLL_MS);
+    let cancelled = false;
+    let timer: number | undefined;
+
+    const scheduleNext = () => {
+      if (cancelled || !mountedRef.current) return;
+      timer = window.setTimeout(() => {
+        if (cancelled || !mountedRef.current) return;
+        void pollOperations().finally(() => {
+          scheduleNext();
+        });
+      }, NODE_OPERATIONS_POLL_MS);
+    };
+
+    scheduleNext();
     return () => {
-      window.clearInterval(timer);
+      cancelled = true;
+      if (timer !== undefined) window.clearTimeout(timer);
     };
   }, [pollOperations, pollingActive]);
 
@@ -140,6 +185,7 @@ export function useNodeOperations({
       // Invalidate any poll started before this POST was accepted.
       pollControllerRef.current?.abort();
       pollControllerRef.current = null;
+      pollInFlightRef.current = false;
       pollSeqRef.current += 1;
       if (mountedRef.current) {
         const { operations: nextOps, settled } = mergeSingleNodeOperation(
@@ -154,6 +200,7 @@ export function useNodeOperations({
       if (conflictOp) {
         pollControllerRef.current?.abort();
         pollControllerRef.current = null;
+        pollInFlightRef.current = false;
         pollSeqRef.current += 1;
         if (mountedRef.current) {
           const { operations: nextOps, settled } = mergeSingleNodeOperation(
@@ -211,6 +258,7 @@ export function useNodeOperations({
     activeOperations,
     visibleOperations,
     hasActive,
+    syncError,
     getActiveOperationForNode,
     getLatestOperationForNode,
     submitNodeOperation,

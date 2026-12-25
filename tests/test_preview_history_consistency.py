@@ -288,6 +288,36 @@ class PreviewHistoryRebuildConsistencyTests(unittest.TestCase):
         items = self.registry.preview_history_store.list(self.core_id, self.node_id)
         self.assertEqual([item["id"] for item in items], [orphan_id])
 
+    def test_restart_reuses_completed_nonempty_index_without_disk_scan_or_decode(self) -> None:
+        image_id = "20260701T120000000000-reused00"
+        (self._history_dir() / f"{image_id}.jpg").write_bytes(preview_jpeg(80))
+        self.assertEqual(self._run_rebuild()["indexed_items"], 1)
+
+        restarted = RemoteCoreRegistry(api.config)
+        restarted.preview_dir = self.registry.preview_dir
+        restarted.preview_history_store = PreviewHistoryStore(self.registry.preview_history_store.db_path)
+        api.RemoteCommandAPI(restarted)
+        with (
+            patch.object(restarted, "_preview_history_node_dirs") as scan,
+            patch("ldplayer2_core.remote_commands.cv2.imdecode") as decode,
+            patch.object(api, "core_registry", restarted),
+            patch.object(api, "preview_history_index_task", None),
+        ):
+            api._schedule_preview_history_index_rebuild()
+            self.assertIsNone(api.preview_history_index_task)
+            scan.assert_not_called()
+            decode.assert_not_called()
+        self.assertEqual(restarted.preview_history_index_status()["indexed_items"], 1)
+
+    def test_completed_empty_index_rebuilds_after_historical_file_appears(self) -> None:
+        self.assertEqual(self._run_rebuild()["indexed_items"], 0)
+        self.assertFalse(self.registry.preview_history_index_needs_rebuild())
+
+        image_id = "20260701T120000000000-orphan00"
+        (self._history_dir() / f"{image_id}.jpg").write_bytes(preview_jpeg(80))
+        self.assertTrue(self.registry.preview_history_index_needs_rebuild())
+        self.assertEqual(self._run_rebuild()["indexed_items"], 1)
+
     def test_corrupt_half_written_jpeg_is_not_indexed(self) -> None:
         image_id = "20260701T120000000000-partial0"
         (self._history_dir() / f"{image_id}.jpg").write_bytes(b"\xff\xd8\xffpartial")

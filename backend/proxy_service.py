@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+import asyncio
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import math
+import json
 import re
 import time
 from typing import Literal
@@ -20,6 +22,7 @@ from ldplayer2_core.proxy_config import (
 from ldplayer2_core.remote_commands import RemoteCoreError, RemoteCoreRegistry
 from ss2socks5.config import DDNS_SOURCE_ID_RE, ReceiverEndpointConfig
 from ss2socks5.ddns_sender import ddns_auth_headers, ddns_endpoint, ddns_v2_request_body, parse_ddns_v2_response
+from ss2socks5 import ddns_tcp
 from ss2socks5.runtime_stats import summarize_tcp_traffic
 
 
@@ -139,7 +142,7 @@ def resolve_egress_health_state(
             state = "healthy"
         elif egress.get("last_ok") is False:
             state = "unhealthy"
-        elif is_direct and not _egress_monitored(egress, core):
+        elif not _egress_monitored(egress, core):
             state = "unmonitored"
         else:
             state = "unknown"
@@ -157,6 +160,7 @@ def resolve_egress_health_state(
 def build_node_proxy_info(
     config: AppConfig, registry: RemoteCoreRegistry, core_id: str, node_id: int,
     verified: dict | None = None, expected_version: str | None = None,
+    egress_statuses: dict[str, dict] | None = None, names: dict[str, str] | None = None,
 ) -> dict | None:
     core = config.proxy.cores.get(core_id)
     if core is None or (port := core.node_ports.get(str(node_id))) is None:
@@ -172,14 +176,14 @@ def build_node_proxy_info(
     active_type = route.get("active_egress_type")
     if active_id is None or active_type not in ("direct", "socks5"):
         active_type = None
-    egress = proxy_egress_statuses(status).get(active_id, {})
+    egress = (egress_statuses if egress_statuses is not None else proxy_egress_statuses(status)).get(active_id, {})
     health, sample_stale = resolve_egress_health_state(
         {**egress, "egress_id": active_id, "egress_type": active_type}, core,
     )
     last_ok = egress.get("last_ok")
     last_tcp_ok = egress.get("last_tcp_ok")
     latency = egress.get("last_latency_ms")
-    names = {item.id: item.name for item in (*config.proxy.egresses, *core.direct_egresses)}
+    names = names if names is not None else bound_egress_names(config, core)
     pinned_id = core.slot_overrides.get(str(port))
     pinned = next((slot for slot in core.slots if slot.slot_id == pinned_id), None)
     expected_version = expected_version or gateway_config_version(build_core_gateway_payload(config, core_id, "pending"))
@@ -230,9 +234,14 @@ def attach_nodes_proxy_info(
         core_id: gateway_config_version(build_core_gateway_payload(config, core_id, "pending"))
         for core_id, core in config.proxy.cores.items() if core.node_ports
     }
+    cached = {}
+    for core_id, core in config.proxy.cores.items():
+        status, _online, _support, _stale = _status(core_id, registry)
+        cached[core_id] = (proxy_egress_statuses(status), bound_egress_names(config, core))
     return [
         {**node, "proxy": build_node_proxy_info(
             config, registry, node["core_id"], node["node_id"], verified, versions.get(node["core_id"]),
+            *cached.get(node["core_id"], ({}, {})),
         )}
         for node in nodes
     ]
@@ -392,7 +401,7 @@ class ProxyStatusObserver:
 def _summary(core_id: str, name: str, config: AppConfig, snapshot: tuple[dict, bool, bool, bool]) -> dict:
     status, online, support, stale = snapshot
     core = config.proxy.cores.get(core_id)
-    stats = status.get("stats", {})
+    stats = _object(status.get("stats"))
     egresses = proxy_egress_statuses(status)
     health_counts = dict.fromkeys(_EGRESS_HEALTH_STATES, 0)
     monitored_total = 0
@@ -402,6 +411,8 @@ def _summary(core_id: str, name: str, config: AppConfig, snapshot: tuple[dict, b
         monitored_total += health != "disabled" and _egress_monitored(egress, core)
     ddns = status.get("ddns", {})
     tcp, udp = stats.get("tcp_active", 0), stats.get("udp_sessions_active", 0)
+    tcp = tcp if type(tcp) is int and tcp >= 0 else 0
+    udp = udp if type(udp) is int and udp >= 0 else 0
     pending = bool(status.get("code_update_pending"))
     return {
         "core_id": core_id, "name": name, "core_online": online, "proxy_gateway_supported": support,
@@ -489,6 +500,7 @@ def _receiver_overview(config: AppConfig, snapshots: Iterable[dict], revocations
     return [
         {
             "id": receiver.id, "name": receiver.name, "protocol_version": receiver.protocol_version,
+            "transport": receiver.transport,
             "host": receiver.host, "ddns_api_port_lan": receiver.ddns_api_port_lan,
             "ddns_api_port_wan": receiver.ddns_api_port_wan, "api_path": receiver.api_path,
             "token_configured": bool(receiver.token), "bound_ddns_cores": bound.get(receiver.id, []),
@@ -555,7 +567,7 @@ def make_proxy_router(
         if settings:
             pools = {entry["id"]: entry for entry in public["egresses"] + settings["direct_egresses"]}
             by_id = proxy_egress_statuses(status)
-            active_ports = status.get("routing_summary", {}).get("active_ports_by_egress", {})
+            active_ports = _object(_object(status.get("routing_summary")).get("active_ports_by_egress"))
             traffic = _object(_object(status.get("stats")).get("egress_traffic"))
             empty_traffic = summarize_tcp_traffic()
             core_settings = config.proxy.cores[core_id]
@@ -567,6 +579,9 @@ def make_proxy_router(
                 runtime = {**by_id.get(egress_id, {}), "egress_id": egress_id, "egress_type": slots[0]["egress_type"]}
                 health, sample_stale = resolve_egress_health_state(runtime, core_settings)
                 outbound = _object(traffic.get(egress_id))
+                active_port_count = active_ports.get(egress_id, 0)
+                if type(active_port_count) is not int or active_port_count < 0:
+                    active_port_count = 0
                 receiver_id = entry.get("receiver_id")
                 if receiver_id:
                     receivers.add(receiver_id)
@@ -582,7 +597,7 @@ def make_proxy_router(
                     **{key: value for key, value in entry.items() if key != "username"},
                     "egress_id": egress_id, "egress_type": slots[0]["egress_type"],
                     "primary_slot_ids": [slot["slot_id"] for slot in slots],
-                    "active_port_count": active_ports.get(egress_id, 0),
+                    "active_port_count": active_port_count,
                     "windows": windows,
                     "traffic": {key: outbound.get(key, default) for key, default in empty_traffic.items()},
                     "monitored": _egress_monitored(runtime, core_settings),
@@ -701,25 +716,49 @@ def make_proxy_router(
         expected_endpoint = ddns_endpoint(endpoint)
         source_id = request_body.source_id
         body = ddns_v2_request_body(source_id)
-        try:
-            client = receiver_client_factory() if receiver_client_factory else httpx.AsyncClient(timeout=10.0, trust_env=False)
-            async with client:
-                response = await client.post(
-                    expected_endpoint, content=body,
-                    headers={"Content-Type": "application/json", **ddns_auth_headers(endpoint, body)},
+        if receiver.transport == "tcp":
+            try:
+                envelope = await ddns_tcp.exchange_tcp(
+                    receiver.host, receiver.ddns_api_port_wan, token=receiver.token,
+                    op="ddns_v2", body=json.loads(body), timeout=10.0,
                 )
-        except httpx.TimeoutException as exc:
-            raise HTTPException(503, "Receiver timed out; it may have applied the change. Retrying is idempotent.") from exc
-        except (httpx.RequestError, httpx.InvalidURL) as exc:
-            raise HTTPException(503, "could not reach Receiver") from exc
-        if response.status_code != 200:
-            raise HTTPException(502, f"Receiver returned HTTP {response.status_code} on the v2 path")
-        try:
-            changed, sources = parse_ddns_v2_response(
-                response, expected_action="remove", expected_source_id=source_id,
-            )
-        except ValueError as exc:
-            raise HTTPException(502, str(exc)) from exc
+            except TimeoutError as exc:
+                raise HTTPException(
+                    503, "Receiver timed out; it may have applied the change. Retrying is idempotent.",
+                ) from exc
+            except OSError as exc:
+                raise HTTPException(503, "could not reach Receiver") from exc
+            except (ValueError, UnicodeError) as exc:
+                raise HTTPException(502, "Receiver returned an invalid TCP response") from exc
+            if envelope["status"] != 200:
+                raise HTTPException(502, f"Receiver returned TCP {envelope['status']} on the v2 operation")
+            try:
+                changed, sources = parse_ddns_v2_response(
+                    json.dumps(envelope["body"], separators=(",", ":")).encode("utf-8"),
+                    expected_action="remove", expected_source_id=source_id,
+                )
+            except (KeyError, ValueError, TypeError) as exc:
+                raise HTTPException(502, "Receiver returned an invalid TCP response") from exc
+        else:
+            try:
+                client = receiver_client_factory() if receiver_client_factory else httpx.AsyncClient(timeout=10.0, trust_env=False)
+                async with client:
+                    response = await client.post(
+                        expected_endpoint, content=body,
+                        headers={"Content-Type": "application/json", **ddns_auth_headers(endpoint, body)},
+                    )
+            except httpx.TimeoutException as exc:
+                raise HTTPException(503, "Receiver timed out; it may have applied the change. Retrying is idempotent.") from exc
+            except (httpx.RequestError, httpx.InvalidURL) as exc:
+                raise HTTPException(503, "could not reach Receiver") from exc
+            if response.status_code != 200:
+                raise HTTPException(502, f"Receiver returned HTTP {response.status_code} on the v2 path")
+            try:
+                changed, sources = parse_ddns_v2_response(
+                    response, expected_action="remove", expected_source_id=source_id,
+                )
+            except ValueError as exc:
+                raise HTTPException(502, str(exc)) from exc
         if receiver in get_config().proxy.receivers:
             revocations[receiver_id] = {
                 "endpoint": expected_endpoint,

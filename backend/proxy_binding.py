@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
+from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime
 from hashlib import sha256
 import json
@@ -369,13 +371,28 @@ class ProxyBindingService:
             if not core.enabled:
                 raise HTTPException(409, "proxy gateway is disabled")
             self.get_task_center().require_no_maintenance(core_id=core_id)
-            await self.apply(core_id, {
+            changes = {
                 key: plan[key] for key in ("node_ports", "slot_overrides", "ss_client_host", "allocation_strategy")
-            })
+            }
             keys = [f"{core_id}:{node_id}" for node_id in plan["sync_target_node_ids"]]
+            binding_parameters = None
             if keys:
-                self.ops.enqueue("proxy_bind", {core_id: keys},
-                                 {"by_core": {core_id: self.parameters(core_id, keys)}})
+                previous_values = {key: deepcopy(getattr(core, key)) for key in changes}
+                planned_core = replace(core, **changes)
+                current_config = self.get_config()
+                planned_config = replace(current_config, proxy=replace(
+                    current_config.proxy,
+                    cores={**current_config.proxy.cores, core_id: planned_core},
+                ))
+                binding_parameters = self._parameters_for(core_id, keys, planned_core, planned_config)
+            await self.apply(core_id, changes)
+            if keys:
+                try:
+                    self.ops.enqueue("proxy_bind", {core_id: keys},
+                                     {"by_core": {core_id: binding_parameters}})
+                except BaseException:
+                    await self.apply(core_id, previous_values)
+                    raise
         await self.broadcast()
         return {"ok": True, "job": self.job(core_id)}
 
@@ -424,7 +441,13 @@ class ProxyBindingService:
         core = self._core(core_id)
         if not core.enabled or not core.ss_client_host or not core.shadowsocks.password:
             raise HTTPException(409, "proxy gateway or Shadowsocks client configuration unavailable")
-        version = gateway_config_version(build_core_gateway_payload(self.get_config(), core_id, "pending"))
+        return self._parameters_for(core_id, keys, core, self.get_config())
+
+    @staticmethod
+    def _parameters_for(core_id: str, keys: list[str], core: CoreProxyConfig, config: AppConfig) -> dict:
+        if not core.enabled or not core.ss_client_host or not core.shadowsocks.password:
+            raise HTTPException(409, "proxy gateway or Shadowsocks client configuration unavailable")
+        version = gateway_config_version(build_core_gateway_payload(config, core_id, "pending"))
         bindings = {}
         for key in keys:
             node_id = str(NodeKey.parse(key).node_id)
@@ -495,11 +518,14 @@ class ProxyBindingService:
         status = job["status"]
         if status == "succeeded":
             status = "completed"
+        elif status in {"queued", "running"} and any(
+                item.get("wait_reason") in {"awaiting_slot", "host_draining"} for item in items):
+            status = "waiting_for_slot"
         elif current:
             status = ("recovery_required" if status == "recovery_required" or
                       current["wait_reason"] == "awaiting_reconciliation" else "provisioning")
         elif status in {"queued", "running"}:
-            status = "waiting_for_slot"
+            status = "running"
         by_node = job["params"]["by_core"][core_id]["bindings"]
         results = []
         for item in items:
@@ -524,7 +550,8 @@ class ProxyBindingService:
                 "error": next((item["error_message"] for item in items if item["error_message"]), None),
                 "running_business_nodes": running, "occupied_count": len(occupancy.regular),
                 "unavailable_core_ids": self.ops.admission.unavailable_cores(),
-                "created_at": job["created_at"], "updated_at": max(item["updated_at"] for item in items)}
+                "created_at": job["created_at"],
+                "updated_at": max(item["updated_at"] for item in items) if items else job["updated_at"]}
 
     def summary(self, core_id: str) -> dict:
         config = self.get_config()

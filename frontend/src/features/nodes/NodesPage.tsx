@@ -1,12 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronDown, Search, Settings, X } from "lucide-react";
 import type { NodeInfo, NodePreviewHealth, PreviewHealthResponse } from "../../types";
-import { maskIpsInText } from "../shared/privacy";
 import { isActiveNode, nodeIdentity } from "./utils";
 import { NodeCard } from "./NodeCard";
 import {
+  formatNodeProxyEgressOptionLabel,
   formatNodeProxyFilterLabel,
   nodeSortGroup,
+  type NodeProxyEgressOption,
   type NodeProxyFilterValue,
   type NodeSortMode,
 } from "./logic";
@@ -43,7 +44,7 @@ export function NodesPage({
   sortMode: NodeSortMode;
   hasProxyNodes: boolean;
   proxyFilter: NodeProxyFilterValue;
-  proxyEgressOptions: string[];
+  proxyEgressOptions: Array<NodeProxyEgressOption | string>;
   privacyMode: boolean;
   cardPreviewPaused: boolean;
   cardPreviewIntervalSeconds: number;
@@ -87,21 +88,36 @@ export function NodesPage({
     () => new Map<string, NodePreviewHealth>(previewHealth?.nodes.map((item) => [item.node_key, item])),
     [previewHealth?.nodes],
   );
-  const orderedNodes = nodes
-    .map((node, order) => ({ node, order }))
-    .sort((left, right) => {
-      const groupDiff = nodeSortGroup(left.node, sortMode) - nodeSortGroup(right.node, sortMode);
-      if (groupDiff !== 0) return groupDiff;
-      return left.order - right.order;
-    })
-    .map((item) => item.node);
-  const runningCount = orderedNodes.filter((node) => node.status === true || isActiveNode(node)).length;
-  const abnormalCount = orderedNodes.filter((node) => node.attention_level === "critical" || node.attention_level === "warning").length;
+  const orderedNodes = useMemo(
+    () => nodes
+      .map((node, order) => ({ node, order }))
+      .sort((left, right) => {
+        const groupDiff = nodeSortGroup(left.node, sortMode) - nodeSortGroup(right.node, sortMode);
+        if (groupDiff !== 0) return groupDiff;
+        return left.order - right.order;
+      })
+      .map((item) => item.node),
+    [nodes, sortMode],
+  );
+  const runningCount = useMemo(
+    () => orderedNodes.filter((node) => node.status === true || isActiveNode(node)).length,
+    [orderedNodes],
+  );
+  const abnormalCount = useMemo(
+    () => orderedNodes.filter((node) => node.attention_level === "critical" || node.attention_level === "warning").length,
+    [orderedNodes],
+  );
   const hasQuery = query.trim().length > 0;
   const hasActiveProxyFilter = hasProxyNodes && proxyFilter !== "all";
   const hasFilter = hasQuery || hasActiveProxyFilter;
   const summaryTitle = orderedNodes.length === 0 && hasFilter ? "0 个匹配" : `${orderedNodes.length} 个节点`;
-  const activeFilterLabel = hasActiveProxyFilter ? formatNodeProxyFilterLabel(proxyFilter, privacyMode) : "";
+  const normalizedEgressOptions = useMemo<NodeProxyEgressOption[]>(
+    () => proxyEgressOptions.map((item) => (typeof item === "string" ? { id: item, label: item } : item)),
+    [proxyEgressOptions],
+  );
+  const activeFilterLabel = hasActiveProxyFilter
+    ? formatNodeProxyFilterLabel(proxyFilter, privacyMode, normalizedEgressOptions)
+    : "";
 
   function selectProxyFilter(nextFilter: NodeProxyFilterValue) {
     onProxyFilterChange(nextFilter);
@@ -226,25 +242,25 @@ export function NodesPage({
                     );
                   })}
                 </div>
-                {proxyEgressOptions.length > 0 && (
+                {normalizedEgressOptions.length > 0 && (
                   <div className="nodes-proxy-menu-group has-divider">
                     <div className="nodes-proxy-menu-heading mono">出口线路</div>
-                    {proxyEgressOptions.map((name) => {
-                      const value: NodeProxyFilterValue = `egress:${name}`;
-                      const selected = proxyFilter === value;
-                      const maskedName = maskIpsInText(name, privacyMode);
+                    {normalizedEgressOptions.map((option) => {
+                      const value: NodeProxyFilterValue = `egress-id:${option.id}`;
+                      const selected = proxyFilter === value || proxyFilter === `egress:${option.label}`;
+                      const displayLabel = formatNodeProxyEgressOptionLabel(option, normalizedEgressOptions, privacyMode);
                       return (
                         <button
-                          key={name}
+                          key={option.id}
                           type="button"
                           role="option"
                           aria-selected={selected}
-                          title={maskedName}
+                          title={displayLabel}
                           className={`nodes-proxy-option ${selected ? "is-selected" : ""}`.trim()}
                           onClick={() => selectProxyFilter(value)}
                         >
                           <span className="nodes-proxy-option-dot" aria-hidden="true" />
-                          <span className="nodes-proxy-option-text mono">{maskedName}</span>
+                          <span className="nodes-proxy-option-text mono">{displayLabel}</span>
                           {selected && <Check size={13} className="nodes-proxy-option-check" aria-hidden="true" />}
                         </button>
                       );

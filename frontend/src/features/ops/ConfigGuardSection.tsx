@@ -26,6 +26,7 @@ import {
   formatConfigGuardError,
   formatConfigGuardFlags,
   formatConfigGuardSpec,
+  isConfigGuardRestoreBlockedByRunning,
   isLatestRequest,
   matchesConfigGuardFilter,
   resolveConfigGuardBannerMeta,
@@ -89,7 +90,10 @@ export function ConfigGuardSection({
   const scanControllerRef = useRef<AbortController | null>(null);
   const scanReqIdRef = useRef(0);
   const diffControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const diffCacheRef = useRef<Record<string, DiffCacheEntry>>(diffCache);
   const hasAutoToggledLdpRef = useRef<string>("");
+
+  diffCacheRef.current = diffCache;
 
   const abortAllDiffs = useCallback(() => {
     for (const controller of diffControllersRef.current.values()) {
@@ -116,6 +120,7 @@ export function ConfigGuardSection({
     }
     if (clearDiffs) {
       abortAllDiffs();
+      diffCacheRef.current = {};
       setDiffCache({});
       setExpandedIds([]);
     }
@@ -134,7 +139,7 @@ export function ConfigGuardSection({
       const availableIds = new Set(response.items.map((item) => item.node_id));
       setSelectedIds((current) => current.filter((id) => availableIds.has(id)));
       setExpandedIds((current) => current.filter((id) => availableIds.has(id)));
-      if (hasAutoToggledLdpRef.current !== targetCoreId) {
+      if (response.online && response.supported && response.items.length > 0 && hasAutoToggledLdpRef.current !== targetCoreId) {
         hasAutoToggledLdpRef.current = targetCoreId;
         const hasLdp = response.items.some((item) => item.configured_in_ldp);
         setOnlyLdp(hasLdp);
@@ -171,16 +176,18 @@ export function ConfigGuardSection({
   const loadNodeDiff = useCallback(async (nodeId: number, force = false) => {
     if (!coreId) return;
     const cacheKey = `${coreId}:${nodeId}`;
-    const existing = diffCache[cacheKey];
+    const existing = diffCacheRef.current[cacheKey];
     if (!force && existing && (existing.loading || existing.diff !== null)) return;
 
     diffControllersRef.current.get(cacheKey)?.abort();
     const controller = new AbortController();
     diffControllersRef.current.set(cacheKey, controller);
 
+    const loadingEntry: DiffCacheEntry = { loading: true, diff: null, diffCount: null, error: "" };
+    diffCacheRef.current = { ...diffCacheRef.current, [cacheKey]: loadingEntry };
     setDiffCache((prev) => ({
       ...prev,
-      [cacheKey]: { loading: true, diff: null, diffCount: null, error: "" },
+      [cacheKey]: loadingEntry,
     }));
 
     try {
@@ -188,47 +195,53 @@ export function ConfigGuardSection({
       if (!mountedRef.current || controller.signal.aborted) return;
       const target = detail.items.find((item) => item.node_id === nodeId);
       if (!detail.online || !detail.supported || !target) {
-        setDiffCache((prev) => ({
-          ...prev,
-          [cacheKey]: {
-            loading: false,
-            diff: null,
-            diffCount: null,
-            error: !detail.online
-              ? "Core 离线，无法读取差异"
-              : !detail.supported
-                ? "当前 Core 不支持配置守护"
-                : "未找到该节点配置详情",
-          },
-        }));
-        return;
-      }
-      setDiffCache((prev) => ({
-        ...prev,
-        [cacheKey]: {
-          loading: false,
-          diff: target.diff ?? [],
-          diffCount: target.diff_count,
-          error: target.error ?? "",
-        },
-      }));
-    } catch (err) {
-      if (!mountedRef.current || controller.signal.aborted) return;
-      setDiffCache((prev) => ({
-        ...prev,
-        [cacheKey]: {
+        const nextEntry: DiffCacheEntry = {
           loading: false,
           diff: null,
           diffCount: null,
-          error: formatConfigGuardError(err, "inspect"),
-        },
+          error: !detail.online
+            ? "Core 离线，无法读取差异"
+            : !detail.supported
+              ? "当前 Core 不支持配置守护"
+              : "未找到该节点配置详情",
+        };
+        diffCacheRef.current = { ...diffCacheRef.current, [cacheKey]: nextEntry };
+        setDiffCache((prev) => ({
+          ...prev,
+          [cacheKey]: nextEntry,
+        }));
+        return;
+      }
+      const nextEntry: DiffCacheEntry = {
+        loading: false,
+        diff: target.diff ?? [],
+        diffCount: target.diff_count,
+        error: target.error ?? "",
+      };
+      diffCacheRef.current = { ...diffCacheRef.current, [cacheKey]: nextEntry };
+      setDiffCache((prev) => ({
+        ...prev,
+        [cacheKey]: nextEntry,
+      }));
+    } catch (err) {
+      if (!mountedRef.current || controller.signal.aborted) return;
+      const nextEntry: DiffCacheEntry = {
+        loading: false,
+        diff: null,
+        diffCount: null,
+        error: formatConfigGuardError(err, "inspect"),
+      };
+      diffCacheRef.current = { ...diffCacheRef.current, [cacheKey]: nextEntry };
+      setDiffCache((prev) => ({
+        ...prev,
+        [cacheKey]: nextEntry,
       }));
     } finally {
       if (diffControllersRef.current.get(cacheKey) === controller) {
         diffControllersRef.current.delete(cacheKey);
       }
     }
-  }, [coreId, diffCache]);
+  }, [coreId]);
 
   function toggleDiffRow(nodeId: number) {
     const isExpanded = expandedIds.includes(nodeId);
@@ -279,6 +292,10 @@ export function ConfigGuardSection({
   );
   const selectedRestoreItems = useMemo(
     () => selectedItems.filter(canRestoreConfigGuardItem),
+    [selectedItems],
+  );
+  const selectedRestoreBlockedRunningItems = useMemo(
+    () => selectedItems.filter(isConfigGuardRestoreBlockedByRunning),
     [selectedItems],
   );
   const selectedResetIds = useMemo(
@@ -523,7 +540,9 @@ export function ConfigGuardSection({
                 className="secondary-button ops-compact-btn"
                 type="button"
                 disabled={!canOperate || selectedRestoreItems.length === 0}
-                title="仅停机节点可安全恢复基线"
+                title={selectedRestoreBlockedRunningItems.length > 0
+                  ? `已自动排除 ${selectedRestoreBlockedRunningItems.length} 台运行中实例（需先停机后再恢复）`
+                  : "仅停机节点可安全恢复基线"}
                 onClick={() => requestConfirmedAction("restore", selectedRestoreItems)}
               >
                 恢复基线{selectedRestoreItems.length > 0 ? ` (${selectedRestoreItems.length})` : ""}
@@ -547,6 +566,15 @@ export function ConfigGuardSection({
                 移出监管{selectedUnenrollItems.length > 0 ? ` (${selectedUnenrollItems.length})` : ""}
               </button>
             </div>
+            {selectedRestoreBlockedRunningItems.length > 0 && (
+              <div className="ops-cg-batch-note tabular-nums" role="status">
+                已排除 {selectedRestoreBlockedRunningItems.length} 台运行中实例（需先停机后再恢复）：
+                <span className="mono">
+                  {selectedRestoreBlockedRunningItems.slice(0, 8).map((item) => `#${item.node_id}`).join("、")}
+                  {selectedRestoreBlockedRunningItems.length > 8 ? ` 等` : ""}
+                </span>
+              </div>
+            )}
           </div>
 
           {filteredItems.length === 0 ? (
@@ -583,6 +611,7 @@ export function ConfigGuardSection({
                 const showEnroll = canEnrollConfigGuardItem(item);
                 const showAdopt = canAdoptConfigGuardItem(item);
                 const showRestore = canRestoreConfigGuardItem(item);
+                const restoreBlockedByRunning = isConfigGuardRestoreBlockedByRunning(item);
                 const showReset = canResetCircuitConfigGuardItem(item);
                 const showDiff = item.enrolled && (
                   item.status === "drifted"
@@ -629,9 +658,14 @@ export function ConfigGuardSection({
                         {item.status === "drifted" && typeof item.diff_count === "number" ? (
                           <span className="ops-cg-warn-text tabular-nums">{item.diff_count} 项变更</span>
                         ) : item.status === "circuit_open" ? (
-                          <span className="ops-cg-error-text tabular-nums">
-                            {restoreCount > 0 ? `已恢复 ${restoreCount} 次` : "连续复坏"}
-                            {item.circuit_reason ? ` · ${resolveConfigGuardReasonLabel(item.circuit_reason)}` : ""}
+                          <span className="ops-cg-circuit-meta">
+                            <span className="ops-cg-error-text tabular-nums">
+                              {restoreCount > 0 ? `已恢复 ${restoreCount} 次` : "连续复坏"}
+                              {item.circuit_reason ? ` · ${resolveConfigGuardReasonLabel(item.circuit_reason)}` : ""}
+                            </span>
+                            {item.error && (
+                              <span className="ops-cg-error-detail" title={item.error}>{item.error}</span>
+                            )}
                           </span>
                         ) : item.error ? (
                           <span className="ops-cg-error-text" title={item.error}>{item.error}</span>
@@ -680,15 +714,24 @@ export function ConfigGuardSection({
                             接纳
                           </button>
                         )}
-                        {showRestore && (
+                        {(showRestore || restoreBlockedByRunning) && (
                           <button
                             className="secondary-button ops-row-btn ops-cg-row-btn"
                             type="button"
-                            disabled={!canOperate}
-                            onClick={() => requestConfirmedAction("restore", [item])}
+                            disabled={!canOperate || restoreBlockedByRunning}
+                            title={restoreBlockedByRunning ? "需先停机后再恢复" : undefined}
+                            aria-label={restoreBlockedByRunning ? `恢复实例 #${item.node_id}（需先停机后再恢复）` : undefined}
+                            onClick={() => {
+                              if (!restoreBlockedByRunning) {
+                                requestConfirmedAction("restore", [item]);
+                              }
+                            }}
                           >
                             恢复
                           </button>
+                        )}
+                        {restoreBlockedByRunning && (
+                          <span className="ops-cg-row-hint">需先停机后再恢复</span>
                         )}
                         {showReset && (
                           <button
@@ -739,7 +782,16 @@ export function ConfigGuardSection({
           onCancel={() => {
             if (!mutating) setConfirmState(null);
           }}
-          onConfirm={() => void executeAction(confirmState.action, confirmState.items.map((item) => item.node_id))}
+          onConfirm={() => {
+            const targetIds = confirmState.action === "restore"
+              ? confirmState.items.filter((item) => item.running !== true).map((item) => item.node_id)
+              : confirmState.items.map((item) => item.node_id);
+            if (targetIds.length > 0) {
+              void executeAction(confirmState.action, targetIds);
+            } else {
+              setConfirmState(null);
+            }
+          }}
         />,
         document.body,
       )}

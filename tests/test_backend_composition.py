@@ -278,7 +278,7 @@ class BackendActionCompositionTests(unittest.TestCase):
                 "quit",
                 {},
                 "quit_node",
-                call(1, mode=api.Mode.Quit_Good, core_id="default"),
+                call(1, mode=api.Mode.Quit, core_id="default"),
                 "manually quit",
             ),
             (

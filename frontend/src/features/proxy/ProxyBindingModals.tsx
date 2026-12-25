@@ -35,6 +35,7 @@ import {
   formatBindingConflict,
   formatBindingErrorMessage,
   isBindingJobActive,
+  isBindingPreviewHostStale,
   maskIpsInText,
   maskProxyHost,
   proxyAllocationStrategyLabel,
@@ -252,6 +253,7 @@ export function BindingSyncModal({
   const loadingPlan = loadingPreflight || loadingPreview;
   const maskedCoreName = maskIpsInText(coreName || coreId, privacyMode);
   const ssHostValidation = validateSsClientHost(ssHost, { required: true });
+  const previewHostStale = !ssHostValidation && isBindingPreviewHostStale(ssHost, lastPreviewHostRef.current);
   const hasBlockingPreviewIssues = Boolean(
     !preview
     || preview.port_shortage > 0
@@ -261,6 +263,7 @@ export function BindingSyncModal({
   );
   const canStartSync = Boolean(
     !loadingPlan
+    && !previewHostStale
     && !actionBusy
     && gatewayEnabled
     && ssProvisionSupported
@@ -283,7 +286,7 @@ export function BindingSyncModal({
   }
 
   async function handleConfirmStart() {
-    if (!preview || actionBusy || loadingPreview || ssHostValidation) return;
+    if (!preview || actionBusy || loadingPreview || ssHostValidation || previewHostStale) return;
     const effectiveSwitchToExplicitOnly = assignRoutes ? switchToExplicitOnly : false;
     const effectiveIncludeDirect = assignRoutes ? includeDirect : true;
     const effectiveRouteOverrides = assignRoutes ? routeOverrides : {};
@@ -762,6 +765,11 @@ export function BindingSyncModal({
             {ssHost.trim() && ssHostValidation && (
               <div className="form-error" role="alert">{ssHostValidation}</div>
             )}
+            {previewHostStale && !loadingPreview && (
+              <div className="proxy-v2-inline-hint mono" role="status">
+                地址已修改，等待预览刷新后可启动端口绑定。
+              </div>
+            )}
 
             {preflightError && (
               <div className="form-error" role="alert">{preflightError}</div>
@@ -979,7 +987,7 @@ export function BindingSyncModal({
             </div>
           )}
           confirmText="确认启动"
-          busy={actionBusy === "sync" || loadingPreview}
+          busy={actionBusy === "sync" || loadingPreview || previewHostStale}
           onCancel={() => { if (!actionBusy) setConfirmStartOpen(false); }}
           onConfirm={() => void handleConfirmStart()}
         />,

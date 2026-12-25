@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Camera } from "lucide-react";
-import { fetchCardPreviewObjectUrl, fetchLatestScreenshotObjectUrl } from "../../api";
+import { fetchCardPreviewObjectUrl, fetchLatestScreenshotObjectUrl, isAbortError } from "../../api";
 import type { NodeInfo, NodePreviewHealth } from "../../types";
 import {
   attentionText,
@@ -15,7 +15,7 @@ import { cardPreviewScheduler, computeCardPreviewInitialDelayMs } from "./cardPr
 import { formatNodeProxyBadge, formatNodeProxyIssueSuffix, formatPlan } from "./logic";
 import { isActiveNode } from "./utils";
 
-export function NodeCard({
+export const NodeCard = React.memo(function NodeCard({
   node,
   previewHealth = null,
   onOpen,
@@ -83,7 +83,7 @@ export function NodeCard({
     }
     const observer = new IntersectionObserver((entries) => {
       setPreviewInView(entries.some((entry) => entry.isIntersecting));
-    }, { rootMargin: "0px", threshold: 0.01 });
+    }, { rootMargin: "160px 0px", threshold: 0.01 });
     observer.observe(element);
     return () => observer.disconnect();
   }, [node.node_key]);
@@ -91,10 +91,10 @@ export function NodeCard({
   useEffect(() => {
     if (!previewInView || !pageVisible) {
       releaseImageUrl();
-    } else if (!activeNode || cardPreviewPaused) {
+    } else if (!activeNode) {
       releaseImageUrl("card");
     }
-  }, [activeNode, cardPreviewPaused, pageVisible, previewInView, releaseImageUrl]);
+  }, [activeNode, pageVisible, previewInView, releaseImageUrl]);
 
   useEffect(() => {
     const handleVisibilityChange = () => setPageVisible(document.visibilityState === "visible");
@@ -126,7 +126,11 @@ export function NodeCard({
     }
     const controller = new AbortController();
     let cancelled = false;
-    void fetchLatestScreenshotObjectUrl({ core_id: coreId, node_id: nodeId, index: node.index }, controller.signal)
+    void fetchLatestScreenshotObjectUrl(
+      { core_id: coreId, node_id: nodeId, index: node.index },
+      controller.signal,
+      previewHealth?.latest_file_mtime,
+    )
       .then((url) => {
         if (cancelled) {
           if (url) URL.revokeObjectURL(url);
@@ -140,7 +144,7 @@ export function NodeCard({
         else if (!imageUrlRef.current) setImageOk(false);
       })
       .catch((error) => {
-        if (!cancelled && !(error instanceof DOMException && error.name === "AbortError") && !imageUrlRef.current) {
+        if (!cancelled && !isAbortError(error) && !imageUrlRef.current) {
           setImageOk(false);
         }
       });
@@ -148,12 +152,18 @@ export function NodeCard({
       cancelled = true;
       controller.abort();
     };
-  }, [activeNode, cardPreviewPaused, commitImageUrl, coreId, node.index, nodeId, pageVisible, previewHealth?.latest_file_mtime, previewInView]);
+  }, [activeNode, commitImageUrl, coreId, node.index, nodeId, pageVisible, previewHealth?.latest_file_mtime, previewInView]);
 
-  const previewStartupWarmup = previewHealth?.state === "startup_warmup";
+  const skipCardPreviewSchedule =
+    previewHealth?.state === "startup_warmup"
+    || previewHealth?.state === "core_offline"
+    || previewHealth?.state === "not_running_on_core"
+    || previewHealth?.state === "live_paused"
+    || node.state === "stopping"
+    || node.state === "rebooting";
 
   useEffect(() => {
-    if (!previewInView || !pageVisible || !activeNode || cardPreviewPaused || previewStartupWarmup) {
+    if (!previewInView || !pageVisible || !activeNode || cardPreviewPaused || skipCardPreviewSchedule) {
       return undefined;
     }
     let cancelled = false;
@@ -171,6 +181,7 @@ export function NodeCard({
           { coreId, nodeKey: node.node_key },
           (requestSignal) => fetchCardPreviewObjectUrl({ core_id: coreId, node_id: nodeId, index: node.index }, requestSignal),
           controller.signal,
+          { dispose: (url) => URL.revokeObjectURL(url) },
         );
         if (cancelled) {
           URL.revokeObjectURL(nextUrl);
@@ -178,7 +189,7 @@ export function NodeCard({
         }
         commitImageUrl(nextUrl, "card");
       } catch (error) {
-        if (error instanceof DOMException && error.name === "AbortError") return;
+        if (isAbortError(error)) return;
       } finally {
         controller = null;
         if (!cancelled) schedule(cardPreviewIntervalMs);
@@ -191,7 +202,7 @@ export function NodeCard({
       if (timer !== null) window.clearTimeout(timer);
       controller?.abort();
     };
-  }, [activeNode, cardPreviewIntervalMs, cardPreviewPaused, commitImageUrl, coreId, node.index, node.node_key, nodeId, pageVisible, previewInView, previewStartupWarmup]);
+  }, [activeNode, cardPreviewIntervalMs, cardPreviewPaused, commitImageUrl, coreId, node.index, node.node_key, nodeId, pageVisible, previewInView, skipCardPreviewSchedule]);
 
   function openPopover() {
     const rect = actionRef.current?.getBoundingClientRect();
@@ -242,6 +253,12 @@ export function NodeCard({
         onMouseLeave={closePopover}
         onFocus={openPopover}
         onBlur={handlePopoverBlur}
+        onKeyDown={(event) => {
+          if (event.key === "Escape" && popoverOpen) {
+            event.stopPropagation();
+            closePopover();
+          }
+        }}
         style={{
           "--node-popover-max-height": `${popoverMaxHeight}px`,
           "--node-popover-width": `${popoverWidth}px`,
@@ -253,6 +270,7 @@ export function NodeCard({
           type="button"
           title="节点详情"
           aria-label="节点详情"
+          aria-expanded={popoverOpen}
           onClick={(event) => {
             event.stopPropagation();
             openDetail();
@@ -260,61 +278,63 @@ export function NodeCard({
         >
           <span aria-hidden="true">···</span>
         </button>
-        <div className="node-popover">
-          <div className="node-popover-head">
-            <strong>节点 {node.index} 关键数据</strong>
-          </div>
-          <div className="node-popover-rows tabular-nums">
-            <div className="node-popover-row">
-              <span className="node-popover-label">节点名称</span>
-              <span className={`node-popover-value ${privacyMode ? "privacy-node-name" : ""}`}>{node.name || String(node.index)}</span>
+        {popoverOpen && (
+          <div className="node-popover">
+            <div className="node-popover-head">
+              <strong>节点 {node.index} 关键数据</strong>
             </div>
-            <div className="node-popover-row">
-              <span className="node-popover-label">运行计划</span>
-              <span className="node-popover-value">{node.plan_name ?? "未分配"} · {node.automation_enabled ? "自动化已启用" : "自动化停用"}</span>
-            </div>
-            <div className="node-popover-row">
-              <span className="node-popover-label">当前计划</span>
-              <span className="node-popover-value">{planLabel}</span>
-            </div>
-            <div className="node-popover-row">
-              <span className="node-popover-label">今日成功/超时</span>
-              <span className="node-popover-value">{node.daily_metrics.success_count}/{node.daily_metrics.timeout_count}</span>
-            </div>
-            <div className="node-popover-row">
-              <span className="node-popover-label">最近结果</span>
-              <span className="node-popover-value">{outcomeText(node.daily_metrics.last_outcome)} · {formatDateTime(node.daily_metrics.last_outcome_time)}</span>
-            </div>
-            <div className="node-popover-row">
-              <span className="node-popover-label">冷却结束</span>
-              <span className="node-popover-value">{formatDateTime(node.cooldown_until)}</span>
-            </div>
-            <div className="node-popover-row">
-              <span className="node-popover-label">计划结束</span>
-              <span className="node-popover-value">{formatDateTime(node.death_time)}</span>
-            </div>
-            <div className="node-popover-row">
-              <span className="node-popover-label">待处理事件</span>
-              <span className="node-popover-value">{node.pending_events}</span>
-            </div>
-            <div className="node-popover-row">
-              <span className="node-popover-label">卡死警告分</span>
-              <span className="node-popover-value">{node.screenshot_warn ?? 0}</span>
-            </div>
-            {node.proxy && proxyBadge && (
+            <div className="node-popover-rows tabular-nums">
               <div className="node-popover-row">
-                <span className="node-popover-label">代理路由</span>
-                <span className="node-popover-value mono" title={proxyBadge.title}>
-                  {maskIpsInText(proxyBadge.label, privacyMode)}
-                </span>
+                <span className="node-popover-label">节点名称</span>
+                <span className={`node-popover-value ${privacyMode ? "privacy-node-name" : ""}`}>{node.name || String(node.index)}</span>
               </div>
-            )}
-            <div className="node-popover-row">
-              <span className="node-popover-label">最后错误</span>
-              <span className={`node-popover-value ${node.last_error ? "is-error" : ""}`.trim()}>{node.last_error ?? "无"}</span>
+              <div className="node-popover-row">
+                <span className="node-popover-label">运行计划</span>
+                <span className="node-popover-value">{node.plan_name ?? "未分配"} · {node.automation_enabled ? "自动化已启用" : "自动化停用"}</span>
+              </div>
+              <div className="node-popover-row">
+                <span className="node-popover-label">当前计划</span>
+                <span className="node-popover-value">{planLabel}</span>
+              </div>
+              <div className="node-popover-row">
+                <span className="node-popover-label">今日成功/超时</span>
+                <span className="node-popover-value">{node.daily_metrics.success_count}/{node.daily_metrics.timeout_count}</span>
+              </div>
+              <div className="node-popover-row">
+                <span className="node-popover-label">最近结果</span>
+                <span className="node-popover-value">{outcomeText(node.daily_metrics.last_outcome)} · {formatDateTime(node.daily_metrics.last_outcome_time)}</span>
+              </div>
+              <div className="node-popover-row">
+                <span className="node-popover-label">冷却结束</span>
+                <span className="node-popover-value">{formatDateTime(node.cooldown_until)}</span>
+              </div>
+              <div className="node-popover-row">
+                <span className="node-popover-label">计划结束</span>
+                <span className="node-popover-value">{formatDateTime(node.death_time)}</span>
+              </div>
+              <div className="node-popover-row">
+                <span className="node-popover-label">待处理事件</span>
+                <span className="node-popover-value">{node.pending_events}</span>
+              </div>
+              <div className="node-popover-row">
+                <span className="node-popover-label">卡死警告分</span>
+                <span className="node-popover-value">{node.screenshot_warn ?? 0}</span>
+              </div>
+              {node.proxy && proxyBadge && (
+                <div className="node-popover-row">
+                  <span className="node-popover-label">代理路由</span>
+                  <span className="node-popover-value mono" title={proxyBadge.title}>
+                    {maskIpsInText(proxyBadge.label, privacyMode)}
+                  </span>
+                </div>
+              )}
+              <div className="node-popover-row">
+                <span className="node-popover-label">最后错误</span>
+                <span className={`node-popover-value ${node.last_error ? "is-error" : ""}`.trim()}>{node.last_error ?? "无"}</span>
+              </div>
             </div>
           </div>
-        </div>
+        )}
       </div>
       <div className={`node-preview ${privacyMode && imageOk && imageUrl ? "privacy-obscured" : ""}`} onClick={() => onOpen(node)}>
         <div className="node-id-badge">
@@ -364,4 +384,4 @@ export function NodeCard({
       </div>
     </article>
   );
-}
+});

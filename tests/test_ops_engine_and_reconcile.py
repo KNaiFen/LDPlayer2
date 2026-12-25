@@ -309,6 +309,26 @@ class ReconcileTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.admission.is_node_owned("a:1"))
         self.assertTrue(self.admission.is_node_owned("a:2"))
 
+    async def test_proxy_bind_dispatch_accepts_current_version_after_backend_restart(self):
+        frozen = {"port": 8388, "ss_client_host": "192.0.2.5", "expected_method": "aes-256-gcm",
+                  "expected_password_fingerprint": "fingerprint", "expected_gateway_version": "old-process"}
+        current = {**frozen, "expected_gateway_version": "current-process"}
+        job, = self.store.create("proxy_bind", "node_online", {"a": ["a:1"]},
+                                 {"by_core": {"a": {"bindings": {"1": frozen}}}})["jobs"]
+        self.ops.proxy = SimpleNamespace(
+            parameters=Mock(return_value={"bindings": {"1": current}}),
+            gateway_matches=Mock(side_effect=lambda core, version: version == "current-process"),
+        )
+        self.ops._ready["a"] = self.connections["a"]
+        self.admission.record_sample("a", self.connections["a"], self.admission.begin_sample(), ())
+
+        self.ops._advance()
+
+        item, = self.store.get(job["id"])["items"]
+        self.assertEqual(item["wait_reason"], "awaiting_slot")
+        self.assertIn(("a", "current-process"),
+                      {call.args for call in self.ops.proxy.gateway_matches.call_args_list})
+
     async def test_backend_releases_capacity_for_regular_turn_between_groups(self):
         job = self.store.create("noop_node", "node_online", {"a": ["a:1", "a:2"]}, {})["jobs"][0]["id"]
         first, second = self.store.get(job)["items"]

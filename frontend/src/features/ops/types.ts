@@ -630,6 +630,7 @@ export type DiskBackupRow = {
 export type CoreDisksResponse = {
   core_id: string;
   online: boolean;
+  scan_error?: string | null;
   toolkit_disk_tx_protocol_version: number | null;
   volume: DiskVolumeInfo;
   kpi: DiskKpiSummary;
@@ -813,3 +814,81 @@ export type VmConfigGuardActionResponse = {
   failed_count: number;
   results: VmConfigGuardActionResultItem[];
 };
+
+/* -------------------------------------------------------------------------- */
+/* Scheme 1 — Guest Memory Trim Telemetry & Live Pressure Probe               */
+/* -------------------------------------------------------------------------- */
+
+export type MemoryRunDays = 1 | 3 | 7 | 14 | 30;
+
+export interface MemoryRunGroupSummary {
+  ram_size_mb: number | null;
+  memory_trim_applied: boolean | null;
+  plan_id: string | null;
+  sample_count: number;
+  avg_guest_phys_peak_mib: number | null;
+  p95_guest_phys_peak_mib: number | null;
+  max_guest_phys_peak_mib: number | null;
+  avg_vbox_duration_sec: number | null;
+  success_rate: number | null; // 0..1
+  timeout_rate: number | null; // 0..1
+  avg_pressure_warn_count: number | null;
+  lmk_kill_total: number;
+  avg_peak_host_ws_mib: number | null;
+}
+
+export interface MemoryRunRecord {
+  node_id: number;
+  recorded_at: string;
+  ram_size_mb: number | null;
+  guest_phys_peak_mib: number | null;
+  vbox_duration_sec: number | null;
+  outcome: string;
+  plan_id: string | null;
+  memory_trim_applied: boolean | null;
+  peak_host_ws_mib: number | null;
+  pressure_warn_count: number | null;
+  lmk_kill_total: number | null;
+  parse_quality: string;
+}
+
+export interface CoreMemoryRunsResponse {
+  core_id: string;
+  days: number;
+  total_runs: number;
+  groups: MemoryRunGroupSummary[];
+  recent_runs: MemoryRunRecord[];
+}
+
+export type MemoryProbeRating = "healthy" | "warning" | "critical" | "unknown";
+
+export interface MemoryProbeRequest {
+  node_ids?: number[] | null;
+  duration_seconds?: number;
+}
+
+export interface MemoryProbeNodeRow {
+  node_id: number;
+  ram_size_mb: number | null;
+  mem_avail_mb: number | null;
+  low_free_mb: number | null;
+  host_cpu_pct: number | null;
+  host_ws_mb: number | null;
+  d_maj_fault: number | null;
+  d_alloc_stall: number | null;
+  d_direct_scan: number | null;
+  d_kswapd_scan: number | null;
+  d_refault: number | null;
+  lmk_kills: number | null;
+  dmesg_wrapped?: boolean;
+  rating: MemoryProbeRating;
+  error?: string | null;
+}
+
+export interface CoreMemoryProbeResponse {
+  core_id: string;
+  duration_seconds: number;
+  probed_at: string;
+  node_count: number;
+  items: MemoryProbeNodeRow[];
+}

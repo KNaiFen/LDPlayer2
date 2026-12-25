@@ -557,7 +557,7 @@ class PreviewHistoryStore:
     def count(self) -> int:
         row = self._read(
             "count preview history rows",
-            lambda conn: conn.execute("SELECT COUNT(*) AS count FROM preview_history").fetchone(),
+            lambda conn: conn.execute("SELECT count FROM preview_history_size WHERE id = 1").fetchone(),
         )
         return int(row["count"]) if row is not None else 0
 
@@ -605,7 +605,7 @@ class PreviewHistoryStore:
                 """,
                 (self._REBUILD_JOB_NAME,),
             ).fetchone()
-            count_row = conn.execute("SELECT COUNT(*) AS count FROM preview_history").fetchone()
+            count_row = conn.execute("SELECT count FROM preview_history_size WHERE id = 1").fetchone()
             return row, count_row
         row, count_row = self._read("load preview history rebuild status", _status)
         indexed_items = int(count_row["count"]) if count_row is not None else 0
@@ -688,7 +688,7 @@ class PreviewHistoryStore:
                 completed_at=None,
                 last_error=None,
             )
-            count_row = conn.execute("SELECT COUNT(*) AS count FROM preview_history").fetchone()
+            count_row = conn.execute("SELECT count FROM preview_history_size WHERE id = 1").fetchone()
             return (
                 {
                     "state": "running",
@@ -744,7 +744,7 @@ class PreviewHistoryStore:
                 completed_at=completed_at,
                 last_error=last_error,
             )
-            count_row = conn.execute("SELECT COUNT(*) AS count FROM preview_history").fetchone()
+            count_row = conn.execute("SELECT count FROM preview_history_size WHERE id = 1").fetchone()
             return count_row, generation
         count_row, generation = self._write("set preview history rebuild status", _set_status)
         indexed_items = int(count_row["count"]) if count_row is not None else 0
@@ -807,7 +807,7 @@ class PreviewHistoryStore:
                 completed_at=completed_at,
                 last_error=None,
             )
-            return conn.execute("SELECT COUNT(*) AS count FROM preview_history").fetchone()
+            return conn.execute("SELECT count FROM preview_history_size WHERE id = 1").fetchone()
 
         count_row = self._write("sweep and complete preview history rebuild", _complete)
         return {
@@ -1001,6 +1001,7 @@ class PreviewHistoryStore:
 
     def _init_schema(self) -> None:
         def _init(conn: sqlite3.Connection) -> None:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS preview_history (
@@ -1073,6 +1074,22 @@ class PreviewHistoryStore:
                     ADD COLUMN rebuild_generation INTEGER NOT NULL DEFAULT 0
                     """
                 )
+            conn.execute("CREATE TABLE IF NOT EXISTS preview_history_size (id INTEGER PRIMARY KEY, count INTEGER NOT NULL)")
+            conn.execute("""
+                INSERT INTO preview_history_size
+                SELECT 1, (SELECT COUNT(*) FROM preview_history)
+                WHERE NOT EXISTS (SELECT 1 FROM preview_history_size WHERE id = 1)
+            """)
+            conn.execute("""
+                CREATE TRIGGER IF NOT EXISTS preview_history_size_insert BEFORE INSERT ON preview_history
+                WHEN NOT EXISTS (SELECT 1 FROM preview_history
+                    WHERE core_id = NEW.core_id AND node_id = NEW.node_id AND image_id = NEW.image_id)
+                BEGIN UPDATE preview_history_size SET count = count + 1 WHERE id = 1; END
+            """)
+            conn.execute("""
+                CREATE TRIGGER IF NOT EXISTS preview_history_size_delete AFTER DELETE ON preview_history
+                BEGIN UPDATE preview_history_size SET count = count - 1 WHERE id = 1; END
+            """)
         self._write("init preview history schema", _init)
 
     def _current_rebuild_generation(self, conn: sqlite3.Connection) -> int:
@@ -1239,6 +1256,9 @@ class RemoteCoreRegistry:
         self.proxy_status_listener: ProxyStatusListener | None = None
         self.node_reboot_request_listener: Callable[[str, int, str, str], Any] | None = None
         self._node_reboot_tasks: set[asyncio.Task[Any]] = set()
+        self.node_memory_run_listener: Callable[[str, dict[str, Any]], Any] | None = None
+        self._node_memory_run_tasks: set[asyncio.Task[Any]] = set()
+        self._connection_cleanup_tasks: set[asyncio.Task[Any]] = set()
         self.config_guard_event_listener: Callable[[str, dict[str, Any]], None] | None = None
         self._published_generations: dict[str, int] = {}
         self.preview_dir = PROJECT_ROOT / "data" / "previews"
@@ -1324,14 +1344,20 @@ class RemoteCoreRegistry:
             if region_rect is not None and all(key in self.config.hash_list for key in flow.game_ready_hashes):
                 match_context = {"region_rect": list(region_rect),
                                  "hashes": {key: self.config.hash_list[key] for key in flow.game_ready_hashes}}
+        ops_payload = core_ops_to_raw(
+            core.ops, agent=True, include_vm_config_guard=(capabilities or {}).get("vm_config_guard") is True,
+        )
+        if (capabilities or {}).get("guest_memory_monitor") is not True:
+            ops_payload.pop("memory_pressure_patrol_enabled", None)
+            if isinstance(ops_payload.get("boot_flow"), dict):
+                ops_payload["boot_flow"].pop("guest_memory_trim_enabled", None)
         return {
             "id": core.id,
             "name": core.name,
             "paths": asdict(core.paths),
             "global_settings": asdict(core.global_settings),
             "cpu_affinity_enabled": core.cpu_affinity_enabled,
-            "ops": core_ops_to_raw(core.ops, agent=True,
-                                   include_vm_config_guard=(capabilities or {}).get("vm_config_guard") is True),
+            "ops": ops_payload,
             "boot_flow_match_context": match_context,
             "auto_restart": {
                 "enabled": bool(getattr(self.config.console, "core_auto_restart_enabled", False)),
@@ -1417,12 +1443,24 @@ class RemoteCoreRegistry:
             self.connections[core_id] = connection
             log.info(f"core {core_id} connected")
         if old is not None:
-            try:
-                async with old.send_lock:
-                    await old.websocket.close(code=1008, reason="core reconnected")
-            except Exception as error:
-                log.warning(f"failed to close replaced core connection {core_id}: {error}")
+            async def close_replaced() -> None:
+                try:
+                    async with asyncio.timeout(2.0), old.send_lock:
+                        await old.websocket.close(code=1008, reason="core reconnected")
+                except TimeoutError:
+                    log.warning(f"timed out closing replaced core connection {core_id}")
+                except Exception as error:
+                    log.warning(f"failed to close replaced core connection {core_id}: {error}")
+
+            task = asyncio.create_task(close_replaced(), name=f"close-replaced-core-{core_id}")
+            self._connection_cleanup_tasks.add(task)
+            task.add_done_callback(self._connection_cleanup_tasks.discard)
         return connection
+
+    async def close_connection_cleanup_tasks(self) -> None:
+        tasks = tuple(self._connection_cleanup_tasks | self._node_memory_run_tasks)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def unregister(self, core_id: str, connection: CoreConnection | None = None) -> bool:
         async with self._lock:
@@ -1515,6 +1553,28 @@ class RemoteCoreRegistry:
                     task = asyncio.create_task(_dispatch())
                     self._node_reboot_tasks.add(task)
                     task.add_done_callback(self._node_reboot_tasks.discard)
+            return
+        if message_type == "core.node.memory_run":
+            payload = message.get("payload")
+            listener = self.node_memory_run_listener
+            if (self.is_current_connection(connection) and not connection.capabilities.get("test_mode")
+                    and connection.capabilities.get("guest_memory_monitor") is True
+                    and isinstance(payload, dict) and type(payload.get("node_id")) is int
+                    and payload["node_id"] >= 0 and listener is not None):
+                async def _dispatch_memory_run() -> None:
+                    try:
+                        outcome = listener(connection.core_id, payload)
+                        if asyncio.iscoroutine(outcome):
+                            await outcome
+                    except Exception as error:
+                        log.warning(
+                            f"failed to handle core node memory run {connection.core_id}:"
+                            f"{payload.get('node_id')} ({type(error).__name__})"
+                        )
+
+                task = asyncio.create_task(_dispatch_memory_run())
+                self._node_memory_run_tasks.add(task)
+                task.add_done_callback(self._node_memory_run_tasks.discard)
             return
 
     def is_test_mode(self, core_id: str) -> bool:
@@ -1754,25 +1814,38 @@ class RemoteCoreRegistry:
             try:
                 if validate_upload is not None:
                     validate_upload()
-                path = await asyncio.to_thread(
-                    self._save_preview_sync,
-                    safe_core,
-                    safe_node_id,
-                    data,
-                    content_type,
-                    preview_captured_at,
-                    event_preview,
-                )
-                file_stat = path.stat()
                 key = f"{safe_core}:{safe_node_id}"
-                self.preview_status[key] = {
+                latest_at = self.preview_status.get(key, {}).get("latest_captured_at")
+                if latest_at is None:
+                    latest = self.preview_history_store.latest(safe_core, safe_node_id)
+                    latest_at = latest.get("captured_at") if latest is not None else None
+                update_latest = latest_at is None or preview_captured_at >= _as_local_naive_datetime(
+                    datetime.fromisoformat(str(latest_at))
+                )
+                save_method = self._save_preview_sync if update_latest else self._save_preview_history_only_sync
+                path = await asyncio.to_thread(
+                    save_method, safe_core, safe_node_id, data, content_type, preview_captured_at, event_preview,
+                )
+                status = {
                     **self.preview_status.get(key, {}),
                     "last_success_at": received_at.isoformat(),
                     "last_error": None,
-                    "last_size": file_stat.st_size,
-                    "latest_captured_at": preview_captured_at.isoformat(),
-                    "latest_file_mtime": datetime.fromtimestamp(file_stat.st_mtime).isoformat(),
                 }
+                if update_latest:
+                    file_stat = path.stat()
+                    status.update(last_size=file_stat.st_size,
+                                  latest_captured_at=preview_captured_at.isoformat(),
+                                  latest_file_mtime=datetime.fromtimestamp(file_stat.st_mtime).isoformat())
+                elif latest_at is not None:
+                    latest_file = self.preview_path(safe_core, safe_node_id)
+                    if latest_file.is_file():
+                        file_stat = latest_file.stat()
+                        status.update(last_size=file_stat.st_size,
+                                      latest_captured_at=_as_local_naive_datetime(
+                                          datetime.fromisoformat(str(latest_at))
+                                      ).isoformat(),
+                                      latest_file_mtime=datetime.fromtimestamp(file_stat.st_mtime).isoformat())
+                self.preview_status[key] = status
                 return path
             finally:
                 lock.release()
@@ -1817,6 +1890,25 @@ class RemoteCoreRegistry:
         )
         self._prune_preview_history(core_id, node_id)
         return path
+
+    def _save_preview_history_only_sync(
+        self,
+        core_id: str,
+        node_id: int,
+        data: bytes,
+        content_type: str,
+        captured_at: datetime,
+        event_preview: bool,
+    ) -> Path:
+        normalized_type = (content_type or "").split(";", 1)[0].strip().lower()
+        event_png = event_preview and normalized_type == "image/png"
+        preview_data, image = self._prepare_preview_jpeg(data, normalized_type, preserve_original=event_png)
+        self._save_preview_history(
+            core_id, node_id, data if event_png else preview_data, captured_at,
+            event_preview=event_preview, image=image, extension=".png" if event_png else ".jpg",
+        )
+        self._prune_preview_history(core_id, node_id)
+        return self.preview_path(core_id, node_id)
 
     def _normalize_preview_jpeg(
         self,
@@ -2028,6 +2120,8 @@ class RemoteCoreRegistry:
         node_refs: Iterable[tuple[str, int]],
         start_at: datetime,
         end_at: datetime,
+        *,
+        include_missing: bool = False,
     ) -> dict[tuple[str, int], list[dict[str, Any]]]:
         safe_refs = sorted({(validate_core_id(core_id), int(node_id)) for core_id, node_id in node_refs})
         grouped = self.preview_history_store.list_event_previews_for_nodes_between(safe_refs, start_at, end_at)
@@ -2036,10 +2130,35 @@ class RemoteCoreRegistry:
             items = grouped.get((core_id, node_id), [])
             if not items:
                 continue
-            kept = self._filter_existing_preview_history_items(core_id, node_id, items)
+            kept = (
+                [{**item, "_disk_unverified": True} for item in items]
+                if include_missing else self._filter_existing_preview_history_items(core_id, node_id, items)
+            )
             if kept:
                 filtered[(core_id, node_id)] = kept
         return filtered
+
+    def find_existing_event_preview_history_item(
+        self, core_id: str, node_id: int, candidates: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        stale_ids = []
+        for item in candidates:
+            image_id = str(item.get("id") or "")
+            try:
+                path = self.resolve_existing_preview_history_path(
+                    core_id, node_id, image_id, preferred_filename=item.get("filename"),
+                )
+            except ValueError:
+                stale_ids.append(image_id)
+                continue
+            if path is not None:
+                if stale_ids:
+                    self.preview_history_store.delete(core_id, node_id, stale_ids)
+                return {key: value for key, value in item.items() if key != "_disk_unverified"}
+            stale_ids.append(image_id)
+        if stale_ids:
+            self.preview_history_store.delete(core_id, node_id, stale_ids)
+        return None
 
     def _save_preview_history(
         self,
@@ -2171,7 +2290,16 @@ class RemoteCoreRegistry:
 
     def preview_history_index_needs_rebuild(self) -> bool:
         status = self.preview_history_index_status()
-        return not self._preview_history_index_verified or str(status.get("state") or "pending") != "completed"
+        if status["state"] != "completed":
+            return True
+        if int(status.get("indexed_items") or 0) == 0 and any(
+            next(self._preview_history_large_paths(history_dir), None) is not None
+            for _, _, history_dir in self._preview_history_node_dirs()
+        ):
+            self._preview_history_index_verified = False
+            return True
+        self._preview_history_index_verified = True
+        return False
 
     def rebuild_preview_history_index_batch(self, batch_size: int = 200) -> dict[str, Any]:
         try:
@@ -2360,10 +2488,12 @@ class RemoteCoreRegistry:
         self._preview_history_rebuild_load_node(start_index=start_index, after_image_id=after_image_id)
 
     def _preview_history_rebuild_node_dirs(self) -> list[tuple[str, int, Path]]:
+        return sorted(self._preview_history_node_dirs(), key=lambda row: (row[0], row[1], row[2].name))
+
+    def _preview_history_node_dirs(self) -> Iterator[tuple[str, int, Path]]:
         if not self.preview_dir.exists() or not self.preview_dir.is_dir():
-            return []
-        nodes: list[tuple[str, int, Path]] = []
-        for core_dir in sorted(self.preview_dir.iterdir(), key=lambda path: path.name):
+            return
+        for core_dir in self.preview_dir.iterdir():
             if not core_dir.is_dir():
                 continue
             history_root = core_dir / "history"
@@ -2373,18 +2503,14 @@ class RemoteCoreRegistry:
                 core_id = validate_core_id(core_dir.name)
             except ValueError:
                 continue
-            for node_dir in sorted(
-                history_root.iterdir(),
-                key=lambda path: (0, int(path.name)) if path.name.isdigit() else (1, path.name),
-            ):
+            for node_dir in history_root.iterdir():
                 if not node_dir.is_dir():
                     continue
                 try:
                     node_id = int(node_dir.name)
                 except (TypeError, ValueError):
                     continue
-                nodes.append((core_id, node_id, node_dir))
-        return nodes
+                yield core_id, node_id, node_dir
 
     def _preview_history_rebuild_load_node(self, *, start_index: int, after_image_id: str | None) -> None:
         if self._preview_history_rebuild_nodes is None:

@@ -11,10 +11,15 @@ import {
   buildArtifactUploadSearchParams,
   buildOpsJobsSearchParams,
   buildOpsLogsSearchParams,
+  computeMemoryProbeTimeoutMs,
   sanitizeOpsRequestPayload,
 } from "./logic";
 import type {
   CoreDisksResponse,
+  CoreMemoryProbeResponse,
+  CoreMemoryRunsResponse,
+  MemoryProbeRequest,
+  MemoryRunDays,
   OpsAdblockAuditResponse,
   OpsArtifact,
   OpsArtifactsListResponse,
@@ -308,5 +313,45 @@ export function mutateConfigGuard(
       }),
     },
     OPS_CONFIG_GUARD_TIMEOUT_MS,
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Scheme 1 — Memory Runs Summary & Live 10s Pressure Probe APIs              */
+/* -------------------------------------------------------------------------- */
+
+const OPS_MEMORY_RUNS_TIMEOUT_MS = 15_000;
+
+export function fetchCoreMemoryRuns(
+  coreId: string,
+  days: MemoryRunDays = 7,
+  signal?: AbortSignal,
+): Promise<CoreMemoryRunsResponse> {
+  return request<CoreMemoryRunsResponse>(
+    `/ops/cores/${encodeURIComponent(coreId)}/memory-runs?days=${encodeURIComponent(String(days))}`,
+    { signal },
+    OPS_MEMORY_RUNS_TIMEOUT_MS,
+  );
+}
+
+export function runCoreMemoryProbe(
+  coreId: string,
+  payload: MemoryProbeRequest = {},
+  signal?: AbortSignal,
+): Promise<CoreMemoryProbeResponse> {
+  const durationSeconds = payload.duration_seconds ?? 10;
+  const timeoutMs = computeMemoryProbeTimeoutMs(durationSeconds);
+  const body: MemoryProbeRequest = { duration_seconds: durationSeconds };
+  if (payload.node_ids !== undefined) {
+    body.node_ids = payload.node_ids;
+  }
+  return request<CoreMemoryProbeResponse>(
+    `/ops/cores/${encodeURIComponent(coreId)}/memory-probe`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+      signal,
+    },
+    timeoutMs,
   );
 }

@@ -41,6 +41,7 @@ def build_live_session_status(
         "fps": fps,
         "stream_url": f"/viewer/live/{current['session_id']}/ws",
         "stream_stats": current.get("stream_stats"),
+        "ended_reason": current.get("ended_reason"),
     }
 
 

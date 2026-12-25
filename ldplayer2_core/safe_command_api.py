@@ -21,19 +21,22 @@ class LDPlayerCommandAPI(_BaseLDPlayerCommandAPI):
             or self.runtime.hidden()
         )
 
-    async def _headless_adb(self, index, *args):
+    async def _headless_adb(self, index, *args, retry_once: bool = False):
         adb = self.paths.adb.strip('"')
         serial = f"127.0.0.1:{5555 + 2 * int(index)}"
-        try:
-            await self.runtime.run([adb, "connect", serial], timeout=5, log_output=False)
-            return await self.runtime.run([adb, "-s", serial, *args], timeout=10, log_output=False)
-        except (CommandExecutionError, OSError, TimeoutError):
-            quiet = {"log_error": False} if self.runtime.run is async_run_exec else {}
+        quiet = {"log_error": False} if self.runtime.run is async_run_exec else {}
+        while True:
             try:
-                await self.runtime.run([adb, "disconnect", serial], timeout=2, log_output=False, **quiet)
+                await self.runtime.run([adb, "connect", serial], timeout=5, log_output=False, **quiet)
+                return await self.runtime.run([adb, "-s", serial, *args], timeout=10, log_output=False, **quiet)
             except (CommandExecutionError, OSError, TimeoutError):
-                pass
-            raise
+                try:
+                    await self.runtime.run([adb, "disconnect", serial], timeout=2, log_output=False, **quiet)
+                except (CommandExecutionError, OSError, TimeoutError):
+                    pass
+                if not retry_once:
+                    raise
+                retry_once = False
 
     async def launch(self, index, core_id=None):
         if self.runtime is not None and (os.name == "nt" or self.runtime.ops().vm_config_guard_enabled):
@@ -48,6 +51,8 @@ class LDPlayerCommandAPI(_BaseLDPlayerCommandAPI):
             output = await self.runtime.shutdown(index)
         else:
             output = await super().quit(index, core_id)
+            if self.runtime is not None:
+                self.runtime._collect_vm_memory_log(int(index))
         if self.runtime is not None and self.runtime.ops().performance_mode.enabled:
             kit = self.runtime.kit()
             if kit.root is not None and not any(is_non_idle(r) for r in (await self.runtime.list2()).values()):
@@ -57,9 +62,10 @@ class LDPlayerCommandAPI(_BaseLDPlayerCommandAPI):
     async def quitall(self, core_id=None):
         if self.runtime is not None:
             rows = await self.runtime.list2()
+            orphaned = set(await self.runtime.orphaned_broker_indices())
             if self.runtime.ops().launch_mode == "headless":
-                await asyncio.gather(*(self.runtime.shutdown(index) for index, row in rows.items()
-                                       if is_non_idle(row)))
+                targets = {index for index, row in rows.items() if is_non_idle(row)} | orphaned
+                await asyncio.gather(*(self.runtime.shutdown(index) for index in sorted(targets)))
                 if self.runtime.ops().performance_mode.enabled:
                     kit = self.runtime.kit()
                     if kit.root is not None and not any(is_non_idle(r) for r in (await self.runtime.list2()).values()):
@@ -67,6 +73,7 @@ class LDPlayerCommandAPI(_BaseLDPlayerCommandAPI):
                 return None
             headless = [index for index, row in rows.items()
                         if is_non_idle(row) and await self.runtime.is_headless_instance(index)]
+            headless.extend(index for index in orphaned if index not in headless)
             if headless:
                 await asyncio.gather(*(self.quit(index, core_id) for index in headless))
                 rows = {index: row for index, row in rows.items() if index not in set(headless)}
@@ -76,22 +83,26 @@ class LDPlayerCommandAPI(_BaseLDPlayerCommandAPI):
             rows = await self.runtime.list2()
             await asyncio.gather(*(self.quit(i, core_id) for i, row in rows.items() if is_non_idle(row)))
             return None
-        return await super().quitall(core_id)
+        output = await super().quitall(core_id)
+        if self.runtime is not None:
+            for index, row in rows.items():
+                if is_non_idle(row):
+                    self.runtime._collect_vm_memory_log(int(index))
+        return output
 
-    async def reboot(self, index, core_id=None):
-        if self.runtime is not None and self.runtime.ops().vm_config_guard_enabled:
-            return await self.runtime.reboot(index)
-        if self.runtime is not None and (self.runtime.ops().launch_mode == "headless"
-                                         or await self.runtime.is_headless_instance(index)):
-            await self.runtime.shutdown(index)
-            return await self.runtime.launch(index)
-        if self._hidden() or self.runtime is not None and (
-                self.runtime.ops().graceful_shutdown_enabled or self.runtime.ops().performance_mode.enabled):
-            await self.runtime.shutdown(index)
-            return await self.runtime.launch(index)
-        if self.runtime is not None and os.name == "nt":
-            return await self.runtime.launch(index, command="reboot")
-        return await super().reboot(index, core_id)
+    async def reboot(self, index, core_id=None, *, before_stop=None):
+        if self.runtime is not None:
+            ops = self.runtime.ops()
+            if (os.name == "nt" or ops.vm_config_guard_enabled or self._hidden()
+                    or ops.graceful_shutdown_enabled or ops.performance_mode.enabled
+                    or await self.runtime.is_headless_instance(index)):
+                return await self.runtime.reboot(index, before_stop=before_stop)
+        if before_stop is not None:
+            before_stop()
+        output = await super().reboot(index, core_id)
+        if self.runtime is not None:
+            self.runtime._collect_vm_memory_log(int(index))
+        return output
 
     async def sort_window(self, core_id=None):
         if not self._hidden():
@@ -117,24 +128,38 @@ class LDPlayerCommandAPI(_BaseLDPlayerCommandAPI):
         return await super().get_running_list(core_id)
 
     async def tap(self, index, x, y, core_id=None):
-        if self.runtime is not None and await self.runtime.is_headless_instance(index):
-            return await self._headless_adb(index, "shell", "input", "tap", str(x), str(y))
+        if self.runtime is not None:
+            headless_mode = self.runtime.ops().launch_mode == "headless"
+            if await self.runtime.is_headless_instance(index):
+                return await self._headless_adb(index, "shell", "input", "tap", str(x), str(y))
+            if headless_mode:
+                raise CommandExecutionError(f"headless instance {index} is not running")
         return await super().tap(index, x, y, core_id)
 
     async def start_app(self, index, package_name, activity=None, core_id=None):
-        if self.runtime is not None and await self.runtime.is_headless_instance(index):
-            package = str(package_name).strip()
-            if activity:
-                component = activity if "/" in activity else f"{package}/{activity}"
-                return await self._headless_adb(index, "shell", "am", "start", "-n", component)
-            return await self._headless_adb(index, "shell", "monkey", "-p", package,
-                                            "-c", "android.intent.category.LAUNCHER", "1")
+        if self.runtime is not None:
+            headless_mode = self.runtime.ops().launch_mode == "headless"
+            if await self.runtime.is_headless_instance(index):
+                package = str(package_name).strip()
+                if activity:
+                    component = activity if "/" in activity else f"{package}/{activity}"
+                    return await self._headless_adb(index, "shell", "am", "start", "-n", component)
+                return await self._headless_adb(index, "shell", "monkey", "-p", package,
+                                                "-c", "android.intent.category.LAUNCHER", "1")
+            if headless_mode:
+                raise CommandExecutionError(f"headless instance {index} is not running")
         return await super().start_app(index, package_name, activity, core_id)
 
     async def screencap_to_shared_pictures(self, index, screenshot_name, core_id=None):
-        if self.runtime is not None and await self.runtime.is_headless_instance(index):
-            path = f"/mnt/shared/Pictures/Temp_Screenshots/{screenshot_name}.png"
-            return await self._headless_adb(index, "shell", "/system/bin/screencap", "-p", path)
+        if self.runtime is not None:
+            headless_mode = self.runtime.ops().launch_mode == "headless"
+            if await self.runtime.is_headless_instance(index):
+                path = f"/mnt/shared/Pictures/Temp_Screenshots/{screenshot_name}.png"
+                return await self._headless_adb(
+                    index, "shell", "/system/bin/screencap", "-p", path, retry_once=True,
+                )
+            if headless_mode:
+                raise CommandExecutionError(f"headless instance {index} is not running")
         return await super().screencap_to_shared_pictures(index, screenshot_name, core_id)
 
     async def delete_all_temp_files(self, core_id: str | None = None) -> None:

@@ -1,9 +1,9 @@
-import React, { Suspense, lazy, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Eye, EyeOff, LogOut, MoonStar, RefreshCw, Sun } from "lucide-react";
 import { pauseTaskCenter, resumeTaskCenter, startTaskCenter, stopTaskCenter } from "../api";
 import { DashboardPage } from "../features/dashboard/DashboardPage";
 import {
-  collectNodeProxyEgressNames,
+  collectNodeProxyEgressOptions,
   filterNodes,
   resolveNodeProxyFilter,
   type NodeProxyFilterValue,
@@ -55,7 +55,10 @@ export function ConsoleApp({
   const [pendingSettingsDiscard, setPendingSettingsDiscard] = useState<SettingsDiscardAction | null>(null);
   const [lifecycleBusy, setLifecycleBusy] = useState(false);
   const [livePreviewActive, setLivePreviewActive] = useState(false);
+  const [dockNotice, setDockNotice] = useState("");
   const lifecycleRequestInFlightRef = useRef(false);
+  const dockNoticeTimerRef = useRef<number | null>(null);
+  const nodesRef = useRef<NodeInfo[]>([]);
 
   const autoRefreshPaused = selectedNodeKey !== null;
   const {
@@ -87,6 +90,12 @@ export function ConsoleApp({
     },
   });
 
+  nodesRef.current = nodes;
+
+  useEffect(() => () => {
+    if (dockNoticeTimerRef.current !== null) window.clearTimeout(dockNoticeTimerRef.current);
+  }, []);
+
   function applyPageChange(nextPage: Page) {
     if (page === "settings") setSettingsDirty(false);
     setPage(nextPage);
@@ -97,33 +106,53 @@ export function ConsoleApp({
     }
   }
 
-  function changePage(nextPage: Page) {
-    if (nextPage === page) return;
-    if (page === "settings" && settingsDirty) {
-      setPendingSettingsDiscard({ type: "page", page: nextPage });
-      return;
+  function applyPageIntent(intent?: { proxyCoreId?: string; opsTab?: OpsSubTab; settingsTab?: SettingsTab }) {
+    if (!intent) return;
+    const { settingsTab, proxyCoreId, opsTab } = intent;
+    if (settingsTab !== undefined) {
+      setRequestedSettingsTab((current) => ({ tab: settingsTab, nonce: (current?.nonce ?? 0) + 1 }));
     }
+    if (proxyCoreId !== undefined) {
+      setRequestedProxyCore((current) => ({ coreId: proxyCoreId, nonce: (current?.nonce ?? 0) + 1 }));
+    }
+    if (opsTab !== undefined) {
+      setRequestedOpsTab((current) => ({ tab: opsTab, nonce: (current?.nonce ?? 0) + 1 }));
+    }
+  }
+
+  function changePage(
+    nextPage: Page,
+    intent?: { proxyCoreId?: string; opsTab?: OpsSubTab; settingsTab?: SettingsTab },
+  ): boolean {
+    if (nextPage === page) {
+      applyPageIntent(intent);
+      return true;
+    }
+    if (page === "settings" && settingsDirty) {
+      setPendingSettingsDiscard({ type: "page", page: nextPage, ...intent });
+      return false;
+    }
+    applyPageIntent(intent);
     applyPageChange(nextPage);
+    return true;
   }
 
-  function openSettingsTab(tab: SettingsTab) {
-    setRequestedSettingsTab((current) => ({ tab, nonce: (current?.nonce ?? 0) + 1 }));
-    changePage("settings");
+  function openSettingsTab(tab: SettingsTab): boolean {
+    return changePage("settings", { settingsTab: tab });
   }
 
-  function openProxyCore(coreId: string) {
-    setRequestedProxyCore((current) => ({ coreId, nonce: (current?.nonce ?? 0) + 1 }));
-    changePage("proxy");
+  function openProxyCore(coreId: string): boolean {
+    return changePage("proxy", { proxyCoreId: coreId });
   }
 
-  function openOpsTab(tab: OpsSubTab) {
-    setRequestedOpsTab((current) => ({ tab, nonce: (current?.nonce ?? 0) + 1 }));
+  function openOpsTab(tab: OpsSubTab): boolean {
     if (page === "ops") {
+      applyPageIntent({ opsTab: tab });
       window.scrollTo({ top: 0, left: 0 });
       void opsHealth.refreshHealth();
-      return;
+      return true;
     }
-    changePage("ops");
+    return changePage("ops", { opsTab: tab });
   }
 
   function openOpsHealth() {
@@ -144,6 +173,8 @@ export function ConsoleApp({
     setPendingSettingsDiscard(null);
     setSettingsDirty(false);
     if (action.type === "page") {
+      applyPageIntent(action);
+      closeNodeModal();
       applyPageChange(action.page);
     } else {
       onLogout();
@@ -189,7 +220,7 @@ export function ConsoleApp({
     [nodes],
   );
   const proxyEgressOptions = useMemo(
-    () => collectNodeProxyEgressNames(nodes),
+    () => collectNodeProxyEgressOptions(nodes),
     [nodes],
   );
   const effectiveNodeProxyFilter = useMemo(
@@ -206,20 +237,38 @@ export function ConsoleApp({
     [selectedNodeKey, selectedNodeSnapshot],
   );
 
-  function openNodeModal(node: NodeInfo) {
+  const openNodeModal = useCallback((node: NodeInfo) => {
     setSelectedNodeKey(nodeIdentity(node));
     setSelectedNodeSnapshot(node);
-  }
+  }, []);
 
-  function openNodeByKey(nodeKey: string) {
-    const matched = nodes.find((item) => nodeIdentity(item) === nodeKey);
-    if (matched) openNodeModal(matched);
-  }
+  const openBatchModal = useCallback(() => {
+    setBatchOpen(true);
+  }, []);
 
-  function closeNodeModal() {
+  const openNodeByKey = useCallback((nodeKey: string) => {
+    const matched = nodesRef.current.find((item) => nodeIdentity(item) === nodeKey);
+    if (matched) {
+      setDockNotice("");
+      if (dockNoticeTimerRef.current !== null) {
+        window.clearTimeout(dockNoticeTimerRef.current);
+        dockNoticeTimerRef.current = null;
+      }
+      openNodeModal(matched);
+      return;
+    }
+    setDockNotice("节点列表尚未就绪或节点已移除");
+    if (dockNoticeTimerRef.current !== null) window.clearTimeout(dockNoticeTimerRef.current);
+    dockNoticeTimerRef.current = window.setTimeout(() => {
+      dockNoticeTimerRef.current = null;
+      setDockNotice("");
+    }, 3500);
+  }, [openNodeModal]);
+
+  const closeNodeModal = useCallback(() => {
     setSelectedNodeKey(null);
     setSelectedNodeSnapshot(null);
-  }
+  }, []);
 
   const syncStale = consecutiveFailures > 0 || (lastSyncedAt ? Date.now() - lastSyncedAt.getTime() > STALE_SYNC_MS : false);
   const formattedSyncTime = lastSyncedAt ? formatSyncTime(lastSyncedAt) : "";
@@ -237,7 +286,7 @@ export function ConsoleApp({
     : lastSyncedAt
       ? formattedSyncTime
       : "等待";
-  const cardPreviewPaused = livePreviewActive || Boolean(previewHealth?.worker.paused);
+  const cardPreviewPaused = selectedNodeKey !== null || livePreviewActive || Boolean(previewHealth?.worker.paused);
   const cardPreviewIntervalSeconds = previewHealth?.worker.active_interval_seconds ?? 30;
 
   return (
@@ -368,7 +417,7 @@ export function ConsoleApp({
                 onSortModeChange={setNodeSortMode}
                 onProxyFilterChange={setNodeProxyFilter}
                 onOpenNode={openNodeModal}
-                onBatch={() => setBatchOpen(true)}
+                onBatch={openBatchModal}
               />
             </Suspense>
           ) : page === "proxy" ? (
@@ -418,13 +467,15 @@ export function ConsoleApp({
       )}
       <NodeOperationsDock
         operations={nodeOperations.visibleOperations}
+        syncError={nodeOperations.syncError}
+        notice={dockNotice}
         privacyMode={privacyMode}
         onOpenNodeByKey={openNodeByKey}
         onDismissOperation={nodeOperations.dismissOperation}
         onClearFinished={nodeOperations.clearFinishedOperations}
       />
       {selectedNode && (
-        <Suspense fallback={<LoadingModal title="加载节点详情..." />}>
+        <Suspense fallback={<LoadingModal title="加载节点详情..." onCancel={closeNodeModal} />}>
           <LazyNodeModal
             key={nodeIdentity(selectedNode)}
             node={selectedNode}
@@ -440,18 +491,16 @@ export function ConsoleApp({
             onClose={closeNodeModal}
             onChanged={() => void refresh({ force: true })}
             onOpenProxyCore={(coreId) => {
-              closeNodeModal();
-              openProxyCore(coreId);
+              if (openProxyCore(coreId)) closeNodeModal();
             }}
             onOpenOpsQueue={() => {
-              closeNodeModal();
-              openOpsTab("jobs");
+              if (openOpsTab("jobs")) closeNodeModal();
             }}
           />
         </Suspense>
       )}
       {batchOpen && (
-        <Suspense fallback={<LoadingModal title="加载批量设置..." />}>
+        <Suspense fallback={<LoadingModal title="加载批量设置..." onCancel={() => setBatchOpen(false)} />}>
           <LazyBatchModal nodes={nodes} onClose={() => setBatchOpen(false)} onChanged={() => void refresh({ force: true })} />
         </Suspense>
       )}
@@ -459,15 +508,20 @@ export function ConsoleApp({
   );
 }
 
-function LoadingModal({ title }: { title: string }) {
+function LoadingModal({ title, onCancel }: { title: string; onCancel: () => void }) {
   return (
-    <ModalShell className="small" onClose={() => undefined}>
+    <ModalShell className="small" onClose={onCancel}>
       <div className="modal-header">
         <div>
           <h2>{title}</h2>
         </div>
       </div>
       <div className="loading-state">请稍候...</div>
+      <div className="button-row confirm-actions">
+        <button className="secondary-button" type="button" data-modal-focus onClick={onCancel}>
+          取消
+        </button>
+      </div>
     </ModalShell>
   );
 }

@@ -14,6 +14,7 @@ import httpx
 
 from .config import GatewayRuntimeConfig, ReceiverEndpointConfig, ddns_v2_api_path
 from .ddns_receiver import ddns_signature, normalize_ipv4
+from . import ddns_tcp
 
 
 LOG = logging.getLogger(__name__)
@@ -105,6 +106,9 @@ async def get_public_ipv4(urls: tuple[str, ...], client: httpx.AsyncClient, *, t
 
 def ddns_endpoint(receiver: ReceiverEndpointConfig) -> str:
     host = f"[{receiver.host}]" if ":" in receiver.host else receiver.host
+    if receiver.transport == "tcp":
+        suffix = "/v2" if receiver.protocol_version == 2 else ""
+        return f"tcp://{host}:{receiver.ddns_api_port_wan}{suffix}"
     path = ddns_v2_api_path(receiver.api_path) if receiver.protocol_version == 2 else receiver.api_path
     return f"http://{host}:{receiver.ddns_api_port_wan}{path}"
 
@@ -152,6 +156,7 @@ class ProxyDDNSService:
             }
             for id_, target in targets.items()
         }
+        self._state["last_error"] = None
         if targets:
             self._task = asyncio.create_task(self._run())
 
@@ -204,6 +209,31 @@ class ProxyDDNSService:
         try:
             if target.ddns_api_port_wan is None or not target.token:
                 raise ValueError("receiver WAN port and token are required")
+            if target.transport == "tcp":
+                envelope = await ddns_tcp.exchange_tcp(
+                    target.host, target.ddns_api_port_wan, token=target.token,
+                    op="ddns_v2" if v2 else "ddns_v1", body=json.loads(body),
+                    timeout=self._settings.request_timeout_seconds,
+                )
+                if envelope["status"] != 200:
+                    raise ValueError(f"TCP {envelope['status']}: {envelope.get('detail', 'receiver error')}")
+                result = envelope["body"]
+                if v2:
+                    _, sources = parse_ddns_v2_response(
+                        json.dumps(result, separators=(",", ":")).encode("utf-8"),
+                        expected_action="upsert", expected_source_id=self._source_id, expected_ip=ip,
+                    )
+                elif result.get("ok") is not True or result.get("ip") != ip:
+                    raise ValueError("invalid v1 receiver response")
+                else:
+                    state.update(status="synced", synced_ip=ip, last_synced_at=time.time(),
+                                 last_error=None, active_sources=None)
+                    return
+                state.update(
+                    status="synced", synced_ip=ip, last_synced_at=time.time(), last_error=None,
+                    active_sources=sources,
+                )
+                return
             headers = {"Content-Type": "application/json", **ddns_auth_headers(target, body)}
             if v2:
                 headers["Accept-Encoding"] = "identity"
@@ -226,7 +256,7 @@ class ProxyDDNSService:
                     _, sources = parse_ddns_v2_response(
                         data, expected_action="upsert", expected_source_id=self._source_id, expected_ip=ip,
                     )
-        except (httpx.HTTPStatusError, httpx.RequestError, httpx.InvalidURL, ValueError, TimeoutError) as exc:
+        except (httpx.HTTPStatusError, httpx.RequestError, httpx.InvalidURL, OSError, ValueError, TimeoutError) as exc:
             if isinstance(exc, httpx.HTTPStatusError):
                 error = f"HTTP {exc.response.status_code}"
             else:

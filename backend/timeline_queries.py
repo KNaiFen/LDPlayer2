@@ -322,21 +322,29 @@ class TimelineQueries:
         self,
         candidates: list[dict[str, Any]],
         target_times: list[datetime],
+        node_ref: tuple[str, int] | None = None,
     ) -> dict[str, Any] | None:
-        best_item: dict[str, Any] | None = None
-        best_delta: float | None = None
-        for target_time in target_times:
-            for item in candidates:
-                captured_at = _parse_iso_datetime(str(item.get("captured_at") or ""))
-                if captured_at is None:
-                    continue
-                delta = abs((captured_at - target_time).total_seconds())
-                if delta > self.nearby_detection_seconds:
-                    continue
-                if best_delta is None or delta < best_delta:
-                    best_delta = delta
-                    best_item = item
-        return best_item
+        ranked: list[tuple[float, int, int, dict[str, Any]]] = []
+        for order, item in enumerate(candidates):
+            captured_at = _parse_iso_datetime(str(item.get("captured_at") or ""))
+            if captured_at is None:
+                continue
+            delta, target_order = min(
+                (abs((captured_at - target_time).total_seconds()), target_order)
+                for target_order, target_time in enumerate(target_times)
+            )
+            if delta <= self.nearby_detection_seconds:
+                ranked.append((delta, target_order, order, item))
+        ranked.sort(key=lambda row: row[:3])
+        if not ranked:
+            return None
+        if not ranked[0][3].get("_disk_unverified"):
+            return ranked[0][3]
+        if node_ref is None:
+            return None
+        return self.core_registry.find_existing_event_preview_history_item(
+            node_ref[0], node_ref[1], [item for _, _, _, item in ranked],
+        )
 
     def _batch_event_preview_history_items(
         self,
@@ -360,7 +368,9 @@ class TimelineQueries:
         start_at = min(all_targets) - timedelta(seconds=self.nearby_detection_seconds)
         end_at = max(all_targets) + timedelta(seconds=self.nearby_detection_seconds)
         try:
-            grouped = self.core_registry.list_event_preview_history_for_nodes_between(refs, start_at, end_at)
+            grouped = self.core_registry.list_event_preview_history_for_nodes_between(
+                refs, start_at, end_at, include_missing=True,
+            )
         except Exception as error:
             log.warning(f"failed to look up related event previews: {error}")
             return {}
@@ -370,7 +380,7 @@ class TimelineQueries:
             ref = _stuck_preview_node_ref(event)
             if ref is None:
                 continue
-            results[key] = self._nearest_preview_history_item(grouped.get(ref, []), target_times)
+            results[key] = self._nearest_preview_history_item(grouped.get(ref, []), target_times, ref)
         return results
 
     def _select_nearby_run_context(self, event: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any]:

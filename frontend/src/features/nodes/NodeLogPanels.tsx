@@ -20,6 +20,7 @@ export function NodeEventsPanel({
   loadingMore,
   onLoadMore,
   liveUpdates = false,
+  privacyMode = false,
 }: {
   events: NodeTimelineEvent[];
   error: string;
@@ -27,6 +28,7 @@ export function NodeEventsPanel({
   loadingMore: boolean;
   onLoadMore: () => void;
   liveUpdates?: boolean;
+  privacyMode?: boolean;
 }) {
   return (
     <section className="node-log-panel node-events-panel">
@@ -53,7 +55,7 @@ export function NodeEventsPanel({
                   {event.timeline_kind && <span>{nodeTimelineKindText(event.timeline_kind)}</span>}
                   {screenshotText && <span>截图 {screenshotText}</span>}
                 </div>
-                <p>{nodeTimelineEventDisplayText(event)}</p>
+                <p>{nodeTimelineEventDisplayText(event, { privacyMode })}</p>
               </div>
             );
           })}

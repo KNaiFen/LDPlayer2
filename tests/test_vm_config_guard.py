@@ -298,6 +298,15 @@ class CoreGuardTests(unittest.IsolatedAsyncioTestCase):
     async def test_unmanaged_reboot_precheck_releases_gate_and_preserves_running_vm(self):
         self.rows[1] = replace(self.rows[1], android_started=True)
         self.agent.runtime.shutdown = AsyncMock()
+        tasks = [asyncio.create_task(asyncio.Event().wait()) for _ in range(2)]
+        self.agent._boot_flow_tasks[1], self.agent._signal_watch_tasks[1] = tasks
+
+        async def cleanup():
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        self.addAsyncCleanup(cleanup)
         socket = SimpleNamespace(send=AsyncMock())
         await self.agent._process_command_message(socket, {
             "command": "reboot", "payload": {"node_id": 1}, "request_id": "guard-test",
@@ -309,6 +318,9 @@ class CoreGuardTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(1, self.agent.ops.gate._regular)
         self.assertFalse(self.agent.ops.gate._watchers)
         self.agent.runtime.shutdown.assert_not_awaited()
+        self.assertIs(self.agent._boot_flow_tasks[1], tasks[0])
+        self.assertIs(self.agent._signal_watch_tasks[1], tasks[1])
+        self.assertTrue(all(not task.done() and not task.cancelling() for task in tasks))
 
     async def test_reboot_samples_again_and_restores_after_shutdown(self):
         original = self.fx.write()
@@ -388,6 +400,10 @@ class CoreGuardTests(unittest.IsolatedAsyncioTestCase):
             return ""
 
         self.agent.runtime.run = run
+        async def launch(node_id, **_kwargs):
+            self.rows[node_id] = replace(self.rows[node_id], android_started=True)
+
+        self.agent.runtime.launch = AsyncMock(side_effect=launch)
         params = {"sha256": "fixture", "size_bytes": 1, "check_or_enable_root": True,
                   "confirm_enable_instance_root": True}
         entry = {"kind": "apk_install", "target": 1, "cancel_requested": False}
@@ -396,6 +412,7 @@ class CoreGuardTests(unittest.IsolatedAsyncioTestCase):
               patch("ldplayer2_core.guest_maintenance.GuestMaintenance.shell", new=AsyncMock(return_value="1")),
               patch("ldplayer2_core.guest_maintenance.GuestMaintenance.install", new=AsyncMock(return_value={"ok": True}))):
             self.assertTrue((await ops._guest_artifact(entry, params, gate))["ok"])
+        self.agent.runtime.launch.assert_awaited_once_with(1, hidden=True, skip_config_guard=True)
         row = self.guard.inspect(1)["items"][0]
         self.assertEqual((row["status"], row["restore_count"]), ("healthy", 1))
         blob = (self.guard.blobs / f"{row['blob_sha256']}.config").read_bytes()

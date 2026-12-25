@@ -37,6 +37,7 @@ class NodeActor:
         stability_event_recorder: Callable[[str, str, int, datetime], None] | None = None,
         core_available: Callable[[str], bool] | None = None,
         admission: UnifiedAdmission | None = None,
+        memory_run_context_recorder: Callable[[EmulatorNode, str, str | None], None] | None = None,
     ) -> None:
         self.node = node
         self.commands = commands
@@ -48,6 +49,7 @@ class NodeActor:
         self._stability_event_recorder = stability_event_recorder
         self._core_available = core_available
         self.admission = admission
+        self._memory_run_context_recorder = memory_run_context_recorder
         self.queue: asyncio.Queue[NodeEvent] = asyncio.Queue()
         self.worker_task: asyncio.Task | None = None
         self.state = NodeState.RUNNING if node.status else NodeState.IDLE
@@ -397,17 +399,25 @@ class NodeActor:
         self.state = NodeState.STOPPING
         self.current_action = mode.value if isinstance(mode, Mode) else str(mode)
         started_at = self.node.start_times
+        prior_run_seconds = self.node.accumulated_run_seconds
         was_running = self.node.status
         pre_quit_reboot_count = self.node.current_reboot_count
         pre_quit_require_success = self.node.run_require_success
         pre_quit_run_source = self.node.run_source
         runtime_context = self.node.runtime_metric_context()
         reason = event.payload.get("reason")
+        if self._memory_run_context_recorder is not None:
+            outcome = ("timeout" if reason == "timeout" else "manual" if event.payload.get("event_source") == "manual"
+                       else "clean_success" if mode == Mode.Quit_Good else "unknown")
+            context = runtime_context or self._runtime_context_from_event(event) or {}
+            self._memory_run_context_recorder(self.node, outcome, context.get("plan_id"))
         def confirmed() -> None:
             if on_confirmed := event.payload.get("on_confirmed"):
                 on_confirmed()
             now = datetime.now()
-            run_seconds = int(now.timestamp() - started_at) if started_at else 0
+            run_seconds = int(prior_run_seconds + (
+                max(0.0, now.timestamp() - started_at) if started_at is not None else 0.0
+            ))
             outcome = None
             if mode == Mode.Quit_Good:
                 outcome = "success"
@@ -467,6 +477,9 @@ class NodeActor:
         previous_state = self.state
         self.state = NodeState.REBOOTING
         self.current_action = mode.value if isinstance(mode, Mode) else str(mode)
+        if self._memory_run_context_recorder is not None:
+            context = self.node.runtime_metric_context() or self._runtime_context_from_event(event) or {}
+            self._memory_run_context_recorder(self.node, "reboot", context.get("plan_id"))
         def confirmed() -> None:
             now = datetime.now()
             self._emit_stability_event("reboot", self.node.current_reboot_count, now)
@@ -478,7 +491,10 @@ class NodeActor:
                 proxy["proxy_route"] = event.payload.get("proxy_route_snapshot") or ProxyRouteSnapshot()
             self._record_metrics("reboot", self.metrics.record_reboot, self.node.key, when=now, **proxy)
 
-        deferred = await self.node.reboot(self.commands, mode=mode, runtime=self.runtime, on_confirmed=confirmed)
+        deferred = await self.node.reboot(
+            self.commands, mode=mode, runtime=self.runtime, on_confirmed=confirmed,
+            extend_deadline=event.payload.get("reason") != "boot_flow_failed",
+        )
         if deferred:
             self.state = previous_state
             return deferred

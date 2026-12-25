@@ -34,6 +34,7 @@ import {
   PROXY_MONITOR_TARGET_PRESETS,
   PROXY_PROBE_MODES,
   PROXY_RECEIVER_PROTOCOL_OPTIONS,
+  PROXY_RECEIVER_TRANSPORT_OPTIONS,
   resolvePortPrimaryAssignment,
   validateMonitorTargetHost,
   validateSsClientHost,
@@ -362,13 +363,16 @@ function SharedReceiversEditor({
           const refs = receiverRefs[receiver.id] ?? [];
           const activeDdnsCores = receiverDdnsBindings[receiver.id] ?? [];
           const conflicts = collectReceiverDdnsConflicts(receiver, activeDdnsCores);
+          const transport = receiver.transport === "tcp" ? "tcp" : "http";
+          const isTcp = transport === "tcp";
+          const transportLabel = isTcp ? "明文 TCP" : "HTTP";
           return (
             <article className="config-card" key={draftRowKey(receiver)}>
               <div className="config-card-header">
                 <div>
                   <strong>{receiver.name || receiver.id || "未命名 Receiver"}</strong>
                   <span className="mono">
-                    {receiver.id} · v{receiver.protocol_version} · {receiver.host || "未填主机"} · 关联出口 {refs.length} 个
+                    {receiver.id} · v{receiver.protocol_version} · {transportLabel} · {receiver.host || "未填主机"} · 关联出口 {refs.length} 个
                     {activeDdnsCores.length > 0
                       ? ` · DDNS 来源：${activeDdnsCores.map((item) => `${item.coreId}(${item.sourceId || "未设"})`).join("、")}`
                       : " · DDNS 来源：暂无"}
@@ -401,32 +405,52 @@ function SharedReceiversEditor({
                 </div>
               )}
               <div className="settings-form-grid three">
-                <TextField
-                  label="名称"
-                  value={receiver.name}
-                  placeholder="例如：香港 VPS 1"
-                  onChange={(value) => updateReceiver(index, { name: value })}
-                />
-                <TextField
-                  label="主机地址"
-                  value={receiver.host}
-                  placeholder="例如 203.0.113.10"
-                  onChange={(value) => updateReceiver(index, { host: value })}
-                />
-                <label className="field-line compact-field">
-                  协议版本
-                  <select
-                    value={String(receiver.protocol_version === 2 ? 2 : 1)}
-                    onChange={(event) => updateReceiver(index, { protocol_version: Number(event.target.value) === 2 ? 2 : 1 })}
-                  >
-                    {PROXY_RECEIVER_PROTOCOL_OPTIONS.map((option) => (
-                      <option key={option.value} value={String(option.value)}>{option.label}</option>
-                    ))}
-                  </select>
-                </label>
+                <div className="proxy-receiver-pair-row">
+                  <TextField
+                    label="名称"
+                    value={receiver.name}
+                    placeholder="例如：香港 VPS 1"
+                    onChange={(value) => updateReceiver(index, { name: value })}
+                  />
+                  <TextField
+                    label="主机地址"
+                    value={receiver.host}
+                    placeholder="例如 203.0.113.10"
+                    onChange={(value) => updateReceiver(index, { host: value })}
+                  />
+                </div>
+                <div className="proxy-receiver-pair-row">
+                  <label className="field-line compact-field">
+                    协议版本
+                    <select
+                      value={String(receiver.protocol_version === 2 ? 2 : 1)}
+                      onChange={(event) => updateReceiver(index, { protocol_version: Number(event.target.value) === 2 ? 2 : 1 })}
+                    >
+                      {PROXY_RECEIVER_PROTOCOL_OPTIONS.map((option) => (
+                        <option key={option.value} value={String(option.value)}>{option.label}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="field-line compact-field">
+                    传输模式
+                    <select
+                      value={transport}
+                      onChange={(event) => updateReceiver(index, { transport: event.target.value === "tcp" ? "tcp" : "http" })}
+                    >
+                      {PROXY_RECEIVER_TRANSPORT_OPTIONS.map((option) => (
+                        <option key={option.value} value={option.value}>{option.label}</option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
                 {receiver.protocol_version === 2 && (
                   <div className="proxy-receiver-v2-hint" role="note">
                     切换至 v2 前请先升级该 VPS 上的 Receiver 与所有引用它的 Core/网关；零断流迁移请先仅保持原 Core 启用 DDNS 完成首次 v2 登记后再开启其余 Core，并确保各共享 Core 使用不同的 <code className="mono">source_id</code>。
+                  </div>
+                )}
+                {isTcp && (
+                  <div className="proxy-receiver-tcp-hint" role="note">
+                    纯明文 TCP 无加密，用于规避部分机房/VPS 的 HTTP 建站拦截。切换前请先升级后端与 Core，保存后重新导出配置并部署到 VPS；以下 HTTP 专属字段仅在 HTTP 模式生效，切换时保留原值不清空。
                   </div>
                 )}
                 <OptionalPortField
@@ -441,7 +465,13 @@ function SharedReceiversEditor({
                   placeholder="例如 9051"
                   onChange={(value) => updateReceiver(index, { ddns_api_port_wan: value })}
                 />
-                <div className="core-token-control">
+                <DecimalField
+                  label="最大时钟偏差（秒）"
+                  value={receiver.max_clock_skew_seconds}
+                  min={1}
+                  onChange={(value) => updateReceiver(index, { max_clock_skew_seconds: value })}
+                />
+                <div className="core-token-control proxy-receiver-token-row">
                   <TextField
                     label={receiver.token_configured ? "新 DDNS Token" : "DDNS Token"}
                     type="password"
@@ -462,32 +492,35 @@ function SharedReceiversEditor({
                     <span className="core-token-fingerprint">已配置 · 指纹 {receiver.token_fingerprint}</span>
                   )}
                 </div>
-                <TextField
-                  label="签名请求头"
-                  value={receiver.header_name}
-                  onChange={(value) => updateReceiver(index, { header_name: value })}
-                />
-                <TextField
-                  label="时间戳请求头"
-                  value={receiver.timestamp_header_name}
-                  onChange={(value) => updateReceiver(index, { timestamp_header_name: value })}
-                />
-                <DecimalField
-                  label="最大时钟偏差（秒）"
-                  value={receiver.max_clock_skew_seconds}
-                  min={1}
-                  onChange={(value) => updateReceiver(index, { max_clock_skew_seconds: value })}
-                />
-                <TextField
-                  label="DDNS 同步路径"
-                  value={receiver.api_path}
-                  onChange={(value) => updateReceiver(index, { api_path: value })}
-                />
-                <TextField
-                  label="探针检测路径"
-                  value={receiver.monitor_probe_path}
-                  onChange={(value) => updateReceiver(index, { monitor_probe_path: value })}
-                />
+                <div className={`proxy-receiver-http-fields ${isTcp ? "is-inactive" : ""}`.trim()}>
+                  {isTcp && (
+                    <div className="proxy-receiver-http-fields-note mono">
+                      HTTP 专属参数（仅 HTTP 模式生效 · 已保留原值）
+                    </div>
+                  )}
+                  <div className="proxy-receiver-http-fields-grid">
+                    <TextField
+                      label={isTcp ? "签名请求头（仅 HTTP 模式生效）" : "签名请求头"}
+                      value={receiver.header_name}
+                      onChange={(value) => updateReceiver(index, { header_name: value })}
+                    />
+                    <TextField
+                      label={isTcp ? "时间戳请求头（仅 HTTP 模式生效）" : "时间戳请求头"}
+                      value={receiver.timestamp_header_name}
+                      onChange={(value) => updateReceiver(index, { timestamp_header_name: value })}
+                    />
+                    <TextField
+                      label={isTcp ? "DDNS 同步路径（仅 HTTP 模式生效）" : "DDNS 同步路径"}
+                      value={receiver.api_path}
+                      onChange={(value) => updateReceiver(index, { api_path: value })}
+                    />
+                    <TextField
+                      label={isTcp ? "探针检测路径（仅 HTTP 模式生效）" : "探针检测路径"}
+                      value={receiver.monitor_probe_path}
+                      onChange={(value) => updateReceiver(index, { monitor_probe_path: value })}
+                    />
+                  </div>
+                </div>
               </div>
             </article>
           );

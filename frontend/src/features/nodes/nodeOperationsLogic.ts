@@ -5,8 +5,18 @@ import type {
 } from "../../types";
 
 export const NODE_OPERATIONS_POLL_MS = 1500;
+export const NODE_OPERATIONS_POLL_ERROR_THRESHOLD = 2;
+export const NODE_OPERATIONS_SYNC_ERROR_TEXT = "操作状态同步中断，正在重试";
+export const NODE_OPERATION_LOST_ERROR_CODE = "operation_state_lost";
+export const NODE_OPERATION_LOST_MESSAGE = "后端已重启或记录已过期，状态未知，请确认节点状态";
+export const NODE_OPERATION_SUBMIT_TIMEOUT_MESSAGE = "提交超时，结果未知，请稍后刷新确认";
 const DISMISSED_STORAGE_KEY = "ldplayer2.console.dismissedNodeOps";
 const MAX_DISMISSED_IDS = 100;
+
+export function isRequestTimeoutError(error: unknown): boolean {
+  return (typeof DOMException !== "undefined" && error instanceof DOMException && error.name === "TimeoutError")
+    || (error instanceof Error && error.name === "TimeoutError");
+}
 
 export function isNodeOperationActive(op: Pick<NodeOperationRecord, "status">): boolean {
   return op.status === "queued" || op.status === "running";
@@ -53,7 +63,7 @@ export function mergeSingleNodeOperation(
 export function reconcileNodeOperations(
   current: readonly NodeOperationRecord[],
   incoming: readonly NodeOperationRecord[],
-  options: { preserveMissingActive?: boolean } = {},
+  options: { preserveMissingActive?: boolean; nowIso?: string } = {},
 ): { operations: NodeOperationRecord[]; settled: NodeOperationRecord[] } {
   const previousById = new Map(current.map((item) => [item.op_id, item]));
   const incomingById = new Map(incoming.map((item) => [item.op_id, item]));
@@ -68,11 +78,25 @@ export function reconcileNodeOperations(
     merged.push(item);
   }
 
-  if (options.preserveMissingActive) {
-    for (const previous of current) {
-      if (isNodeOperationActive(previous) && !incomingById.has(previous.op_id)) {
+  for (const previous of current) {
+    if (incomingById.has(previous.op_id)) continue;
+    if (isNodeOperationActive(previous)) {
+      if (options.preserveMissingActive) {
         merged.push(previous);
+      } else {
+        const lostOp: NodeOperationRecord = {
+          ...previous,
+          status: "failed",
+          phase: "状态失联",
+          error_code: NODE_OPERATION_LOST_ERROR_CODE,
+          error: NODE_OPERATION_LOST_MESSAGE,
+          finished_at: options.nowIso ?? new Date().toISOString(),
+        };
+        merged.push(lostOp);
+        settled.push(lostOp);
       }
+    } else if (previous.error_code === NODE_OPERATION_LOST_ERROR_CODE) {
+      merged.push(previous);
     }
   }
 

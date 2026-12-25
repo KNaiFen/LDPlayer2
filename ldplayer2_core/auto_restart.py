@@ -130,11 +130,8 @@ def consume_backend_restart_marker(
 
 
 def load_auto_restart_settings(role: str, settings_path: str | Path) -> AutoRestartSettings:
-    try:
-        raw = json.loads(Path(settings_path).read_text(encoding="utf-8-sig"))
-    except FileNotFoundError:
-        return AutoRestartSettings()
-    except json.JSONDecodeError:
+    raw = _load_supervisor_config(settings_path)
+    if raw is None:
         return AutoRestartSettings()
     if role == "backend":
         console = raw.get("console") if isinstance(raw.get("console"), dict) else {}
@@ -155,6 +152,40 @@ def load_auto_restart_settings(role: str, settings_path: str | Path) -> AutoRest
             ),
         )
     raise ValueError(f"unknown supervisor role: {role}")
+
+
+def _load_supervisor_config(settings_path: str | Path, *, role: str | None = None) -> dict[str, Any] | None:
+    primary = Path(settings_path)
+    failures = []
+    found = False
+    for candidate in (primary, primary.with_name(primary.name + ".last-good")):
+        try:
+            content = candidate.read_text(encoding="utf-8-sig")
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            found = True
+            failures.append(type(error).__name__)
+            continue
+        found = True
+        try:
+            raw = json.loads(content)
+        except (UnicodeError, json.JSONDecodeError) as error:
+            failures.append(type(error).__name__)
+            continue
+        if not isinstance(raw, dict):
+            failures.append("configuration is not an object")
+            continue
+        if role == "core":
+            try:
+                validate_core_id(raw["core_id"])
+            except (KeyError, TypeError, ValueError) as error:
+                failures.append(type(error).__name__)
+                continue
+        return raw
+    if not found:
+        return None
+    raise ValueError(f"unable to read valid supervisor settings ({', '.join(failures)})")
 
 
 def _boolean_or_default(value: Any, *, default: bool) -> bool:
@@ -255,20 +286,22 @@ class ProcessSupervisor:
         self._proxy_started_at = 0.0
         self._proxy_failures = 0
         self._proxy_snapshot: dict[str, int] | None = None
+        self._last_auto_restart_settings = AutoRestartSettings()
+        self._settings_read_error: str | None = None
 
     def _core_id(self) -> str:
-        try:
-            raw = json.loads(self.settings_path.read_text(encoding="utf-8-sig"))
-            return validate_core_id(raw["core_id"])
-        except (OSError, ValueError, KeyError, TypeError):
-            return "default"
+        raw = _load_supervisor_config(self.settings_path, role="core")
+        if raw is None:
+            raise ValueError("cannot determine Core ID: supervisor settings are missing")
+        return validate_core_id(raw["core_id"])
 
     def run(self) -> int:
         self._install_signal_handlers()
         with ExitStack() as resources:
             if self.role == "core":
-                self.core_id = self._core_id()
-                self.proxy_data_dir = self.settings_path.parent.resolve() / "data" / "proxy" / self.core_id
+                if self._lock_core_instance or self._enable_proxy:
+                    self.core_id = self._core_id()
+                    self.proxy_data_dir = self.settings_path.parent.resolve() / "data" / "proxy" / self.core_id
                 if self._lock_core_instance:
                     lock_path = self.root / "data" / f"core_supervisor_{self.core_id}.lock"
                     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -294,6 +327,11 @@ class ProcessSupervisor:
                         self._warn(f"could not create Windows Job Object: {error}")
                 else:
                     self._process_groups = True
+            try:
+                self._last_auto_restart_settings = load_auto_restart_settings(self.role, self.settings_path)
+            except (OSError, ValueError) as error:
+                self._settings_read_error = f"{type(error).__name__}: {error}"
+                self._warn(f"could not read initial supervisor settings; keeping defaults: {self._settings_read_error}")
             resources.callback(self._stop_children)
             self._start_child()
             while not self._stopping:
@@ -316,7 +354,15 @@ class ProcessSupervisor:
                     self._proxy_snapshot is not None or (self.root / "run_proxy_gateway.py").is_file()
                 ):
                     self._tick_proxy()
-                settings = load_auto_restart_settings(self.role, self.settings_path)
+                try:
+                    self._last_auto_restart_settings = load_auto_restart_settings(self.role, self.settings_path)
+                    self._settings_read_error = None
+                except (OSError, ValueError) as error:
+                    detail = f"{type(error).__name__}: {error}"
+                    if detail != self._settings_read_error:
+                        self._warn(f"could not refresh supervisor settings; keeping last valid settings: {detail}")
+                        self._settings_read_error = detail
+                settings = self._last_auto_restart_settings
                 if self._debounce.should_restart(
                     scan_source_mtimes(self.root, self.role), enabled=settings.enabled,
                     debounce_seconds=settings.debounce_seconds,

@@ -24,6 +24,7 @@ import {
   fetchProxyOverview,
   fetchRuntimeMetrics,
   formatHttpErrorMessage,
+  isAbortError,
   previewProxyBindings,
   setNodeWindows,
   updateProxyBindingRoutes,
@@ -97,6 +98,7 @@ import {
   formatConfigGuardError,
   formatConfigGuardFlags,
   formatConfigGuardSpec,
+  isConfigGuardRestoreBlockedByRunning,
   resolveConfigGuardBannerMeta,
   resolveConfigGuardReasonLabel,
   summarizeConfigGuardActionResult,
@@ -106,6 +108,8 @@ import { nodeIdentity, syncWindowsFromNode } from "./utils";
 import {
   formatOperationElapsed,
   isNodeOperationActive,
+  isRequestTimeoutError,
+  NODE_OPERATION_SUBMIT_TIMEOUT_MESSAGE,
   nodeOperationActionLabel,
   nodeOperationPhaseLabel,
   nodeOperationSquareTone,
@@ -114,6 +118,7 @@ import type { SubmitNodeOperationPayload, SubmitNodeOperationResult } from "./us
 
 type NodeDetailTab = "overview" | "runtime" | "logs";
 type NodeLogSubTab = "events" | "detection";
+const DETAIL_RUNTIME_METRICS_REFRESH_MS = 30000;
 
 export function NodeModal({
   node,
@@ -158,6 +163,8 @@ export function NodeModal({
   const [submittingAction, setSubmittingAction] = useState<NodeOperationAction | "">("");
   const [operationNowMs, setOperationNowMs] = useState(() => Date.now());
   const [error, setError] = useState("");
+  const [conflictNotice, setConflictNotice] = useState("");
+  const [screenshotRefreshNonce, setScreenshotRefreshNonce] = useState(0);
   const [pendingAction, setPendingAction] = useState<NodeAction | null>(null);
   const [actionImpact, setActionImpact] = useState<NodeActionImpact | null>(null);
   const [actionImpactError, setActionImpactError] = useState("");
@@ -175,13 +182,20 @@ export function NodeModal({
   const [livePreviewOpen, setLivePreviewOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<NodeDetailTab>("overview");
   const [activeLogTab, setActiveLogTab] = useState<NodeLogSubTab>("events");
+  const [pageVisible, setPageVisible] = useState(() => (
+    typeof document === "undefined" ? true : document.visibilityState === "visible"
+  ));
   const [coreProxyEnabled, setCoreProxyEnabled] = useState(false);
   const [coreAvailableSlots, setCoreAvailableSlots] = useState<ProxySlotBindingConfig[]>([]);
   const [routeSwitchOpen, setRouteSwitchOpen] = useState(false);
   const [opsCreatorMode, setOpsCreatorMode] = useState<OpsCreatorMode | null>(null);
   const [proxyNotice, setProxyNotice] = useState("");
+  const nodeStateRef = useRef(nodeState);
+  nodeStateRef.current = nodeState;
   const nodeRuntimeMetricsRangeRef = useRef(nodeRuntimeMetricsRange);
   const runtimeMetricsRequestIdRef = useRef(0);
+  const runtimeMetricsControllerRef = useRef<AbortController | null>(null);
+  const nodeEventsLoadedAtRef = useRef(0);
   const detailRequestGenerationRef = useRef(0);
   const windowsEditVersionRef = useRef(0);
   const trackedActiveOpIdRef = useRef<string | null>(null);
@@ -240,6 +254,9 @@ export function NodeModal({
     previousOpRef.current = candidate ? { opId: candidate.op_id, status: candidate.status } : null;
     if (!settledHere) return undefined;
     trackedActiveOpIdRef.current = null;
+    if (candidate?.action === "screenshot") {
+      setScreenshotRefreshNonce((nonce) => nonce + 1);
+    }
     let cancelled = false;
     const detailGeneration = detailRequestGenerationRef.current;
     void fetchNode(node)
@@ -257,38 +274,41 @@ export function NodeModal({
   }, [activeOperation, latestOperation, node]);
 
   useEffect(() => {
+    const handleVisibilityChange = () => setPageVisible(document.visibilityState === "visible");
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      runtimeMetricsControllerRef.current?.abort();
+      runtimeMetricsControllerRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!pageVisible) return undefined;
     let cancelled = false;
     let detailRequestInFlight = false;
+    let activeController: AbortController | null = null;
 
     async function loadNodeSilently() {
       if (detailRequestInFlight) return;
       detailRequestInFlight = true;
+      const controller = new AbortController();
+      activeController = controller;
       const detailGeneration = detailRequestGenerationRef.current;
-      const range = nodeRuntimeMetricsRangeRef.current;
-      const requestId = ++runtimeMetricsRequestIdRef.current;
       try {
-        const [nodeResult, previewHealthResult, runtimeMetricsResult] = await Promise.allSettled([
-          fetchNode(node),
-          fetchPreviewHealth(),
-          fetchRuntimeMetrics(runtimeMetricsRequestParams(range)),
+        const [nodeResult, previewHealthResult] = await Promise.allSettled([
+          fetchNode(node, controller.signal),
+          fetchPreviewHealth(controller.signal),
         ]);
-        if (cancelled) return;
+        if (cancelled || controller.signal.aborted) return;
         const nextNode = nodeResult.status === "fulfilled" ? nodeResult.value : null;
         if (nextNode && detailGeneration === detailRequestGenerationRef.current) setNodeState(nextNode);
         if (previewHealthResult.status === "fulfilled") {
           const targetNodeKey = nextNode?.node_key ?? node.node_key;
           setPreviewHealthState(previewHealthResult.value.nodes.find((item) => item.node_key === targetNodeKey) ?? null);
         }
-        if (requestId === runtimeMetricsRequestIdRef.current) {
-          if (runtimeMetricsResult.status === "fulfilled") {
-            setNodeRuntimeMetricsData(runtimeMetricsResult.value);
-            setNodeRuntimeMetricsError("");
-          } else {
-            setNodeRuntimeMetricsError("平均运行时长加载失败");
-          }
-          setNodeRuntimeMetricsLoading(false);
-        }
       } finally {
+        if (activeController === controller) activeController = null;
         detailRequestInFlight = false;
       }
     }
@@ -297,9 +317,55 @@ export function NodeModal({
     const timer = window.setInterval(() => void loadNodeSilently(), DETAIL_NODE_REFRESH_MS);
     return () => {
       cancelled = true;
+      activeController?.abort();
       window.clearInterval(timer);
     };
-  }, [node]);
+  }, [node, pageVisible]);
+
+  useEffect(() => {
+    if (activeTab !== "runtime" || !pageVisible) {
+      runtimeMetricsControllerRef.current?.abort();
+      runtimeMetricsControllerRef.current = null;
+      return undefined;
+    }
+    let cancelled = false;
+
+    async function loadRuntimeMetricsSilently() {
+      runtimeMetricsControllerRef.current?.abort();
+      const controller = new AbortController();
+      runtimeMetricsControllerRef.current = controller;
+      const range = nodeRuntimeMetricsRangeRef.current;
+      const requestId = ++runtimeMetricsRequestIdRef.current;
+      try {
+        const metrics = await fetchRuntimeMetrics(runtimeMetricsRequestParams(range), controller.signal);
+        if (!cancelled && !controller.signal.aborted && requestId === runtimeMetricsRequestIdRef.current) {
+          setNodeRuntimeMetricsData(metrics);
+          setNodeRuntimeMetricsError("");
+        }
+      } catch (err) {
+        if (cancelled || controller.signal.aborted || isAbortError(err)) return;
+        if (requestId === runtimeMetricsRequestIdRef.current) {
+          setNodeRuntimeMetricsError("平均运行时长加载失败");
+        }
+      } finally {
+        if (runtimeMetricsControllerRef.current === controller) {
+          runtimeMetricsControllerRef.current = null;
+        }
+        if (!cancelled && requestId === runtimeMetricsRequestIdRef.current) {
+          setNodeRuntimeMetricsLoading(false);
+        }
+      }
+    }
+
+    void loadRuntimeMetricsSilently();
+    const timer = window.setInterval(() => void loadRuntimeMetricsSilently(), DETAIL_RUNTIME_METRICS_REFRESH_MS);
+    return () => {
+      cancelled = true;
+      runtimeMetricsControllerRef.current?.abort();
+      runtimeMetricsControllerRef.current = null;
+      window.clearInterval(timer);
+    };
+  }, [activeTab, pageVisible]);
 
   const nodeCoreId = nodeState.core_id ?? "default";
   const targetNodeId = nodeState.node_id ?? nodeState.index;
@@ -340,21 +406,28 @@ export function NodeModal({
   }, [hasMappedProxy, nodeCoreId]);
 
   async function changeNodeRuntimeMetricsRange(range: RuntimeMetricsRange) {
+    runtimeMetricsControllerRef.current?.abort();
+    const controller = new AbortController();
+    runtimeMetricsControllerRef.current = controller;
     nodeRuntimeMetricsRangeRef.current = range;
     const requestId = ++runtimeMetricsRequestIdRef.current;
     setNodeRuntimeMetricsRange(range);
     setNodeRuntimeMetricsLoading(true);
     setNodeRuntimeMetricsError("");
     try {
-      const nextRuntimeMetrics = await fetchRuntimeMetrics(runtimeMetricsRequestParams(range));
-      if (requestId === runtimeMetricsRequestIdRef.current) {
+      const nextRuntimeMetrics = await fetchRuntimeMetrics(runtimeMetricsRequestParams(range), controller.signal);
+      if (!controller.signal.aborted && requestId === runtimeMetricsRequestIdRef.current) {
         setNodeRuntimeMetricsData(nextRuntimeMetrics);
       }
     } catch (err) {
+      if (controller.signal.aborted || isAbortError(err)) return;
       if (requestId === runtimeMetricsRequestIdRef.current) {
         setNodeRuntimeMetricsError(err instanceof Error ? err.message : "平均运行时长加载失败");
       }
     } finally {
+      if (runtimeMetricsControllerRef.current === controller) {
+        runtimeMetricsControllerRef.current = null;
+      }
       if (requestId === runtimeMetricsRequestIdRef.current) {
         setNodeRuntimeMetricsLoading(false);
       }
@@ -365,40 +438,45 @@ export function NodeModal({
     if (!pendingAction) {
       setActionImpact(null);
       setActionImpactError("");
-      return;
+      return undefined;
     }
+    const controller = new AbortController();
     let cancelled = false;
     setActionImpact(null);
     setActionImpactError("");
-    fetchNodeActionImpact(nodeState, pendingAction)
+    fetchNodeActionImpact(nodeStateRef.current, pendingAction, controller.signal)
       .then((impact) => {
-        if (!cancelled) setActionImpact(impact);
+        if (!cancelled && !controller.signal.aborted) setActionImpact(impact);
       })
       .catch((err) => {
-        if (!cancelled) setActionImpactError(err instanceof Error ? err.message : "影响预览加载失败");
+        if (!cancelled && !controller.signal.aborted && !isAbortError(err)) {
+          setActionImpactError(err instanceof Error ? err.message : "影响预览加载失败");
+        }
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
-  }, [nodeState, pendingAction]);
+  }, [nodeState.node_key, nodeState.state, pendingAction]);
 
   useEffect(() => {
+    const controller = new AbortController();
     let cancelled = false;
     setDetectionEvents([]);
     setDetectionEventsError("");
     setDetectionEventsHasMore(false);
     setDetectionEventsNextBefore(null);
     setDetectionEventsLoadingMore(false);
-    fetchDetectionEvents(nodeState, { limit: DETECTION_EVENTS_PAGE_SIZE })
+    fetchDetectionEvents(nodeStateRef.current, { limit: DETECTION_EVENTS_PAGE_SIZE }, controller.signal)
       .then((response) => {
-        if (!cancelled) {
+        if (!cancelled && !controller.signal.aborted) {
           setDetectionEvents(response.events);
           setDetectionEventsHasMore(response.has_more);
           setDetectionEventsNextBefore(response.next_before);
         }
       })
       .catch((err) => {
-        if (!cancelled) {
+        if (!cancelled && !controller.signal.aborted && !isAbortError(err)) {
           setDetectionEvents([]);
           setDetectionEventsHasMore(false);
           setDetectionEventsNextBefore(null);
@@ -407,24 +485,51 @@ export function NodeModal({
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [nodeState.node_key]);
 
   useEffect(() => {
     const controller = new AbortController();
-    let receivedInitialEvents = false;
-    let eventsRequestInFlight = false;
+    nodeEventsLoadedAtRef.current = 0;
     nodeEventFeedRef.current = EMPTY_NODE_EVENT_FEED;
     setNodeEventFeed(EMPTY_NODE_EVENT_FEED);
     setNodeEventsLoadingMore(false);
     setNodeEventsError("");
+
+    fetchNodeEvents(nodeStateRef.current, { limit: NODE_EVENTS_PAGE_SIZE }, controller.signal)
+      .then((response) => {
+        if (controller.signal.aborted) return;
+        nodeEventsLoadedAtRef.current = Date.now();
+        const { feed } = updateNodeEventFeed(nodeEventFeedRef.current, response, "poll");
+        nodeEventFeedRef.current = feed;
+        setNodeEventFeed(feed);
+        setNodeEventsError("");
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted && !isAbortError(err)) {
+          setNodeEventsError(err instanceof Error ? err.message : "最近事件加载失败");
+        }
+      });
+
+    return () => {
+      controller.abort();
+      olderNodeEventsRequest.current?.abort();
+      olderNodeEventsRequest.current = null;
+    };
+  }, [nodeState.node_key]);
+
+  useEffect(() => {
+    if (activeTab !== "logs" || !pageVisible) return undefined;
+    const controller = new AbortController();
+    let eventsRequestInFlight = false;
     async function loadEvents() {
       if (eventsRequestInFlight) return;
       eventsRequestInFlight = true;
       try {
-        const response = await fetchNodeEvents(nodeState, { limit: NODE_EVENTS_PAGE_SIZE }, controller.signal);
+        const response = await fetchNodeEvents(nodeStateRef.current, { limit: NODE_EVENTS_PAGE_SIZE }, controller.signal);
         if (controller.signal.aborted) return;
-        receivedInitialEvents = true;
+        nodeEventsLoadedAtRef.current = Date.now();
         const { feed, invalidateOlder } = updateNodeEventFeed(nodeEventFeedRef.current, response, "poll");
         if (invalidateOlder && olderNodeEventsRequest.current) {
           olderNodeEventsRequest.current.abort();
@@ -435,14 +540,17 @@ export function NodeModal({
         setNodeEventFeed(feed);
         setNodeEventsError("");
       } catch (err) {
-        if (!controller.signal.aborted && !receivedInitialEvents) {
+        if (!controller.signal.aborted && !isAbortError(err) && nodeEventFeedRef.current.events.length === 0) {
           setNodeEventsError(err instanceof Error ? err.message : "最近事件加载失败");
         }
       } finally {
         eventsRequestInFlight = false;
       }
     }
-    void loadEvents();
+    const elapsedSinceLoad = Date.now() - nodeEventsLoadedAtRef.current;
+    if (elapsedSinceLoad > 2000) {
+      void loadEvents();
+    }
     const timer = window.setInterval(() => void loadEvents(), SCREENSHOT_HISTORY_REFRESH_MS);
     return () => {
       controller.abort();
@@ -450,7 +558,7 @@ export function NodeModal({
       olderNodeEventsRequest.current = null;
       window.clearInterval(timer);
     };
-  }, [nodeState.node_key]);
+  }, [activeTab, nodeState.node_key, pageVisible]);
 
   async function loadOlderNodeEvents() {
     const next = nodeEventFeedRef.current.next;
@@ -531,10 +639,18 @@ export function NodeModal({
     const action = pendingAction;
     setSubmittingAction(action);
     setError("");
+    setConflictNotice("");
     try {
-      await onSubmitOperation(nodeState, { action });
+      const result = await onSubmitOperation(nodeState, { action });
+      if (result.alreadyInProgress) {
+        setConflictNotice("该节点已有操作正在执行，已接管显示");
+      }
     } catch (err) {
-      setError(formatHttpErrorMessage(err, "操作提交失败"));
+      setError(
+        isRequestTimeoutError(err)
+          ? NODE_OPERATION_SUBMIT_TIMEOUT_MESSAGE
+          : formatHttpErrorMessage(err, "操作提交失败"),
+      );
     } finally {
       setSubmittingAction("");
       setPendingAction(null);
@@ -545,10 +661,18 @@ export function NodeModal({
     if (nodeActionDisabled) return;
     setSubmittingAction("screenshot");
     setError("");
+    setConflictNotice("");
     try {
-      await onSubmitOperation(nodeState, { action: "screenshot" });
+      const result = await onSubmitOperation(nodeState, { action: "screenshot" });
+      if (result.alreadyInProgress) {
+        setConflictNotice("该节点已有操作正在执行，已接管显示");
+      }
     } catch (err) {
-      setError(formatHttpErrorMessage(err, "截图提交失败"));
+      setError(
+        isRequestTimeoutError(err)
+          ? NODE_OPERATION_SUBMIT_TIMEOUT_MESSAGE
+          : formatHttpErrorMessage(err, "截图提交失败"),
+      );
     } finally {
       setSubmittingAction("");
     }
@@ -708,17 +832,30 @@ export function NodeModal({
           </button>
         </div>
 
-        {(busy || error) && (
+        {(busy || error || conflictNotice) && (
           <div className="node-modal-feedback" aria-live="polite">
             {busy && <div className="node-modal-busy">正在执行：{busy}</div>}
+            {conflictNotice && (
+              <div className="node-modal-info-notice" role="status">
+                <span>{conflictNotice}</span>
+                <button
+                  className="node-op-bar-close"
+                  type="button"
+                  title="关闭提示"
+                  aria-label="关闭提示"
+                  onClick={() => setConflictNotice("")}
+                >
+                  <X size={13} aria-hidden="true" />
+                </button>
+              </div>
+            )}
             {error && <div className="form-error">{error}</div>}
           </div>
         )}
       </div>
 
       <div className="node-modal-body">
-        {activeTab === "overview" && (
-          <div className="node-modal-tab-panel">
+        <div className="node-modal-tab-panel" hidden={activeTab !== "overview"}>
             <div className="node-runtime-window-inline">
               <label>
                 <span>额外运行时间段限制</span>
@@ -736,7 +873,13 @@ export function NodeModal({
                 保存
               </button>
             </div>
-            <ScreenshotHistoryPanel node={nodeState} escapeRef={historyEscapeRef} />
+            <ScreenshotHistoryPanel
+              node={nodeState}
+              escapeRef={historyEscapeRef}
+              active={activeTab === "overview"}
+              refreshNonce={screenshotRefreshNonce}
+              privacyMode={privacyMode}
+            />
             <div className="detail-kv-groups tabular-nums">
               <section className="detail-kv-group">
                 <h3>调度与计划</h3>
@@ -803,6 +946,7 @@ export function NodeModal({
             <NodeConfigGuardSection
               coreId={nodeCoreId}
               nodeId={targetNodeId}
+              nodeRunning={nodeState.status}
               busy={busyFlag}
               onChanged={onChanged}
             />
@@ -852,7 +996,6 @@ export function NodeModal({
               </div>
             </section>
           </div>
-        )}
 
         {activeTab === "runtime" && (
           <div className="node-modal-tab-panel">
@@ -899,6 +1042,7 @@ export function NodeModal({
                 hasMore={nodeEventFeed.next !== null}
                 loadingMore={nodeEventsLoadingMore}
                 liveUpdates
+                privacyMode={privacyMode}
                 onLoadMore={() => void loadOlderNodeEvents()}
               />
             ) : (
@@ -979,11 +1123,13 @@ export function NodeModal({
 function NodeConfigGuardSection({
   coreId,
   nodeId,
+  nodeRunning,
   busy,
   onChanged,
 }: {
   coreId: string;
   nodeId: number;
+  nodeRunning: boolean;
   busy: boolean;
   onChanged: () => void;
 }) {
@@ -996,6 +1142,7 @@ function NodeConfigGuardSection({
   const [confirmState, setConfirmState] = useState<ConfigGuardConfirmState | null>(null);
   const mountedRef = useRef(true);
   const requestRef = useRef<AbortController | null>(null);
+  const prevNodeRunningRef = useRef<{ key: string; running: boolean }>({ key: `${coreId}:${nodeId}`, running: nodeRunning });
 
   useEffect(() => {
     mountedRef.current = true;
@@ -1026,11 +1173,27 @@ function NodeConfigGuardSection({
   }
 
   useEffect(() => {
+    prevNodeRunningRef.current = { key: `${coreId}:${nodeId}`, running: nodeRunning };
+    setInspect(null);
+    setError("");
     setDiffExpanded(false);
     setActionNotice(null);
     setConfirmState(null);
     void loadSingle();
   }, [coreId, nodeId]);
+
+  useEffect(() => {
+    const key = `${coreId}:${nodeId}`;
+    const prev = prevNodeRunningRef.current;
+    if (prev.key !== key) {
+      prevNodeRunningRef.current = { key, running: nodeRunning };
+      return;
+    }
+    if (prev.running !== nodeRunning) {
+      prevNodeRunningRef.current = { key, running: nodeRunning };
+      void loadSingle();
+    }
+  }, [coreId, nodeId, nodeRunning]);
 
   async function runGuardAction(action: VmConfigGuardAction) {
     if (mutating) return;
@@ -1067,6 +1230,7 @@ function NodeConfigGuardSection({
   const showEnroll = item ? canEnrollConfigGuardItem(item) : false;
   const showAdopt = item ? canAdoptConfigGuardItem(item) : false;
   const showRestore = item ? canRestoreConfigGuardItem(item) : false;
+  const restoreBlockedByRunning = item ? isConfigGuardRestoreBlockedByRunning(item) : false;
   const showReset = item ? canResetCircuitConfigGuardItem(item) : false;
   const showUnenroll = item ? canUnenrollConfigGuardItem(item) : false;
   const hasDiff = Boolean(item && item.diff && item.diff.length > 0);
@@ -1136,7 +1300,7 @@ function NodeConfigGuardSection({
             <div className="node-cg-inline-note">{item.warnings.join("；")}</div>
           )}
 
-          {(hasDiff || showEnroll || showAdopt || showRestore || showReset || showUnenroll) && (
+          {(hasDiff || showEnroll || showAdopt || showRestore || restoreBlockedByRunning || showReset || showUnenroll) && (
             <div className="node-cg-actions">
               {hasDiff && (
                 <button
@@ -1168,15 +1332,24 @@ function NodeConfigGuardSection({
                   接纳为新基线
                 </button>
               )}
-              {showRestore && (
+              {(showRestore || restoreBlockedByRunning) && (
                 <button
                   className="secondary-button ops-row-btn"
                   type="button"
-                  disabled={!canOperate}
-                  onClick={() => setConfirmState({ action: "restore", items: [item] })}
+                  disabled={!canOperate || restoreBlockedByRunning}
+                  title={restoreBlockedByRunning ? "需先停机后再恢复" : undefined}
+                  aria-label={restoreBlockedByRunning ? "恢复基线（需先停机后再恢复）" : undefined}
+                  onClick={() => {
+                    if (!restoreBlockedByRunning) {
+                      setConfirmState({ action: "restore", items: [item] });
+                    }
+                  }}
                 >
                   恢复基线
                 </button>
+              )}
+              {restoreBlockedByRunning && (
+                <span className="node-cg-meta">需先停机后再恢复</span>
               )}
               {showReset && (
                 <button
@@ -1399,26 +1572,35 @@ function NodeRouteSwitchModal({
   const previewRequestIdRef = useRef(0);
   const privacyModeRef = useRef(privacyMode);
   privacyModeRef.current = privacyMode;
+  const initialPolicyRef = useRef<{ strategy: ProxyAllocationStrategy; pinnedSlotId: string }>({
+    strategy: currentProxy.allocation_strategy ?? "",
+    pinnedSlotId: currentProxy.pinned_slot_id ?? "",
+  });
+  const loadedPolicyRef = useRef<{ strategy: ProxyAllocationStrategy; pinnedSlotId: string } | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
     let cancelled = false;
+    const initialStrategy = initialPolicyRef.current.strategy;
+    const initialPinned = initialPolicyRef.current.pinnedSlotId;
     setLoadingDetail(true);
     setDetailLoaded(false);
     setPreviewState(null);
     setError("");
+    loadedPolicyRef.current = null;
     void fetchProxyCoreDetail(coreId, controller.signal)
       .then((detail) => {
         if (cancelled) return;
         const enabledSlots = filterSelectableSlotsForRoutes(detail.config_summary?.slots ?? [], true);
+        const resolvedStrategy = detail.config_summary?.allocation_strategy ?? initialStrategy;
         setSlots(enabledSlots);
-        setDetailStrategy(detail.config_summary?.allocation_strategy ?? currentProxy.allocation_strategy ?? "");
-        const currentPinned = currentProxy.pinned_slot_id ?? "";
-        if (currentPinned && enabledSlots.some((slot) => slot.slot_id === currentPinned)) {
-          setSelectedSlotId(currentPinned);
+        setDetailStrategy(resolvedStrategy);
+        if (initialPinned && enabledSlots.some((slot) => slot.slot_id === initialPinned)) {
+          setSelectedSlotId(initialPinned);
         } else {
           setSelectedSlotId(enabledSlots[0]?.slot_id ?? "");
         }
+        loadedPolicyRef.current = { strategy: resolvedStrategy, pinnedSlotId: initialPinned };
         setDetailLoaded(true);
       })
       .catch((err) => {
@@ -1432,7 +1614,16 @@ function NodeRouteSwitchModal({
       cancelled = true;
       controller.abort();
     };
-  }, [coreId, currentProxy.allocation_strategy, currentProxy.pinned_slot_id]);
+  }, [coreId]);
+
+  const remotePolicyChanged = Boolean(
+    detailLoaded
+    && loadedPolicyRef.current
+    && (
+      (currentProxy.allocation_strategy ?? "") !== loadedPolicyRef.current.strategy
+      || (currentProxy.pinned_slot_id ?? "") !== loadedPolicyRef.current.pinnedSlotId
+    ),
+  );
 
   useEffect(() => {
     if (!detailLoaded || !selectedSlotId) {
@@ -1569,6 +1760,31 @@ function NodeRouteSwitchModal({
             <div className="node-route-switch-current mono">
               <span>当前固定线路：{currentPinnedLabel}</span>
             </div>
+
+            {remotePolicyChanged && (
+              <div className="node-modal-info-notice" role="status">
+                <span>远端配置已变化，请重新预检</span>
+                <button
+                  className="inline-link-button"
+                  type="button"
+                  disabled={busy || previewing}
+                  onClick={() => {
+                    const nextStrategy = currentProxy.allocation_strategy ?? detailStrategy;
+                    loadedPolicyRef.current = {
+                      strategy: currentProxy.allocation_strategy ?? "",
+                      pinnedSlotId: currentProxy.pinned_slot_id ?? "",
+                    };
+                    setDetailStrategy(nextStrategy);
+                    if (nextStrategy === "explicit_only") {
+                      setSwitchToExplicitOnly(false);
+                    }
+                    setPreviewRefreshNonce((n) => n + 1);
+                  }}
+                >
+                  重新预检
+                </button>
+              </div>
+            )}
 
             {isLegacyModuloWarning && (
               <div className="proxy-modal-signal-alert" role="status">

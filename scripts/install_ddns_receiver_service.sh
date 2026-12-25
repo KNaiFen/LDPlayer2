@@ -11,7 +11,7 @@ usage() {
   cat <<'EOF'
 Install or update a systemd service for ss2socks5 DDNS receiver.
 
-Run this from the project directory on Debian 12:
+Run this from the project directory on Debian 12 or 13:
 
   bash scripts/install_ddns_receiver_service.sh -c /path/to/receiver.json
 
@@ -140,12 +140,23 @@ detect_python() {
     fail "activated VIRTUAL_ENV exists but has no python executable: $VIRTUAL_ENV"
   fi
 
-  fail "cannot find venv python; expected .venv/bin/python3 or activate a venv first"
+  candidate="$(command -v python3 || true)"
+  [[ -n "$candidate" ]] || fail "cannot find python3"
+  abspath_no_symlink "$candidate"
 }
 
 PYTHON_BIN="$(detect_python)"
 VENV_BIN_DIR="$(cd -- "$(dirname -- "$PYTHON_BIN")" && pwd -P)"
 VENV_DIR="$(cd -- "$VENV_BIN_DIR/.." && pwd -P)"
+PYTHON_IS_VENV=0
+for candidate in "$PROJECT_DIR/.venv" "$PROJECT_DIR/venv" "${VIRTUAL_ENV:-}"; do
+  [[ -n "$candidate" && -d "$candidate" ]] || continue
+  candidate="$(cd -- "$candidate" && pwd -P)"
+  if [[ "$PYTHON_BIN" == "$candidate/bin/"* ]]; then
+    PYTHON_IS_VENV=1
+    break
+  fi
+done
 
 print_candidates_and_fail() {
   local message="$1"
@@ -215,8 +226,8 @@ check_os() {
   if [[ -r /etc/os-release ]]; then
     # shellcheck disable=SC1091
     . /etc/os-release
-    if [[ "${ID:-}" != "debian" || "${VERSION_ID:-}" != "12" ]]; then
-      info "detected ${PRETTY_NAME:-unknown OS}; this script is intended for Debian 12"
+    if [[ "${ID:-}" != "debian" || ( "${VERSION_ID:-}" != "12" && "${VERSION_ID:-}" != "13" ) ]]; then
+      info "detected ${PRETTY_NAME:-unknown OS}; supported targets are Debian 12 and 13"
     fi
   fi
 }
@@ -233,12 +244,12 @@ egress_name = sys.argv[2] or None
 egress_index = int(sys.argv[3]) if sys.argv[3] else None
 
 try:
-    import fastapi  # noqa: F401
-    import uvicorn  # noqa: F401
+    if sys.version_info < (3, 11):
+        raise SystemExit("Python 3.11 or newer is required")
     from ss2socks5.config import load_ddns_receiver_config
     from ss2socks5.ddns_receiver import ensure_receiver_config
     from ss2socks5.ddns_receiver import select_receiver_api_port
-except Exception as exc:
+except (ImportError, RuntimeError, ValueError) as exc:
     raise SystemExit(f"import failed: {type(exc).__name__}: {exc}")
 
 try:
@@ -249,10 +260,18 @@ try:
         egress_name=egress_name,
         egress_index=egress_index,
     )
-except Exception as exc:
+    if config.ddns.transport == "http":
+        try:
+            import fastapi  # noqa: F401
+            import uvicorn  # noqa: F401
+        except ImportError as exc:
+            raise SystemExit(
+                "HTTP Receiver requires fastapi and uvicorn; create a venv or switch ddns.transport to 'tcp'"
+            ) from exc
+except (RuntimeError, ValueError, OSError) as exc:
     raise SystemExit(f"config invalid: {type(exc).__name__}: {exc}")
 
-print(f"receiver_port={port}")
+print(f"receiver_port={port} transport={config.ddns.transport}")
 PY
   )"; then
     fail "receiver validation failed: $output"
@@ -299,8 +318,8 @@ After=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=$(unit_value "$PROJECT_DIR")
-Environment=VIRTUAL_ENV=$(unit_value "$VENV_DIR")
 Environment=PATH=$(unit_value "$VENV_BIN_DIR:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+$(if [[ "$PYTHON_IS_VENV" -eq 1 ]]; then printf 'Environment=VIRTUAL_ENV=%s\n' "$(unit_value "$VENV_DIR")"; fi)
 Environment=PYTHONUNBUFFERED=1
 ExecStart=$exec_start
 Restart=always

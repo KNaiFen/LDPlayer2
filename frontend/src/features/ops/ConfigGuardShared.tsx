@@ -2,9 +2,9 @@ import React from "react";
 import { AlertTriangle } from "lucide-react";
 import { ConfirmModal } from "../shared/ui";
 import {
+  CONFIG_GUARD_DIFF_CHANGE_META,
   formatConfigGuardDiffValue,
   resolveConfigGuardStatusMeta,
-  CONFIG_GUARD_DIFF_CHANGE_META,
 } from "./logic";
 import type { VmConfigGuardDiffItem, VmConfigGuardItem, VmConfigGuardStatus } from "./types";
 
@@ -108,7 +108,7 @@ export function ConfigGuardDiffTable({
 
 export type ConfigGuardConfirmState = {
   action: "restore" | "unenroll";
-  items: Pick<VmConfigGuardItem, "node_id" | "running" | "ldp_name" | "current_summary" | "summary">[];
+  items: Pick<VmConfigGuardItem, "node_id" | "running" | "ldp_name" | "current_summary" | "summary" | "status">[];
 };
 
 export function ConfigGuardConfirmModal({
@@ -125,10 +125,18 @@ export function ConfigGuardConfirmModal({
   onConfirm: () => void;
 }) {
   const isRestore = state.action === "restore";
-  const nodeIds = state.items.map((item) => item.node_id);
   const runningIds = state.items.filter((item) => item.running === true).map((item) => item.node_id);
+  const nonHealthyUnenrollItems = !isRestore
+    ? state.items.filter((item) => item.status !== undefined && item.status !== "healthy")
+    : [];
+  const effectiveItems = isRestore
+    ? state.items.filter((item) => item.running !== true)
+    : state.items;
+  const nodeIds = effectiveItems.map((item) => item.node_id);
   const previewIds = nodeIds.slice(0, 18).map((id) => `#${id}`).join("、");
-  const idSummary = nodeIds.length > 18 ? `${previewIds} 等 ${nodeIds.length} 台` : previewIds;
+  const idSummary = nodeIds.length > 0
+    ? (nodeIds.length > 18 ? `${previewIds} 等 ${nodeIds.length} 台` : previewIds)
+    : "无停机可恢复实例";
 
   return (
     <ConfirmModal
@@ -144,8 +152,28 @@ export function ConfigGuardConfirmModal({
           {isRestore && runningIds.length > 0 && (
             <div className="action-impact-panel">
               <span className="impact-warning warning">
-                以下节点当前正在运行，请先停机后再恢复：{runningIds.map((id) => `#${id}`).join("、")}
+                已排除以下运行中实例（需先停机后再恢复）：{runningIds.map((id) => `#${id}`).join("、")}
               </span>
+            </div>
+          )}
+          {!isRestore && (nonHealthyUnenrollItems.length > 0 || runningIds.length > 0) && (
+            <div className="action-impact-panel">
+              {nonHealthyUnenrollItems.length > 0 && (
+                <span className="impact-warning warning">
+                  包含 {nonHealthyUnenrollItems.length} 台非健康实例（移出后不再告警或自动恢复）：
+                  {nonHealthyUnenrollItems
+                    .slice(0, 12)
+                    .map((item) => `#${item.node_id}(${resolveConfigGuardStatusMeta(item.status!).label})`)
+                    .join("、")}
+                  {nonHealthyUnenrollItems.length > 12 ? " 等" : ""}
+                </span>
+              )}
+              {runningIds.length > 0 && (
+                <span className="impact-warning warning">
+                  包含 {runningIds.length} 台运行中实例：{runningIds.slice(0, 12).map((id) => `#${id}`).join("、")}
+                  {runningIds.length > 12 ? " 等" : ""}
+                </span>
+              )}
             </div>
           )}
         </div>
@@ -153,7 +181,13 @@ export function ConfigGuardConfirmModal({
       confirmText={isRestore ? "确认恢复基线" : "确认移出监管"}
       busy={busy}
       onCancel={onCancel}
-      onConfirm={onConfirm}
+      onConfirm={() => {
+        if (isRestore && nodeIds.length === 0) {
+          onCancel();
+          return;
+        }
+        onConfirm();
+      }}
     />
   );
 }

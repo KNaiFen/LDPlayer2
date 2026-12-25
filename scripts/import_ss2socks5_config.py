@@ -60,7 +60,8 @@ def convert(source: dict, target: dict, core_id: str, *, enabled: bool = True) -
     receiver_settings = {
         item.name: ddns_raw[item.name] for item in fields(ReceiverEndpointConfig)
         if item.name in ddns_raw and item.name in (
-            "token", "header_name", "timestamp_header_name", "max_clock_skew_seconds", "api_path", "monitor_probe_path",
+            "token", "header_name", "timestamp_header_name", "max_clock_skew_seconds", "api_path",
+            "monitor_probe_path", "protocol_version", "transport",
         )
     }
     egresses = {entry["id"]: entry for entry in proxy["egresses"]}

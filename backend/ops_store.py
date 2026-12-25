@@ -31,6 +31,11 @@ CREATE TABLE IF NOT EXISTS ops_jobs (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ops_schedule_cycle ON ops_jobs(core_id, schedule_cycle_key)
     WHERE schedule_cycle_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ops_jobs_status ON ops_jobs(status);
+CREATE INDEX IF NOT EXISTS ops_jobs_kind ON ops_jobs(kind);
+CREATE INDEX IF NOT EXISTS ops_jobs_core ON ops_jobs(core_id);
+CREATE INDEX IF NOT EXISTS ops_jobs_deployment_artifact
+    ON ops_jobs(json_extract(params_json, '$.artifact_id'), kind);
 CREATE TABLE IF NOT EXISTS ops_items (
     id TEXT PRIMARY KEY,
     job_id TEXT NOT NULL REFERENCES ops_jobs(id) ON DELETE CASCADE,
@@ -111,13 +116,19 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
-def _decode(row: sqlite3.Row) -> dict:
+def _decode(row: sqlite3.Row, params_by_job: dict[str, dict] | None = None) -> dict:
     value = dict(row)
     value["cancel_requested"] = bool(value["cancel_requested"])
     for key in ("params", "result"):
         if key + "_json" in value:
             raw = value.pop(key + "_json")
-            value[key] = json.loads(raw) if raw is not None else None
+            if key == "params" and params_by_job is not None:
+                job_id = value["job_id"]
+                if job_id not in params_by_job:
+                    params_by_job[job_id] = json.loads(raw)
+                value[key] = params_by_job[job_id]
+            else:
+                value[key] = json.loads(raw) if raw is not None else None
     return value
 
 
@@ -238,15 +249,20 @@ class OpsStore:
 
     def list_artifacts(self):
         with closing(self.connect()) as db:
+            # +a.id removes TEXT affinity so SQLite can seek the JSON expression index.
             latest = {row["artifact_id"]: dict(row) for row in db.execute("""
                 WITH deployments AS (
-                  SELECT json_extract(j.params_json, '$.artifact_id') AS artifact_id,
+                  SELECT a.id AS artifact_id,
                          j.core_id,j.kind,j.id AS job_id,i.target_key,i.finished_at,
-                         COUNT(*) OVER (PARTITION BY json_extract(j.params_json, '$.artifact_id')) AS success_count,
-                         ROW_NUMBER() OVER (PARTITION BY json_extract(j.params_json, '$.artifact_id')
+                         COUNT(*) OVER (PARTITION BY a.id) AS success_count,
+                         ROW_NUMBER() OVER (PARTITION BY a.id
                                             ORDER BY i.finished_at DESC,i.rowid DESC) AS newest
-                  FROM ops_items i JOIN ops_jobs j ON j.id=i.job_id
-                  WHERE j.kind IN ('apk_install','executor_script_push') AND i.state='succeeded'
+                  FROM artifacts a
+                  CROSS JOIN ops_jobs j
+                    ON json_extract(j.params_json, '$.artifact_id')=+a.id
+                   AND j.kind IN ('apk_install','executor_script_push')
+                  CROSS JOIN ops_items i
+                    ON i.job_id=j.id AND i.state='succeeded'
                 ) SELECT artifact_id,core_id,kind,job_id,target_key,finished_at,success_count
                   FROM deployments WHERE newest=1""")}
             return [{**_artifact(row), "latest_deployment": latest.get(row["id"])}
@@ -338,8 +354,9 @@ class OpsStore:
                 FROM ops_jobs""").fetchone())
 
     def pending(self) -> list[dict]:
+        params_by_job: dict[str, dict] = {}
         with closing(self.connect()) as db:
-            return [_decode(row) for row in db.execute(f"""
+            return [_decode(row, params_by_job) for row in db.execute(f"""
                 SELECT i.*, j.core_id, j.kind, j.mode, j.params_json, p.status AS prefetch_status FROM ops_items i
                 JOIN ops_jobs j ON j.id=i.job_id
                 LEFT JOIN ops_jobs p ON p.id=json_extract(j.params_json, '$._prefetch_job_id')
@@ -369,11 +386,17 @@ class OpsStore:
         return attempts
 
     def waiting(self, item_id: str, reason: str | None, *, dispatch_unknown: bool = False) -> None:
+        self.waiting_many([item_id], reason, dispatch_unknown=dispatch_unknown)
+
+    def waiting_many(self, item_ids: list[str], reason: str | None, *, dispatch_unknown: bool = False) -> None:
+        if not item_ids:
+            return
+        condition = "state='running' AND last_seq=0" if dispatch_unknown else f"state NOT IN {_DONE}"
+        now = utc_now()
         with self._write() as db:
-            db.execute(f"""UPDATE ops_items SET wait_reason=?,updated_at=?
-                WHERE id=? AND {"state='running' AND last_seq=0" if dispatch_unknown else f"state NOT IN {_DONE}"}
-                  AND wait_reason IS NOT ?""",
-                (reason, utc_now(), item_id, reason))
+            db.executemany(f"""UPDATE ops_items SET wait_reason=?,updated_at=?
+                WHERE id=? AND {condition} AND wait_reason IS NOT ?""",
+                ((reason, now, item_id, reason) for item_id in item_ids))
 
     def request_cancel(self, job_id: str, *, queued_only: bool = False) -> bool:
         with self._write() as db:

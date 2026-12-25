@@ -6,6 +6,7 @@ import type {
   ProxyDirectEgressConfig,
   ProxyEgressConfig,
   ProxyReceiverConfig,
+  ProxyReceiverTransport,
   ProxyReferences,
   ProxySettingsConfig,
   ProxySlotBindingConfig,
@@ -54,6 +55,14 @@ export const PROXY_RECEIVER_PROTOCOL_OPTIONS = [
   { value: 1, label: "v1（单宽带兼容）" },
   { value: 2, label: "v2（多宽带共享）" },
 ] as const;
+
+export const PROXY_RECEIVER_TRANSPORT_OPTIONS: ReadonlyArray<{
+  value: ProxyReceiverTransport;
+  label: string;
+}> = [
+  { value: "http", label: "HTTP（默认）" },
+  { value: "tcp", label: "明文 TCP（抗建站拦截）" },
+];
 
 const STABLE_ID_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 export const DDNS_SOURCE_ID_PATTERN = STABLE_ID_PATTERN;
@@ -149,6 +158,7 @@ export function createDefaultProxyReceiver(
     name: nextProxyDefaultName("Receiver", existingNames),
     host: "",
     protocol_version: 1,
+    transport: "http",
     ddns_api_port_lan: 9051,
     ddns_api_port_wan: 9051,
     token: generatedToken,
@@ -299,11 +309,16 @@ export function normalizeProxySettings(proxy: ProxySettingsConfig): ProxySetting
       : typeof rawProtocolVersion === "number"
         ? rawProtocolVersion
         : Number.NaN;
+    const rawTransport: unknown = item.transport;
+    const transport = rawTransport === undefined || rawTransport === null || (typeof rawTransport === "string" && !rawTransport.trim())
+      ? "http"
+      : (typeof rawTransport === "string" ? rawTransport.trim() : rawTransport) as ProxyReceiverTransport;
     const next: ProxyReceiverConfig = {
       id: (item.id ?? "").trim(),
       name: (item.name ?? "").trim(),
       host: (item.host ?? "").trim(),
       protocol_version: protocolVersion,
+      transport,
       ddns_api_port_lan: normalizeOptionalPort(item.ddns_api_port_lan),
       ddns_api_port_wan: normalizeOptionalPort(item.ddns_api_port_wan),
       header_name: (item.header_name ?? "X-SS2SOCKS5-Signature").trim(),
@@ -616,6 +631,10 @@ export function validateProxySettings(
     if (!(receiver.host ?? "").trim()) errors.push(`Receiver ${id || "未命名"} 主机不能为空`);
     if (receiver.protocol_version !== 1 && receiver.protocol_version !== 2) {
       errors.push(`Receiver ${id || "未命名"} 仅支持 protocol_version 为 1 或 2`);
+    }
+    const transport = receiver.transport ?? "http";
+    if (transport !== "http" && transport !== "tcp") {
+      errors.push(`Receiver ${id || "未命名"} 仅支持 transport 为 http 或 tcp`);
     }
     if (receiver.ddns_api_port_lan !== null && receiver.ddns_api_port_lan !== undefined && !isValidPort(receiver.ddns_api_port_lan)) {
       errors.push(`Receiver ${id} 的 LAN API 端口必须是 1-65535 的整数`);

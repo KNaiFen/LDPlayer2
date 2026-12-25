@@ -128,6 +128,7 @@ CREATE TABLE IF NOT EXISTS diagnostic_logs (
 );
 CREATE INDEX IF NOT EXISTS diagnostic_time ON diagnostic_logs(timestamp_utc DESC, id DESC);
 CREATE INDEX IF NOT EXISTS diagnostic_level ON diagnostic_logs(level, timestamp_utc DESC);
+CREATE INDEX IF NOT EXISTS idx_diagnostic_logs_level_id ON diagnostic_logs(level, id);
 CREATE INDEX IF NOT EXISTS diagnostic_source ON diagnostic_logs(origin, core_id, subsystem, timestamp_utc DESC);
 CREATE INDEX IF NOT EXISTS diagnostic_dedup ON diagnostic_logs(dedup_key, timestamp_utc DESC);
 CREATE INDEX IF NOT EXISTS diagnostic_job ON diagnostic_logs(job_id);
@@ -339,20 +340,35 @@ class DiagnosticStore:
             items = [dict(row) for row in rows[:limit]]
             result = {"items": items, "next_cursor": _encode_cursor(items[-1]) if len(rows) > limit else None}
             if aggregate:
-                groups = connection.execute(
-                    f"""SELECT dedup_key, COUNT(*) AS count, MIN(timestamp_utc) AS first_utc, MAX(timestamp_utc) AS last_utc
-                        FROM diagnostic_logs WHERE {where} GROUP BY dedup_key
-                        ORDER BY count DESC, last_utc DESC, dedup_key LIMIT ?""",
-                    (*values, limit),
-                )
-                result["aggregated"] = []
-                for row in groups:
-                    group = dict(row)
-                    group["sample"] = dict(connection.execute(
-                        f"SELECT * FROM diagnostic_logs WHERE {where} AND dedup_key = ? "
-                        "ORDER BY timestamp_utc DESC, id DESC LIMIT 1", (*values, group["dedup_key"]),
-                    ).fetchone())
-                    result["aggregated"].append(group)
+                sample_columns = ", ".join(f"ranked.{field} AS sample_{field}" for field in ("id", *_FIELDS))
+                rows = connection.execute(
+                    f"""WITH groups AS (
+                            SELECT dedup_key, COUNT(*) AS count, MIN(timestamp_utc) AS first_utc,
+                                   MAX(timestamp_utc) AS last_utc
+                            FROM diagnostic_logs WHERE {where} GROUP BY dedup_key
+                            ORDER BY count DESC, last_utc DESC, dedup_key LIMIT ?
+                        ), ranked AS (
+                            SELECT diagnostic_logs.*,
+                                   ROW_NUMBER() OVER (
+                                       PARTITION BY dedup_key ORDER BY timestamp_utc DESC, id DESC
+                                   ) AS sample_rank
+                            FROM diagnostic_logs
+                            WHERE {where} AND dedup_key IN (SELECT dedup_key FROM groups)
+                        )
+                        SELECT groups.dedup_key, groups.count, groups.first_utc, groups.last_utc,
+                               {sample_columns}
+                        FROM groups JOIN ranked ON ranked.dedup_key=groups.dedup_key AND ranked.sample_rank=1
+                        ORDER BY groups.count DESC, groups.last_utc DESC, groups.dedup_key""",
+                    (*values, limit, *values),
+                ).fetchall()
+                result["aggregated"] = [
+                    {
+                        "dedup_key": row["dedup_key"], "count": row["count"],
+                        "first_utc": row["first_utc"], "last_utc": row["last_utc"],
+                        "sample": {key: row[f"sample_{key}"] for key in ("id", *_FIELDS)},
+                    }
+                    for row in rows
+                ]
         return result
 
     def export(self, health: dict, *, hours: int, core_ids: list[str] | None, include_logs: bool,

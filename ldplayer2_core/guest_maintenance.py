@@ -412,7 +412,7 @@ class GuestMaintenance:
                     raise ArtifactError("launcher_not_found", "无法启动目标应用的主界面")
 
                 observed_until = min(cutoff - 0.25, loop.time() + 12)
-                window, triggered, scrolls = None, False, 0
+                window, triggered, scrolls, already_connected = None, False, 0, False
                 while loop.time() < observed_until:
                     check_cancelled()
                     window = await focus()
@@ -421,6 +421,7 @@ class GuestMaintenance:
                     if window == EXECUTOR + "/com.xxexecutor.ui.MainActivity" and package == EXECUTOR and not triggered:
                         nodes = await tree()
                         if any(n.get("package") == EXECUTOR and "Root：已连接" in n.get("text", "") for n in nodes):
+                            already_connected = True
                             break
                         buttons = [n for n in nodes if n.get("package") == EXECUTOR and n.get("resource-id") == ""
                                    and n.get("class") == "android.widget.Button" and n.get("text") == "探测并连接 ROOT"
@@ -439,6 +440,16 @@ class GuestMaintenance:
                     await asyncio.sleep(0.25)
                 if window != SU_WINDOW:
                     check_cancelled()
+                    if already_connected:
+                        root["executor_preferred_backend"] = await self.executor_backend()
+                        if root["executor_preferred_backend"] == "ROOT":
+                            root.update(app_su_grant_status="auto_granted_and_remembered",
+                                        auto_grant_outcome="granted_and_remembered")
+                        else:
+                            root.update(app_su_grant_status="auto_grant_failed",
+                                        auto_grant_outcome="verification_failed",
+                                        auto_grant_detail="界面显示 ROOT 已连接，但执行器后端未确认 ROOT")
+                        return
                     if package == EXECUTOR:
                         root["executor_preferred_backend"] = await self.executor_backend()
                         if root["executor_preferred_backend"] == "ROOT":
@@ -495,10 +506,15 @@ class GuestMaintenance:
                 try:
                     async with asyncio.timeout_at(deadline):
                         await self.shell("am", "force-stop", "--user", 0, package, timeout=2)
+                except (CommandExecutionError, TimeoutError, OSError):
+                    detail = root["auto_grant_detail"]
+                    root["auto_grant_detail"] = (detail + "；" if detail else "") + "应用停止未确认"
+                try:
+                    async with asyncio.timeout_at(deadline):
                         await self.shell("rm", "-f", remote, timeout=1)
                 except (CommandExecutionError, TimeoutError, OSError):
                     detail = root["auto_grant_detail"]
-                    root["auto_grant_detail"] = (detail + "；" if detail else "") + "应用停止或临时控件树清理未确认"
+                    root["auto_grant_detail"] = (detail + "；" if detail else "") + "临时控件树清理未确认"
 
     async def exists(self, path):
         quoted = shlex.quote(str(path))
@@ -596,7 +612,14 @@ class GuestMaintenance:
             raise ArtifactError("executor_not_installed", "客机未安装 XX_Executor")
         if await self.shell("id", "-u") != "0":
             raise ArtifactError("executor_adb_root_required", "无法验证客机 ADB 维护通道为 UID 0")
-        await self.shell("am", "force-stop", EXECUTOR)
+        for attempt in range(3):
+            try:
+                await self.shell("am", "force-stop", EXECUTOR, timeout=10)
+                break
+            except (CommandTimeoutError, TimeoutError) as error:
+                if attempt == 2:
+                    raise ArtifactError("executor_force_stop_timeout", "停止执行器超时，脚本未发布") from error
+                await asyncio.sleep(0.1 * (attempt + 1))
         package = await self.shell("dumpsys", "package", EXECUTOR)
         debug = bool(re.search(r"(?im)^\s*(?:pkg)?flags=\[[^\]\r\n]*\bDEBUGGABLE\b", package))
         self.selinux_mode = await self.detect_selinux()

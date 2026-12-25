@@ -165,6 +165,7 @@ class BootFlowTapStep:
 @dataclass(frozen=True)
 class BootFlowConfig:
     mode: str = "record"
+    guest_memory_trim_enabled: bool = False
     proxy_enabled: bool = True
     proxy_package: str = "com.github.shadowsocks"
     proxy_connect_mode: str = "quick_toggle"
@@ -215,6 +216,7 @@ class CoreOpsConfig:
     boot_flow: BootFlowConfig = field(default_factory=BootFlowConfig)
     disk_compact_schedule: DiskCompactScheduleConfig = field(default_factory=DiskCompactScheduleConfig)
     vm_config_guard_enabled: bool = False
+    memory_pressure_patrol_enabled: bool = False
 
 
 @dataclass(frozen=True)

@@ -1870,6 +1870,7 @@ class TaskCenterOperationalEventTests(unittest.IsolatedAsyncioTestCase):
             patch.object(api.task_center, "commit_config_update") as commit_update,
             patch.object(api.task_center, "finalize_config_update", AsyncMock()),
             patch.object(api.task_center, "get_node", side_effect=response_nodes),
+            patch.object(api.task_center.metrics, "get_daily", return_value={}) as get_daily,
             patch.object(api, "_apply_config_to_runtime", return_value=None),
             patch.object(api, "_schedule_runtime_windows_reconcile", return_value=None, create=True) as schedule_reconcile,
             patch.object(api.core_registry, "update_config", return_value=None),
@@ -1900,6 +1901,7 @@ class TaskCenterOperationalEventTests(unittest.IsolatedAsyncioTestCase):
         commit_update.assert_called_once_with(prepared)
         schedule_reconcile.assert_called_once_with("batch node runtime windows changed")
         self.assertEqual(len(response.json()["nodes"]), 2)
+        get_daily.assert_called_once_with()
 
     def test_prune_expired_runtime_windows_keeps_current_and_daily_rules(self) -> None:
         prune = getattr(api, "_prune_expired_runtime_windows_raw", None)

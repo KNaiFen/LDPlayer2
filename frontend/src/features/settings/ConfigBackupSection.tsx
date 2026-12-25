@@ -121,12 +121,21 @@ export function SettingsDiffModal({
       </div>
       {diff.warnings.length > 0 && <div className="config-impact">{diff.warnings.join("；")}</div>}
       <div className="diff-list">
-        {entries.length > 0 ? entries.slice(0, 80).map((entry) => (
-          <div className="diff-row" key={entry.key}>
-            <strong>{entry.label}</strong>
-            <span>{entry.before} → {entry.after}</span>
-          </div>
-        )) : <div className="empty-inline">没有配置变化</div>}
+        {entries.length > 0 ? (
+          <>
+            {entries.slice(0, 80).map((entry) => (
+              <div className="diff-row" key={entry.key}>
+                <strong>{entry.label}</strong>
+                <span>{entry.before} → {entry.after}</span>
+              </div>
+            ))}
+            {entries.length > 80 && (
+              <div className="diff-truncated-note tabular-nums" role="status">
+                另有 {entries.length - 80} 项未展开
+              </div>
+            )}
+          </>
+        ) : <div className="empty-inline">没有配置变化</div>}
       </div>
     </ModalShell>
   );

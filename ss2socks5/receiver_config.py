@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from .config_values import (
     DEFAULT_PUBLIC_IP_URLS, _parse_float, _parse_int, _parse_optional_object, _parse_optional_port,
@@ -25,6 +25,7 @@ class ReceiverDDNSConfig:
     danted_config_path: str = "/etc/danted.conf"
     danted_restart_command: tuple[str, ...] = ("systemctl", "restart", "danted")
     protocol_version: int = 1
+    transport: Literal["http", "tcp"] = "http"
 
 
 @dataclass(frozen=True)
@@ -125,6 +126,10 @@ def _parse_ddns_receiver_upstreams(raw: Any) -> tuple[DDNSReceiverTargetConfig, 
 def _parse_ddns(raw: dict[str, Any]) -> ReceiverDDNSConfig:
     raw = _parse_optional_object(raw, "ddns")
     protocol_version = _parse_int(raw.get("protocol_version", 1), "ddns.protocol_version")
+    transport_raw = raw.get("transport")
+    transport = "http" if transport_raw is None else transport_raw
+    if not isinstance(transport, str) or transport not in ("http", "tcp"):
+        raise ValueError("ddns.transport must be 'http' or 'tcp'")
     if protocol_version not in (1, 2):
         raise ValueError("ddns.protocol_version must be 1 or 2")
     token = str(raw.get("token", "")).strip()
@@ -201,4 +206,5 @@ def _parse_ddns(raw: dict[str, Any]) -> ReceiverDDNSConfig:
         danted_config_path=danted_config_path,
         danted_restart_command=danted_restart_command,
         protocol_version=protocol_version,
+        transport=transport,
     )

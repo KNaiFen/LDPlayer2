@@ -385,3 +385,231 @@ test("proxy/logic validates source_id, resolves v2 receiver rows, freezes revoke
   );
   assert.equal(privacy.maskIpsInText("2001:db8::1", false), "2001:db8::1");
 });
+
+test("receiver transport normalizes, validates, preserves HTTP fields on switch, and masks tcp endpoints", () => {
+  const {
+    createDefaultProxyReceiver,
+    normalizeProxySettings,
+    validateProxySettings,
+  } = loadTsModule("features/settings/proxyLogic.ts");
+  const proxyLogic = loadTsModule("features/proxy/logic.ts");
+  const cores = [{ id: "Core_1", name: "一线" }];
+
+  // Default receiver uses http transport.
+  const created = createDefaultProxyReceiver([], "tok-abc", []);
+  assert.equal(created.transport, "http");
+
+  const makeProxy = (transport) => ({
+    schema_version: 1,
+    egresses: [],
+    receivers: [{
+      id: "recv_tcp",
+      name: "TCP VPS",
+      host: "203.0.113.20",
+      protocol_version: 2,
+      ...(transport === undefined ? {} : { transport }),
+      ddns_api_port_lan: 9051,
+      ddns_api_port_wan: 9052,
+      token_configured: true,
+      header_name: "X-Custom-Sig",
+      timestamp_header_name: "X-Custom-Ts",
+      max_clock_skew_seconds: 90,
+      api_path: "/custom-sync",
+      monitor_probe_path: "/custom-probe",
+    }],
+    cores: {},
+  });
+
+  // Missing / null / empty string normalize to "http".
+  for (const emptyVal of [undefined, null, "", "   "]) {
+    const normalized = normalizeProxySettings(makeProxy(emptyVal));
+    assert.equal(normalized.receivers[0].transport, "http");
+    assert.deepStrictEqual(validateProxySettings(normalized, cores), []);
+  }
+
+  // Switching http -> tcp -> http keeps all 4 HTTP-only fields intact.
+  const tcpNorm = normalizeProxySettings(makeProxy("tcp"));
+  assert.equal(tcpNorm.receivers[0].transport, "tcp");
+  assert.equal(tcpNorm.receivers[0].api_path, "/custom-sync");
+  assert.equal(tcpNorm.receivers[0].monitor_probe_path, "/custom-probe");
+  assert.equal(tcpNorm.receivers[0].header_name, "X-Custom-Sig");
+  assert.equal(tcpNorm.receivers[0].timestamp_header_name, "X-Custom-Ts");
+  assert.deepStrictEqual(validateProxySettings(tcpNorm, cores), []);
+
+  const roundTripHttp = normalizeProxySettings({
+    ...tcpNorm,
+    receivers: [{ ...tcpNorm.receivers[0], transport: "http" }],
+  });
+  assert.equal(roundTripHttp.receivers[0].transport, "http");
+  assert.equal(roundTripHttp.receivers[0].api_path, "/custom-sync");
+  assert.equal(roundTripHttp.receivers[0].monitor_probe_path, "/custom-probe");
+  assert.equal(roundTripHttp.receivers[0].header_name, "X-Custom-Sig");
+  assert.equal(roundTripHttp.receivers[0].timestamp_header_name, "X-Custom-Ts");
+
+  // Invalid transport values are rejected.
+  for (const badTransport of ["https", "grpc", "TCP", 123, true]) {
+    const badNorm = normalizeProxySettings(makeProxy(badTransport));
+    const errs = validateProxySettings(badNorm, cores);
+    assert.ok(errs.some((msg) => msg.includes("transport")), `expected transport error for ${String(badTransport)}`);
+  }
+
+  // tcp:// endpoint fallback for v1 and v2 + privacy masking.
+  assert.equal(proxyLogic.maskProxyEndpoint("tcp://203.0.113.20:9052", true), "tcp://•••:9052");
+  assert.equal(proxyLogic.maskProxyEndpoint("tcp://203.0.113.20:9052/v2", true), "tcp://•••:9052/v2");
+  assert.equal(proxyLogic.maskProxyEndpoint("tcp://[2001:db8::1]:9052/v2", true), "tcp://•••:9052/v2");
+  assert.equal(proxyLogic.maskProxyEndpoint("tcp://203.0.113.20:9052/v2", false), "tcp://203.0.113.20:9052/v2");
+  assert.equal(proxyLogic.formatReceiverTransportLabel("tcp"), "明文 TCP");
+  assert.equal(proxyLogic.formatReceiverTransportLabel("http"), "HTTP");
+  assert.equal(proxyLogic.formatReceiverTransportTag("tcp"), "TCP");
+  assert.equal(proxyLogic.formatReceiverTransportTag("http"), "HTTP");
+
+  const v1TcpRows = proxyLogic.resolveReceiverRows({
+    ddns: { enabled: false, receivers: {} },
+    receivers: [{
+      id: "r_v1_tcp",
+      name: "V1 TCP",
+      host: "203.0.113.20",
+      protocol_version: 1,
+      transport: "tcp",
+      ddns_api_port_lan: 9051,
+      ddns_api_port_wan: 9052,
+      token_configured: true,
+      header_name: "X-Sig",
+      timestamp_header_name: "X-Ts",
+      max_clock_skew_seconds: 120,
+      api_path: "/sync-source-ip",
+      monitor_probe_path: "/monitor-probe",
+    }],
+  }, []);
+  assert.equal(v1TcpRows[0].transport, "tcp");
+  assert.equal(v1TcpRows[0].endpoint, "tcp://203.0.113.20:9052");
+
+  const v2TcpRows = proxyLogic.resolveReceiverRows({
+    ddns: { enabled: false, receivers: {} },
+    receivers: [{
+      id: "r_v2_tcp",
+      name: "V2 TCP",
+      host: "203.0.113.20",
+      protocol_version: 2,
+      transport: "tcp",
+      ddns_api_port_lan: 9051,
+      ddns_api_port_wan: 9052,
+      token_configured: true,
+      header_name: "X-Sig",
+      timestamp_header_name: "X-Ts",
+      max_clock_skew_seconds: 120,
+      api_path: "/sync-source-ip",
+      monitor_probe_path: "/monitor-probe",
+    }],
+  }, []);
+  assert.equal(v2TcpRows[0].transport, "tcp");
+  assert.equal(v2TcpRows[0].endpoint, "tcp://203.0.113.20:9052/v2");
+
+  // Runtime-only row infers tcp transport when endpoint starts with tcp://.
+  const runtimeTcpRows = proxyLogic.resolveReceiverRows({
+    ddns: {
+      enabled: true,
+      receivers: {
+        r_rt: {
+          name: "RT TCP",
+          endpoint: "tcp://203.0.113.21:9055/v2",
+          status: "synced",
+          synced_ip: "198.51.100.3",
+          last_synced_at: 1766000000,
+          last_error: null,
+          protocol_version: 2,
+        },
+      },
+    },
+    receivers: [],
+  }, []);
+  assert.equal(runtimeTcpRows[0].transport, "tcp");
+});
+
+test("proxy modals display transport mode in export dialog and mask role=alert errors (#109)", () => {
+  const React = require("react");
+  const { renderToStaticMarkup } = require("react-dom/server");
+  const {
+    DisableEgressModal,
+    ExportReceiverConfirmModal,
+    ReleaseEgressModal,
+  } = loadTsModule("features/proxy/ProxyModals.tsx");
+
+  const sampleEgress = {
+    egress_id: "hk_1",
+    name: "香港 203.0.113.10",
+    egress_type: "socks5",
+    disabled: true,
+    manual_disabled: true,
+    auto_disabled: false,
+  };
+
+  const disableHtml = renderToStaticMarkup(React.createElement(DisableEgressModal, {
+    egress: sampleEgress,
+    privacyMode: true,
+    error: "dial 203.0.113.10:1080 failed",
+    busy: false,
+    onCancel: () => {},
+    onConfirm: () => {},
+  }));
+  assert.ok(disableHtml.includes('role="alert"'));
+  assert.ok(disableHtml.includes("•••.•••.•••.•••:1080"));
+  assert.ok(!disableHtml.includes("203.0.113.10"));
+
+  const releaseHtml = renderToStaticMarkup(React.createElement(ReleaseEgressModal, {
+    egress: sampleEgress,
+    privacyMode: true,
+    error: "release denied from 198.51.100.8",
+    busy: false,
+    onCancel: () => {},
+    onConfirm: () => {},
+  }));
+  assert.ok(releaseHtml.includes('role="alert"'));
+  assert.ok(releaseHtml.includes("•••.•••.•••.•••"));
+  assert.ok(!releaseHtml.includes("198.51.100.8"));
+
+  const exportTcpHtml = renderToStaticMarkup(React.createElement(ExportReceiverConfirmModal, {
+    receiver: {
+      id: "r_tcp",
+      name: "VPS 203.0.113.10",
+      protocolVersion: 2,
+      transport: "tcp",
+      config: {
+        id: "r_tcp",
+        name: "VPS 203.0.113.10",
+        host: "203.0.113.10",
+        protocol_version: 2,
+        transport: "tcp",
+        ddns_api_port_lan: 9051,
+        ddns_api_port_wan: 9052,
+        token_configured: true,
+        header_name: "X-Sig",
+        timestamp_header_name: "X-Ts",
+        max_clock_skew_seconds: 120,
+        api_path: "/sync-source-ip",
+        monitor_probe_path: "/monitor-probe",
+      },
+      status: "synced",
+      endpoint: "tcp://203.0.113.10:9052/v2",
+      syncedIp: null,
+      lastSyncedAt: null,
+      lastError: null,
+      activeSources: null,
+      lastRevokedSources: null,
+      lastRevokedAt: null,
+      canExport: true,
+      exportDisabledReason: "",
+      canRevoke: true,
+      revokeDisabledReason: "",
+    },
+    privacyMode: true,
+    error: "export failed at 203.0.113.10",
+    busy: false,
+    onCancel: () => {},
+    onConfirm: () => {},
+  }));
+  assert.ok(exportTcpHtml.includes("明文 TCP（TCP）"));
+  assert.ok(exportTcpHtml.includes('role="alert"'));
+  assert.ok(!exportTcpHtml.includes("203.0.113.10"));
+  assert.ok(exportTcpHtml.includes("•••.•••.•••.•••"));
+});

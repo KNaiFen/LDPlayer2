@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 import struct
-from typing import NamedTuple
+from typing import Callable, NamedTuple
 
 
 LDMP_MAGIC = b"LDMP"
@@ -266,11 +266,14 @@ class Fmp4Muxer:
     timescale = 90_000
     default_sample_duration = 3_750
 
-    def __init__(self) -> None:
+    def __init__(self, clock: Callable[[], float] | None = None) -> None:
         self.parameter_sets: tuple[bytes, bytes] | None = None
         self.init_gen = 0
         self.sequence_number = 0
         self.base_media_decode_time = 0
+        self._clock = clock
+        self._clock_start: float | None = None
+        self._last_pts_ticks: int | None = None
 
     def update_init(self, sps: bytes, pps: bytes) -> tuple[int, str, int, int, bytes] | None:
         if (sps, pps) == self.parameter_sets:
@@ -318,10 +321,30 @@ class Fmp4Muxer:
         self.init_gen = self.init_gen % 65535 + 1
         return self.init_gen, info.codec_mime, width, height, init
 
-    def mux_access_unit(self, au: AccessUnit) -> bytes:
+    def mux_access_unit(self, au: AccessUnit, *, pts_ticks: int | None = None) -> bytes:
         if self.parameter_sets is None or (au.sps, au.pps) != self.parameter_sets:
             raise ValueError("H.264 access unit has no matching MP4 init")
         sample = b"".join(struct.pack(">I", len(nal)) + nal for nal in au.nals if nal[0] & 31 in (1, 5, 6))
+        duration = self.default_sample_duration
+        if pts_ticks is None and self._clock is not None:
+            now = self._clock()
+            if self._clock_start is None:
+                self._clock_start = now
+                pts_ticks = 0
+            else:
+                elapsed = max(0.0, now - self._clock_start)
+                pts_ticks = int(round(elapsed * self.timescale))
+                if self._last_pts_ticks is not None:
+                    pts_ticks = max(pts_ticks, self._last_pts_ticks + 1)
+                    duration = min(max(pts_ticks - self._last_pts_ticks, 1_500), 90_000)
+        elif pts_ticks is not None:
+            pts_ticks = max(0, int(pts_ticks))
+            if self._last_pts_ticks is not None:
+                pts_ticks = max(pts_ticks, self._last_pts_ticks + 1)
+                duration = min(max(pts_ticks - self._last_pts_ticks, 1_500), 90_000)
+        if pts_ticks is not None:
+            self.base_media_decode_time = pts_ticks
+            self._last_pts_ticks = pts_ticks
         self.sequence_number += 1
         mfhd = _full_box(b"mfhd", 0, struct.pack(">I", self.sequence_number))
         tfhd = _full_box(b"tfhd", 0x020000, struct.pack(">I", 1))
@@ -330,7 +353,11 @@ class Fmp4Muxer:
         data_offset = len(mfhd) + len(tfhd) + len(tfdt) + 8 + 8 + 32 + 8
         flags = 0x02000000 if au.is_keyframe else 0x01010000
         trun = _full_box(
-            b"trun", 0x000701, struct.pack(">IiIII", 1, data_offset, self.default_sample_duration, len(sample), flags),
+            b"trun", 0x000701, struct.pack(">IiIII", 1, data_offset, duration, len(sample), flags),
         )
-        self.base_media_decode_time += self.default_sample_duration
+        if pts_ticks is None:
+            self._last_pts_ticks = self.base_media_decode_time
+            self.base_media_decode_time += duration
+        else:
+            self.base_media_decode_time += duration
         return _box(b"moof", mfhd, _box(b"traf", tfhd, tfdt, trun)) + _box(b"mdat", sample)

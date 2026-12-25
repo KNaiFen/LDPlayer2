@@ -75,6 +75,14 @@ class EmulatorNode:
     run_active_tasks: list[dict[str, Any]] = field(default_factory=list)
     run_action_epoch_started_at: datetime | None = None
     run_active_task_results: dict[str, dict[str, Any]] = field(default_factory=dict)
+    core_auto_reboot_count: int = 0
+    core_auto_reboot_run_identity: str | None = None
+    core_auto_reboot_last_at: datetime | None = None
+    core_auto_reboot_fused: bool = False
+    relaunch_count: int = 0
+    relaunch_backoff_until: datetime | None = None
+    initial_death_time: datetime | None = None
+    accumulated_run_seconds: float = 0.0
 
     @property
     def node_id(self) -> int:
@@ -123,6 +131,11 @@ class EmulatorNode:
         allowed = can_dispatch() if can_dispatch is not None else True
         if allowed is not True:
             return allowed
+        previous_death_time = self.death_time or death_time
+        previous_run_seconds = (
+            max(0.0, min(datetime.now(), previous_death_time).timestamp() - self.start_times)
+            if preserve_reboot_count and self.start_times is not None else 0.0
+        )
         if mode != Mode.Run or priority == "quick":
             await commands.quit(self.index, core_id=self.core_id)
             await _node_sleep(2)
@@ -145,6 +158,17 @@ class EmulatorNode:
         self.start_times = now.timestamp()
         if not preserve_reboot_count:
             self.current_reboot_count = 0
+            self.core_auto_reboot_count = 0
+            self.core_auto_reboot_run_identity = None
+            self.core_auto_reboot_last_at = None
+            self.core_auto_reboot_fused = False
+            self.relaunch_count = 0
+            self.relaunch_backoff_until = None
+            self.initial_death_time = death_time
+            self.accumulated_run_seconds = 0.0
+        else:
+            self.initial_death_time = self.initial_death_time or previous_death_time
+            self.accumulated_run_seconds += previous_run_seconds
         self.health_status = "healthy"
         self.run_mode_id = mode_id
         self.run_plan_id = plan_id
@@ -207,6 +231,8 @@ class EmulatorNode:
         mode: Mode = Mode.ReBoot,
         runtime: RuntimeSettings | None = None,
         on_confirmed: Callable[[], None] | None = None,
+        *,
+        extend_deadline: bool = True,
     ) -> LaunchDeferred | None:
         if mode == Mode.ReBoot:
             log.warning(f"client {self.label()}[{get_time_interval(self.start_times)}]: suspected stuck, reboot")
@@ -227,9 +253,12 @@ class EmulatorNode:
         self.last_screen_time = now
         self.run_action_epoch_started_at = now
         self.run_active_task_results = {}
-        if self.death_time is not None:
+        if extend_deadline and self.death_time is not None:
             minutes = runtime.patch_death_extra_minutes if runtime else 10
-            self.death_time += timedelta(minutes=minutes)
+            self.initial_death_time = self.initial_death_time or self.death_time
+            deadline_cap = self.initial_death_time + timedelta(minutes=3 * minutes if minutes > 0 else 30)
+            if self.death_time < deadline_cap:
+                self.death_time = min(self.death_time + timedelta(minutes=minutes), deadline_cap)
         self.need_reboot = False
         self.need_quit = False
         self.need_quit_detected_at = None
@@ -263,6 +292,10 @@ class EmulatorNode:
         self._clear_run_context()
 
     def _clear_run_context(self) -> None:
+        self.relaunch_count = 0
+        self.relaunch_backoff_until = None
+        self.initial_death_time = None
+        self.accumulated_run_seconds = 0.0
         self.run_mode_id = None
         self.run_plan_id = None
         self.run_plan_name = None
@@ -277,6 +310,10 @@ class EmulatorNode:
         self.run_active_tasks = []
         self.run_action_epoch_started_at = None
         self.run_active_task_results = {}
+        self.core_auto_reboot_count = 0
+        self.core_auto_reboot_run_identity = None
+        self.core_auto_reboot_last_at = None
+        self.core_auto_reboot_fused = False
 
     def init_screen(self) -> None:
         self.last_screen_time = None
@@ -324,6 +361,14 @@ class EmulatorNode:
             "run_active_tasks",
             "run_action_epoch_started_at",
             "run_active_task_results",
+            "core_auto_reboot_count",
+            "core_auto_reboot_run_identity",
+            "core_auto_reboot_last_at",
+            "core_auto_reboot_fused",
+            "relaunch_count",
+            "relaunch_backoff_until",
+            "initial_death_time",
+            "accumulated_run_seconds",
         }
         for key, value in state.items():
             if key in editable:
@@ -355,8 +400,9 @@ class EmulatorNode:
         for key in (
             "death_time", "last_screen_time", "last_end_time", "last_reboot_time",
             "run_action_epoch_started_at", "need_quit_detected_at",
+            "relaunch_backoff_until", "initial_death_time", "core_auto_reboot_last_at",
         ):
             value = data[key]
-            if isinstance(value, datetime):
+            if value is not None:
                 data[key] = value.isoformat()
         return data

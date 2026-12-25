@@ -189,9 +189,10 @@ def _valid_members(members: object) -> bool:
 class LaunchGate:
     def __init__(self, core_id, records: OperationRecords, retirement_path: Path, list2, quit_node, booted,
                  *, legacy_path: Path | None = None, budget: GateBudget = GateBudget(), on_change=lambda: None,
-                 retire=None):
+                 retire=None, poll_list2=None):
         self.core_id, self.records, self.retirement_path = core_id, records, retirement_path
         self.list2, self.quit_node, self.booted = list2, quit_node, booted
+        self.poll_list2 = poll_list2
         self.retire = retire
         self.legacy = OperationRecords("", legacy_path, records_dir=records.directory) if legacy_path else None
         self.budget = budget
@@ -200,6 +201,8 @@ class LaunchGate:
         self._launched_at: dict[int, float] = {}
         self.deadline = 0.0
         self._regular: set[int] = set()
+        self._timed_out_regular: set[int] = set()
+        self._regular_watchers: dict[int, asyncio.Task] = {}
         self._stopped_regular: set[int] = set()
         self._watchers: set[asyncio.Task] = set()
         self._regular_changed = asyncio.Event()
@@ -232,8 +235,12 @@ class LaunchGate:
         return True
 
     def release_regular(self, node_id: int) -> None:
-        self._regular.remove(node_id)
+        self._regular.discard(node_id)
+        self._timed_out_regular.discard(node_id)
         self._stopped_regular.discard(node_id)
+        watcher = self._regular_watchers.pop(node_id, None)
+        if watcher is not None:
+            watcher.cancel()
         self._regular_changed.set()
 
     def notify_regular_stopped(self, node_id: int | None = None) -> None:
@@ -243,23 +250,35 @@ class LaunchGate:
             self._stopped_regular.add(node_id)
 
     async def regular(self, node_id: int, command, *, reboot: bool = False):
-        if not self.acquire_regular(node_id):
+        takeover = reboot and self.state == "idle" and node_id in self._timed_out_regular
+        if takeover:
+            self._regular_watchers.pop(node_id).cancel()
+            self._timed_out_regular.discard(node_id)
+            self._stopped_regular.discard(node_id)
+            self._turn_until = 0.0
+        elif not self.acquire_regular(node_id):
             return {"error_code": "launch_gate_busy", "error": "installation launch gate is busy"}
         try:
             previous = (await self.list2()).get(node_id) if reboot else None
-        except (CommandExecutionError, OSError, RecordError, ValueError) as error:
-            self.release_regular(node_id)
+        except (CommandExecutionError, OSError, RecordError, ValueError, asyncio.CancelledError) as error:
+            if takeover:
+                self._watch_regular(node_id, None, failed=True)
+                self._timed_out_regular.add(node_id)
+            else:
+                self.release_regular(node_id)
+            if isinstance(error, asyncio.CancelledError):
+                raise
             raise RecordError("could not sample the instance before reboot") from error
-        except asyncio.CancelledError:
-            self.release_regular(node_id)
-            raise
         try:
             result = await command()
         except BaseException as error:
-            if getattr(error, "release_launch_gate", False):
+            rejected_before_stop = getattr(error, "release_launch_gate", False)
+            if rejected_before_stop and not takeover:
                 self.release_regular(node_id)
             else:
                 self._watch_regular(node_id, previous, failed=True)
+                if rejected_before_stop:
+                    self._timed_out_regular.add(node_id)
             raise
         self._watch_regular(node_id, previous, failed=False)
         return result
@@ -273,7 +292,7 @@ class LaunchGate:
             failure_at = loop.time() + self.budget.boot
             while True:
                 try:
-                    row = (await self.list2()).get(node_id)
+                    row = (await (self.poll_list2 or self.list2)()).get(node_id)
                     idle = row is not None and not is_non_idle(row)
                     if row is not None and previous is not None:
                         transition = transition or not row.android_started or (
@@ -282,6 +301,10 @@ class LaunchGate:
                         started = True
                     if idle and (failed or started or node_id in self._stopped_regular or loop.time() >= failure_at):
                         return
+                    if row is not None and loop.time() >= failure_at and not idle:
+                        if node_id not in self._timed_out_regular:
+                            self._timed_out_regular.add(node_id)
+                            log.warning("regular startup timed out while node {} remains non-idle; retaining launch gate", node_id)
                     if transition and row and row.android_started and await self.booted(node_id):
                         observed = loop.time() if observed is None else observed
                         if loop.time() - observed >= self.budget.observe:
@@ -294,13 +317,18 @@ class LaunchGate:
                 await asyncio.sleep(self.budget.poll)
 
         task = asyncio.create_task(watch())
+        self._regular_watchers[node_id] = task
         self._watchers.add(task)
 
         def finished(done):
             self._watchers.discard(done)
+            if self._regular_watchers.get(node_id) is not done:
+                return
+            self._regular_watchers.pop(node_id, None)
             if done.cancelled() or done.exception() is None:
                 self.release_regular(node_id)
             else:
+                self._timed_out_regular.discard(node_id)
                 log.error("regular startup watcher stopped for {}: {}", node_id, type(done.exception()).__name__)
 
         task.add_done_callback(finished)

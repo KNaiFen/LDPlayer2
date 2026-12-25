@@ -783,6 +783,7 @@ test("BootFlowConfig defaults, normalization, bounds validation, and combo warni
     script_trigger_mode: "executor_intent",
     script_auto_confirm_ui: true,
     script_tap_steps: [],
+    guest_memory_trim_enabled: false,
   });
 
   // Normalization trims strings, deduplicates hashes, and coerces invalid enums safely
@@ -1001,4 +1002,68 @@ test("probeOpsCore and fetchOpsCoreAdblock send authenticated requests", async (
   assert.equal(calls[0].init.headers.Authorization, "Bearer tok-5b");
   assert.equal(calls[1].url, "/ops/cores/win-01/adblock");
   assert.equal(calls[1].init.headers.Authorization, "Bearer tok-5b");
+});
+
+test("pending_runtime_switch and performance_mode_switch pass sibling target_launch_mode and detect mixed edits", () => {
+  const settings = loadTsModule("features/settings/logic.ts");
+  const opsLogic = loadTsModule("features/ops/logic.ts");
+
+  const parsed = settings.parsePendingRuntimeSwitch({
+    pending_runtime_switch: [
+      {
+        core_id: "win-01",
+        running_instances: [0],
+        target_enabled: false,
+        target_launch_mode: "hidden",
+        options: { downsample_format: "16f" },
+      },
+      {
+        core_id: "win-02",
+        running_instances: [1],
+        target_enabled: false,
+        target_launch_mode: "bogus",
+        options: { downsample_format: "16f" },
+      },
+    ],
+  });
+  assert.equal(parsed[0].target_launch_mode, "hidden");
+  assert.equal("target_launch_mode" in parsed[1], false);
+
+  const payload = opsLogic.buildPerformanceModeSwitchPayload(parsed[0]);
+  assert.equal(payload.params.target_launch_mode, "hidden");
+  assert.equal("target_launch_mode" in payload.params.options, false);
+
+  const payloadWithoutMode = opsLogic.buildPerformanceModeSwitchPayload(parsed[1]);
+  assert.equal("target_launch_mode" in payloadWithoutMode.params, false);
+  assert.equal("target_launch_mode" in payloadWithoutMode.params.options, false);
+
+  const savedConfig = makeConfig({
+    ops: {
+      ...settings.defaultCoreOpsConfig(),
+      launch_mode: "headless",
+      hide_window_enabled: false,
+      performance_mode: { ...settings.defaultPerformanceModeConfig(), enabled: true },
+    },
+  });
+  const pureSwitchDraft = makeConfig({
+    ops: {
+      ...settings.defaultCoreOpsConfig(),
+      launch_mode: "hidden",
+      hide_window_enabled: true,
+      performance_mode: { ...settings.defaultPerformanceModeConfig(), enabled: false },
+    },
+  });
+  const enriched = settings.enrichPendingRuntimeSwitchWithDraft(
+    [{ core_id: "win-01", running_instances: [0], target_enabled: false, options: settings.defaultPerformanceModeConfig() }],
+    pureSwitchDraft,
+    savedConfig,
+  );
+  assert.equal(enriched[0].target_launch_mode, "hidden");
+  assert.equal(settings.hasNonPerformanceSwitchChanges(pureSwitchDraft, savedConfig, enriched), false);
+
+  const mixedDraft = JSON.parse(JSON.stringify(pureSwitchDraft));
+  mixedDraft.runtime.max_running_nodes = 24;
+  assert.equal(settings.hasNonPerformanceSwitchChanges(mixedDraft, savedConfig, enriched), true);
+  assert.equal(settings.hasNonPerformanceSwitchChanges(mixedDraft, savedConfig), true);
+  assert.equal(settings.hasNonPerformanceSwitchChanges(pureSwitchDraft, savedConfig), false);
 });

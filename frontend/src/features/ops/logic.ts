@@ -26,6 +26,8 @@ import type {
   GuestTrimAction,
   GuestTrimTier,
   JobBreakawayVerified,
+  MemoryProbeNodeRow,
+  MemoryProbeRating,
   NodeGuestTrimSummary,
   OpsAdblockConflictItem,
   OpsAdblockKeyStatus,
@@ -38,6 +40,7 @@ import type {
   OpsHealthResponse,
   OpsJob,
   OpsJobDetail,
+  OpsJobItem,
   OpsJobsQuery,
   OpsLaunchGate,
   OpsLogsQuery,
@@ -841,12 +844,33 @@ export function canCancelOpsJob(job: Pick<OpsJob, "status" | "cancel_requested">
   return isOpsStateActive(job.status) && !job.cancel_requested;
 }
 
-export function countRetryableOpsItems(job: Pick<OpsJobDetail, "items"> | null | undefined): number {
-  if (!job) return 0;
-  return job.items.filter((item) => item.state === "failed" || item.state === "cancelled").length;
+export function isOpsDiskItemPublished(item: Pick<OpsJobItem, "result"> | null | undefined): boolean {
+  const backupsCreated = item?.result?.backups_created;
+  return Array.isArray(backupsCreated) && backupsCreated.length > 0;
 }
 
-export function canRetryOpsJob(job: Pick<OpsJobDetail, "status" | "items"> | null | undefined): boolean {
+function isOpsItemRetryable(
+  item: Pick<OpsJobItem, "state" | "result">,
+  jobKind?: string,
+): boolean {
+  if (item.state !== "failed" && item.state !== "cancelled") return false;
+  const isDiskKind = jobKind === undefined
+    || jobKind === "disk_compact"
+    || jobKind === "disk_audit";
+  if (isDiskKind && isOpsDiskItemPublished(item)) return false;
+  return true;
+}
+
+export function countRetryableOpsItems(
+  job: (Pick<OpsJobDetail, "items"> & { kind?: string }) | null | undefined,
+): number {
+  if (!job) return 0;
+  return job.items.filter((item) => isOpsItemRetryable(item, job.kind)).length;
+}
+
+export function canRetryOpsJob(
+  job: (Pick<OpsJobDetail, "status" | "items"> & { kind?: string }) | null | undefined,
+): boolean {
   if (!job || !isOpsStateTerminal(job.status)) return false;
   return countRetryableOpsItems(job) > 0;
 }
@@ -1217,23 +1241,31 @@ export function buildPerformanceModeSwitchPayload(item: PendingRuntimeSwitchItem
     hidden_idle_fps,
     hidden_idle_delay_ms,
   } = item.options;
+  const params: Record<string, unknown> = {
+    target_enabled: Boolean(item.target_enabled),
+    options: {
+      etc_to_bc: Boolean(etc_to_bc),
+      downsample_format,
+      skip_minimized_present: Boolean(skip_minimized_present),
+      tune_running: Boolean(tune_running),
+      allow_third_party_layers: Boolean(allow_third_party_layers),
+      affinity_mode: affinity_mode ?? "none",
+      hidden_active_fps: hidden_active_fps ?? 0,
+      hidden_idle_fps: hidden_idle_fps ?? 0,
+      hidden_idle_delay_ms: hidden_idle_delay_ms ?? 3000,
+    },
+  };
+  if (
+    item.target_launch_mode === "standard"
+    || item.target_launch_mode === "hidden"
+    || item.target_launch_mode === "headless"
+  ) {
+    params.target_launch_mode = item.target_launch_mode;
+  }
   return {
     kind: "performance_mode_switch",
     core_ids: [item.core_id],
-    params: {
-      target_enabled: Boolean(item.target_enabled),
-      options: {
-        etc_to_bc: Boolean(etc_to_bc),
-        downsample_format,
-        skip_minimized_present: Boolean(skip_minimized_present),
-        tune_running: Boolean(tune_running),
-        allow_third_party_layers: Boolean(allow_third_party_layers),
-        affinity_mode: affinity_mode ?? "none",
-        hidden_active_fps: hidden_active_fps ?? 0,
-        hidden_idle_fps: hidden_idle_fps ?? 0,
-        hidden_idle_delay_ms: hidden_idle_delay_ms ?? 3000,
-      },
-    },
+    params,
   };
 }
 
@@ -1523,6 +1555,7 @@ export const OPS_ERROR_CODE_LABELS: Record<string, string> = {
   duplicate_gte_repair_disabled: "检测到重复 GTE，但未启用自动修复",
   ext4_dirty: "ext4 文件系统存在脏标记（未启用修复）",
   ext4_repair_failed: "ext4 文件系统修复失败",
+  invalid_image: "磁盘镜像无效或已损坏",
   disk_error: "磁盘读取或处理异常",
   disk_operation_failed: "磁盘工具执行失败",
   disk_refused: "磁盘安全闸门已拒绝",
@@ -2157,6 +2190,9 @@ export function formatDiskAuditStatusMeta(
   if (normalized === "compacted" || normalized === "succeeded" || normalized === "ok") {
     return { label: normalized === "compacted" ? "已瘦身" : "正常", squareTone: "green", className: "is-succeeded", isDanger: false };
   }
+  if (normalized === "repaired") {
+    return { label: "已修复", squareTone: "green", className: "is-succeeded", isDanger: false };
+  }
   if (normalized === "audited" || normalized === "projected" || normalized === "clean") {
     return { label: "已审计", squareTone: "green", className: "is-succeeded", isDanger: false };
   }
@@ -2663,13 +2699,22 @@ export function canAdoptConfigGuardItem(item: Pick<VmConfigGuardItem, "status" |
   ) && item.current_summary !== null;
 }
 
-export function canRestoreConfigGuardItem(item: Pick<VmConfigGuardItem, "enrolled" | "status">): boolean {
+export function canRestoreConfigGuardItem(
+  item: Pick<VmConfigGuardItem, "enrolled" | "status" | "running">,
+): boolean {
+  if (item.running === true) return false;
   return item.enrolled && (
     item.status === "drifted"
     || item.status === "corrupt"
     || item.status === "missing"
     || item.status === "circuit_open"
   );
+}
+
+export function isConfigGuardRestoreBlockedByRunning(
+  item: Pick<VmConfigGuardItem, "enrolled" | "status" | "running">,
+): boolean {
+  return item.running === true && canRestoreConfigGuardItem({ ...item, running: false });
 }
 
 export function canResetCircuitConfigGuardItem(item: Pick<VmConfigGuardItem, "enrolled" | "status">): boolean {
@@ -2776,4 +2821,137 @@ export function summarizeConfigGuardActionResult(response: VmConfigGuardActionRe
     text: `${label}失败：${response.failed_count} 台未成功。`,
     failures,
   };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Scheme 1 — Guest Memory Trim Telemetry & Live Pressure Probe Helpers       */
+/* -------------------------------------------------------------------------- */
+
+export const MEMORY_RUN_DAY_OPTIONS = [1, 3, 7] as const;
+export const MEMORY_PROBE_DURATION_SECONDS = 10;
+
+export const MEMORY_PILOT_NODE_IDS: ReadonlySet<number> = new Set([
+  1, 2, 3, 4, 5, 6, 7, 8,
+  12, 13, 14, 15, 16, 17, 18, 19,
+]);
+
+export type MemoryProbeFilter = "all" | "abnormal" | "pilot";
+
+export function computeMemoryProbeTimeoutMs(durationSeconds = MEMORY_PROBE_DURATION_SECONDS): number {
+  const safeDuration = Number.isFinite(durationSeconds) && durationSeconds > 0
+    ? durationSeconds
+    : MEMORY_PROBE_DURATION_SECONDS;
+  return Math.max(45_000, Math.round((safeDuration + 30) * 1000));
+}
+
+export function filterMemoryProbeRows(
+  items: ReadonlyArray<MemoryProbeNodeRow>,
+  filter: MemoryProbeFilter,
+): MemoryProbeNodeRow[] {
+  if (filter === "abnormal") {
+    return items.filter((item) => item.rating === "warning" || item.rating === "critical" || Boolean(item.error));
+  }
+  if (filter === "pilot") {
+    return items.filter((item) => MEMORY_PILOT_NODE_IDS.has(item.node_id));
+  }
+  return [...items];
+}
+
+export function resolveMemoryProbeRatingMeta(rating: MemoryProbeRating): {
+  label: string;
+  squareTone: "green" | "yellow" | "red" | "gray";
+  className: string;
+} {
+  switch (rating) {
+    case "healthy":
+      return { label: "正常", squareTone: "green", className: "is-healthy" };
+    case "warning":
+      return { label: "偏紧", squareTone: "yellow", className: "is-degraded" };
+    case "critical":
+      return { label: "抖动或杀后台", squareTone: "red", className: "is-failed" };
+    default:
+      return { label: "未知", squareTone: "gray", className: "is-stopped" };
+  }
+}
+
+export function summarizeMemoryProbeRatings(items: ReadonlyArray<MemoryProbeNodeRow>): {
+  healthy: number;
+  warning: number;
+  critical: number;
+  unknown: number;
+  abnormal: number;
+  pilot: number;
+} {
+  let healthy = 0;
+  let warning = 0;
+  let critical = 0;
+  let unknown = 0;
+  let abnormal = 0;
+  let pilot = 0;
+  for (const item of items) {
+    if (item.rating === "healthy") healthy += 1;
+    else if (item.rating === "warning") warning += 1;
+    else if (item.rating === "critical") critical += 1;
+    else unknown += 1;
+    if (item.rating === "warning" || item.rating === "critical" || Boolean(item.error)) {
+      abnormal += 1;
+    }
+    if (MEMORY_PILOT_NODE_IDS.has(item.node_id)) {
+      pilot += 1;
+    }
+  }
+  return { healthy, warning, critical, unknown, abnormal, pilot };
+}
+
+export function formatMemoryRatePct(rate: number | null | undefined): string {
+  if (typeof rate !== "number" || !Number.isFinite(rate)) return "—";
+  return `${(rate * 100).toFixed(1)}%`;
+}
+
+export function formatMemoryDurationSec(seconds: number | null | undefined): string {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) return "—";
+  const rounded = Math.round(seconds);
+  if (rounded < 60) return `${rounded}s`;
+  const mins = Math.floor(rounded / 60);
+  const secs = rounded % 60;
+  if (mins < 60) return `${mins}m ${String(secs).padStart(2, "0")}s`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return `${hours}h ${String(remMins).padStart(2, "0")}m`;
+}
+
+export function formatMemoryNumber(value: number | null | undefined, decimals = 0): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+  if (decimals <= 0) return String(Math.round(value));
+  return value.toFixed(decimals);
+}
+
+export function formatMemoryTrimFlag(applied: boolean | null | undefined): string {
+  if (applied === true) return "已启用";
+  if (applied === false) return "关闭";
+  return "未知";
+}
+
+export function formatMemoryQuotaMb(ramSizeMb: number | null | undefined): string {
+  if (typeof ramSizeMb !== "number" || !Number.isFinite(ramSizeMb) || ramSizeMb <= 0) return "未记录";
+  return `${Math.round(ramSizeMb)} MB`;
+}
+
+export function formatMemoryInspectError(error: unknown, scope: "runs" | "probe"): string {
+  const prefix = scope === "runs" ? "内存运行统计加载" : "实时压力体检";
+  if (error instanceof DOMException && error.name === "TimeoutError") {
+    return `${prefix}超时，请减少目标节点或稍后重试。`;
+  }
+  if (error instanceof HttpStatusError) {
+    if (error.status === 401) return "登录会话已失效，请重新登录。";
+    if (error.status === 404) return `${prefix}接口未就绪，请确认后端已升级。`;
+    if (error.status === 409) {
+      const detail = extractDetailString(error);
+      return detail ? `${prefix}受阻：${detail}` : `${prefix}受阻，目标 Core 可能离线或正在维护。`;
+    }
+    if (error.status === 503) return `${prefix}超时或 Core 未响应，请稍后重试。`;
+    const detail = extractDetailString(error);
+    return detail ? `${prefix}失败（HTTP ${error.status}）：${detail}` : `${prefix}失败（HTTP ${error.status}）。`;
+  }
+  return error instanceof Error && error.message ? `${prefix}失败：${error.message}` : `${prefix}失败，请检查网络连接。`;
 }

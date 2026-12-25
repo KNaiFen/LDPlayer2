@@ -5,10 +5,15 @@ type SchedulerOptions = {
   maxConcurrentPerCore?: number;
 };
 
+type ScheduleCallOptions<T> = {
+  dispose?: (value: T) => void;
+};
+
 type QueueEntry = {
   id: string;
   coreId: string;
   run: (signal: AbortSignal) => Promise<unknown>;
+  dispose?: (value: unknown) => void;
   controller: AbortController;
   promise: Promise<unknown>;
   resolve: (value: unknown) => void;
@@ -21,6 +26,15 @@ type QueueEntry = {
 
 function abortError(): DOMException {
   return new DOMException("The operation was aborted", "AbortError");
+}
+
+function safeDispose(entry: QueueEntry, value: unknown): void {
+  if (!entry.dispose) return;
+  try {
+    entry.dispose(value);
+  } catch {
+    // Cleanup failures must not block releasing the concurrency slot.
+  }
 }
 
 export function createCardPreviewScheduler(options: SchedulerOptions = {}) {
@@ -36,19 +50,43 @@ export function createCardPreviewScheduler(options: SchedulerOptions = {}) {
     if (index >= 0) queue.splice(index, 1);
   };
 
+  const cleanupEntry = (entry: QueueEntry): void => {
+    if (entry.signal && entry.onAbort) entry.signal.removeEventListener("abort", entry.onAbort);
+    if (entries.get(entry.id) === entry) entries.delete(entry.id);
+  };
+
   const pump = (): void => {
     while (activeTotal < maxConcurrentTotal) {
-      const index = queue.findIndex((entry) => (activeByCore.get(entry.coreId) ?? 0) < maxConcurrentPerCore);
+      const index = queue.findIndex((entry) => (
+        entry.controller.signal.aborted
+        || entry.delivered
+        || (activeByCore.get(entry.coreId) ?? 0) < maxConcurrentPerCore
+      ));
       if (index < 0) return;
       const entry = queue.splice(index, 1)[0];
+      if (entry.controller.signal.aborted || entry.delivered) {
+        cleanupEntry(entry);
+        if (!entry.delivered) {
+          entry.delivered = true;
+          entry.reject(abortError());
+        }
+        continue;
+      }
       entry.started = true;
       activeTotal += 1;
       activeByCore.set(entry.coreId, (activeByCore.get(entry.coreId) ?? 0) + 1);
-      void Promise.resolve().then(() => entry.run(entry.controller.signal)).then(
+      void Promise.resolve().then(() => {
+        if (entry.controller.signal.aborted || entry.delivered) {
+          throw abortError();
+        }
+        return entry.run(entry.controller.signal);
+      }).then(
         (value) => {
           if (!entry.delivered) {
             entry.delivered = true;
             entry.resolve(value);
+          } else {
+            safeDispose(entry, value);
           }
         },
         (error: unknown) => {
@@ -62,20 +100,24 @@ export function createCardPreviewScheduler(options: SchedulerOptions = {}) {
         const remaining = (activeByCore.get(entry.coreId) ?? 1) - 1;
         if (remaining > 0) activeByCore.set(entry.coreId, remaining);
         else activeByCore.delete(entry.coreId);
-        if (entry.signal && entry.onAbort) entry.signal.removeEventListener("abort", entry.onAbort);
-        if (entries.get(entry.id) === entry) entries.delete(entry.id);
+        cleanupEntry(entry);
         pump();
       });
     }
   };
 
   return {
-    schedule<T>(key: PreviewKey, run: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T> {
+    schedule<T>(
+      key: PreviewKey,
+      run: (signal: AbortSignal) => Promise<T>,
+      signal?: AbortSignal,
+      callOptions?: ScheduleCallOptions<T>,
+    ): Promise<T> {
       const id = `${key.coreId}\u0000${key.nodeKey}`;
       if (signal?.aborted) return Promise.reject(abortError());
       const existing = entries.get(id);
-      if (existing?.started) return existing.promise as Promise<T>;
-      if (existing) {
+      if (existing?.started && !existing.delivered) return existing.promise as Promise<T>;
+      if (existing && !existing.started) {
         removeQueued(existing);
         if (existing.signal && existing.onAbort) existing.signal.removeEventListener("abort", existing.onAbort);
         existing.delivered = true;
@@ -89,9 +131,17 @@ export function createCardPreviewScheduler(options: SchedulerOptions = {}) {
         reject = rejectPromise;
       });
       const entry: QueueEntry = {
-        id, coreId: key.coreId, run: (innerSignal) => run(innerSignal), controller: new AbortController(),
-        promise: promise as Promise<unknown>, resolve: (value) => resolve(value as T), reject,
-        signal, started: false, delivered: false,
+        id,
+        coreId: key.coreId,
+        run: (innerSignal) => run(innerSignal),
+        dispose: callOptions?.dispose ? (value) => callOptions.dispose!(value as T) : undefined,
+        controller: new AbortController(),
+        promise: promise as Promise<unknown>,
+        resolve: (value) => resolve(value as T),
+        reject,
+        signal,
+        started: false,
+        delivered: false,
       };
       if (signal) {
         entry.onAbort = () => {
@@ -104,10 +154,11 @@ export function createCardPreviewScheduler(options: SchedulerOptions = {}) {
             return;
           }
           removeQueued(entry);
-          if (entries.get(id) === entry) entries.delete(id);
-          entry.delivered = true;
-          entry.reject(abortError());
-          signal.removeEventListener("abort", entry.onAbort!);
+          cleanupEntry(entry);
+          if (!entry.delivered) {
+            entry.delivered = true;
+            entry.reject(abortError());
+          }
           pump();
         };
         signal.addEventListener("abort", entry.onAbort, { once: true });

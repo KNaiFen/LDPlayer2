@@ -283,3 +283,75 @@ test("settings save rebases edits made while request is in flight", () => {
   assert.strictEqual(draftRowKey(reorderedById.get("default")), defaultKey);
   assert.strictEqual(draftRowKey(reorderedById.get("other")), otherKey);
 });
+
+test("rebaseSettingsDraftAfterSave keys multi-core nodes by core_id+id and trims credential comparisons", () => {
+  const { rebaseSettingsDraftAfterSave, stripTransientSettings } = loadTsModule("features/settings/logic.ts");
+  const submitted = {
+    console: { poll_interval_seconds: 5, auth_password: "  console-pass  " },
+    notifications: { email: { password: "  smtp-pass  " } },
+    cores: [
+      { id: "Core_1", name: "C1", token: "  tok-1  " },
+      { id: "Core_2", name: "C2", token: "  tok-2  " },
+    ],
+    nodes: [
+      { core_id: "Core_1", node_id: 1, id: 1, name: "C1-1" },
+      { core_id: "Core_2", node_id: 1, id: 1, name: "C2-1" },
+    ],
+    proxy: {
+      egresses: [{ id: "e1", name: "E1", password: "  eg-pass  " }],
+      receivers: [{ id: "r1", name: "R1", token: "  rc-tok  " }],
+      cores: {
+        Core_1: { shadowsocks: { password: "  ss-pass  " } },
+      },
+    },
+  };
+  const current = JSON.parse(JSON.stringify(submitted));
+  // Concurrent edit only on Core_2's node #1 while Core_1's node #1 was normalized by server.
+  current.nodes[1].name = "C2-1-edited";
+  // Concurrent edit on Core_2 token must still be preserved.
+  current.cores[1].token = "  tok-2-new  ";
+  // Whitespace-only edit on receiver token matches trimmed empty submitted token.
+  current.proxy.receivers[0].token = "   ";
+
+  const saved = {
+    console: { poll_interval_seconds: 5 },
+    notifications: { email: {} },
+    cores: [
+      { id: "Core_1", name: "C1", token: "" },
+      { id: "Core_2", name: "C2", token: "" },
+    ],
+    nodes: [
+      { core_id: "Core_1", node_id: 1, id: 1, name: "C1-1-server" },
+      { core_id: "Core_2", node_id: 1, id: 1, name: "C2-1" },
+    ],
+    proxy: {
+      egresses: [{ id: "e1", name: "E1" }],
+      receivers: [{ id: "r1", name: "R1" }],
+      cores: {
+        Core_1: { shadowsocks: {} },
+      },
+    },
+  };
+
+  // Even if submitted was already trimmed by stripTransientSettings-style preprocessing:
+  const trimmedSubmitted = JSON.parse(JSON.stringify(submitted));
+  trimmedSubmitted.console.auth_password = "console-pass";
+  trimmedSubmitted.notifications.email.password = "smtp-pass";
+  trimmedSubmitted.cores[0].token = "tok-1";
+  trimmedSubmitted.cores[1].token = "tok-2";
+  trimmedSubmitted.proxy.egresses[0].password = "eg-pass";
+  delete trimmedSubmitted.proxy.receivers[0].token;
+  trimmedSubmitted.proxy.cores.Core_1.shadowsocks.password = "ss-pass";
+  assert.equal(typeof stripTransientSettings, "function");
+
+  const rebased = rebaseSettingsDraftAfterSave(saved, trimmedSubmitted, current);
+  assert.strictEqual(rebased.nodes[0].name, "C1-1-server");
+  assert.strictEqual(rebased.nodes[1].name, "C2-1-edited");
+  assert.strictEqual(rebased.console.auth_password, undefined);
+  assert.strictEqual(rebased.notifications.email.password, undefined);
+  assert.strictEqual(rebased.cores[0].token, "");
+  assert.strictEqual(rebased.cores[1].token, "  tok-2-new  ");
+  assert.strictEqual(rebased.proxy.egresses[0].password, undefined);
+  assert.strictEqual(rebased.proxy.receivers[0].token, undefined);
+  assert.strictEqual(rebased.proxy.cores.Core_1.shadowsocks.password, undefined);
+});

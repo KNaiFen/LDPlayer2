@@ -139,3 +139,89 @@ test("formatOperationElapsed formats active and settled durations in tabular MM:
   assert.equal(logic.dockSummarySquareTone([done]), "green");
   assert.equal(logic.dockSummarySquareTone([done, makeOp({ op_id: "x", status: "failed" })]), "red");
 });
+
+test("reconcileNodeOperations synthesizes dismissible lost state when active ops vanish", () => {
+  const logic = loadTsModule("features/nodes/nodeOperationsLogic.ts");
+  const active = makeOp({ op_id: "op-lost", node_key: "core-a:1", status: "running" });
+  const other = makeOp({ op_id: "op-live", node_key: "core-a:2", status: "running" });
+
+  // Disappearing active op becomes failed/operation_state_lost and emits settled once.
+  const vanished = logic.reconcileNodeOperations([active, other], [other], { nowIso: "2026-12-25T10:05:00.000Z" });
+  assert.equal(vanished.settled.length, 1);
+  const lost = vanished.settled[0];
+  assert.equal(lost.op_id, "op-lost");
+  assert.equal(lost.status, "failed");
+  assert.equal(lost.error_code, logic.NODE_OPERATION_LOST_ERROR_CODE);
+  assert.equal(lost.error, logic.NODE_OPERATION_LOST_MESSAGE);
+  assert.equal(lost.finished_at, "2026-12-25T10:05:00.000Z");
+
+  // Subsequent poll without op-lost preserves the dismissible warning without re-emitting settled.
+  const nextPoll = logic.reconcileNodeOperations(vanished.operations, [other]);
+  assert.equal(nextPoll.settled.length, 0);
+  assert.ok(nextPoll.operations.some((op) => op.op_id === "op-lost" && op.error_code === "operation_state_lost"));
+
+  // Dismissing hides the synthetic failed record cleanly.
+  const dismissed = logic.dismissNodeOperationId(new Set(), nextPoll.operations, "op-lost");
+  assert.deepEqual(
+    logic.getVisibleNodeOperations(nextPoll.operations, dismissed).map((op) => op.op_id),
+    ["op-live"],
+  );
+
+  // preserveMissingActive still keeps active ops unchanged when explicitly requested.
+  const preserved = logic.reconcileNodeOperations([active], [], { preserveMissingActive: true });
+  assert.equal(preserved.settled.length, 0);
+  assert.equal(preserved.operations[0].status, "running");
+
+  // A real record with the same op_id supersedes the synthetic lost record.
+  const recovered = logic.reconcileNodeOperations(
+    vanished.operations,
+    [other, { ...active, status: "succeeded", phase: "已完成", finished_at: "2026-12-25T10:05:02.000Z" }],
+  );
+  assert.equal(recovered.operations.find((op) => op.op_id === "op-lost").status, "succeeded");
+});
+
+test("pollOperations guards in-flight requests and startNodeOperation enforces READ_TIMEOUT_MS", async (t) => {
+  const { readFileSync } = require("node:fs");
+  const path = require("node:path");
+  const hookSrc = readFileSync(path.resolve(__dirname, "../src/features/nodes/useNodeOperations.ts"), "utf8");
+  assert.match(hookSrc, /if \(pollInFlightRef\.current\) return;/);
+  assert.match(hookSrc, /NODE_OPERATIONS_POLL_ERROR_THRESHOLD/);
+  assert.match(hookSrc, /NODE_OPERATIONS_SYNC_ERROR_TEXT/);
+  assert.match(hookSrc, /setTimeout\(/);
+  assert.doesNotMatch(hookSrc, /pollOperations\s*=\s*useCallback\(async \(\) => \{\s*pollControllerRef\.current\?\.abort\(\)/);
+
+  const modalSrc = readFileSync(path.resolve(__dirname, "../src/features/nodes/NodeModal.tsx"), "utf8");
+  assert.match(modalSrc, /isRequestTimeoutError/);
+  assert.match(modalSrc, /NODE_OPERATION_SUBMIT_TIMEOUT_MESSAGE/);
+
+  const logic = loadTsModule("features/nodes/nodeOperationsLogic.ts");
+  assert.equal(logic.isRequestTimeoutError(new DOMException("请求超时", "TimeoutError")), true);
+  assert.equal(logic.isRequestTimeoutError(Object.assign(new Error("timeout"), { name: "TimeoutError" })), true);
+  assert.equal(logic.isRequestTimeoutError(new Error("other")), false);
+
+  const api = loadTsModule("api.ts");
+  const prevStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { value: { getItem: () => null }, configurable: true });
+  t.after(() => {
+    if (prevStorage) Object.defineProperty(globalThis, "localStorage", prevStorage);
+    else delete globalThis.localStorage;
+  });
+  const timers = new Map();
+  t.mock.method(globalThis, "setTimeout", (cb, delay) => {
+    const id = Symbol();
+    timers.set(id, { cb, delay });
+    return id;
+  });
+  t.mock.method(globalThis, "clearTimeout", (id) => timers.delete(id));
+  t.mock.method(globalThis, "fetch", (_, { signal }) => new Promise((__, reject) => {
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  }));
+
+  const pending = api.startNodeOperation({ core_id: "core-a", node_id: 1, index: 1 }, { action: "reboot" });
+  assert.equal(timers.size, 1);
+  const timer = [...timers.values()][0];
+  assert.equal(timer.delay, api.READ_TIMEOUT_MS);
+  timer.cb();
+  await assert.rejects(pending, { name: "TimeoutError" });
+  assert.equal(timers.size, 0);
+});

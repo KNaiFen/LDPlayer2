@@ -22,6 +22,7 @@ from ldplayer2_core.admission import UnifiedAdmission
 from ldplayer2_core.config import CoreOpsConfig, DiskCompactScheduleConfig
 from ldplayer2_core.disk_maintenance import DISK_TYPES
 from ldplayer2_core.ops_executor import OpsExecutor
+from ldplayer2_core.task_center import MaintenanceConflict
 
 VM = "20160302-aaaa-aaaa-11d2-000000000000"
 DAY = datetime(2026, 12, 22, 5, 30, tzinfo=timezone.utc)
@@ -141,6 +142,19 @@ class DiskMaintenanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.db.last_disk_cycle("lab")["id"], original["id"])
         await self.ops.schedule_disks(DAY + timedelta(days=4))
         self.assertEqual(self.db.last_disk_cycle("lab")["schedule_cycle_key"], "lab:2026-12-26:05:00")
+
+    async def test_schedule_maintenance_conflict_is_blocked_and_retried_next_round(self):
+        self.config.ops = replace(self.config.ops, disk_compact_schedule=DiskCompactScheduleConfig(
+            enabled=True, interval_days=3, target_node_ids=(0,)))
+        with patch.object(self.ops, "_submit_disk", side_effect=[
+            MaintenanceConflict("busy"),
+            None,
+        ]) as submit:
+            await self.ops.schedule_disks(DAY)
+            self.assertEqual(self.ops._schedule_blocked["lab"], "maintenance_overlap")
+            await self.ops.schedule_disks(DAY + timedelta(minutes=1))
+        self.assertEqual(submit.await_count, 2)
+        self.assertNotEqual(self.ops._schedule_blocked.get("lab"), "maintenance_overlap")
 
     async def test_soft_drain_preserves_intent_then_retires_gracefully_at_timeout(self):
         for intent in ("paused", "stopped"):

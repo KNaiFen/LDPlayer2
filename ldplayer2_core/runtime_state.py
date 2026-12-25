@@ -65,8 +65,8 @@ class TaskCenterRuntimeStore:
         self._generation = 0
         self._pending_snapshot: tuple[int, TaskCenterRuntimeSnapshot] | None = None
         self._drain_queued = False
-        self._pending_success_callbacks: list[Callable[[], None]] = []
-        self._pending_error_callbacks: list[Callable[[Exception], None]] = []
+        self._pending_success_callbacks: dict[int, list[Callable[[], None]]] = {}
+        self._pending_error_callbacks: dict[int, list[Callable[[Exception], None]]] = {}
         self._init_schema()
 
     def save(self, snapshot: TaskCenterRuntimeSnapshot) -> None:
@@ -110,45 +110,58 @@ class TaskCenterRuntimeStore:
         on_success: Callable[[], None] = lambda: None,
         on_error: Callable[[Exception], None] = lambda _error: None,
     ) -> bool:
+        submitted_generation = 0
         with self._pending_lock:
             self._generation += 1
+            submitted_generation = self._generation
             self._pending_snapshot = (self._generation, snapshot)
-            self._pending_success_callbacks.append(on_success)
-            self._pending_error_callbacks.append(on_error)
+            self._pending_success_callbacks.setdefault(self._generation, []).append(on_success)
+            self._pending_error_callbacks.setdefault(self._generation, []).append(on_error)
             if self._drain_queued:
                 return True
             self._drain_queued = True
 
+        generation_state = {"outcomes": {}}
+
         def drain() -> None:
-            try:
-                while True:
-                    with self._pending_lock:
-                        pending = self._pending_snapshot
-                        self._pending_snapshot = None
-                        if pending is None:
-                            self._drain_queued = False
-                            return
-                        current_generation = self._generation
-                    if pending[0] == current_generation:
-                        self._save_now(pending[1])
-            except Exception:
+            while True:
                 with self._pending_lock:
-                    self._drain_queued = False
-                raise
+                    pending = self._pending_snapshot
+                    self._pending_snapshot = None
+                    if pending is None:
+                        self._drain_queued = False
+                        return
+                try:
+                    self._save_now(pending[1])
+                except Exception as error:
+                    outcome = error
+                else:
+                    outcome = None
+                with self._pending_lock:
+                    for generation in self._pending_success_callbacks:
+                        if generation <= pending[0]:
+                            generation_state["outcomes"].setdefault(generation, outcome)
 
         def notify_success() -> None:
             with self._pending_lock:
-                callbacks = self._pending_success_callbacks
-                self._pending_success_callbacks = []
-                self._pending_error_callbacks = []
-            for callback in callbacks:
-                callback()
+                outcomes = generation_state["outcomes"]
+                callbacks = [(callback, outcomes[generation])
+                             for generation in outcomes
+                             for callback in self._pending_success_callbacks.pop(generation, [])]
+                errors = [(callback, outcomes[generation])
+                          for generation in outcomes
+                          for callback in self._pending_error_callbacks.pop(generation, [])]
+            for callback, error in callbacks:
+                if error is None:
+                    callback()
+            for callback, error in errors:
+                if error is not None:
+                    callback(error)
 
         def notify_error(error: Exception) -> None:
             with self._pending_lock:
-                callbacks = self._pending_error_callbacks
-                self._pending_success_callbacks = []
-                self._pending_error_callbacks = []
+                callbacks = self._pending_error_callbacks.pop(submitted_generation, [])
+                self._pending_success_callbacks.pop(submitted_generation, None)
             for callback in callbacks:
                 callback(error)
 
@@ -157,7 +170,10 @@ class TaskCenterRuntimeStore:
         )
         if not submitted:
             with self._pending_lock:
-                self._pending_snapshot = None
+                if self._pending_snapshot is not None and self._pending_snapshot[0] == submitted_generation:
+                    self._pending_snapshot = None
+                self._pending_success_callbacks.pop(submitted_generation, None)
+                self._pending_error_callbacks.pop(submitted_generation, None)
                 self._drain_queued = False
         return submitted
 
@@ -339,6 +355,8 @@ def _snapshot_from_payload(payload: dict[str, Any]) -> TaskCenterRuntimeSnapshot
             "last_reboot_time",
             "run_action_epoch_started_at",
             "need_quit_detected_at",
+            "relaunch_backoff_until",
+            "initial_death_time",
         ):
             value = node_state.get(field)
             if value in ("", None):

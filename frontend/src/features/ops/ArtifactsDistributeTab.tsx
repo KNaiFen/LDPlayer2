@@ -9,7 +9,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { fetchNodes } from "../../api";
+import { fetchNodes, isAbortError } from "../../api";
 import type { NodeInfo } from "../../types";
 import { ModalShell } from "../shared/ui";
 import { deleteOpsArtifact, fetchOpsArtifacts, uploadOpsArtifact } from "./api";
@@ -111,6 +111,7 @@ export function ArtifactsDistributeTab({
   const uploadControllerRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const distributeSectionRef = useRef<HTMLElement | null>(null);
+  const prevSelectedArtifactIdRef = useRef<string>("");
 
   useEffect(() => {
     mountedRef.current = true;
@@ -198,11 +199,28 @@ export function ArtifactsDistributeTab({
   }, [loadArtifacts, loadNodes]);
 
   useEffect(() => {
-    if (selectedArtifactId && artifacts.some((item) => item.id === selectedArtifactId)) return;
+    if (selectedArtifactId && artifacts.some((item) => item.id === selectedArtifactId)) {
+      prevSelectedArtifactIdRef.current = selectedArtifactId;
+      return;
+    }
+    const previousId = prevSelectedArtifactIdRef.current;
     const preferred = apkTools.available
       ? artifacts[0]
       : artifacts.find((item) => !isApkArtifact(item)) ?? artifacts[0];
-    setSelectedArtifactId(preferred?.id ?? "");
+    const nextId = preferred?.id ?? "";
+    if (previousId && previousId !== nextId) {
+      setApkOptions((current) => ({
+        ...current,
+        confirmEnableInstanceRoot: false,
+        autoGrantRootDialog: false,
+      }));
+      setScriptOptions((current) => ({
+        ...current,
+        cleanupDuplicateCopies: false,
+      }));
+    }
+    prevSelectedArtifactIdRef.current = nextId;
+    setSelectedArtifactId(nextId);
   }, [apkTools.available, artifacts, selectedArtifactId]);
 
   const selectedArtifact = useMemo(
@@ -305,7 +323,12 @@ export function ArtifactsDistributeTab({
       await loadArtifacts({ silent: true });
     } catch (err) {
       if (!mountedRef.current) return;
-      setUploadError(formatArtifactError(err, "upload"));
+      if (isAbortError(err)) {
+        setUploadError("");
+        setNotice({ tone: "info", text: "已取消上传。" });
+      } else {
+        setUploadError(formatArtifactError(err, "upload"));
+      }
     } finally {
       if (mountedRef.current && uploadControllerRef.current === controller) {
         uploadControllerRef.current = null;
@@ -335,8 +358,20 @@ export function ArtifactsDistributeTab({
     try {
       await deleteOpsArtifact(deleteTarget.id);
       if (!mountedRef.current) return;
+      const removedId = deleteTarget.id;
       const removedName = deleteTarget.display_name;
       setDeleteTarget(null);
+      if (removedId === selectedArtifactId) {
+        setApkOptions((current) => ({
+          ...current,
+          confirmEnableInstanceRoot: false,
+          autoGrantRootDialog: false,
+        }));
+        setScriptOptions((current) => ({
+          ...current,
+          cleanupDuplicateCopies: false,
+        }));
+      }
       setNotice({ tone: "info", text: `已删除物料「${removedName}」。` });
       await loadArtifacts({ silent: true });
     } catch (err) {

@@ -494,3 +494,31 @@ test("event and timeline formatters render Chinese copy for all config guard act
   assert.match(timelineRestored, /手动恢复/);
   assert.match(timelineRestored, /变动 1 项：basicSettings\.rootMode/);
 });
+
+test("config guard blocks restoring running instances and shows circuit_open item.error", () => {
+  const { readFileSync } = require("node:fs");
+  const path = require("node:path");
+  const opsLogic = loadTsModule("features/ops/logic.ts");
+
+  assert.equal(opsLogic.canRestoreConfigGuardItem({ enrolled: true, status: "drifted", running: false }), true);
+  assert.equal(opsLogic.canRestoreConfigGuardItem({ enrolled: true, status: "drifted", running: null }), true);
+  assert.equal(opsLogic.canRestoreConfigGuardItem({ enrolled: true, status: "drifted", running: true }), false);
+  assert.equal(opsLogic.canRestoreConfigGuardItem({ enrolled: true, status: "circuit_open", running: true }), false);
+  assert.equal(opsLogic.canRestoreConfigGuardItem({ enrolled: true, status: "corrupt", running: true }), false);
+  assert.equal(opsLogic.canRestoreConfigGuardItem({ enrolled: true, status: "missing", running: true }), false);
+
+  assert.equal(opsLogic.isConfigGuardRestoreBlockedByRunning({ enrolled: true, status: "drifted", running: true }), true);
+  assert.equal(opsLogic.isConfigGuardRestoreBlockedByRunning({ enrolled: true, status: "drifted", running: false }), false);
+  assert.equal(opsLogic.isConfigGuardRestoreBlockedByRunning({ enrolled: true, status: "healthy", running: true }), false);
+  assert.equal(opsLogic.isConfigGuardRestoreBlockedByRunning({ enrolled: false, status: "unmanaged", running: true }), false);
+
+  const sectionSrc = readFileSync(path.resolve(__dirname, "../src/features/ops/ConfigGuardSection.tsx"), "utf8");
+  assert.match(sectionSrc, /isConfigGuardRestoreBlockedByRunning/);
+  assert.match(sectionSrc, /需先停机后再恢复/);
+  assert.match(sectionSrc, /ops-cg-circuit-meta/);
+  assert.match(sectionSrc, /ops-cg-error-detail/);
+
+  const sharedSrc = readFileSync(path.resolve(__dirname, "../src/features/ops/ConfigGuardShared.tsx"), "utf8");
+  assert.match(sharedSrc, /item\.running !== true/);
+  assert.match(sharedSrc, /已排除以下运行中实例（需先停机后再恢复）/);
+});

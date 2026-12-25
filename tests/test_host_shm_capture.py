@@ -30,12 +30,16 @@ from ldplayer2_core.utils import CommandExecutionError
 
 
 class NamedShmWriter:
-    def __init__(self, pid: int, *, pixel_format: int, flags: int = 0, width: int = 3, height: int = 2) -> None:
+    def __init__(
+        self, pid: int, *, pixel_format: int, flags: int = 0, width: int = 3, height: int = 2,
+        row_padding: int = 0,
+    ) -> None:
         self.pid = pid
         self.pixel_format = pixel_format
         self.flags = flags
         self.width = width
         self.height = height
+        self.stride = width * 4 + row_padding
         self.capacity = HOST_SHM_DEFAULT_CAPACITY
         self.kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         self.kernel32.CreateFileMappingW.argtypes = [wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
@@ -65,7 +69,7 @@ class NamedShmWriter:
         self.view[:] = bytes(len(self.view))
         self.view[:64] = HOST_SHM_HEADER.pack(
             HOST_SHM_MAGIC, HOST_SHM_VERSION, 64, self.capacity, pid, 0, 0, self.width, self.height,
-            self.width * 4, self.pixel_format, self.flags, 0, 0, 0,
+            self.stride, self.pixel_format, self.flags, 0, 0, 0,
         )
         self.request = self.kernel32.CreateEventW(None, False, False, f"{prefix}Req_v1_{pid}")
         self.ready = self.kernel32.CreateEventW(None, False, False, f"{prefix}Ready_v1_{pid}")
@@ -87,6 +91,7 @@ class NamedShmWriter:
                     data.extend((req & 255, y, x, 255))
                 else:
                     data.extend((x, y, req & 255, 255))
+            data.extend(bytes(self.stride - self.width * 4))
         return bytes(data)
 
     def _run(self) -> None:
@@ -99,7 +104,7 @@ class NamedShmWriter:
             self._mutation = None
             pixels = self._pixels(target)
             header = [HOST_SHM_MAGIC, HOST_SHM_VERSION, 64, self.capacity, self.pid, target, target,
-                      self.width, self.height, self.width * 4, self.pixel_format, self.flags,
+                      self.width, self.height, self.stride, self.pixel_format, self.flags,
                       time.perf_counter_ns(), len(pixels), 0]
             for name, value in mutation.items():
                 offsets = {"magic": 0, "version": 1, "header_size": 2, "capacity_bytes": 3,
@@ -155,6 +160,23 @@ class HostShmCaptureTests(unittest.IsolatedAsyncioTestCase):
         image = raw_view_to_bgr(view, pixel_format)
         self.assertEqual(tuple(image[0, 0]), (0, 0, 1))
         self.assertEqual(tuple(image[1, 2]), (2, 1, 1))
+
+    async def test_live_bgr_path_handles_rgba_bgra_stride_and_bottom_left(self) -> None:
+        expected = (
+            (HOST_SHM_FMT_RGBA8888, HOST_SHM_FLAG_ORIGIN_BOTTOM_LEFT, (0, 1, 1), (2, 0, 1)),
+            (HOST_SHM_FMT_BGRA8888, 0, (0, 0, 1), (2, 1, 1)),
+        )
+        for pixel_format, flags, top_left, bottom_right in expected:
+            with self.subTest(pixel_format=pixel_format, flags=flags):
+                self.writer.close()
+                self.writer = NamedShmWriter(self.pid, pixel_format=pixel_format, flags=flags, row_padding=12)
+                self.capturer.close()
+                self.capturer = HostShmFrameCapturer(lambda _node: asyncio.sleep(0, result=self.pid),
+                                                     timeout_seconds=0.12)
+                image = await self.capturer.capture_live_frame(2, 4096)
+                self.assertEqual(image.shape, (2, 3, 3))
+                self.assertEqual(tuple(image[0, 0]), top_left)
+                self.assertEqual(tuple(image[1, 2]), bottom_right)
 
     async def test_same_pid_requests_are_serialized_and_keep_order(self) -> None:
         frames = await asyncio.gather(*(self.capturer.capture_raw(3) for _ in range(6)))

@@ -43,7 +43,21 @@ from tests.testdata.harness import seeded_backend_client
 _SCRIPT = b'{ "recordInfo": {"playOnBoot": true}, "mergedRecords": [{"recordInfo":{"playOnBoot":true}}] }\r\n'
 
 
-def binding_config(count: int = 20, *, ports: int = 20, metrics_db: str = "unused.sqlite"):
+_TEST_TEMP_DIR: tempfile.TemporaryDirectory | None = None
+
+
+def setUpModule() -> None:
+    global _TEST_TEMP_DIR
+    _TEST_TEMP_DIR = tempfile.TemporaryDirectory(prefix="ldplayer2-proxy-binding-tests-")
+
+
+def tearDownModule() -> None:
+    if _TEST_TEMP_DIR is not None:
+        _TEST_TEMP_DIR.cleanup()
+
+
+def binding_config(count: int = 20, *, ports: int = 20, metrics_db: str | None = None):
+    metrics_db = metrics_db or str(Path(_TEST_TEMP_DIR.name) / "metrics.sqlite3")
     config = make_config(metrics_db)
     raw = proxy_config("default")
     core = raw["cores"]["default"]
@@ -712,10 +726,22 @@ class BindingMaintenanceTests(unittest.IsolatedAsyncioTestCase):
         self.recovery_reply = {"ok": True, "recovered": False}
         recovery = await self.service.recover("default")
         self.assertFalse(recovery["recovered"])
-        self.assertEqual(recovery["job"]["state"], "waiting_for_slot")
+        self.assertEqual(recovery["job"]["state"], "running")
         self.assertEqual(recovery["job"]["results"][0]["error"], self.reply["error"])
         self.assertFalse(self.tc.is_maintenance_target("default:1"))
         resume.assert_not_awaited()
+
+    async def test_empty_maintenance_items_fall_back_to_job_updated_at(self):
+        job = {
+            "id": "empty-job", "status": "running", "items": [],
+            "params": {"by_core": {"default": {"bindings": {}}}},
+            "created_at": "created", "updated_at": "updated",
+        }
+        with (patch.object(self.ops_service.store, "list", return_value={"items": [{"id": "empty-job"}]}),
+              patch.object(self.ops_service.store, "get", return_value=job)):
+            result = self.service.job("default")
+        self.assertEqual(result["state"], "running")
+        self.assertEqual(result["updated_at"], "updated")
 
     async def test_database_verified_survives_cleanup_timeout_recovery(self):
         self.reply = {
@@ -742,6 +768,15 @@ class BindingMaintenanceTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HTTPException) as error:
             await self.service.sync("default", request)
         self.assertEqual(error.exception.status_code, 409)
+        self.assertIsNone(self.state.job)
+
+    async def test_enqueue_failure_rolls_back_proxy_binding_config(self):
+        before = self.config.proxy.cores["default"]
+        with patch.object(self.ops_service, "enqueue", side_effect=RuntimeError("enqueue failed")):
+            with self.assertRaisesRegex(RuntimeError, "enqueue failed"):
+                await self.service.sync("default", self.body())
+        after = self.config.proxy.cores["default"]
+        self.assertEqual(after, before)
         self.assertIsNone(self.state.job)
 
     async def test_hot_routes_use_no_provisioning_commands_or_pause(self):

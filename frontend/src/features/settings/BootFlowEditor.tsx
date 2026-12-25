@@ -541,6 +541,25 @@ export function BootFlowEditor({
             </div>
           </div>
 
+          <div className="boot-flow-step">
+            <div className="boot-flow-step-header">
+              <div className="boot-flow-step-title">
+                <strong>开机 ROOT 内存轻量化</strong>
+              </div>
+              <label className="sequence-toggle boot-flow-step-toggle">
+                <input
+                  type="checkbox"
+                  checked={Boolean(bootFlow.guest_memory_trim_enabled)}
+                  onChange={(event) => onChange({ guest_memory_trim_enabled: event.target.checked })}
+                />
+                <span>启用轻量化</span>
+              </label>
+            </div>
+            <p className="boot-flow-field-note">
+              仅在托管开机且实例开启 ROOT 时生效，拉起游戏前轻停 cameraserver/drm/mediadrm（保留 audioserver）、限制日志环并调低预读，不改动 GC/LMK。
+            </p>
+          </div>
+
           {validationErrors.length > 0 && (
             <div className="emulator-inline-validation boot-flow-validation" role="alert">
               <AlertTriangle size={14} aria-hidden="true" />

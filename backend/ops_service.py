@@ -25,6 +25,7 @@ from ldplayer2_core.operation_records import GateBudget
 from ldplayer2_core.ops_executor import KIND_MODES
 from ldplayer2_core.ops_kit import supports_disk_transactions
 from ldplayer2_core.remote_commands import RemoteCoreError
+from ldplayer2_core.task_center import MaintenanceConflict
 
 from .artifacts import ArtifactLibrary
 from .ops_store import TERMINAL, OpsStore
@@ -41,7 +42,7 @@ _DISTRIBUTION_OPTIONS = {
     "executor_script_push": {"set_as_selected", "cleanup_duplicate_copies"},
 }
 _DISK_KINDS = DISK_JOBS | {"disk_backup_cleanup"}
-_BUSINESS_PARAMS = {"performance_mode_switch": {"target_enabled", "options"},
+_BUSINESS_PARAMS = {"performance_mode_switch": {"target_enabled", "options", "target_launch_mode"},
                     "guest_trim": {"action", "tier", "stop_unused_daemons", "disable_audio_hal",
                                    "immersive_status_bar"},
                     "host_adblock": {"action"}, "artifact_prefetch": _ARTIFACT_KEYS,
@@ -138,6 +139,10 @@ class OpsRequest(BaseModel):
             options = params.get("options")
             if type(params.get("target_enabled")) is not bool or not isinstance(options, dict) or "enabled" in options:
                 raise ValueError("性能模式切换要求 target_enabled 布尔值和 options 对象")
+            if "target_launch_mode" in params and params["target_launch_mode"] not in {
+                "standard", "hidden", "headless",
+            }:
+                raise ValueError("target_launch_mode 无效")
             parse_performance_mode({"enabled": params["target_enabled"], **options})
         elif self.kind == "guest_trim":
             action = params.get("action")
@@ -528,8 +533,8 @@ class OpsService:
             try:
                 await self._submit_disk(body, cycle=f"{core.id}:{start.date()}:{schedule.window_start}",
                                         window_end=end, now=now)
-            except HTTPException as error:
-                detail = error.detail
+            except (HTTPException, MaintenanceConflict) as error:
+                detail = error.detail if isinstance(error, HTTPException) else str(error)
                 self._schedule_blocked[core.id] = detail["conflicts"][0]["code"] if isinstance(
                     detail, dict) and detail.get("conflicts") else "maintenance_overlap"
 
@@ -541,12 +546,13 @@ class OpsService:
             raise HTTPException(404, "unknown core")
         online = self._connection(core_id) is not None
         observed = self._disk_snapshots.get(core_id, {})
+        scan_error = None
         if online:
             try:
                 observed = await self.inspect(core_id, "disks")
             except HTTPException as error:
                 log.debug("在线磁盘扫描暂不可用（{}）：{}", core_id, error.detail)
-                observed = {}
+                scan_error = str(error.detail)
         stored = self.store.disks(core_id)
         nodes = [{**node, "running": node["running"] if online else None,
                   "disks": [{**d, "last_audit": stored["audits"].get((node["node_id"], node["vm_uuid"], d["disk_type"]))}
@@ -564,7 +570,7 @@ class OpsService:
         blocked = ((active["wait_reason"] or (active["error_code"] if active["state"] == "recovery_required" else None))
                    if active is not None else self._schedule_blocked.get(core_id))
         conn = self._connection(core_id)
-        return {"core_id": core_id, "online": online,
+        return {"core_id": core_id, "online": online, "scan_error": scan_error,
                 "toolkit_disk_tx_protocol_version": (self._disk_protocol(conn) if conn else
                                                      observed.get("disk_tx_protocol_version")),
                 "volume": observed.get("volume", dict(free_bytes=None, total_bytes=None, fs_type=None)),
@@ -576,6 +582,12 @@ class OpsService:
     def enqueue(self, kind, targets, params, *, cycle=None):
         self.task_center.check_maintenance_admission()
         mode = KIND_MODES[kind]
+        if kind == "performance_mode_switch" and params.get("target_enabled") is False:
+            for core_id in targets:
+                core = next((row for row in self.registry.config.cores if row.id == core_id), None)
+                if (core is not None and core.ops.launch_mode == "headless"
+                        and params.get("target_launch_mode") not in {"standard", "hidden"}):
+                    raise HTTPException(422, "关闭 headless 性能模式必须同时切换为 standard 或 hidden")
         if kind == "artifact_prefetch" or kind in _DISTRIBUTION_OPTIONS:
             artifact = self._distribution_artifact(kind, params)
             if kind in _DISTRIBUTION_OPTIONS:
@@ -707,9 +719,11 @@ class OpsService:
                     seen.add(event["item_id"])
             if not self.registry.is_current_connection(conn):
                 return
-            for item in self.store.pending():
-                if item["core_id"] == conn.core_id and item["state"] == "running" and item["id"] not in seen:
-                    self.store.waiting(item["id"], "awaiting_reconciliation")
+            self.store.waiting_many([
+                item["id"] for item in self.store.pending()
+                if item["core_id"] == conn.core_id and item["state"] == "running"
+                and item["id"] not in seen and item["wait_reason"] != "awaiting_reconciliation"
+            ], "awaiting_reconciliation")
             self._ready[conn.core_id] = conn
             self.admission.changed.set()
             return seen
@@ -744,7 +758,11 @@ class OpsService:
                                 or detail.get("verified_runtime_mode") != expected
                                 or detail.get("performance_mode") != asdict(target) or self.commit_runtime_mode is None):
                             raise ValueError("Core 未确认性能模式与请求一致")
-                        await self.commit_runtime_mode(conn.core_id, target)
+                        launch_mode = pending_job["params"].get("target_launch_mode")
+                        if launch_mode is None:
+                            await self.commit_runtime_mode(conn.core_id, target)
+                        else:
+                            await self.commit_runtime_mode(conn.core_id, target, launch_mode)
                     except (OSError, ValueError, RuntimeError, HTTPException, sqlite3.Error) as error:
                         log.error("性能模式已切换，但确认配置失败（{}）：{}", conn.core_id, type(error).__name__)
                         self.store.mark_runtime_config_unconfirmed(conn.core_id, event)
@@ -832,6 +850,12 @@ class OpsService:
             payload = {"scope": scope}
             if job:
                 payload["job_id"] = job["id"]
+                if job["kind"] == "disk_compact":
+                    frozen_targets = job["params"]["_disk_targets"]
+                    payload["disk_missing_items"] = [
+                        {"item_id": item["id"], "target": frozen_targets[item["target_key"]]}
+                        for item in missing
+                    ]
             if targets:
                 payload["targets"] = list(targets)
             result = await self.registry.request(core_id, "ops_recover", payload, timeout=265 if compact else 60,
@@ -850,6 +874,9 @@ class OpsService:
                 if job and job["kind"] != "disk_compact" and (job["mode"] == "slotless" or
                             (job["mode"] == "host_exclusive" and result.get("host_idle") is True)):
                     confirmed = missing
+                if job and job["kind"] == "disk_compact" and result.get("host_idle") is True:
+                    confirmed_ids = set(result.get("confirmed_missing_items", []))
+                    confirmed = [item for item in missing if item["id"] in confirmed_ids]
                 for item in confirmed:
                     if item["id"] not in seen and (updated := self.store.confirm_missing_idle(item["id"])):
                         job = self.get(job["id"])
@@ -954,13 +981,13 @@ class OpsService:
                     self._audit(finished, "job_finished")
                     self.store.prune()
                 else:
-                    for item in queued:
-                        self.store.waiting(item["id"], "caching_artifact")
+                    self.store.waiting_many([item["id"] for item in queued
+                                             if item["wait_reason"] != "caching_artifact"], "caching_artifact")
                 continue
             conn = self._connection(core)
             if conn is None or self._ready.get(core) is not conn or core in self._recoveries:
-                for item in queued:
-                    self.store.waiting(item["id"], "awaiting_core")
+                self.store.waiting_many([item["id"] for item in queued if item["wait_reason"] != "awaiting_core"],
+                                        "awaiting_core")
                 if (conn is not None and core not in self._rpc_tasks and core not in self._recoveries
                         and self._supports_event(conn) and conn.generation not in self._snapshots):
                     self._start_rpc(core, self.reconcile(conn))
@@ -973,18 +1000,19 @@ class OpsService:
             if not queued or running:
                 continue
             if first["kind"] == "artifact_prefetch" and core in distributions and job_id != distributions[core]:
-                for item in queued:
-                    self.store.waiting(item["id"], "caching_artifact")
+                self.store.waiting_many([item["id"] for item in queued
+                                         if item["wait_reason"] != "caching_artifact"], "caching_artifact")
                 continue
             if self._gate_states.get(core) == "conflict" and mode != "slotless":
-                for item in queued:
-                    self.store.waiting(item["id"], "awaiting_recovery")
+                self.store.waiting_many([item["id"] for item in queued
+                                         if item["wait_reason"] != "awaiting_recovery"], "awaiting_recovery")
                 continue
             if first["kind"] in {"disk_compact", "disk_backup_cleanup"} and not supports_disk_transactions(
                 self._disk_protocol(conn)
             ):
-                for item in queued:
-                    self.store.waiting(item["id"], "disk_tx_protocol_unsupported")
+                self.store.waiting_many([item["id"] for item in queued
+                                         if item["wait_reason"] != "disk_tx_protocol_unsupported"],
+                                        "disk_tx_protocol_unsupported")
                 continue
             if mode == "host_exclusive":
                 if core not in self._hosts and self.admission.register_host_exclusive(core):
@@ -1004,10 +1032,27 @@ class OpsService:
                        for item in pending):
                     continue
                 if first["kind"] == "proxy_bind":
-                    version = next(iter(first["params"]["by_core"][core]["bindings"].values()))["expected_gateway_version"]
-                    if not self.proxy.gateway_matches(core, version):
-                        for item in queued:
-                            self.store.waiting(item["id"], "awaiting_gateway")
+                    frozen = first["params"]["by_core"][core]["bindings"]
+                    keys = [item["target_key"] for item in queued]
+                    try:
+                        current = self.proxy.parameters(core, keys)["bindings"]
+                    except HTTPException:
+                        current = {}
+                    node_ids = [key.rsplit(":", 1)[1] for key in keys]
+                    frozen_matches = len(current) == len(node_ids) and all(
+                        node_id in frozen and all(
+                            current[node_id][field] == frozen[node_id][field]
+                            for field in ("port", "ss_client_host", "expected_method", "expected_password_fingerprint")
+                        ) for node_id in node_ids
+                    )
+                    versions = {frozen[node_id]["expected_gateway_version"] for node_id in node_ids
+                                if node_id in frozen}
+                    versions.update(binding["expected_gateway_version"] for binding in current.values())
+                    if not frozen_matches or not any(
+                        self.proxy.gateway_matches(core, version) for version in versions
+                    ):
+                        self.store.waiting_many([item["id"] for item in queued
+                                                 if item["wait_reason"] != "awaiting_gateway"], "awaiting_gateway")
                         continue
                 keys = self.admission.claim_node_group(core, keys=(item["target_key"] for item in queued),
                                                       concurrency=self._maintenance_concurrency(first))
@@ -1015,8 +1060,8 @@ class OpsService:
             else:
                 claims = queued[:1]
             if not claims:
-                for item in queued:
-                    self.store.waiting(item["id"], "host_draining" if mode == "host_exclusive" else "awaiting_slot")
+                reason = "host_draining" if mode == "host_exclusive" else "awaiting_slot"
+                self.store.waiting_many([item["id"] for item in queued if item["wait_reason"] != reason], reason)
                 continue
             try:
                 attempts = self.store.dispatch([item["id"] for item in claims])
@@ -1091,7 +1136,6 @@ class OpsService:
                 return
         except _RPC_ERRORS as error:
             log.warning("maintenance dispatch not confirmed for {}: {}", conn.core_id, type(error).__name__)
-        for item in items:
-            self.store.waiting(item["id"], "awaiting_reconciliation", dispatch_unknown=True)
+        self.store.waiting_many([item["id"] for item in items], "awaiting_reconciliation", dispatch_unknown=True)
         if self.registry.is_current_connection(conn):
             await self.reconcile(conn)

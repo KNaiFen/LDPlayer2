@@ -47,11 +47,18 @@ def unlinked(path):
 
 
 def vm_uuid(vm):
-    root = ET.parse(unlinked(vm / "leidian.vbox")).getroot()
+    path = unlinked(vm / "leidian.vbox")
+    try:
+        root = ET.parse(path).getroot()
+    except ET.ParseError as error:
+        raise ValueError(f"实例配置 XML 无法解析：{path}") from error
     machine = root.find("{*}Machine")
     if machine is None:
         raise ValueError("实例配置缺少 Machine")
-    return str(UUID(machine.attrib["uuid"]))
+    try:
+        return str(UUID(machine.attrib["uuid"]))
+    except KeyError as error:
+        raise ValueError("实例配置缺少 Machine UUID") from error
 
 
 def file_key(info):
@@ -247,10 +254,11 @@ class DiskMaintenance:
                                            "published_at": datetime.now(timezone.utc).isoformat()}
                     atomic_write_bytes(self.path, serialize_json(self.published))
                 result["disk_publication_at"] = self.published[key]["published_at"]
-            result["recovery_required"] = result.get("error_code") in UNSAFE_DISK | {"recovery_required"} or (
-                action == "Recover" and not result["ok"])
+            result["recovery_required"] = action != "Audit" and (
+                result.get("error_code") in UNSAFE_DISK | {"recovery_required"} or action == "Recover" and not result["ok"]
+            )
             return result
-        except (CommandExecutionError, OSError, RecordError, TimeoutError, ValueError, KeyError) as error:
+        except (CommandExecutionError, OSError, RecordError, TimeoutError, ValueError, KeyError, ET.ParseError) as error:
             return {"ok": False, "recovery_required": action != "Audit", "error": str(error) or type(error).__name__,
                     "error_code": "disk_result_unconfirmed"}
 

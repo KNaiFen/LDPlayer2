@@ -182,6 +182,18 @@ class ProxyPhase2Tests(TestCase):
             self.assertEqual(self.snapshot("/dashboard/status")["proxy_summary"], expected)
             read_dashboard.assert_called_once()
 
+    def test_nullable_stats_and_routing_summary_use_safe_overview_defaults(self):
+        self.put_config({"proxy": proxy_config(self.core_id)})
+        connection = self.connect(self.core_id)
+        self.report(connection, {
+            "state": "running", "stats": None, "routing_summary": None,
+            "egresses": [{"egress_id": "exitA"}],
+        })
+        detail = self.snapshot(f"/proxy/cores/{self.core_id}")
+        self.assertEqual((detail["tcp_active"], detail["udp_sessions_active"], detail["active_connections"]), (0, 0, 0))
+        self.assertEqual(detail["egresses"][0]["active_port_count"], 0)
+        self.assertEqual(detail["egresses"][0]["health_state"], "unmonitored")
+
     def test_health_and_traffic_fields_are_consistent_across_live_consumers(self):
         node = next(item for item in load_raw_config()["nodes"] if item["core_id"] == self.core_id)
         node_id = node["node_id"]

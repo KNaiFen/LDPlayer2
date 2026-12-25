@@ -26,12 +26,17 @@ import { isActiveNode, nodeIdentity } from "./utils";
 
 export type NodeAction = "launch" | "quit" | "reboot";
 export type NodeSortMode = "attention" | "running";
+export type NodeProxyEgressOption = {
+  id: string;
+  label: string;
+};
 export type NodeProxyFilterValue =
   | "all"
   | "fallback"
   | "unavailable"
   | "unbound"
-  | `egress:${string}`;
+  | `egress:${string}`
+  | `egress-id:${string}`;
 export type BatchWindowScope = "daily" | "today" | "tomorrow" | "custom";
 export type NodeRuntimeMetricGroup = RuntimeMetricsGroup & { nodeMetric: RuntimeMetricsGroup["nodes"][number] };
 
@@ -195,26 +200,102 @@ export function isNodeProxyUnavailableOrOffline(proxy: NodeProxyInfo): boolean {
   );
 }
 
+function nodeProxyEgressSlots(
+  proxy: NodeProxyInfo,
+): Array<{ id: string; label: string }> {
+  const slots: Array<{ id: string; label: string }> = [];
+  const pairs: ReadonlyArray<[string | null | undefined, string | null | undefined]> = [
+    [proxy.pinned_egress_id, proxy.pinned_egress_name],
+    [proxy.primary_egress_id, proxy.primary_egress_name],
+    [proxy.active_egress_id, proxy.active_egress_name],
+  ];
+  for (const [rawId, rawName] of pairs) {
+    const trimmedId = (rawId ?? "").trim();
+    const trimmedName = (rawName ?? "").trim();
+    const id = trimmedId || trimmedName;
+    const label = trimmedName || trimmedId;
+    if (id) {
+      slots.push({ id, label });
+    }
+  }
+  return slots;
+}
+
+export function nodeProxyMatchesEgressId(proxy: NodeProxyInfo, targetId: string): boolean {
+  const target = targetId.trim();
+  if (!target) return false;
+  return nodeProxyEgressSlots(proxy).some((slot) => slot.id === target);
+}
+
+export function nodeProxyMatchesEgressName(proxy: NodeProxyInfo, targetName: string): boolean {
+  const target = targetName.trim();
+  if (!target) return false;
+  return nodeProxyEgressSlots(proxy).some((slot) => slot.label === target);
+}
+
+export function nodeProxyMatchesSearchQuery(proxy: NodeProxyInfo, normalizedQuery: string): boolean {
+  return String(proxy.port).includes(normalizedQuery)
+    || (proxy.pinned_egress_name ?? "").toLowerCase().includes(normalizedQuery)
+    || (proxy.pinned_egress_id ?? "").toLowerCase().includes(normalizedQuery)
+    || (proxy.active_egress_name ?? "").toLowerCase().includes(normalizedQuery)
+    || (proxy.primary_egress_name ?? "").toLowerCase().includes(normalizedQuery)
+    || (proxy.active_egress_id ?? "").toLowerCase().includes(normalizedQuery)
+    || (proxy.primary_egress_id ?? "").toLowerCase().includes(normalizedQuery);
+}
+
+export function collectNodeProxyEgressOptions(nodes: readonly NodeInfo[]): NodeProxyEgressOption[] {
+  const byId = new Map<string, string>();
+  for (const node of nodes) {
+    const proxy = node.proxy;
+    if (!proxy) continue;
+    for (const slot of nodeProxyEgressSlots(proxy)) {
+      const existing = byId.get(slot.id);
+      if (existing === undefined || (existing === slot.id && slot.label !== slot.id)) {
+        byId.set(slot.id, slot.label);
+      }
+    }
+  }
+  return Array.from(byId.entries())
+    .map(([id, label]) => ({ id, label }))
+    .sort((left, right) => left.label.localeCompare(right.label, "zh-CN") || left.id.localeCompare(right.id));
+}
+
+export function formatNodeProxyEgressOptionLabel(
+  option: NodeProxyEgressOption,
+  allOptions: readonly NodeProxyEgressOption[],
+  privacyMode: boolean,
+): string {
+  const maskedLabel = maskIpsInText(option.label, privacyMode);
+  const hasDuplicateLabel = allOptions.some((item) => item.id !== option.id && item.label === option.label);
+  return hasDuplicateLabel ? `${maskedLabel} (${option.id})` : maskedLabel;
+}
+
 export function collectNodeProxyEgressNames(nodes: readonly NodeInfo[]): string[] {
   const names = new Set<string>();
   for (const node of nodes) {
     const proxy = node.proxy;
     if (!proxy) continue;
-    const primary = (proxy.primary_egress_name || proxy.primary_egress_id || "").trim();
-    const active = (proxy.active_egress_name || proxy.active_egress_id || "").trim();
-    if (primary) names.add(primary);
-    if (active) names.add(active);
+    for (const slot of nodeProxyEgressSlots(proxy)) {
+      if (slot.label) names.add(slot.label);
+    }
   }
   return Array.from(names).sort((left, right) => left.localeCompare(right, "zh-CN"));
 }
 
 export function resolveNodeProxyFilter(
   filter: NodeProxyFilterValue,
-  egressNames: readonly string[],
+  egressOptions: readonly (NodeProxyEgressOption | string)[],
 ): NodeProxyFilterValue {
-  if (filter.startsWith("egress:")) {
+  if (filter.startsWith("egress-id:")) {
+    const target = filter.slice("egress-id:".length);
+    const matched = egressOptions.some((item) => (typeof item === "string" ? item === target : item.id === target));
+    if (!matched) return "all";
+  } else if (filter.startsWith("egress:")) {
     const target = filter.slice("egress:".length);
-    if (!egressNames.includes(target)) return "all";
+    const matched = egressOptions.some((item) => (
+      typeof item === "string" ? item === target : item.label === target || item.id === target
+    ));
+    if (!matched) return "all";
   }
   return filter;
 }
@@ -226,17 +307,30 @@ export function nodeMatchesProxyFilter(node: NodeInfo, filter: NodeProxyFilterVa
   if (!proxy) return false;
   if (filter === "fallback") return proxy.is_fallback;
   if (filter === "unavailable") return isNodeProxyUnavailableOrOffline(proxy);
-  const target = filter.slice("egress:".length);
-  const activeName = (proxy.active_egress_name || proxy.active_egress_id || "").trim();
-  const primaryName = (proxy.primary_egress_name || proxy.primary_egress_id || "").trim();
-  return activeName === target || primaryName === target;
+  if (filter.startsWith("egress-id:")) {
+    return nodeProxyMatchesEgressId(proxy, filter.slice("egress-id:".length));
+  }
+  return nodeProxyMatchesEgressName(proxy, filter.slice("egress:".length));
 }
 
-export function formatNodeProxyFilterLabel(filter: NodeProxyFilterValue, privacyMode: boolean): string {
+export function formatNodeProxyFilterLabel(
+  filter: NodeProxyFilterValue,
+  privacyMode: boolean,
+  egressOptions: readonly NodeProxyEgressOption[] = [],
+): string {
   if (filter === "all") return "全部代理";
   if (filter === "fallback") return "仅回退中";
   if (filter === "unavailable") return "不可用/离线";
   if (filter === "unbound") return "未绑定";
+  if (filter.startsWith("egress-id:")) {
+    const targetId = filter.slice("egress-id:".length);
+    if (!targetId) return "全部代理";
+    const matched = egressOptions.find((item) => item.id === targetId);
+    if (matched) {
+      return formatNodeProxyEgressOptionLabel(matched, egressOptions, privacyMode);
+    }
+    return maskIpsInText(targetId, privacyMode);
+  }
   if (filter.startsWith("egress:")) {
     const egressName = filter.slice("egress:".length);
     return egressName ? maskIpsInText(egressName, privacyMode) : "全部代理";
@@ -254,13 +348,7 @@ export function nodeMatchesSearchQuery(node: NodeInfo, query: string): boolean {
   }
   const identity = nodeIdentity(node).toLowerCase();
   const proxy = node.proxy;
-  const proxyMatches = proxy != null && (
-    String(proxy.port).includes(normalizedText)
-    || (proxy.active_egress_name ?? "").toLowerCase().includes(normalizedText)
-    || (proxy.primary_egress_name ?? "").toLowerCase().includes(normalizedText)
-    || (proxy.active_egress_id ?? "").toLowerCase().includes(normalizedText)
-    || (proxy.primary_egress_id ?? "").toLowerCase().includes(normalizedText)
-  );
+  const proxyMatches = proxy != null && nodeProxyMatchesSearchQuery(proxy, normalizedText);
   if (/^[a-z0-9_-]+:\d+$/.test(normalizedText)) {
     return identity === normalizedText || proxyMatches;
   }

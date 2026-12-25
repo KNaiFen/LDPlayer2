@@ -369,6 +369,35 @@ button:disabled {
   font-size: 14px;
 }
 
+.auth-retry-card h1 {
+  margin-bottom: 12px;
+}
+
+.auth-retry-message {
+  margin: 0 0 22px;
+  color: var(--muted);
+  font-size: 13.5px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.auth-retry-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.auth-retry-actions button {
+  min-height: 40px;
+  width: 100%;
+}
+
+@media (max-width: 359px) {
+  .auth-retry-actions {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 .switch-row input {
   width: 18px;
   height: 18px;

@@ -220,6 +220,7 @@ export interface BootFlowConfig {
   script_trigger_mode: BootFlowScriptTriggerMode;
   script_auto_confirm_ui: boolean;
   script_tap_steps: BootFlowTapStep[];
+  guest_memory_trim_enabled?: boolean;
 }
 
 export type CoreOpsConfig = {
@@ -228,6 +229,7 @@ export type CoreOpsConfig = {
   hide_window_enabled: boolean;
   graceful_shutdown_enabled: boolean;
   vm_config_guard_enabled: boolean;
+  memory_pressure_patrol_enabled?: boolean;
   maintenance_concurrency: number;
   performance_mode: PerformanceModeConfig;
   disk_compact_schedule: DiskCompactScheduleConfig;
@@ -261,6 +263,7 @@ export type PendingRuntimeSwitchItem = {
   core_id: string;
   running_instances: PendingRuntimeSwitchInstance[];
   target_enabled: boolean;
+  target_launch_mode?: LaunchMode | null;
   options: Omit<PerformanceModeConfig, "enabled">;
 };
 
@@ -381,11 +384,14 @@ export type ProxyEgressConfig = {
   monitor_probe_port?: number | null;
 };
 
+export type ProxyReceiverTransport = "http" | "tcp";
+
 export type ProxyReceiverConfig = {
   id: string;
   name: string;
   host: string;
   protocol_version: number;
+  transport?: ProxyReceiverTransport;
   ddns_api_port_lan?: number | null;
   ddns_api_port_wan?: number | null;
   token?: string;
@@ -807,6 +813,7 @@ export interface ProxyReceiverOverview {
   id: string;
   name: string;
   protocol_version: 1 | 2;
+  transport?: ProxyReceiverTransport;
   host: string;
   ddns_api_port_lan: number | null;
   ddns_api_port_wan: number | null;

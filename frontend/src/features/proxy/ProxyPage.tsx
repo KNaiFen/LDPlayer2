@@ -57,6 +57,8 @@ import {
   formatProxyRate,
   formatProxyUnixTime,
   formatProxyWindowSampleCount,
+  formatReceiverTransportLabel,
+  formatReceiverTransportTag,
   formatReceiverWanAddress,
   formatRestartFieldLabel,
   formatRevokeErrorMessage,
@@ -77,6 +79,7 @@ import {
   resolveEgressHealthMeta,
   resolveProbeExpectedInstanceId,
   resolveReceiverRows,
+  resolveReceiverTransport,
   sortedSourceEntries,
   validateRevokeSourceId,
   type ProxyReceiverDisplayRow,
@@ -131,8 +134,11 @@ export function ProxyPage({
   const [probeWaiting, setProbeWaiting] = useState(false);
   const [restartSnapshot, setRestartSnapshot] = useState<ProxyRestartModalSnapshot | null>(null);
   const [disableTarget, setDisableTarget] = useState<EgressActionModalTarget | null>(null);
+  const [disableModalError, setDisableModalError] = useState("");
   const [releaseTarget, setReleaseTarget] = useState<EgressActionModalTarget | null>(null);
+  const [releaseModalError, setReleaseModalError] = useState("");
   const [exportTarget, setExportTarget] = useState<ProxyReceiverDisplayRow | null>(null);
+  const [exportModalError, setExportModalError] = useState("");
   const [revokeSnapshot, setRevokeSnapshot] = useState<ProxyRevokeModalSnapshot | null>(null);
   const [revokeModalError, setRevokeModalError] = useState("");
   const [bindingSyncModalOpen, setBindingSyncModalOpen] = useState(false);
@@ -144,6 +150,8 @@ export function ProxyPage({
   const selectedCoreIdRef = useRef(selectedCoreId);
   selectedCoreIdRef.current = selectedCoreId;
   const loadRequestIdRef = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
+  const lastSelfRefreshAtRef = useRef(0);
   const actionRequestIdRef = useRef(0);
   const bindingPollRequestIdRef = useRef(0);
   const followUpTimerRef = useRef<number | null>(null);
@@ -174,8 +182,11 @@ export function ProxyPage({
   const closeAllModals = useCallback(() => {
     setRestartSnapshot(null);
     setDisableTarget(null);
+    setDisableModalError("");
     setReleaseTarget(null);
+    setReleaseModalError("");
     setExportTarget(null);
+    setExportModalError("");
     setRevokeSnapshot(null);
     setRevokeModalError("");
     setBindingSyncModalOpen(false);
@@ -187,19 +198,23 @@ export function ProxyPage({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      loadAbortRef.current?.abort();
       clearFollowUpTimer();
       clearProbePolling();
     };
   }, [clearFollowUpTimer, clearProbePolling]);
 
   const loadProxyState = useCallback(async (preferredCoreId?: string, options: { silent?: boolean } = {}) => {
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
     const requestId = ++loadRequestIdRef.current;
     if (!options.silent) {
       setDetailLoading(true);
     }
     try {
-      const overview = await fetchProxyOverview();
-      if (!mountedRef.current || requestId !== loadRequestIdRef.current) return;
+      const overview = await fetchProxyOverview(controller.signal);
+      if (controller.signal.aborted || !mountedRef.current || requestId !== loadRequestIdRef.current) return;
       setCores(overview.cores);
       setReceivers(overview.receivers ?? []);
       const prevCoreId = selectedCoreIdRef.current;
@@ -211,6 +226,7 @@ export function ProxyPage({
           closeAllModals();
           actionRequestIdRef.current += 1;
           bindingPollRequestIdRef.current += 1;
+          lastSelfRefreshAtRef.current = 0;
           setBusyAction("");
           setDetail(null);
           setBindingJob(null);
@@ -230,10 +246,10 @@ export function ProxyPage({
         return;
       }
       const [detailResult, jobResult] = await Promise.allSettled([
-        fetchProxyCoreDetail(nextCoreId),
-        fetchProxyBindingJob(nextCoreId),
+        fetchProxyCoreDetail(nextCoreId, controller.signal),
+        fetchProxyBindingJob(nextCoreId, controller.signal),
       ]);
-      if (!mountedRef.current || requestId !== loadRequestIdRef.current) return;
+      if (controller.signal.aborted || !mountedRef.current || requestId !== loadRequestIdRef.current) return;
       if (selectedCoreIdRef.current !== nextCoreId) return;
       if (detailResult.status === "rejected") throw detailResult.reason;
       const nextDetail = detailResult.value;
@@ -246,15 +262,15 @@ export function ProxyPage({
       hasLoadedRef.current = true;
       setError("");
     } catch (err) {
-      if (!mountedRef.current || requestId !== loadRequestIdRef.current) return;
+      if (controller.signal.aborted || !mountedRef.current || requestId !== loadRequestIdRef.current) return;
       setError(extractProxyErrorMessage(err));
     } finally {
-      if (mountedRef.current && requestId === loadRequestIdRef.current) {
+      if (!controller.signal.aborted && mountedRef.current && requestId === loadRequestIdRef.current) {
         setLoading(false);
         setDetailLoading(false);
       }
     }
-  }, [clearFollowUpTimer, closeAllModals]);
+  }, [clearFollowUpTimer, clearProbePolling, closeAllModals]);
 
   useEffect(() => {
     const preferredCoreId = requestedCore && requestedCore.nonce !== handledRequestedCoreNonceRef.current
@@ -269,6 +285,7 @@ export function ProxyPage({
       closeAllModals();
       actionRequestIdRef.current += 1;
       bindingPollRequestIdRef.current += 1;
+      lastSelfRefreshAtRef.current = 0;
       selectedCoreIdRef.current = preferredCoreId;
       setSelectedCoreId(preferredCoreId);
       setDetail(null);
@@ -278,6 +295,8 @@ export function ProxyPage({
       setError("");
       setActionError("");
       setActionNotice("");
+    } else if (!preferredCoreId && hasLoadedRef.current && Date.now() - lastSelfRefreshAtRef.current < 1500) {
+      return;
     }
     void loadProxyState(preferredCoreId, { silent: hasLoadedRef.current && !preferredCoreId });
   }, [clearFollowUpTimer, clearProbePolling, closeAllModals, loadProxyState, requestedCore?.coreId, requestedCore?.nonce, syncKey]);
@@ -298,6 +317,7 @@ export function ProxyPage({
     closeAllModals();
     actionRequestIdRef.current += 1;
     bindingPollRequestIdRef.current += 1;
+    lastSelfRefreshAtRef.current = 0;
     selectedCoreIdRef.current = coreId;
     setSelectedCoreId(coreId);
     setDetail(null);
@@ -313,7 +333,7 @@ export function ProxyPage({
   const matchedDetail = detail && detail.core_id === selectedCoreId ? detail : null;
   const matchedBindingJob = bindingJob && bindingJob.core_id === selectedCoreId ? bindingJob : null;
   const shouldPollBindingJob = Boolean(
-    selectedCoreId && (isBindingJobActive(matchedBindingJob) || bindingSyncModalOpen),
+    selectedCoreId && isBindingJobActive(matchedBindingJob),
   );
 
   useEffect(() => {
@@ -339,6 +359,7 @@ export function ProxyPage({
           prev && next && prev.job_id === next.job_id && next.results.length !== prev.results.length,
         );
         if (transitionedToTerminal || progressAdvanced) {
+          lastSelfRefreshAtRef.current = Date.now();
           void loadProxyState(coreId, { silent: true });
           onNodesChanged?.();
         }
@@ -367,6 +388,7 @@ export function ProxyPage({
       prevBindingJobRef.current = res.job;
       setBindingJob(res.job);
       setActionNotice(res.recovered ? "已完成维护恢复并解除调度锁定。" : "当前无挂起恢复项，调度锁定已解除。");
+      lastSelfRefreshAtRef.current = Date.now();
       await loadProxyState(targetCoreId, { silent: true });
       onNodesChanged?.();
     } catch (err) {
@@ -395,6 +417,7 @@ export function ProxyPage({
           ? "已请求中止维护，当前需执行恢复以确认实例退出及脚本还原。"
           : "已取消端口绑定维护任务。",
       );
+      lastSelfRefreshAtRef.current = Date.now();
       await loadProxyState(targetCoreId, { silent: true });
       onNodesChanged?.();
     } catch (err) {
@@ -569,16 +592,18 @@ export function ProxyPage({
     const actionId = ++actionRequestIdRef.current;
     try {
       setBusyAction("disable");
+      setDisableModalError("");
       setActionError("");
       setActionNotice("");
       await disableProxyEgress(targetCoreId, egress.egress_id, payload);
       if (!mountedRef.current || selectedCoreIdRef.current !== targetCoreId) return;
       setActionNotice(`已手工禁用出口 ${egress.name || egress.egress_id}。`);
       setDisableTarget(null);
+      setDisableModalError("");
       await loadProxyState(targetCoreId, { silent: true });
     } catch (err) {
       if (!mountedRef.current || selectedCoreIdRef.current !== targetCoreId) return;
-      setActionError(extractProxyErrorMessage(err));
+      setDisableModalError(extractProxyErrorMessage(err));
     } finally {
       if (mountedRef.current && actionId === actionRequestIdRef.current) setBusyAction("");
     }
@@ -590,16 +615,18 @@ export function ProxyPage({
     const actionId = ++actionRequestIdRef.current;
     try {
       setBusyAction("release");
+      setReleaseModalError("");
       setActionError("");
       setActionNotice("");
       await releaseProxyEgress(targetCoreId, egress.egress_id, payload);
       if (!mountedRef.current || selectedCoreIdRef.current !== targetCoreId) return;
       setActionNotice(`已解除出口 ${egress.name || egress.egress_id} 禁用状态。`);
       setReleaseTarget(null);
+      setReleaseModalError("");
       await loadProxyState(targetCoreId, { silent: true });
     } catch (err) {
       if (!mountedRef.current || selectedCoreIdRef.current !== targetCoreId) return;
-      setActionError(extractProxyErrorMessage(err));
+      setReleaseModalError(extractProxyErrorMessage(err));
     } finally {
       if (mountedRef.current && actionId === actionRequestIdRef.current) setBusyAction("");
     }
@@ -611,15 +638,17 @@ export function ProxyPage({
     const actionId = ++actionRequestIdRef.current;
     try {
       setBusyAction("export");
+      setExportModalError("");
       setActionError("");
       setActionNotice("");
       const result = await exportProxyReceiverConfig(exportTarget.id);
       if (!mountedRef.current || selectedCoreIdRef.current !== startCoreId) return;
       setActionNotice(`已下载 ${result.filename}（包含明文 DDNS Token，请直接拷贝至对应 VPS 使用）。`);
       setExportTarget(null);
+      setExportModalError("");
     } catch (err) {
       if (!mountedRef.current || selectedCoreIdRef.current !== startCoreId) return;
-      setActionError(extractProxyErrorMessage(err));
+      setExportModalError(extractProxyErrorMessage(err));
     } finally {
       if (mountedRef.current && actionId === actionRequestIdRef.current) setBusyAction("");
     }
@@ -732,6 +761,9 @@ export function ProxyPage({
       <div className="proxy-v2-list">
         {v2Receivers.map((receiver) => {
           const capability = getReceiverRevokeCapability(receiver);
+          const transport = resolveReceiverTransport(receiver.transport);
+          const transportTag = formatReceiverTransportTag(transport);
+          const transportLabel = formatReceiverTransportLabel(transport);
           const maskedName = maskIpsInText(receiver.name || receiver.id, privacyMode);
           const wanAddress = formatReceiverWanAddress(receiver.host, receiver.ddns_api_port_wan, privacyMode);
           const manualValue = manualRevokeInputs[receiver.id] ?? "";
@@ -746,10 +778,15 @@ export function ProxyPage({
                   <strong>{maskedName}</strong>
                   <span className="proxy-core-tab-id mono">{receiver.id}</span>
                   <span className="proxy-type-tag mono">v2</span>
+                  <span className={`proxy-type-tag mono ${transport === "tcp" ? "is-yellow" : ""}`.trim()}>{transportTag}</span>
                 </div>
                 <div className="proxy-receiver-meta mono tabular-nums">
                   <span>WAN {wanAddress}</span>
-                  <span>路径 {privacyMode ? "已隐藏" : receiver.api_path}</span>
+                  {transport === "tcp" ? (
+                    <span>传输：{transportLabel}</span>
+                  ) : (
+                    <span>路径 {privacyMode ? "已隐藏" : receiver.api_path}</span>
+                  )}
                   <span>{receiver.token_configured ? "Token 已配置" : "未配置 Token"}</span>
                 </div>
               </div>
@@ -1432,6 +1469,7 @@ export function ProxyPage({
                           title={!canWrite ? "Core 离线或不支持代理操作" : "手工禁用此出口"}
                           onClick={() => {
                             setActionError("");
+                            setDisableModalError("");
                             setDisableTarget({ coreId: matchedDetail.core_id, egress });
                           }}
                         >
@@ -1445,6 +1483,7 @@ export function ProxyPage({
                             title={!canWrite ? "Core 离线或不支持代理操作" : "解除当前禁用状态"}
                             onClick={() => {
                               setActionError("");
+                              setReleaseModalError("");
                               setReleaseTarget({ coreId: matchedDetail.core_id, egress });
                             }}
                           >
@@ -1514,6 +1553,9 @@ export function ProxyPage({
                           <strong>{maskIpsInText(row.name, privacyMode)}</strong>
                           <span className="proxy-core-tab-id mono">{row.id}</span>
                           <span className="proxy-type-tag mono">v{row.protocolVersion}</span>
+                          <span className={`proxy-type-tag mono ${row.transport === "tcp" ? "is-yellow" : ""}`.trim()}>
+                            {formatReceiverTransportTag(row.transport)}
+                          </span>
                           <span className="proxy-type-tag mono">{statusLabel}</span>
                         </div>
                         <div className="proxy-receiver-meta mono tabular-nums">
@@ -1521,6 +1563,7 @@ export function ProxyPage({
                           <span>WAN 端口 {row.config?.ddns_api_port_wan ?? "—"}</span>
                           <span>同步 IP {row.syncedIp ? maskProxyIp(row.syncedIp, privacyMode) : "未同步"}</span>
                           <span>上次同步 {formatProxyUnixTime(row.lastSyncedAt)}</span>
+                          {row.transport === "tcp" && <span>传输：{formatReceiverTransportLabel(row.transport)}</span>}
                           {row.endpoint && <span>接口 {maskProxyEndpoint(row.endpoint, privacyMode)}</span>}
                         </div>
                         {row.protocolVersion === 2 && (row.activeSources !== null || row.lastRevokedSources !== null) && (
@@ -1555,6 +1598,7 @@ export function ProxyPage({
                           title={row.canExport ? "下载该 VPS Receiver 的兼容配置 JSON" : row.exportDisabledReason}
                           onClick={() => {
                             setActionError("");
+                            setExportModalError("");
                             setExportTarget(row);
                           }}
                         >
@@ -1588,8 +1632,15 @@ export function ProxyPage({
         <DisableEgressModal
           egress={disableTarget.egress}
           privacyMode={privacyMode}
+          error={disableModalError}
+          onClearError={() => setDisableModalError("")}
           busy={busyAction === "disable"}
-          onCancel={() => { if (busyAction !== "disable") setDisableTarget(null); }}
+          onCancel={() => {
+            if (busyAction !== "disable") {
+              setDisableTarget(null);
+              setDisableModalError("");
+            }
+          }}
           onConfirm={(payload) => void confirmDisable(payload)}
         />
       )}
@@ -1598,8 +1649,15 @@ export function ProxyPage({
         <ReleaseEgressModal
           egress={releaseTarget.egress}
           privacyMode={privacyMode}
+          error={releaseModalError}
+          onClearError={() => setReleaseModalError("")}
           busy={busyAction === "release"}
-          onCancel={() => { if (busyAction !== "release") setReleaseTarget(null); }}
+          onCancel={() => {
+            if (busyAction !== "release") {
+              setReleaseTarget(null);
+              setReleaseModalError("");
+            }
+          }}
           onConfirm={(payload) => void confirmRelease(payload)}
         />
       )}
@@ -1608,8 +1666,14 @@ export function ProxyPage({
         <ExportReceiverConfirmModal
           receiver={exportTarget}
           privacyMode={privacyMode}
+          error={exportModalError}
           busy={busyAction === "export"}
-          onCancel={() => { if (busyAction !== "export") setExportTarget(null); }}
+          onCancel={() => {
+            if (busyAction !== "export") {
+              setExportTarget(null);
+              setExportModalError("");
+            }
+          }}
           onConfirm={() => void confirmExport()}
         />
       )}
@@ -1648,6 +1712,7 @@ export function ProxyPage({
             setBindingJob(nextJob);
           }}
           onRefreshCore={async () => {
+            lastSelfRefreshAtRef.current = Date.now();
             await loadProxyState(matchedDetail.core_id, { silent: true });
             onNodesChanged?.();
           }}
@@ -1668,6 +1733,7 @@ export function ProxyPage({
               ? `${result.route_change_count} 处线路映射（涉及 ${result.updated_ports.length} 个端口）`
               : "线路策略配置";
             setActionNotice(formatRouteUpdateNotice(result, targetSummary));
+            lastSelfRefreshAtRef.current = Date.now();
             await loadProxyState(matchedDetail.core_id, { silent: true });
             onNodesChanged?.();
           }}

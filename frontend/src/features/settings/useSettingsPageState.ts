@@ -24,11 +24,14 @@ import { buildPerformanceModeSwitchPayload, formatOpsQueueError } from "../ops/l
 import { clearStoredAuthTokenAndNotify } from "../shared/auth";
 import {
   clonePlain,
+  enrichPendingRuntimeSwitchWithDraft,
   extractErrorMessage,
+  hasNonPerformanceSwitchChanges,
   isSettingsDraftDirty,
   parsePendingRuntimeSwitch,
   parseRuntimeSwitchJobs,
   rebaseSettingsDraftAfterSave,
+  RUNTIME_SWITCH_MIXED_CHANGES_NOTICE,
   schedulerConfigFromDraft,
   settingsDraftFromResponse,
   stripTransientSettings,
@@ -76,6 +79,7 @@ export function useSettingsPageState({
   const [testEmailError, setTestEmailError] = useState("");
   const [testEmailNotice, setTestEmailNotice] = useState("");
   const [pendingRuntimeSwitch, setPendingRuntimeSwitch] = useState<PendingRuntimeSwitchItem[] | null>(null);
+  const [pendingRuntimeSwitchHasOtherChanges, setPendingRuntimeSwitchHasOtherChanges] = useState(false);
   const [pendingSwitchBusy, setPendingSwitchBusy] = useState(false);
   const [pendingSwitchError, setPendingSwitchError] = useState("");
   const [runtimeSwitchJobIds, setRuntimeSwitchJobIds] = useState<string[]>([]);
@@ -156,14 +160,30 @@ export function useSettingsPageState({
       const saved = await saveSettingsConfig(stripTransientSettings(draft));
       const pendingSwitch = parsePendingRuntimeSwitch(saved);
       if (pendingSwitch && pendingSwitch.length > 0) {
+        const enrichedSwitch = enrichPendingRuntimeSwitchWithDraft(
+          pendingSwitch,
+          submittedDraft,
+          response?.config ?? null,
+        );
+        setPendingRuntimeSwitchHasOtherChanges(
+          hasNonPerformanceSwitchChanges(submittedDraft, response?.config ?? null, enrichedSwitch),
+        );
         setPendingSwitchError("");
-        setPendingRuntimeSwitch(pendingSwitch);
+        setPendingRuntimeSwitch(enrichedSwitch);
         return;
       }
       const queuedSwitchJobs = parseRuntimeSwitchJobs(saved);
       if (queuedSwitchJobs && queuedSwitchJobs.length > 0) {
+        const hasOtherChanges = hasNonPerformanceSwitchChanges(
+          submittedDraft,
+          response?.config ?? null,
+        );
         setRuntimeSwitchJobIds(queuedSwitchJobs);
-        setNotice(`性能模式切换任务已异步排队（共 ${queuedSwitchJobs.length} 项：${queuedSwitchJobs.join("、")}），可前往任务队列查看进度。`);
+        setNotice(
+          `性能模式切换任务已异步排队（共 ${queuedSwitchJobs.length} 项：${queuedSwitchJobs.join("、")}），可前往任务队列查看进度。${
+            hasOtherChanges ? RUNTIME_SWITCH_MIXED_CHANGES_NOTICE : ""
+          }`,
+        );
         return;
       }
       const savedResponse = saved as SettingsConfigResponse;
@@ -358,12 +378,14 @@ export function useSettingsPageState({
   function cancelPendingRuntimeSwitch() {
     if (!pendingSwitchBusy) {
       setPendingRuntimeSwitch(null);
+      setPendingRuntimeSwitchHasOtherChanges(false);
       setPendingSwitchError("");
     }
   }
 
   async function confirmPendingRuntimeSwitch() {
     if (!pendingRuntimeSwitch || pendingSwitchBusy) return;
+    const hadOtherChanges = pendingRuntimeSwitchHasOtherChanges;
     setPendingSwitchBusy(true);
     setPendingSwitchError("");
     const createdIds: string[] = [];
@@ -375,8 +397,13 @@ export function useSettingsPageState({
         }
       }
       setPendingRuntimeSwitch(null);
+      setPendingRuntimeSwitchHasOtherChanges(false);
       setRuntimeSwitchJobIds(createdIds);
-      setNotice(`已提交性能模式切换任务（${createdIds.join("、")}），验证生效后将自动持久化并广播配置。`);
+      setNotice(
+        `已提交性能模式切换任务（${createdIds.join("、")}），验证生效后将自动持久化并广播配置。${
+          hadOtherChanges ? RUNTIME_SWITCH_MIXED_CHANGES_NOTICE : ""
+        }`,
+      );
       onChanged();
     } catch (err) {
       const partial = createdIds.length > 0 ? `（此前已提交：${createdIds.join("、")}）` : "";
@@ -412,6 +439,7 @@ export function useSettingsPageState({
     testEmailError,
     testEmailNotice,
     pendingRuntimeSwitch,
+    pendingRuntimeSwitchHasOtherChanges,
     pendingSwitchBusy,
     pendingSwitchError,
     runtimeSwitchJobIds,

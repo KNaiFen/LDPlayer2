@@ -74,8 +74,8 @@ def egress_signature(egress: EgressConfig | None) -> tuple | None:
     if egress is None:
         return None
     if isinstance(egress, DirectEgressConfig):
-        return ("direct", egress.local_host)
-    return ("socks5", egress.host, egress.port, egress.username, egress.password)
+        return ("direct", egress.id, egress.local_host)
+    return ("socks5", egress.id, egress.host, egress.port, egress.username, egress.password)
 
 
 def diff_changed_ports(old: PortRouteSnapshot | None, new: PortRouteSnapshot) -> set[int]:

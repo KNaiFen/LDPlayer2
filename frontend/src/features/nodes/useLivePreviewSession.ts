@@ -37,6 +37,7 @@ const ENDED_REASON_LABELS: Record<string, string> = {
   node_stopped: "节点已停止运行，直播已结束",
   frame_timeout: "长时间未收到新画面，直播已超时结束",
   shutdown: "后端正在重启，直播已结束",
+  core_credentials_changed: "Core 凭据已变更，直播已结束",
 };
 
 type LivePreviewControlCallbacks = {
@@ -604,7 +605,7 @@ export function useLivePreviewSession({
 
       socket.onerror = () => {
         if (cancelled || ws !== socket || wsEndedByServer || downgradingToJpeg) return;
-        startHttpFallback(!receivedServerMessage);
+        setSessionError("直播 WebSocket 连接异常，等待连接关闭");
       };
 
       socket.onclose = (event) => {

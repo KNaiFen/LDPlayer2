@@ -14,6 +14,7 @@ from ldplayer2_core.ld5_runtime import host_memory_snapshot
 from ldplayer2_core.ops_kit import ADBLOCK, FLEET, OpsKit, SCRIPTS, STOCK_FILES
 from ldplayer2_core.remote_commands import RemoteCoreRegistry
 from run_core_agent import CoreAgent, core_agent_config_to_raw, parse_core_agent_config
+from scripts.import_ss2socks5_config import convert as import_proxy_config
 from tests.helpers import make_config
 from tests.test_core_agent_test_mode import test_config
 
@@ -107,9 +108,12 @@ class OpsConfigTests(unittest.TestCase):
             self.assertEqual(public["ops"], cores_to_raw(cores)[0]["ops"])
             with patch("ldplayer2_core.remote_commands.PROJECT_ROOT", Path(tmp)):
                 registry = RemoteCoreRegistry(config=replace(app, cores=cores))
-            payload = registry.core_config_payload(core.id, capabilities={"vm_config_guard": True})
+            payload = registry.core_config_payload(core.id, capabilities={
+                "vm_config_guard": True, "guest_memory_monitor": True,
+            })
             self.assertNotIn("disk_compact_schedule", payload["ops"])
             self.assertIs(payload["ops"]["vm_config_guard_enabled"], cores[0].ops.vm_config_guard_enabled)
+            self.assertIs(payload["ops"]["memory_pressure_patrol_enabled"], cores[0].ops.memory_pressure_patrol_enabled)
             cache = Path(tmp) / "core_agent.json"
             cache.write_text(json.dumps(core_agent_config_to_raw(test_config())), encoding="utf-8")
             with patch("run_core_agent.LDPlayerCommandAPI"):
@@ -119,6 +123,22 @@ class OpsConfigTests(unittest.TestCase):
             self.assertEqual(reread.ops, agent.config.ops)
             self.assertEqual(reread.global_settings.fps, 75)
             self.assertEqual(core_agent_config_to_raw(reread)["ops"], payload["ops"])
+
+    def test_legacy_import_preserves_receiver_v2_tcp_protocol(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = make_config(str(Path(directory) / "metrics.sqlite3"))
+            core_id = app.cores[0].id
+            target = {"cores": cores_to_raw(app.cores), "proxy": {}}
+            source = {
+                "shadowsocks": {"password": "fixture-password", "listen_port": 8388},
+                "upstream_socks5": [{"name": "legacy", "host": "192.0.2.10", "port": 1080, "api_port": 8080}],
+                "ddns": {"token": "fixture-token", "protocol_version": 2, "transport": "tcp"},
+            }
+
+            imported, _ = import_proxy_config(source, target, core_id)
+
+            receiver = imported["proxy"]["receivers"][0]
+            self.assertEqual((receiver["protocol_version"], receiver["transport"]), (2, "tcp"))
 
 
 class KitProbeTests(unittest.IsolatedAsyncioTestCase):

@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 from ldplayer2_core.cpu_affinity import LDPlayerProcessRecord
 from ldplayer2_core.operation_records import GateBudget, LaunchGate, OperationRecords, RegularDrainTimeout
 from ldplayer2_core.ops_executor import OpsExecutor
+from ldplayer2_core.utils import CommandExecutionError
 from run_core_agent import CoreAgent
 from tests.test_core_agent_test_mode import test_config
 
@@ -90,6 +91,48 @@ class LaunchGateTests(unittest.IsolatedAsyncioTestCase):
         await task
         self.assertEqual(self.gate.state, "holding_maintenance")
         await self.gate.recover(finishing=True)
+
+    async def test_timed_out_launch_retains_maintenance_exclusion_and_accepts_reboot(self):
+        self.sample[1] = replace(self.sample[1], vbox_pid=42)
+        self.assertEqual(await self.gate.regular(1, AsyncMock(return_value="started")), "started")
+        await self._assert_reboot_takes_over_timed_out_watch()
+
+    async def test_reboot_failure_before_stop_can_be_retried_after_observation_timeout(self):
+        self.sample[1] = replace(self.sample[1], android_started=True, vbox_pid=42)
+        with self.assertRaisesRegex(CommandExecutionError, "shutdown failed"):
+            await self.gate.regular(1, AsyncMock(side_effect=CommandExecutionError("shutdown failed")), reboot=True)
+        await self._assert_reboot_takes_over_timed_out_watch()
+
+    async def _assert_reboot_takes_over_timed_out_watch(self):
+        self.addAsyncCleanup(self._cancel_regular_watchers)
+        async with asyncio.timeout(2):
+            while 1 not in self.gate._timed_out_regular:
+                await asyncio.sleep(.005)
+        old_watch = self.gate._regular_watchers[1]
+        maintenance = asyncio.create_task(self.gate.enter("blocked", (2,)))
+        await asyncio.sleep(0)
+        reboot = AsyncMock(return_value="rebooted")
+        self.assertEqual((await self.gate.regular(1, reboot, reboot=True))["error_code"], "launch_gate_busy")
+        reboot.assert_not_awaited()
+        with self.assertRaises(RegularDrainTimeout):
+            await maintenance
+        self.assertEqual(self.record.read_bytes(), ORIGINAL)
+        self.assertEqual((await self.gate.regular(1, AsyncMock()))["error_code"], "launch_gate_busy")
+        self.assertEqual(await self.gate.regular(1, reboot, reboot=True), "rebooted")
+        with self.assertRaises(asyncio.CancelledError):
+            await old_watch
+        self.assertIn(1, self.gate._regular)
+        self.sample[1] = replace(self.sample[1], android_started=True, vbox_pid=43)
+        await self.gate.enter("after-boot", (2,))
+        self.assertFalse(self.gate._regular_watchers)
+        self.assertFalse(self.gate._timed_out_regular)
+        await self.gate.recover(finishing=True)
+
+    async def _cancel_regular_watchers(self):
+        tasks = tuple(self.gate._watchers)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     async def test_group_expiry_and_one_remaining_process_prevent_restoration(self):
         self.budget = replace(self.budget, group=.025)
@@ -171,9 +214,17 @@ class LaunchGateTests(unittest.IsolatedAsyncioTestCase):
         agent = CoreAgent(test_config(), config_path=self.root / "core_agent.json")
         agent.commands = SimpleNamespace(paths=test_config().paths, quit=AsyncMock(return_value="quit"))
         agent.ops.gate.state = "conflict"
+        watchers = tuple(asyncio.create_task(asyncio.Event().wait()) for _ in range(2))
+        agent._boot_flow_tasks[1], agent._signal_watch_tasks[1] = watchers
+        async def cleanup():
+            agent.close()
+            await asyncio.gather(*watchers, return_exceptions=True)
+
+        self.addAsyncCleanup(cleanup)
         launch = await asyncio.wait_for(agent._handle_command("launch", {"node_id": 1}), .15)
         reboot = await asyncio.wait_for(agent._handle_command("reboot", {"node_id": 1}), .15)
         self.assertEqual((launch["error_code"], reboot["error_code"]), ("launch_gate_busy", "launch_gate_busy"))
+        self.assertTrue(all(not task.done() and not task.cancelling() for task in watchers))
         self.assertEqual(await agent._handle_command("quit", {"node_id": 1}), {"output": "quit"})
         agent.close()
 

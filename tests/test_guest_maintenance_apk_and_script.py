@@ -107,7 +107,8 @@ class GuestMaintenanceTests(unittest.IsolatedAsyncioTestCase):
                                            "auto_grant_outcome": None, "auto_grant_detail": None})
 
     async def root_dialog(self, *, package=EXECUTOR, checked=False, ordinary=False, no_dialog=False,
-                          cancel_after_remember=False, countdown=False, app_label="NF Executor"):
+                          cancel_after_remember=False, countdown=False, app_label="NF Executor",
+                          force_stop_error=False):
         xml = (Path(__file__).parent / "fixtures/ld5_root_dialog.xml").read_text(encoding="utf-8")
         if ordinary:
             xml = xml.replace('package="com.android.settings"', 'package="com.other.app"')
@@ -142,7 +143,11 @@ class GuestMaintenanceTests(unittest.IsolatedAsyncioTestCase):
                         window, allowed = activity, True
                     else:
                         self.fail(f"意外点击：{args}")
-                case ("am", "force-stop") | ("rm", "-f"):
+                case ("am", "force-stop"):
+                    if force_stop_error:
+                        raise CommandExecutionError("force-stop failed")
+                    return ""
+                case ("rm", "-f"):
                     return ""
                 case _:
                     self.fail(f"意外 ADB 命令：{args}")
@@ -200,11 +205,11 @@ class GuestMaintenanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(taps, [(621, 576)])
         self.assertEqual(root["auto_grant_outcome"], "cancelled")
 
-    async def test_no_dialog_keeps_preferred_backend_unverified(self):
+    async def test_connected_executor_is_reported_without_dialog_not_triggered(self):
         root, taps = await self.root_dialog(no_dialog=True)
         self.assertEqual(taps, [])
-        self.assertEqual(root["auto_grant_outcome"], "dialog_not_triggered")
-        self.assertEqual(root["app_su_grant_status"], "remembered_unverified")
+        self.assertEqual(root["auto_grant_outcome"], "granted_and_remembered")
+        self.assertEqual(root["app_su_grant_status"], "auto_granted_and_remembered")
 
     async def test_generic_package_launches_and_closes_with_unverified_grant(self):
         root, taps = await self.root_dialog(package="com.test.app")
@@ -212,6 +217,13 @@ class GuestMaintenanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(root["auto_grant_outcome"], "allow_clicked_unverified")
         self.assertEqual(root["app_su_grant_status"], "remembered_unverified")
         self.assertIsNone(root["executor_preferred_backend"])
+
+    async def test_failed_force_stop_does_not_skip_remote_xml_cleanup(self):
+        root, _ = await self.root_dialog(force_stop_error=True)
+        commands = [call.args for call in self.guest.shell.await_args_list]
+        self.assertTrue(any(args[:2] == ("rm", "-f") for args in commands))
+        self.assertIn("应用停止未确认", root["auto_grant_detail"])
+        self.assertNotIn("临时控件树清理未确认", root["auto_grant_detail"])
 
     async def test_root_changes_only_after_confirmation_and_idle_sample(self):
         records = self.root / "vms/operationRecords"
@@ -247,7 +259,7 @@ class GuestMaintenanceTests(unittest.IsolatedAsyncioTestCase):
 
         self.guest.publish = AsyncMock(side_effect=publish)
 
-        async def shell(*args):
+        async def shell(*args, **kwargs):
             if args == ("getenforce",):
                 return "Enforcing"
             if args == ("ls", "-Zd", APP_DIR):
@@ -265,6 +277,27 @@ class GuestMaintenanceTests(unittest.IsolatedAsyncioTestCase):
         self.guest.shell = AsyncMock(side_effect=shell)
         return {**self.params, "filename": name, "set_as_selected": False, "cleanup_duplicate_copies": False}, (
             left, right, literal, writes, prefs)
+
+    async def test_push_script_retries_force_stop_timeout_before_publishing(self):
+        params, (left, _, _, writes, _) = self.script_fixture()
+        base_shell = self.guest.shell.side_effect
+        attempts = 0
+
+        async def shell(*args, **kwargs):
+            nonlocal attempts
+            if args[:2] == ("am", "force-stop"):
+                attempts += 1
+                if attempts == 1:
+                    raise TimeoutError("ADB command timed out")
+            return await base_shell(*args, **kwargs)
+
+        self.guest.shell = AsyncMock(side_effect=shell)
+        with patch("ldplayer2_core.guest_maintenance.asyncio.sleep", new=AsyncMock()) as sleep:
+            result = await self.guest.push_script(self.local, params)
+        self.assertEqual(attempts, 2)
+        self.assertEqual(result["target_path"], str(left).replace("/data/user/0/", "/data/data/"))
+        self.assertIn(left, writes)
+        sleep.assert_awaited_once_with(0.1)
 
     async def test_alias_preserves_selected_literal_and_duplicate_by_default(self):
         params, (left, right, literal, writes, prefs) = self.script_fixture()
@@ -327,7 +360,7 @@ class GuestMaintenanceTests(unittest.IsolatedAsyncioTestCase):
                 params, (_, _, _, writes, _) = self.script_fixture()
                 old_shell = self.guest.shell.side_effect
 
-                async def shell(*args):
+                async def shell(*args, **kwargs):
                     if args == ("getenforce",):
                         return mode
                     if args == ("ls", "-Zd", APP_DIR):
@@ -349,7 +382,7 @@ class GuestMaintenanceTests(unittest.IsolatedAsyncioTestCase):
         digest = self.digest
         label_present = False
 
-        async def shell(*args):
+        async def shell(*args, **kwargs):
             if args == ("getenforce",):
                 return "Disabled"
             if args[:2] == ("ls", "-Zd"):

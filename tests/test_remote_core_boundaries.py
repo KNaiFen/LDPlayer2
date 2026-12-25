@@ -42,6 +42,33 @@ class RecordingWebSocket:
 
 
 class RemoteCoreBoundaryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reconnect_publishes_new_connection_while_old_send_lock_is_held(self) -> None:
+        core = api.config.cores[0]
+        registry = RemoteCoreRegistry(api.config)
+        old_socket = RecordingWebSocket()
+        old_connection = await registry.register(core.id, old_socket)  # type: ignore[arg-type]
+        await old_connection.send_lock.acquire()
+        pending = asyncio.get_running_loop().create_future()
+        old_connection.pending["pending"] = pending
+
+        try:
+            new_socket = RecordingWebSocket()
+            new_connection = await asyncio.wait_for(
+                registry.register(core.id, new_socket), timeout=0.1,  # type: ignore[arg-type]
+            )
+            self.assertIs(registry.connections[core.id], new_connection)
+            self.assertTrue(pending.done())
+            with self.assertRaisesRegex(RemoteCoreError, "core reconnected"):
+                await pending
+            self.assertEqual(old_socket.closed, [])
+            old_connection.send_lock.release()
+            await registry.close_connection_cleanup_tasks()
+            self.assertEqual(old_socket.closed, [(1008, "core reconnected")])
+        finally:
+            if old_connection.send_lock.locked():
+                old_connection.send_lock.release()
+            await registry.unregister(core.id)
+
     async def test_core_ws_publishes_only_after_hello_send_and_reconciles_with_reader_running(self) -> None:
         core = api.config.cores[0]
         registry = RemoteCoreRegistry(api.config)
@@ -695,10 +722,12 @@ class LivePreviewLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.node = api.task_center.nodes[self.node_config.key]
         self.previous_status = self.node.status
         self.node.status = True
+        self.connection = await api.core_registry.register(self.core.id, RecordingWebSocket())  # type: ignore[arg-type]
 
     async def asyncTearDown(self) -> None:
         if api.live_session is not None:
             await api._stop_live_session(str(api.live_session["session_id"]), "test_cleanup")
+        await api.core_registry.unregister(self.core.id, self.connection)
         self.node.status = self.previous_status
         api.ended_live_sessions.clear()
 

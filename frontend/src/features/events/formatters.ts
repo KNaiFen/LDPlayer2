@@ -223,38 +223,42 @@ export function nodeTimelineKindText(kind: string): string {
   return `时间线：${kind}`;
 }
 
-export function nodeTimelineEventDisplayText(event: NodeTimelineEvent): string {
-  if (event.message.trim().startsWith("卡死检测：")) return event.message;
+export function nodeTimelineEventDisplayText(
+  event: NodeTimelineEvent,
+  options: { privacyMode?: boolean } = {},
+): string {
+  const privacyMode = Boolean(options.privacyMode);
+  if (event.message.trim().startsWith("卡死检测：")) return maskIpsInText(event.message, privacyMode);
   const payload = eventPayloadWithMessageError(event.payload, event.message);
   const node = nodeTimelineEventNodeText(event);
   const failureText = nodeTimelineFailureText(event, node);
   if (failureText) {
-    return withEventContext(failureText, payload, { includeError: true });
+    return maskIpsInText(withEventContext(failureText, payload, { includeError: true }), privacyMode);
   }
   if (event.source === "scheduler" && event.kind === "timeout_stop" && isExpectedTimeoutPayload(payload)) {
-    return withEventContext(`预期超时完成节点 ${node}`, payload);
+    return maskIpsInText(withEventContext(`预期超时完成节点 ${node}`, payload), privacyMode);
   }
   if (event.kind === "config_guard_restored") {
     const base = eventPayloadText(payload, "reason") === "manual"
       ? `配置守护已手动恢复节点 ${node} 配置`
       : formatEventTemplate(NODE_TIMELINE_EVENT_TEMPLATES.core_config_guard_restored, { node });
-    return withEventContext(base, payload);
+    return maskIpsInText(withEventContext(base, payload), privacyMode);
   }
   if (event.kind === "config_guard_restore_failed") {
     const base = formatEventTemplate(NODE_TIMELINE_EVENT_TEMPLATES.core_config_guard_restore_failed, { node });
     const detailText = event.message.trim();
-    return withEventContext(
+    return maskIpsInText(withEventContext(
       detailText && detailText !== base ? `${base}：${shortEventText(detailText)}` : base,
       payload,
-    );
+    ), privacyMode);
   }
   const template = NODE_TIMELINE_EVENT_TEMPLATES[nodeTimelineEventTemplateKey(event)];
   if (template) {
-    return withEventContext(formatEventTemplate(template, { node }), payload);
+    return maskIpsInText(withEventContext(formatEventTemplate(template, { node }), payload), privacyMode);
   }
   const translated = translateKnownEnglishMessage(event.message, payload);
-  if (translated) return translated;
-  return event.message || `${nodeEventSourceText(event.source)}：${event.label}`;
+  if (translated) return maskIpsInText(translated, privacyMode);
+  return maskIpsInText(event.message || `${nodeEventSourceText(event.source)}：${event.label}`, privacyMode);
 }
 
 export function nodeEventScreenshotText(event: NodeTimelineEvent): string {

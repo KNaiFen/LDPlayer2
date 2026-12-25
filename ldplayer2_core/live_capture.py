@@ -98,7 +98,8 @@ class HostShmFrameCapturer:
         self._unavailable_until: dict[int, float] = {}
         self._sessions_lock = threading.Lock()
         self._pid_locks: dict[int, threading.Lock] = {}
-        self._close_pending: set[int] = set()
+        self._pid_users: dict[int, int] = {}
+        self._resolving: dict[int, set[object]] = {}
         self._closed = False
 
     @staticmethod
@@ -175,64 +176,7 @@ class HostShmFrameCapturer:
         for key in ("ready", "request", "mapping", "process"):
             self._api["kernel32"].CloseHandle(session[key])
 
-    def _close_session(self, pid: int) -> None:
-        with self._sessions_lock:
-            pid_lock = self._pid_locks.setdefault(pid, threading.Lock())
-        with pid_lock:
-            with self._sessions_lock:
-                session = self._sessions.pop(pid, None)
-                self._close_pending.discard(pid)
-            if session is None:
-                return
-            self._dispose_session(session)
-
-    def _capture_sync(self, pid: int) -> bytes:
-        with self._sessions_lock:
-            if self._closed:
-                raise HostShmCaptureError("host SHM capturer is closed")
-            pid_lock = self._pid_locks.setdefault(pid, threading.Lock())
-        with pid_lock:
-            with self._sessions_lock:
-                if self._closed:
-                    raise HostShmCaptureError("host SHM capturer is closed")
-                session = self._sessions.get(pid)
-            if session is None:
-                if time.monotonic() < self._unavailable_until.get(pid, 0.0):
-                    raise HostShmCaptureError("host SHM v1 objects are unavailable")
-                try:
-                    session = self._open_session(pid)
-                except HostShmCaptureError:
-                    self._unavailable_until[pid] = time.monotonic() + 1.0
-                    raise
-                with self._sessions_lock:
-                    closed = self._closed
-                    if not closed:
-                        self._sessions[pid] = session
-                        self._unavailable_until.pop(pid, None)
-                if closed:
-                    self._dispose_session(session)
-                    raise HostShmCaptureError("host SHM capturer is closed")
-            try:
-                return self._capture_session(session, pid)
-            except BaseException:
-                with self._sessions_lock:
-                    if self._sessions.get(pid) is session:
-                        self._sessions.pop(pid, None)
-                    self._close_pending.discard(pid)
-                self._unavailable_until[pid] = time.monotonic() + 1.0
-                self._dispose_session(session)
-                raise
-            finally:
-                with self._sessions_lock:
-                    close_session = pid in self._close_pending
-                    if close_session:
-                        if self._sessions.get(pid) is session:
-                            self._sessions.pop(pid, None)
-                        self._close_pending.discard(pid)
-                if close_session:
-                    self._dispose_session(session)
-
-    def _capture_session(self, session: dict[str, object], pid: int) -> bytes:
+    def _capture_session_pixels(self, session: dict[str, object], pid: int) -> tuple[np.ndarray, int]:
         import ctypes
 
         api = self._api
@@ -278,52 +222,146 @@ class HostShmFrameCapturer:
             if pixel_format not in (HOST_SHM_FMT_RGBA8888, HOST_SHM_FMT_BGRA8888):
                 raise HostShmCaptureError("host SHM pixel format is unsupported")
             pixels = bytes(view[HOST_SHM_HEADER_SIZE:HOST_SHM_HEADER_SIZE + data_bytes])
-            rgba = np.ndarray((height, width, 4), dtype=np.uint8, buffer=pixels,
-                              strides=(stride, 4, 1))
+            frame = np.ndarray((height, width, 4), dtype=np.uint8, buffer=pixels,
+                               strides=(stride, 4, 1))
             if flags & HOST_SHM_FLAG_ORIGIN_BOTTOM_LEFT:
-                rgba = rgba[::-1]
-            conversion = cv2.COLOR_RGBA2RGB if pixel_format == HOST_SHM_FMT_RGBA8888 else cv2.COLOR_BGRA2RGB
-            rgb = cv2.cvtColor(rgba, conversion)
-            return struct.pack("<III", width, height, 3) + rgb.tobytes()
+                frame = frame[::-1]
+            return frame, pixel_format
 
-    async def capture_raw(self, node_id: int) -> bytes:
+    def _capture_sync(self, node_id: int, pid: int, *, live_max_edge: int | None = None) -> bytes | np.ndarray:
+        with self._sessions_lock:
+            if self._closed or self._node_pids.get(node_id) != pid:
+                raise HostShmCaptureError("host SHM capture was released")
+            pid_lock = self._pid_locks.setdefault(pid, threading.Lock())
+            self._pid_users[pid] = self._pid_users.get(pid, 0) + 1
+        try:
+            with pid_lock:
+                with self._sessions_lock:
+                    if self._closed or self._node_pids.get(node_id) != pid:
+                        raise HostShmCaptureError("host SHM capture was released")
+                    session = self._sessions.get(pid)
+                    unavailable_until = self._unavailable_until.get(pid, 0.0)
+                if session is None:
+                    if time.monotonic() < unavailable_until:
+                        raise HostShmCaptureError("host SHM v1 objects are unavailable")
+                    try:
+                        session = self._open_session(pid)
+                    except HostShmCaptureError:
+                        with self._sessions_lock:
+                            self._unavailable_until[pid] = time.monotonic() + 1.0
+                        raise
+                    with self._sessions_lock:
+                        self._sessions[pid] = session
+                        self._unavailable_until.pop(pid, None)
+                try:
+                    frame, pixel_format = self._capture_session_pixels(session, pid)
+                    if live_max_edge is not None:
+                        frame = resize_image_to_max_edge(frame, live_max_edge)
+                        conversion = cv2.COLOR_RGBA2BGR if pixel_format == HOST_SHM_FMT_RGBA8888 else cv2.COLOR_BGRA2BGR
+                        return cv2.cvtColor(frame, conversion)
+                    conversion = cv2.COLOR_RGBA2RGB if pixel_format == HOST_SHM_FMT_RGBA8888 else cv2.COLOR_BGRA2RGB
+                    rgb = cv2.cvtColor(frame, conversion)
+                    return struct.pack("<III", frame.shape[1], frame.shape[0], 3) + rgb.tobytes()
+                except BaseException:
+                    with self._sessions_lock:
+                        self._sessions.pop(pid)
+                        self._unavailable_until[pid] = time.monotonic() + 1.0
+                    self._dispose_session(session)
+                    raise
+        finally:
+            with self._sessions_lock:
+                self._pid_users[pid] -= 1
+                if self._pid_users[pid] == 0:
+                    del self._pid_users[pid]
+                retired = self._retire_unreferenced_pid_locked(pid)
+            if retired is not None:
+                self._dispose_session(retired)
+
+    def _retire_unreferenced_pid_locked(self, pid: int) -> dict[str, object] | None:
+        if pid in self._pid_users or pid in self._node_pids.values():
+            return None
+        self._pid_locks.pop(pid, None)
+        self._unavailable_until.pop(pid, None)
+        return self._sessions.pop(pid, None)
+
+    async def _capture(self, node_id: int, *, live_max_edge: int | None = None) -> bytes | np.ndarray:
+        token = object()
         with self._sessions_lock:
             if self._closed:
                 raise HostShmCaptureError("host SHM capturer is closed")
-        if time.monotonic() < self._pid_cache_until.get(node_id, 0.0):
-            pid = self._node_pids[node_id]
-        else:
-            pid = await self._pid_resolver(node_id)
-        if type(pid) is not int or pid <= 0:
-            raise HostShmCaptureError("list2 has no active VBox PID for the node")
-        old_pid = self._node_pids.get(node_id)
-        if old_pid is not None and old_pid != pid:
-            await asyncio.to_thread(self._close_session, old_pid)
-        self._node_pids[node_id] = pid
-        self._pid_cache_until[node_id] = time.monotonic() + 2.0
+            now = time.monotonic()
+            pid = self._node_pids[node_id] if now < self._pid_cache_until.pop(node_id, 0.0) else None
+            if pid is not None:
+                self._pid_cache_until[node_id] = now + 2.0
+            else:
+                self._pid_cache_until = {node: until for node, until in self._pid_cache_until.items() if until > now}
+                self._unavailable_until = {pid: until for pid, until in self._unavailable_until.items() if until > now}
+                pending = self._resolving.setdefault(node_id, set())
+                pending.add(token)
+        if pid is None:
+            try:
+                pid = await self._pid_resolver(node_id)
+                with self._sessions_lock:
+                    if self._closed or self._resolving.get(node_id) is not pending:
+                        raise HostShmCaptureError("host SHM capture was released")
+                    if type(pid) is int and pid > 0:
+                        old_pid = self._node_pids.get(node_id)
+                        self._node_pids[node_id] = pid
+                        self._pid_cache_until[node_id] = time.monotonic() + 2.0
+                        retired = self._retire_unreferenced_pid_locked(old_pid) if old_pid not in (None, pid) else None
+                    else:
+                        retired = self._release_node_locked(node_id)
+                if retired is not None:
+                    self._dispose_session(retired)
+                if type(pid) is not int or pid <= 0:
+                    raise HostShmCaptureError("list2 has no active VBox PID for the node")
+            finally:
+                with self._sessions_lock:
+                    pending.discard(token)
+                    if not pending and self._resolving.get(node_id) is pending:
+                        del self._resolving[node_id]
         try:
-            return await asyncio.to_thread(self._capture_sync, pid)
+            return await asyncio.to_thread(self._capture_sync, node_id, pid, live_max_edge=live_max_edge)
         except (HostShmCaptureError, OSError, ValueError):
-            self._pid_cache_until.pop(node_id, None)
+            with self._sessions_lock:
+                if self._node_pids.get(node_id) == pid:
+                    self._pid_cache_until.pop(node_id, None)
             raise
+
+    async def capture_raw(self, node_id: int) -> bytes:
+        return await self._capture(node_id)
+
+    async def capture_live_frame(self, node_id: int, max_edge: int) -> np.ndarray:
+        """Capture one SHM frame directly as BGR for the live encoder."""
+        return await self._capture(node_id, live_max_edge=max_edge)
+
+    def _release_node_locked(self, node_id: int) -> dict[str, object] | None:
+        self._resolving.pop(node_id, None)
+        self._pid_cache_until.pop(node_id, None)
+        pid = self._node_pids.pop(node_id, None)
+        return self._retire_unreferenced_pid_locked(pid) if pid is not None else None
+
+    def release_node(self, node_id: int) -> None:
+        with self._sessions_lock:
+            retired = self._release_node_locked(node_id)
+        if retired is not None:
+            self._dispose_session(retired)
 
     def close(self) -> None:
         with self._sessions_lock:
             self._closed = True
-            pids = tuple(self._sessions)
-            self._close_pending.update(pids)
-            pid_locks = {pid: self._pid_locks[pid] for pid in pids}
-        for pid, pid_lock in pid_locks.items():
-            if not pid_lock.acquire(blocking=False):
-                continue
-            try:
-                with self._sessions_lock:
-                    session = self._sessions.pop(pid, None)
-                    self._close_pending.discard(pid)
-                if session is not None:
-                    self._dispose_session(session)
-            finally:
-                pid_lock.release()
+        self.release_all()
+
+    def release_all(self) -> None:
+        with self._sessions_lock:
+            self._node_pids.clear()
+            self._pid_cache_until.clear()
+            self._resolving.clear()
+            self._unavailable_until.clear()
+            retired = [self._retire_unreferenced_pid_locked(pid) for pid in tuple(self._pid_locks)]
+        for session in retired:
+            if session is not None:
+                self._dispose_session(session)
 
 
 def compute_motion_thumb(image_view: np.ndarray, *, channels_order: str) -> np.ndarray:
@@ -642,8 +680,8 @@ class AdbRawScreencapCapturer:
 
     async def probe_display_size(self, node_id: int) -> tuple[int, int] | None:
         try:
-            async with asyncio.timeout(2.0):
-                reader, writer = await self._open_device_service(node_id, "exec:wm size")
+            async with asyncio.timeout(6.0):
+                reader, writer = await self._open_device_service(node_id, "exec:wm size", retry_on_refused=True)
                 try:
                     response = await reader.read()
                 finally:
@@ -704,7 +742,7 @@ class AdbRawScreencapCapturer:
 class AdbH264StreamCapturer(AdbRawScreencapCapturer):
     async def stream_segment(
         self, node_id: int, width: int, height: int, bitrate: int, *,
-        time_limit: int = 180, first_frame_timeout: float = 4.5, idle_flush_seconds: float = 0.08,
+        time_limit: int = 60, first_frame_timeout: float = 4.5, idle_flush_seconds: float = 0.25,
         heartbeat_interval: float = 2.0, cancel_event: asyncio.Event | None = None,
     ) -> AsyncIterator[AccessUnit | None]:
         """Yield access units, or None on a heartbeat, from one screenrecord socket."""

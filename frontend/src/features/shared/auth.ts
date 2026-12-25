@@ -1,6 +1,21 @@
-import { AUTH_KEY, LEGACY_AUTH_KEY } from "../../api";
+import { AUTH_KEY, LEGACY_AUTH_KEY, formatHttpErrorMessage, isHttpStatusError } from "../../api";
 
 export const AUTH_SYNC_CHANNEL = "ldplayer2-auth-sync";
+
+export function shouldClearAuthOnVerifyError(error: unknown): boolean {
+  return isHttpStatusError(error, 401);
+}
+
+export function formatSessionVerifyError(error: unknown): string {
+  if (typeof error === "object" && error !== null && (error as { name?: unknown }).name === "TimeoutError") {
+    return "连接控制台超时，本地登录态已保留。";
+  }
+  if (isHttpStatusError(error, 502) || isHttpStatusError(error, 503) || isHttpStatusError(error, 504)) {
+    return "后端服务暂不可用，本地登录态已保留。";
+  }
+  const message = formatHttpErrorMessage(error, "暂时无法连接控制台");
+  return `${message}，本地登录态已保留。`;
+}
 
 export function getStoredAuthToken(): string {
   return localStorage.getItem(AUTH_KEY) ?? localStorage.getItem(LEGACY_AUTH_KEY) ?? "";

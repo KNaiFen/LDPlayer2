@@ -85,8 +85,9 @@ export class LiveMsePlayer {
   pushPacket(kind: 1 | 2 | 3, initGen: number, payload: Uint8Array): void {
     if (this.disposed) return;
     if (kind === LDMP_KIND_INIT) {
-      if (this.activeInitGen !== initGen) {
-        if (this.activeInitGen !== 0) this.teardownMediaSource();
+      const repeatedInit = this.activeInitGen === initGen && this.initPayload !== null;
+      if (this.activeInitGen !== initGen || repeatedInit) {
+        if (this.initPayload !== null) this.teardownMediaSource();
         this.hasReportedFrame = false;
         this.callbacks.onInitGenerationChange();
       }
@@ -168,6 +169,11 @@ export class LiveMsePlayer {
     };
 
     mediaSource.addEventListener("sourceopen", onSourceOpen, { once: true });
+    mediaSource.addEventListener("sourceclose", () => {
+      if (this.mediaSource === mediaSource) {
+        this.fail("H.264 媒体源意外关闭");
+      }
+    });
     this.video.src = objectUrl;
   }
 
@@ -242,7 +248,7 @@ export class LiveMsePlayer {
         if (drift > LIVE_EDGE_KEYFRAME_JUMP_SECONDS) {
           const newerKeyframe = this.findLatestKeyframeInRange(this.video.currentTime + 0.05, rangeStart, rangeEnd);
           if (newerKeyframe !== null) {
-            this.video.currentTime = Math.max(newerKeyframe, rangeEnd - LIVE_EDGE_TARGET_OFFSET_SECONDS);
+            this.video.currentTime = newerKeyframe;
             this.setPlaybackRate(1.0);
           } else if (drift > LIVE_EDGE_HARD_SEEK_SECONDS) {
             this.video.currentTime = targetTime;

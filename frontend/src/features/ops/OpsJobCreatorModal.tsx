@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, Lock, Package, ShieldAlert, X } from "lucide-react";
+import { isAbortError } from "../../api";
 import { ModalShell } from "../shared/ui";
 import { createOpsJobs, fetchCoreDisks, fetchOpsArtifacts, previewOpsJobs } from "./api";
 import {
@@ -819,29 +820,38 @@ export function OpsJobCreatorModal({
 
   const mountedRef = useRef(true);
   const previewAbortRef = useRef<AbortController | null>(null);
+  const artifactsAbortRef = useRef<AbortController | null>(null);
+  const artifactsRequestIdRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       previewAbortRef.current?.abort();
+      artifactsAbortRef.current?.abort();
     };
   }, []);
 
   const loadArtifacts = useCallback(async () => {
+    artifactsAbortRef.current?.abort();
     const controller = new AbortController();
+    artifactsAbortRef.current = controller;
+    const requestId = ++artifactsRequestIdRef.current;
     setArtifactsLoading(true);
     setArtifactsError("");
     try {
       const response = await fetchOpsArtifacts(controller.signal);
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || controller.signal.aborted || requestId !== artifactsRequestIdRef.current) return;
       setArtifacts(response.items);
       setApkTools(response.apk_tools);
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || controller.signal.aborted || requestId !== artifactsRequestIdRef.current) return;
+      if (isAbortError(err)) return;
       setArtifactsError(formatArtifactError(err, "list"));
     } finally {
-      if (mountedRef.current) setArtifactsLoading(false);
+      if (mountedRef.current && requestId === artifactsRequestIdRef.current) {
+        setArtifactsLoading(false);
+      }
     }
   }, []);
 

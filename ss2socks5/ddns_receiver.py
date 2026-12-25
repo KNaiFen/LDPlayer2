@@ -10,6 +10,7 @@ import time
 from typing import Any
 from typing import Mapping
 from typing import TYPE_CHECKING
+from types import SimpleNamespace
 
 from . import danted_config
 from .config import (
@@ -22,6 +23,7 @@ from .danted_config import (
     managed_source_line, migrate_client_pass_template, normalize_ipv4, read_managed_sources,
     update_danted_client_pass_source,
 )
+from .shutdown import StopSignalHandlers
 
 if TYPE_CHECKING:
     from fastapi import Request
@@ -88,6 +90,9 @@ async def run_api_async(
     port: int,
     log_level: str,
 ) -> None:
+    if config.ddns.transport == "tcp":
+        await _run_tcp_receiver(config, port)
+        return
     try:
         import uvicorn
     except ImportError as exc:
@@ -115,6 +120,132 @@ async def run_api_async(
         await server.serve()
     finally:
         transport.close()
+
+
+class DDNSOperationError(ValueError):
+    def __init__(self, status: int, detail: str):
+        super().__init__(detail)
+        self.status = status
+
+
+async def _apply_update(config, state, update_lock, update_config, *args):
+    try:
+        async with update_lock:
+            update = asyncio.create_task(asyncio.to_thread(update_config, config, state, *args))
+            try:
+                return await asyncio.shield(update)
+            except asyncio.CancelledError:
+                await update
+                raise
+    except ManagedSourcesConflict as exc:
+        raise DDNSOperationError(409, str(exc)) from exc
+    except (OSError, RuntimeError, ValueError) as exc:
+        LOG.exception("failed to update danted allowlist")
+        raise DDNSOperationError(500, str(exc)) from exc
+
+
+async def dispatch_ddns_operation(config, state, update_lock, op: str, payload: dict[str, Any]):
+    if op == "ddns_v1":
+        try:
+            ip = normalize_ipv4(str(payload.get("ip", "")))
+        except ValueError as exc:
+            raise DDNSOperationError(400, "invalid IPv4") from exc
+        changed = await _apply_update(config, state, update_lock, update_danted_allowlist, ip)
+        return {"ok": True, "ip": ip, "changed": changed}
+    if op == "monitor_probe":
+        try:
+            nonce = parse_monitor_probe_body(
+                _canonical_json_bytes(payload), expected_kind=MONITOR_PROBE_REQUEST_KIND,
+                expected_protocol="tcp",
+            )
+        except (UnicodeError, ValueError) as exc:
+            raise DDNSOperationError(400, "invalid monitor probe") from exc
+        return {"ok": True, "kind": MONITOR_PROBE_RESPONSE_KIND, "protocol": "tcp", "nonce": nonce}
+    if op == "ddns_v2":
+        try:
+            if type(payload.get("protocol_version")) is not int or payload["protocol_version"] != 2:
+                raise ValueError("protocol_version must be 2")
+            source_id, action = payload.get("source_id"), payload.get("action")
+            if not isinstance(source_id, str) or not DDNS_SOURCE_ID_RE.fullmatch(source_id):
+                raise ValueError("invalid source_id")
+            if action not in ("upsert", "remove"):
+                raise ValueError("invalid action")
+            ip = None
+            if action == "upsert":
+                if not isinstance(payload.get("ip"), str):
+                    raise ValueError("invalid IPv4")
+                ip = normalize_ipv4(payload["ip"])
+        except ValueError as exc:
+            raise DDNSOperationError(400, str(exc)) from exc
+        changed, sources = await _apply_update(
+            config, state, update_lock, update_danted_managed_sources, source_id, ip,
+        )
+        return {"ok": True, "protocol_version": 2, "action": action, "source_id": source_id,
+                "ip": ip, "changed": changed, "sources": sources}
+    raise DDNSOperationError(400, "unsupported operation")
+
+
+async def _run_tcp_receiver(config: DDNSReceiverConfig, port: int) -> None:
+    from . import ddns_tcp
+
+    state = SimpleNamespace(last_applied_active_ips=None, last_applied_content_hash=None)
+    update_lock = asyncio.Lock()
+    active = 0
+    tasks: set[asyncio.Task] = set()
+
+    async def handle(reader, writer):
+        nonlocal active
+        try:
+            async def dispatch(op, body):
+                try:
+                    result = await dispatch_ddns_operation(config, state, update_lock, op, body)
+                    return 200, result
+                except DDNSOperationError as exc:
+                    return exc.status, str(exc)
+
+            await ddns_tcp.serve_connection(
+                reader, writer, token=config.ddns.token,
+                max_clock_skew_seconds=config.ddns.max_clock_skew_seconds, dispatch=dispatch,
+            )
+        finally:
+            active -= 1
+
+    def accept(reader, writer):
+        nonlocal active
+        if active >= 64:
+            peer = writer.get_extra_info("peername")
+            LOG.info("DDNS TCP peer=%s closed reason=connection_limit", peer)
+            writer.close()
+            return
+        active += 1
+        task = asyncio.create_task(handle(reader, writer))
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+
+    udp_transport, _protocol = await asyncio.get_running_loop().create_datagram_endpoint(
+        lambda: MonitorUDPProbeProtocol(config),
+        local_addr=(config.ddns.receiver_listen_host, port),
+    )
+    server = await asyncio.start_server(accept, config.ddns.receiver_listen_host, port)
+    LOG.info("DDNS TCP receiver listening on %s:%s", config.ddns.receiver_listen_host, port)
+    stop = asyncio.Event()
+    signals = StopSignalHandlers(stop)
+    signals.install()
+    serving = asyncio.create_task(server.serve_forever())
+    stopping = asyncio.create_task(stop.wait())
+    try:
+        await stopping
+    finally:
+        signals.close()
+        serving.cancel()
+        stopping.cancel()
+        await asyncio.gather(serving, stopping, return_exceptions=True)
+        server.close()
+        await server.wait_closed()
+        udp_transport.close()
+        for task in tuple(tasks):
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def _read_limited_body(request: "Request", max_bytes: int = 65536) -> bytes | None:
@@ -147,20 +278,11 @@ def create_app(config: DDNSReceiverConfig):
     app.state.last_applied_active_ips = None
     app.state.last_applied_content_hash = None
 
-    async def apply_update(update_config, *args):
+    async def operation(op: str, payload: dict[str, Any]):
         try:
-            async with update_lock:
-                update = asyncio.create_task(asyncio.to_thread(update_config, config, app.state, *args))
-                try:
-                    return await asyncio.shield(update)
-                except asyncio.CancelledError:
-                    await update
-                    raise
-        except ManagedSourcesConflict as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        except (OSError, RuntimeError, ValueError) as exc:
-            LOG.exception("failed to update danted allowlist")
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
+            return await dispatch_ddns_operation(config, app.state, update_lock, op, payload)
+        except DDNSOperationError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
 
     @app.post(config.ddns.api_path, response_model=None)
     async def sync_source_ip(request: Request) -> dict[str, Any] | Response:
@@ -173,12 +295,9 @@ def create_app(config: DDNSReceiverConfig):
             payload = json.loads(body.decode("utf-8"))
             if not isinstance(payload, dict):
                 raise ValueError("expected object")
-            ip = normalize_ipv4(str(payload.get("ip", "")))
         except (UnicodeError, ValueError):
             raise HTTPException(status_code=400, detail="invalid IPv4") from None
-
-        changed = await apply_update(update_danted_allowlist, ip)
-        return {"ok": True, "ip": ip, "changed": changed}
+        return await operation("ddns_v1", payload)
 
     @app.post(config.ddns.monitor_probe_path, response_model=None)
     async def monitor_probe(request: Request) -> dict[str, Any] | Response:
@@ -188,19 +307,12 @@ def create_app(config: DDNSReceiverConfig):
         if not verify_ddns_request_auth(config, request.headers, body):
             return Response(status_code=404)
         try:
-            nonce = parse_monitor_probe_body(
-                body,
-                expected_kind=MONITOR_PROBE_REQUEST_KIND,
-                expected_protocol="tcp",
-            )
-        except ValueError:
+            payload = json.loads(body.decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("expected object")
+        except (UnicodeError, ValueError):
             raise HTTPException(status_code=400, detail="invalid monitor probe") from None
-        return {
-            "ok": True,
-            "kind": MONITOR_PROBE_RESPONSE_KIND,
-            "protocol": "tcp",
-            "nonce": nonce,
-        }
+        return await operation("monitor_probe", payload)
 
     @app.post(ddns_v2_api_path(config.ddns.api_path), response_model=None)
     async def sync_managed_source(request: Request) -> dict[str, Any] | Response:
@@ -211,27 +323,13 @@ def create_app(config: DDNSReceiverConfig):
             return Response(status_code=404)
         try:
             payload = json.loads(body.decode("utf-8"))
-            if (not isinstance(payload, dict) or type(payload.get("protocol_version")) is not int
-                    or payload["protocol_version"] != 2):
-                raise ValueError("protocol_version must be 2")
-            source_id, action = payload.get("source_id"), payload.get("action")
-            if not isinstance(source_id, str) or not DDNS_SOURCE_ID_RE.fullmatch(source_id):
-                raise ValueError("invalid source_id")
-            if action not in ("upsert", "remove"):
-                raise ValueError("invalid action")
-            ip = None
-            if action == "upsert":
-                if not isinstance(payload.get("ip"), str):
-                    raise ValueError("invalid IPv4")
-                ip = normalize_ipv4(payload["ip"])
+            if not isinstance(payload, dict):
+                raise HTTPException(status_code=400, detail="protocol_version must be 2")
+        except UnicodeError:
+            raise HTTPException(status_code=400, detail="invalid v2 request") from None
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-        changed, sources = await apply_update(update_danted_managed_sources, source_id, ip)
-        return {
-            "ok": True, "protocol_version": 2, "action": action, "source_id": source_id,
-            "ip": ip, "changed": changed, "sources": sources,
-        }
+        return await operation("ddns_v2", payload)
 
     return app
 

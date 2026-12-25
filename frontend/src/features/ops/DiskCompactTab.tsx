@@ -13,7 +13,7 @@ import {
 import { fetchSettingsConfig, saveSettingsConfig } from "../../api";
 import type { DiskCompactScheduleConfig } from "../../types";
 import { defaultDiskCompactScheduleConfig, normalizeCoreOps } from "../settings/logic";
-import { ModalShell } from "../shared/ui";
+import { ConfirmModal, ModalShell } from "../shared/ui";
 import { createOpsJobs, fetchCoreDisks, previewOpsJobs } from "./api";
 import {
   buildDiskBackupCleanupPayload,
@@ -86,13 +86,18 @@ export function DiskCompactTab({
   const [notice, setNotice] = useState<{ tone: "success" | "info" | "warning"; text: string; jobId?: string } | null>(null);
   const [actionModal, setActionModal] = useState<{ action: DiskActionMode } | null>(null);
   const [cleanupModalOpen, setCleanupModalOpen] = useState(false);
+  const [pendingCoreSwitch, setPendingCoreSwitch] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
   const reqControllerRef = useRef<AbortController | null>(null);
   const reqIdRef = useRef(0);
+  const dataCoreIdRef = useRef<string | null>(null);
   const scheduleDirtyRef = useRef(false);
+  const selectedCoreIdRef = useRef(selectedCoreId);
 
   scheduleDirtyRef.current = scheduleDirty;
+  dataCoreIdRef.current = data?.core_id ?? null;
+  selectedCoreIdRef.current = selectedCoreId;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -125,8 +130,12 @@ export function DiskCompactTab({
   }, [coreIds, selectedCoreId]);
 
   const loadCoreDisks = useCallback(async (coreId: string, options: { silent?: boolean; forceSyncSchedule?: boolean } = {}) => {
+    if (coreId !== selectedCoreIdRef.current) {
+      return;
+    }
     reqControllerRef.current?.abort();
     if (!coreId) {
+      dataCoreIdRef.current = null;
       setData(null);
       setLoadError("");
       setLoading(false);
@@ -139,19 +148,27 @@ export function DiskCompactTab({
 
     if (!options.silent && mountedRef.current) {
       setRefreshing(true);
-      if (!data || data.core_id !== coreId) {
+      if (dataCoreIdRef.current !== coreId) {
         setLoading(true);
       }
     }
 
     try {
       const response = await fetchCoreDisks(coreId, controller.signal);
-      if (!mountedRef.current || !isLatestRequest(reqId, reqIdRef.current, controller.signal.aborted)) {
+      if (
+        !mountedRef.current
+        || coreId !== selectedCoreIdRef.current
+        || !isLatestRequest(reqId, reqIdRef.current, controller.signal.aborted)
+      ) {
         return;
       }
+      const scanError = typeof response.scan_error === "string" ? response.scan_error.trim() : "";
+      dataCoreIdRef.current = response.core_id;
       setData(response);
       setLoadError("");
-      setLastUpdatedAt(new Date());
+      if (!scanError) {
+        setLastUpdatedAt(new Date());
+      }
       if (options.forceSyncSchedule || !scheduleDirtyRef.current) {
         setScheduleDraft({
           ...response.schedule,
@@ -160,28 +177,47 @@ export function DiskCompactTab({
         setScheduleDirty(false);
         setScheduleError("");
       }
-      const validIds = new Set(response.nodes.map((node) => node.node_id));
-      setSelectedNodeIds((current) => current.filter((id) => validIds.has(id)));
+      // Preserve user node selections when online scan fails and cached snapshot is returned.
+      if (!scanError) {
+        const validIds = new Set(response.nodes.map((node) => node.node_id));
+        setSelectedNodeIds((current) => current.filter((id) => validIds.has(id)));
+      }
     } catch (err) {
-      if (!mountedRef.current || !isLatestRequest(reqId, reqIdRef.current, controller.signal.aborted)) {
+      if (
+        !mountedRef.current
+        || coreId !== selectedCoreIdRef.current
+        || !isLatestRequest(reqId, reqIdRef.current, controller.signal.aborted)
+      ) {
         return;
       }
       setLoadError(formatDiskQueryError(err));
     } finally {
-      if (mountedRef.current && reqId === reqIdRef.current) {
+      if (mountedRef.current && coreId === selectedCoreIdRef.current && reqId === reqIdRef.current) {
         setLoading(false);
         setRefreshing(false);
       }
     }
-  }, [data]);
+  }, []);
 
   useEffect(() => {
+    reqControllerRef.current?.abort();
+    reqIdRef.current += 1;
+    dataCoreIdRef.current = null;
+    setData(null);
+    setLoadError("");
+    setLoading(Boolean(selectedCoreId));
+    setRefreshing(false);
+    setLastUpdatedAt(null);
     setSelectedNodeIds([]);
     setScheduleDirty(false);
     setScheduleNotice("");
     setScheduleError("");
+    setActionModal(null);
+    setCleanupModalOpen(false);
     void loadCoreDisks(selectedCoreId, { forceSyncSchedule: true });
-  }, [selectedCoreId]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [loadCoreDisks, selectedCoreId]);
+
+  const scanError = typeof data?.scan_error === "string" ? data.scan_error.trim() : "";
 
   const protocolVersion = data?.toolkit_disk_tx_protocol_version ?? null;
   const protocolSupported = isDiskTxProtocolSupported(protocolVersion);
@@ -251,20 +287,28 @@ export function DiskCompactTab({
 
   async function handleSaveSchedule(event: React.FormEvent) {
     event.preventDefault();
-    if (!selectedCoreId || scheduleSaving) return;
+    const savingCoreId = selectedCoreId;
+    if (!savingCoreId || scheduleSaving) return;
     if (!scheduleValidation.valid) {
       const firstErr = Object.values(scheduleValidation.errors)[0];
       setScheduleError(firstErr ?? "定时瘦身配置校验未通过");
       return;
     }
+    const scheduleSnapshot: DiskCompactScheduleConfig = {
+      ...scheduleDraft,
+      target_node_ids: scheduleDraft.target_node_ids === null
+        ? null
+        : [...new Set(scheduleDraft.target_node_ids)].sort((a, b) => a - b),
+    };
     setScheduleSaving(true);
     setScheduleError("");
     setScheduleNotice("");
     try {
       const latest = await fetchSettingsConfig();
-      const targetIndex = latest.config.cores.findIndex((core) => core.id === selectedCoreId);
+      if (!mountedRef.current || selectedCoreIdRef.current !== savingCoreId) return;
+      const targetIndex = latest.config.cores.findIndex((core) => core.id === savingCoreId);
       if (targetIndex < 0) {
-        setScheduleError(`配置中未找到 Core「${selectedCoreId}」`);
+        setScheduleError(`配置中未找到 Core「${savingCoreId}」`);
         return;
       }
       const nextCores = latest.config.cores.map((core, index) => {
@@ -274,12 +318,7 @@ export function DiskCompactTab({
           ...core,
           ops: {
             ...normalizedOps,
-            disk_compact_schedule: {
-              ...scheduleDraft,
-              target_node_ids: scheduleDraft.target_node_ids === null
-                ? null
-                : [...new Set(scheduleDraft.target_node_ids)].sort((a, b) => a - b),
-            },
+            disk_compact_schedule: scheduleSnapshot,
           },
         };
       });
@@ -287,17 +326,18 @@ export function DiskCompactTab({
         ...latest.config,
         cores: nextCores,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || selectedCoreIdRef.current !== savingCoreId) return;
       if ("pending_runtime_switch" in result || "runtime_switch_jobs" in result) {
         setScheduleError("保存被运行时切换确认拦截，请前往「设置」页核对性能模式状态后再试。");
         return;
       }
       setScheduleDirty(false);
-      setScheduleNotice(`已保存 ${selectedCoreId} 的自动定期瘦身配置。`);
-      await loadCoreDisks(selectedCoreId, { silent: true, forceSyncSchedule: true });
+      setScheduleNotice(`已保存 ${savingCoreId} 的自动定期瘦身配置。`);
+      await loadCoreDisks(savingCoreId, { silent: true, forceSyncSchedule: true });
+      if (!mountedRef.current || selectedCoreIdRef.current !== savingCoreId) return;
       onOpsChanged?.();
     } catch (err) {
-      if (mountedRef.current) {
+      if (mountedRef.current && selectedCoreIdRef.current === savingCoreId) {
         setScheduleError(err instanceof Error && err.message ? err.message : "保存定时瘦身配置失败。");
       }
     } finally {
@@ -358,8 +398,16 @@ export function DiskCompactTab({
                 className="ops-select"
                 aria-label="选择目标 Core"
                 value={selectedCoreId}
-                onChange={(event) => setSelectedCoreId(event.target.value)}
-                disabled={coreIds.length === 0}
+                onChange={(event) => {
+                  const nextCoreId = event.target.value;
+                  if (nextCoreId === selectedCoreId) return;
+                  if (scheduleDirty) {
+                    setPendingCoreSwitch(nextCoreId);
+                    return;
+                  }
+                  setSelectedCoreId(nextCoreId);
+                }}
+                disabled={coreIds.length === 0 || scheduleSaving}
               >
                 {coreIds.length === 0 ? (
                   <option value="">无可用 Core</option>
@@ -454,6 +502,25 @@ export function DiskCompactTab({
             </button>
           </div>
         </div>
+
+        {scanError && (
+          <div className="ops-inline-warning" role="alert">
+            <AlertTriangle size={15} aria-hidden="true" />
+            <span>
+              {(data?.nodes.length ?? 0) > 0
+                ? `在线磁盘扫描失败，正在展示上次缓存快照（已保留勾选）：${scanError}`
+                : `在线磁盘扫描失败，暂无最新快照：${scanError}`}
+            </span>
+            <button
+              className="secondary-button ops-inline-retry"
+              type="button"
+              disabled={!selectedCoreId || refreshing}
+              onClick={() => void loadCoreDisks(selectedCoreId)}
+            >
+              重试扫描
+            </button>
+          </div>
+        )}
 
         {data && !protocolSupported && (
           <div className="ops-inline-warning" role="alert">
@@ -926,6 +993,27 @@ export function DiskCompactTab({
             onOpsChanged?.();
           }}
           onOpenQueue={onOpenQueue}
+        />
+      )}
+
+      {pendingCoreSwitch !== null && (
+        <ConfirmModal
+          title="放弃未保存的定时瘦身草稿？"
+          description={<span className="mono">{selectedCoreId} → {pendingCoreSwitch}</span>}
+          body={(
+            <p>
+              当前 Core「{selectedCoreId}」的自动定期瘦身配置有未保存修改。切换至「{pendingCoreSwitch}」将丢弃这些草稿改动。
+            </p>
+          )}
+          confirmText="放弃并切换"
+          cancelText="留在当前 Core"
+          onCancel={() => setPendingCoreSwitch(null)}
+          onConfirm={() => {
+            const target = pendingCoreSwitch;
+            setPendingCoreSwitch(null);
+            setScheduleDirty(false);
+            setSelectedCoreId(target);
+          }}
         />
       )}
     </div>

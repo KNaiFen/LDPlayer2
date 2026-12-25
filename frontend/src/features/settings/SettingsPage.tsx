@@ -21,7 +21,11 @@ import { ProxySettingsSection } from "./ProxySettingsSection";
 import { RecognitionSettingsSection } from "./RecognitionSettingsSection";
 import { SchedulerSettingsSection } from "./SchedulerSettingsSection";
 import type { SettingsTab } from "./constants";
-import { extractPendingRuntimeSwitchInstances } from "./logic";
+import {
+  extractPendingRuntimeSwitchInstances,
+  LAUNCH_MODE_OPTIONS,
+  RUNTIME_SWITCH_MIXED_CHANGES_NOTICE,
+} from "./logic";
 import { useSettingsPageState } from "./useSettingsPageState";
 
 export function SettingsPage({
@@ -247,14 +251,26 @@ export function SettingsPage({
           </div>
           <div className="modal-warning settings-runtime-switch-body">
             <p>确认后将先优雅停机受影响实例并提交独占切换任务（<code>performance_mode_switch</code>），待验证生效后再正式写入配置并广播；取消则保持现有运行模式不变。</p>
+            {state.pendingRuntimeSwitchHasOtherChanges && (
+              <div className="settings-memory-warning" role="note">
+                <AlertTriangle size={14} aria-hidden="true" />
+                <span>{RUNTIME_SWITCH_MIXED_CHANGES_NOTICE}</span>
+              </div>
+            )}
             <div className="settings-runtime-switch-list">
               {state.pendingRuntimeSwitch.map((item) => {
                 const instanceIds = extractPendingRuntimeSwitchInstances(item.running_instances);
+                const launchLabel = item.target_launch_mode
+                  ? (LAUNCH_MODE_OPTIONS.find((opt) => opt.value === item.target_launch_mode)?.label ?? item.target_launch_mode)
+                  : "";
                 return (
                   <div className="settings-runtime-switch-item" key={item.core_id}>
                     <div className="settings-runtime-switch-head">
                       <strong className="mono">{item.core_id}</strong>
-                      <span>{item.target_enabled ? "启用 Vulkan 性能优化模式" : "切回原版模式"}</span>
+                      <span>
+                        {item.target_enabled ? "启用 Vulkan 性能优化模式" : "切回原版模式"}
+                        {launchLabel ? ` · 启动形态 → ${launchLabel}` : ""}
+                      </span>
                     </div>
                     <span className="settings-runtime-switch-instances mono">
                       运行中实例：{instanceIds.length > 0 ? instanceIds.map((id) => `#${id}`).join(", ") : "待核对"}

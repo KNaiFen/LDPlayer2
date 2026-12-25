@@ -50,6 +50,7 @@ class ProxyReceiverConfig:
     max_clock_skew_seconds: float = 120.0
     api_path: str = "/sync-source-ip"
     monitor_probe_path: str = "/monitor-probe"
+    transport: Literal["http", "tcp"] = "http"
 
 
 @dataclass(frozen=True)

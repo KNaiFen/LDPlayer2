@@ -222,7 +222,7 @@ class AdbH264CaptureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(services, [
             "host:devices", "host:transport:emulator-5556", "exec:wm size",
             "host:transport:emulator-5556",
-            "exec:exec screenrecord --output-format=h264 --bit-rate 800000 --size 480x270 --time-limit 180 -",
+            "exec:exec screenrecord --output-format=h264 --bit-rate 800000 --size 480x270 --time-limit 60 -",
         ])
 
     async def test_static_idr_flush_heartbeat_and_event_closes_socket(self):
@@ -1386,9 +1386,15 @@ class BackendLiveEndpointTests(unittest.TestCase):
                         source.send_bytes(png)
                     else:
                         source.send_bytes(preview_jpeg(95, width=96, height=48))
-                    frame = viewer.receive_bytes()
+                    while True:
+                        outgoing = viewer.receive()
+                        if outgoing.get("bytes") is not None:
+                            frame = outgoing["bytes"]
+                            break
+                        status = outgoing["text"]
+                        self.assertEqual(json.loads(status)["type"], "status")
                     self.assertEqual(cv2.imdecode(np.frombuffer(frame, dtype=np.uint8), cv2.IMREAD_COLOR).shape[:2], (48, 96))
-                    status = viewer.receive_json()["payload"]
+                    status = json.loads(status)["payload"]
                     self.assertEqual((status["frame_version"], status["width"], status["height"]), (1, 96, 48))
                     self.assertEqual(client.get(f"/viewer/live/{session_id}/frame", headers=self.headers).content, frame)
                     viewer.send_json({"type": "stop"})
@@ -1672,9 +1678,12 @@ class BackendLiveRaceTests(unittest.IsolatedAsyncioTestCase):
                         await asyncio.sleep(0)
                         self.assertEqual(len(session["input_rate_timestamps"]), 2)
                         current_task = asyncio.create_task(api.viewer_live_stream(current, session_id))
-                        await asyncio.wait_for(new_status.wait(), 1)
+                    await asyncio.wait_for(new_status.wait(), 1)
                     try:
                         await asyncio.wait_for(old_task, 1)
+                        self.assertEqual(await asyncio.wait_for(forwarded.get(), 1), {
+                            "type": "live.viewer_gen", "session_id": session_id, "viewer_gen": 2,
+                        })
                         self.assertTrue(forwarded.empty())
                         core_ack(first)
                         # Reusing the id is safe: the previous Viewer used the same id and token.

@@ -7,6 +7,7 @@ import {
   fetchRuntimeMetrics,
   fetchSchedulerPreview,
   fetchStuckPreviews,
+  isAbortError,
   pingViewer,
 } from "../api";
 import type {
@@ -55,10 +56,14 @@ export function useConsoleData(page: Page, options: UseConsoleDataOptions = {}) 
   const pageRef = useRef<Page>(page);
   const runtimeMetricsRangeRef = useRef<RuntimeMetricsRange>(runtimeMetricsRange);
   const runtimeMetricsRequestIdRef = useRef(0);
+  const runtimeMetricsControllerRef = useRef<AbortController | null>(null);
+  const autoRefreshPausedRef = useRef(autoRefreshPaused);
   const viewerPingInFlightRef = useRef(false);
   const pollingControllerRef = useRef<AbortController | null>(null);
   const viewerControllerRef = useRef<AbortController | null>(null);
   const lastAutoRefreshAtRef = useRef(0);
+
+  autoRefreshPausedRef.current = autoRefreshPaused;
 
   useEffect(() => {
     pageRef.current = page;
@@ -73,6 +78,8 @@ export function useConsoleData(page: Page, options: UseConsoleDataOptions = {}) 
     pollingControllerRef.current = controller;
     return () => {
       pollingControllerRef.current = null;
+      runtimeMetricsControllerRef.current?.abort();
+      runtimeMetricsControllerRef.current = null;
       controller.abort();
       refreshInFlightRef.current = false;
       refreshQueuedRef.current = false;
@@ -83,12 +90,27 @@ export function useConsoleData(page: Page, options: UseConsoleDataOptions = {}) 
   const refreshDashboardAuxiliary = useCallback(async (signal: AbortSignal) => {
     const range = runtimeMetricsRangeRef.current;
     const requestId = ++runtimeMetricsRequestIdRef.current;
-    const results = await Promise.allSettled([
-      fetchSchedulerPreview(signal),
-      fetchPreviewHealth(signal),
-      fetchDashboardEvents({ limit: 20 }, signal),
-      fetchRuntimeMetrics(runtimeMetricsRequestParams(range), signal),
-    ]);
+    runtimeMetricsControllerRef.current?.abort();
+    const runtimeController = new AbortController();
+    runtimeMetricsControllerRef.current = runtimeController;
+    const onParentAbort = () => runtimeController.abort(signal.reason);
+    if (signal.aborted) runtimeController.abort(signal.reason);
+    else signal.addEventListener("abort", onParentAbort, { once: true });
+
+    let results;
+    try {
+      results = await Promise.allSettled([
+        fetchSchedulerPreview(signal),
+        fetchPreviewHealth(signal),
+        fetchDashboardEvents({ limit: 20 }, signal),
+        fetchRuntimeMetrics(runtimeMetricsRequestParams(range), runtimeController.signal),
+      ]);
+    } finally {
+      signal.removeEventListener("abort", onParentAbort);
+      if (runtimeMetricsControllerRef.current === runtimeController) {
+        runtimeMetricsControllerRef.current = null;
+      }
+    }
     if (signal.aborted) return;
     const [schedulerPreviewResult, previewHealthResult, eventsResult, runtimeMetricsResult] = results;
     const auxiliaryErrors: string[] = [];
@@ -110,7 +132,7 @@ export function useConsoleData(page: Page, options: UseConsoleDataOptions = {}) 
     if (requestId === runtimeMetricsRequestIdRef.current) {
       if (runtimeMetricsResult.status === "fulfilled") {
         setRuntimeMetrics(runtimeMetricsResult.value);
-      } else {
+      } else if (!runtimeController.signal.aborted && !isAbortError(runtimeMetricsResult.reason)) {
         auxiliaryErrors.push("平均运行时长加载失败");
       }
     }
@@ -198,7 +220,9 @@ export function useConsoleData(page: Page, options: UseConsoleDataOptions = {}) 
         setLoading(false);
         if (refreshQueuedRef.current) {
           refreshQueuedRef.current = false;
-          void refresh({ force: true });
+          if (!autoRefreshPausedRef.current) {
+            void refresh({ force: true });
+          }
         }
       }
     }
@@ -206,16 +230,31 @@ export function useConsoleData(page: Page, options: UseConsoleDataOptions = {}) 
 
   const changeRuntimeMetricsRange = useCallback((range: RuntimeMetricsRange) => {
     const signal = pollingControllerRef.current?.signal;
+    runtimeMetricsControllerRef.current?.abort();
+    runtimeMetricsControllerRef.current = null;
     runtimeMetricsRangeRef.current = range;
     const requestId = ++runtimeMetricsRequestIdRef.current;
     setRuntimeMetricsRange(range);
-    if (!signal || pageRef.current !== "dashboard") return;
-    void fetchRuntimeMetrics(runtimeMetricsRequestParams(range), signal)
+    if (!signal || signal.aborted || pageRef.current !== "dashboard") return;
+    const runtimeController = new AbortController();
+    runtimeMetricsControllerRef.current = runtimeController;
+    const onParentAbort = () => runtimeController.abort(signal.reason);
+    signal.addEventListener("abort", onParentAbort, { once: true });
+    void fetchRuntimeMetrics(runtimeMetricsRequestParams(range), runtimeController.signal)
       .then((metrics) => {
-        if (!signal.aborted && requestId === runtimeMetricsRequestIdRef.current) setRuntimeMetrics(metrics);
+        if (!signal.aborted && !runtimeController.signal.aborted && requestId === runtimeMetricsRequestIdRef.current) {
+          setRuntimeMetrics(metrics);
+        }
       })
-      .catch(() => {
-        if (!signal.aborted && requestId === runtimeMetricsRequestIdRef.current) setOperationsError("平均运行时长加载失败");
+      .catch((err) => {
+        if (signal.aborted || runtimeController.signal.aborted || isAbortError(err)) return;
+        if (requestId === runtimeMetricsRequestIdRef.current) setOperationsError("平均运行时长加载失败");
+      })
+      .finally(() => {
+        signal.removeEventListener("abort", onParentAbort);
+        if (runtimeMetricsControllerRef.current === runtimeController) {
+          runtimeMetricsControllerRef.current = null;
+        }
       });
   }, []);
 

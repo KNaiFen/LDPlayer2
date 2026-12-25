@@ -127,7 +127,6 @@ export function TaskQueueTab({
   const [actionBusy, setActionBusy] = useState(false);
   const [actionError, setActionError] = useState("");
   const [notice, setNotice] = useState<{ tone: "success" | "info" | "warning"; text: string } | null>(null);
-  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const mountedRef = useRef(true);
   const overviewControllerRef = useRef<AbortController | null>(null);
@@ -141,6 +140,7 @@ export function TaskQueueTab({
   const pollTimerRef = useRef<number | null>(null);
   const detailSectionRef = useRef<HTMLElement | null>(null);
   const pollIntervalRef = useRef<number>(OPS_QUEUE_ACTIVE_POLL_MS);
+  const prevActiveIdsKeyRef = useRef<string | null>(null);
 
   selectedJobIdRef.current = selectedJobId;
   appliedFiltersRef.current = appliedFilters;
@@ -306,6 +306,18 @@ export function TaskQueueTab({
     void loadHistory(appliedFilters);
   }, [appliedFilters, loadHistory]);
 
+  const activeIdsKey = useMemo(
+    () => activeJobs.map((job) => job.id).sort().join(","),
+    [activeJobs],
+  );
+
+  useEffect(() => {
+    if (prevActiveIdsKeyRef.current !== null && prevActiveIdsKeyRef.current !== activeIdsKey) {
+      void loadHistory(appliedFiltersRef.current, { silent: true });
+    }
+    prevActiveIdsKeyRef.current = activeIdsKey;
+  }, [activeIdsKey, loadHistory]);
+
   const pollIntervalMs = useMemo(
     () => resolveOpsPollIntervalMs(summary, activeJobs.length),
     [activeJobs.length, summary],
@@ -326,7 +338,6 @@ export function TaskQueueTab({
       pollTimerRef.current = window.setTimeout(async () => {
         if (cancelled || !mountedRef.current) return;
         if (document.visibilityState === "visible") {
-          setNowMs(Date.now());
           const jobs: Promise<void>[] = [loadOverview({ silent: true })];
           const currentSelected = selectedJobIdRef.current;
           if (currentSelected) {
@@ -343,7 +354,6 @@ export function TaskQueueTab({
 
     const handleWake = () => {
       if (document.visibilityState === "visible") {
-        setNowMs(Date.now());
         void loadOverview({ silent: true });
         if (selectedJobIdRef.current) {
           void loadJobDetail(selectedJobIdRef.current, { silent: true });
@@ -364,18 +374,7 @@ export function TaskQueueTab({
     };
   }, [loadJobDetail, loadOverview]);
 
-  useEffect(() => {
-    const hasRunning = activeJobs.some((job) => job.status === "running")
-      || (selectedDetail !== null && selectedDetail.status === "running");
-    if (!hasRunning) return;
-    const ticker = window.setInterval(() => {
-      if (document.visibilityState === "visible") setNowMs(Date.now());
-    }, 1000);
-    return () => window.clearInterval(ticker);
-  }, [activeJobs, selectedDetail]);
-
   const handleManualRefresh = useCallback(async () => {
-    setNowMs(Date.now());
     const tasks: Promise<void>[] = [
       loadOverview(),
       loadHistory(appliedFiltersRef.current, { silent: true }),
@@ -711,7 +710,14 @@ export function TaskQueueTab({
 
                   <div className="ops-job-item-times mono">
                     <span>创建 {formatOpsCompactTimestamp(job.created_at)}</span>
-                    <span>已耗时 {formatOpsDuration(job.started_at ?? job.created_at, job.finished_at, nowMs)}</span>
+                    <span>
+                      已耗时{" "}
+                      <OpsElapsedDuration
+                        startAt={job.started_at ?? job.created_at}
+                        endAt={job.finished_at}
+                        running={job.status === "running"}
+                      />
+                    </span>
                   </div>
 
                   <div className="ops-job-item-actions">
@@ -786,7 +792,12 @@ export function TaskQueueTab({
                     创建 {formatOpsCompactTimestamp(detailJob.created_at)}
                   </span>
                   <span>
-                    耗时 {formatOpsDuration(detailJob.started_at ?? detailJob.created_at, detailJob.finished_at, nowMs)}
+                    耗时{" "}
+                    <OpsElapsedDuration
+                      startAt={detailJob.started_at ?? detailJob.created_at}
+                      endAt={detailJob.finished_at}
+                      running={detailJob.status === "running"}
+                    />
                   </span>
                 </div>
               )}
@@ -938,7 +949,11 @@ export function TaskQueueTab({
                           #{item.attempt}
                         </span>
                         <span className="ops-detail-cell mono" role="cell" data-label="耗时">
-                          {formatOpsDuration(item.started_at, item.finished_at, nowMs)}
+                          <OpsElapsedDuration
+                            startAt={item.started_at}
+                            endAt={item.finished_at}
+                            running={item.state === "running"}
+                          />
                         </span>
                         <span
                           className={`ops-detail-cell ops-detail-error ${formattedCode || item.error_message ? "has-error" : ""}`.trim()}
@@ -1096,7 +1111,11 @@ export function TaskQueueTab({
                     {formatOpsCompactTimestamp(job.created_at)}
                   </span>
                   <span className="ops-history-cell mono" data-label="耗时">
-                    {formatOpsDuration(job.started_at ?? job.created_at, job.finished_at, nowMs)}
+                    <OpsElapsedDuration
+                      startAt={job.started_at ?? job.created_at}
+                      endAt={job.finished_at}
+                      running={job.status === "running"}
+                    />
                   </span>
                   <span className="ops-history-cell ops-history-action">
                     <span className={`ops-row-link ${isSelected ? "is-selected" : ""}`.trim()}>
@@ -1354,7 +1373,30 @@ function OpsStateBadge({ state }: { state: OpsState }) {
   );
 }
 
-function OpsItemResultPanel({ kind, item }: { kind: string; item: OpsJobItem }) {
+function OpsElapsedDuration({
+  startAt,
+  endAt,
+  running,
+}: {
+  startAt: string | null | undefined;
+  endAt: string | null | undefined;
+  running: boolean;
+}) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!running || endAt) return undefined;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [endAt, running]);
+
+  return <>{formatOpsDuration(startAt, endAt, nowMs)}</>;
+}
+
+const OpsItemResultPanel = React.memo(function OpsItemResultPanel({ kind, item }: { kind: string; item: OpsJobItem }) {
   if (kind === "artifact_prefetch") {
     const parsed = parseArtifactPrefetchResult(item.result);
     if (!parsed) return null;
@@ -1711,4 +1753,4 @@ function OpsItemResultPanel({ kind, item }: { kind: string; item: OpsJobItem }) 
   }
 
   return null;
-}
+});

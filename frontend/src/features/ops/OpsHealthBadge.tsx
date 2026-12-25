@@ -8,6 +8,16 @@ import {
 } from "./logic";
 import type { OpsHealthResponse } from "./types";
 
+export const OPS_HEALTH_WAKE_COOLDOWN_MS = 1500;
+
+export function shouldTriggerOpsHealthWake(
+  lastWakeAtMs: number,
+  nowMs: number,
+  cooldownMs = OPS_HEALTH_WAKE_COOLDOWN_MS,
+): boolean {
+  return lastWakeAtMs <= 0 || nowMs - lastWakeAtMs >= cooldownMs;
+}
+
 export function useOpsHealthBadge() {
   const [health, setHealth] = useState<OpsHealthResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -20,6 +30,7 @@ export function useOpsHealthBadge() {
   const controllerRef = useRef<AbortController | null>(null);
   const requestIdRef = useRef(0);
   const cursorRef = useRef<number | null>(readCursorId);
+  const lastWakeRefreshAtRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -88,21 +99,20 @@ export function useOpsHealthBadge() {
       }
     }, OPS_HEALTH_POLL_MS);
 
-    const handleVisibility = () => {
-      if (document.visibilityState === "visible") {
-        void refreshHealth();
-      }
-    };
-    const handleFocus = () => {
+    const triggerWakeRefresh = () => {
+      if (document.visibilityState !== "visible") return;
+      const now = Date.now();
+      if (!shouldTriggerOpsHealthWake(lastWakeRefreshAtRef.current, now)) return;
+      lastWakeRefreshAtRef.current = now;
       void refreshHealth();
     };
 
-    document.addEventListener("visibilitychange", handleVisibility);
-    window.addEventListener("focus", handleFocus);
+    document.addEventListener("visibilitychange", triggerWakeRefresh);
+    window.addEventListener("focus", triggerWakeRefresh);
     return () => {
       window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", handleVisibility);
-      window.removeEventListener("focus", handleFocus);
+      document.removeEventListener("visibilitychange", triggerWakeRefresh);
+      window.removeEventListener("focus", triggerWakeRefresh);
     };
   }, [refreshHealth]);
 

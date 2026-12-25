@@ -105,10 +105,9 @@ function OperationalEventsModal({
 
   function resetToRecentWeek() {
     const nextStart = toDatetimeLocalInputValue(Date.now() - 7 * 24 * 60 * 60 * 1000);
-    const nextEnd = toDatetimeLocalInputValue(Date.now());
     setEventRangeStart(nextStart);
-    setEventRangeEnd(nextEnd);
-    void loadEventHistory(nextStart, nextEnd);
+    setEventRangeEnd("");
+    void loadEventHistory(nextStart, "");
   }
 
   useEffect(() => {

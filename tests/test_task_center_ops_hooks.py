@@ -406,6 +406,7 @@ class TaskCenterOpsHooksTests(unittest.IsolatedAsyncioTestCase):
         nodes = tuple(replace(base_node, node_id=i, id=i, name=f"node-{i}") for i in range(1, 4))
         cfg = replace(self.config, nodes=nodes, runtime=replace(self.config.runtime, max_running_nodes=2))
         center, commands = self.center(cfg)
+        center.lifecycle_state = "running"
         events: list[dict] = []
         center.set_operational_event_recorder(lambda **kwargs: events.append(kwargs))
         windows = center.get_active_windows()
@@ -447,6 +448,13 @@ class TaskCenterOpsHooksTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         self.assertEqual(center.nodes["default:1"].health_status, "critical")
+        node = center.nodes["default:1"]
+        saved = center._serializable_node_state(node)
+        self.assertEqual(saved["core_auto_reboot_count"], 2)
+        self.assertIsNotNone(saved["core_auto_reboot_run_identity"])
+        self.assertIsNotNone(saved["core_auto_reboot_last_at"])
+        self.assertTrue(saved["core_auto_reboot_fused"])
+        self.assertEqual(center._node_to_dict(node)["health"], "critical")
         self.assertTrue(any(e.get("action") == "auto_reboot_limit_reached" for e in events))
         self.assertEqual(sum(1 for call in commands.calls if call == ("reboot", "default", 1)), 2)
         self.assertEqual(center.nodes["default:1"].current_reboot_count, 2)

@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import stat
 import tempfile
+import time
 
 from .config import PROJECT_ROOT
 from .screenshot_paths import validate_screenshot_name
@@ -218,7 +219,14 @@ def _delete_unchanged_candidates(candidates: list[_CleanupCandidate]) -> None:
         ):
             continue
         try:
-            candidate.path.unlink()
+            for attempt in range(4):
+                try:
+                    candidate.path.unlink()
+                    break
+                except OSError as error:
+                    if getattr(error, "winerror", None) != 32 or attempt == 3:
+                        raise
+                    time.sleep((0.05, 0.1, 0.2)[attempt])
         except FileNotFoundError:
             continue
         except OSError as error:

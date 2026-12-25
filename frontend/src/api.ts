@@ -82,6 +82,18 @@ export function isHttpStatusError(error: unknown, status: number): boolean {
   return error instanceof HttpStatusError && error.status === status;
 }
 
+export function isAbortError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  return (error as { name?: unknown }).name === "AbortError";
+}
+
+function throwIfRequestAborted(signal: AbortSignal): void {
+  if (!signal.aborted) return;
+  const reason: unknown = signal.reason;
+  if (reason instanceof DOMException || reason instanceof Error) throw reason;
+  throw new DOMException("The operation was aborted", "AbortError");
+}
+
 export function formatHttpErrorMessage(error: unknown, fallback = "请求失败"): string {
   if (error instanceof HttpStatusError) {
     const detail = error.detail;
@@ -344,11 +356,12 @@ export function login(username: string, password: string): Promise<{ ok: boolean
   });
 }
 
-export function verifySession(token: string): Promise<{ ok: boolean }> {
+export function verifySession(token: string, signal?: AbortSignal): Promise<{ ok: boolean }> {
   return request("/auth/session", {
     method: "POST",
     body: JSON.stringify({ token }),
-  });
+    signal,
+  }, READ_TIMEOUT_MS);
 }
 
 export function logout(token: string): Promise<{ ok: boolean }> {
@@ -489,7 +502,9 @@ export async function fetchCardPreviewObjectUrl(node: NodeTarget, signal?: Abort
       const text = await response.text();
       throw new HttpStatusError(response.status, text || `HTTP ${response.status}`);
     }
-    return URL.createObjectURL(await response.blob());
+    const blob = await response.blob();
+    throwIfRequestAborted(requestSignal);
+    return URL.createObjectURL(blob);
   });
 }
 
@@ -500,7 +515,7 @@ export function startNodeOperation(
   return request<NodeOperationResponse>(nodePath(node, "/operations"), {
     method: "POST",
     body: JSON.stringify(payload),
-  });
+  }, READ_TIMEOUT_MS);
 }
 
 export function fetchNodeOperations(
@@ -518,8 +533,8 @@ export function launchNode(node: NodeInfo): Promise<NodeInfo> {
   return request<NodeInfo>(nodePath(node, "/launch"), { method: "POST", body: "{}" });
 }
 
-export function fetchNode(node: NodeTarget): Promise<NodeInfo> {
-  return request<NodeInfo>(nodePath(node));
+export function fetchNode(node: NodeTarget, signal?: AbortSignal): Promise<NodeInfo> {
+  return request<NodeInfo>(nodePath(node), { signal });
 }
 
 export function quitNode(node: NodeTarget): Promise<NodeInfo> {
@@ -530,8 +545,12 @@ export function rebootNode(node: NodeInfo): Promise<NodeInfo> {
   return request<NodeInfo>(nodePath(node, "/reboot"), { method: "POST", body: "{}" });
 }
 
-export function fetchNodeActionImpact(node: NodeTarget, action: "launch" | "quit" | "reboot"): Promise<NodeActionImpact> {
-  return request<NodeActionImpact>(nodePath(node, `/action-impact?action=${encodeURIComponent(action)}`));
+export function fetchNodeActionImpact(
+  node: NodeTarget,
+  action: "launch" | "quit" | "reboot",
+  signal?: AbortSignal,
+): Promise<NodeActionImpact> {
+  return request<NodeActionImpact>(nodePath(node, `/action-impact?action=${encodeURIComponent(action)}`), { signal });
 }
 
 export type DetectionEventsQuery = {
@@ -539,11 +558,15 @@ export type DetectionEventsQuery = {
   before?: string | null;
 };
 
-export function fetchDetectionEvents(node: NodeInfo, query: DetectionEventsQuery = {}): Promise<DetectionEventsResponse> {
+export function fetchDetectionEvents(
+  node: NodeInfo,
+  query: DetectionEventsQuery = {},
+  signal?: AbortSignal,
+): Promise<DetectionEventsResponse> {
   const params = new URLSearchParams();
   params.set("limit", String(query.limit ?? 20));
   if (query.before) params.set("before", query.before);
-  return request<DetectionEventsResponse>(nodePath(node, `/detection-events?${params.toString()}`));
+  return request<DetectionEventsResponse>(nodePath(node, `/detection-events?${params.toString()}`), { signal });
 }
 
 export function screenshotNode(node: NodeInfo): Promise<{ path: string; screenshot_name: string }> {
@@ -567,26 +590,35 @@ export function setNodesWindows(nodes: NodeTarget[], runtime_windows: RuntimeWin
   });
 }
 
-function latestScreenshotPath(node: NodeTarget): string {
+export function latestScreenshotPath(node: NodeTarget, version?: string | null): string {
   const coreId = encodeURIComponent(node.core_id ?? "default");
   const nodeId = node.node_id ?? node.index;
-  return `/cores/${coreId}/nodes/${nodeId}/preview/latest?t=${Date.now()}`;
+  const trimmedVersion = typeof version === "string" ? version.trim() : "";
+  const base = `/cores/${coreId}/nodes/${nodeId}/preview/latest`;
+  return trimmedVersion ? `${base}?v=${encodeURIComponent(trimmedVersion)}` : base;
 }
 
-export async function fetchLatestScreenshotObjectUrl(node: NodeTarget, signal?: AbortSignal): Promise<string | null> {
-  const response = await authedFetch(latestScreenshotPath(node), {
-    headers: { Accept: "image/jpeg" },
-    signal,
+export function fetchLatestScreenshotObjectUrl(
+  node: NodeTarget,
+  signal?: AbortSignal,
+  version?: string | null,
+): Promise<string | null> {
+  return withRequestTimeout(READ_TIMEOUT_MS, signal, async (requestSignal) => {
+    const response = await authedFetch(latestScreenshotPath(node, version), {
+      headers: { Accept: "image/jpeg" },
+      signal: requestSignal,
+    });
+    if (response.status === 404) {
+      return null;
+    }
+    if (!response.ok) {
+      const text = await response.text();
+      throw new Error(text || `HTTP ${response.status}`);
+    }
+    const blob = await response.blob();
+    throwIfRequestAborted(requestSignal);
+    return URL.createObjectURL(blob);
   });
-  if (response.status === 404) {
-    return null;
-  }
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(text || `HTTP ${response.status}`);
-  }
-  const blob = await response.blob();
-  return URL.createObjectURL(blob);
 }
 
 export type ScreenshotHistoryPageQuery = {
@@ -714,7 +746,9 @@ function fetchScreenshotHistoryObjectUrl(path: string, requestSignal?: AbortSign
       const text = await response.text();
       throw new Error(text || `HTTP ${response.status}`);
     }
-    return URL.createObjectURL(await response.blob());
+    const blob = await response.blob();
+    throwIfRequestAborted(signal);
+    return URL.createObjectURL(blob);
   });
 }
 

@@ -77,6 +77,14 @@ class ExportRequest(BaseModel):
     include_logs: bool = True
 
 
+class MemoryProbeRequest(BaseModel):
+    node_ids: list[Annotated[int, Field(strict=True, ge=0)]] | None = None
+    duration_seconds: Annotated[int, Field(strict=True, ge=3, le=30)] = 10
+
+    class Config:
+        extra = "forbid"
+
+
 class OpsRuntime:
     def __init__(self, store: DiagnosticStore, supervisor: SubsystemSupervisor, jobs: OpsService | None = None) -> None:
         self.store = store
@@ -225,7 +233,8 @@ class ConfigGuardActionRequest(BaseModel):
 
 
 def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable[[], RemoteCoreRegistry], auth: Callable,
-                    *, config_guard_action_recorded: Callable[[str, str, list[int], int], None] | None = None):
+                    *, config_guard_action_recorded: Callable[[str, str, list[int], int], None] | None = None,
+                    metrics: Callable[[], Any] | None = None):
     router = APIRouter(prefix="/ops", dependencies=[Depends(auth)])
 
     def active() -> OpsRuntime:
@@ -305,6 +314,36 @@ def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable
                             automation_enabled=node.automation_enabled if node else None)
             response.update(inspection)
         return response
+
+    @router.get("/cores/{core_id}/memory-runs")
+    async def memory_runs(core_id: str, days: int = Query(7, ge=1, le=30)) -> dict:
+        current = registry()
+        if not any(item.id == core_id for item in current.config.cores):
+            raise HTTPException(404, "找不到 Core")
+        if metrics is None:
+            raise HTTPException(503, "memory metrics unavailable")
+        return await asyncio.to_thread(metrics().get_vm_memory_runs_summary, core_id, days=days)
+
+    @router.post("/cores/{core_id}/memory-probe")
+    async def memory_probe(core_id: str, request: MemoryProbeRequest) -> dict:
+        current = registry()
+        if not any(item.id == core_id for item in current.config.cores):
+            raise HTTPException(404, "找不到 Core")
+        connection = current.connections.get(core_id)
+        if connection is None or not current.is_current_connection(connection):
+            raise HTTPException(503, "Core 未连接")
+        if connection.capabilities.get("guest_memory_monitor") is not True or connection.capabilities.get("test_mode"):
+            raise HTTPException(503, "该 Core 不支持内存体检")
+        try:
+            return await current.request(
+                core_id,
+                "memory_probe",
+                request.model_dump(),
+                timeout=max(45, request.duration_seconds + 30),
+                expected_connection=connection,
+            )
+        except RemoteCoreError as error:
+            raise HTTPException(503, str(error)) from error
 
     @router.post("/cores/{core_id}/config-guard/actions")
     async def mutate_config_guard(core_id: str, request: ConfigGuardActionRequest) -> dict:

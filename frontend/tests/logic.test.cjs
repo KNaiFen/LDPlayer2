@@ -37,6 +37,67 @@ test("node config utils preserve node identity logic", () => {
     automation_enabled: false,
     runtime_windows: null,
   });
+
+  // #114: Core ID rename validates strictly without deleting proxy config and migrates all references atomically.
+  const { renameCoreIdInDraft } = moduleUnderTest;
+  const draft = {
+    cores: [
+      { id: "core_a", name: "A", token: "", token_configured: true, token_fingerprint: "fp-a" },
+      { id: "core_b", name: "B", token: "", token_configured: true, token_fingerprint: "fp-b" },
+    ],
+    nodes: [
+      { core_id: "core_a", node_id: 1, id: 1, name: "1" },
+      { core_id: "core_b", node_id: 1, id: 1, name: "1" },
+    ],
+    proxy: {
+      cores: {
+        core_a: { source_id: "core_a", enabled: true },
+        core_b: { source_id: "core_b", enabled: false },
+      },
+    },
+    notifications: {
+      policies: [
+        { id: "p1", scope: { type: "core", core_id: "core_a" } },
+        { id: "p2", scope: { type: "node", core_id: "core_a", node_id: 1 } },
+        { id: "p3", scope: { type: "global" } },
+      ],
+    },
+  };
+
+  const emptyErr = renameCoreIdInDraft(draft, 0, "   ");
+  assert.equal(emptyErr.ok, false);
+  assert.ok(draft.proxy.cores.core_a);
+
+  const dupErr = renameCoreIdInDraft(draft, 0, "core_b");
+  assert.equal(dupErr.ok, false);
+  assert.ok(draft.proxy.cores.core_a);
+
+  const badFmtErr = renameCoreIdInDraft(draft, 0, "1bad id");
+  assert.equal(badFmtErr.ok, false);
+  assert.ok(draft.proxy.cores.core_a);
+
+  const okRename = renameCoreIdInDraft(draft, 0, " core_main ");
+  assert.equal(okRename.ok, true);
+  assert.equal(okRename.unchanged, false);
+  assert.equal(okRename.nextId, "core_main");
+  assert.equal(okRename.patch.cores[0].id, "core_main");
+  assert.equal(okRename.patch.cores[0].token_configured, false);
+  assert.equal(okRename.patch.cores[0].token_fingerprint, "");
+  assert.equal(okRename.patch.proxy.cores.core_a, undefined);
+  assert.equal(okRename.patch.proxy.cores.core_main.source_id, "core_main");
+  assert.equal(okRename.patch.proxy.cores.core_main.enabled, true);
+  assert.equal(okRename.patch.nodes[0].core_id, "core_main");
+  assert.equal(okRename.patch.nodes[1].core_id, "core_b");
+  assert.equal(okRename.patch.notifications.policies[0].scope.core_id, "core_main");
+  assert.equal(okRename.patch.notifications.policies[1].scope.core_id, "core_main");
+  assert.deepStrictEqual(okRename.patch.notifications.policies[2].scope, { type: "global" });
+
+  // #115: Default template cards clarify non-overwriting precedence.
+  const { readFileSync } = require("node:fs");
+  const path = require("node:path");
+  const sectionsSrc = readFileSync(path.resolve(__dirname, "../src/features/settings/GeneralSettingsSections.tsx"), "utf8");
+  assert.match(sectionsSrc, /不会覆盖上方各核心已单独保存的路径/);
+  assert.match(sectionsSrc, /不会覆盖上方各核心已单独保存的 FPS 与开关/);
 });
 
 test("shared number owns clamp number", () => {

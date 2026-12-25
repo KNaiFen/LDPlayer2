@@ -397,8 +397,7 @@ class ConfigRecoveryTests(unittest.TestCase):
             self.assertEqual([warning.stage for warning in caught.exception.warnings], ["recovery_repair"])
             self.assertEqual(caught.exception.warnings[0].error_type, "PermissionError")
             self.assertEqual(primary.read_bytes(), corrupt_bytes)
-            self.assertEqual(json.loads(last_good_config_path(primary).read_text(encoding="utf-8")), selected)
-            self.assertNotEqual(json.loads(last_good_config_path(primary).read_text(encoding="utf-8")), older)
+            self.assertEqual(last_good_config_path(primary).read_bytes(), b"{")
             self.assertEqual(replacement_targets.count(primary), 1)
 
     def test_backend_startup_loader_uses_history_without_sqlite_index(self) -> None:

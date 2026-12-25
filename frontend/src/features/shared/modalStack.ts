@@ -76,6 +76,7 @@ export function registerModalLayer(layer: ModalLayer): () => void {
 
   return () => {
     const index = layers.indexOf(layer);
+    if (index === -1) return;
     const wasTop = index === layers.length - 1;
     layers.splice(index, 1);
     if (layers.length === 0) {

@@ -4,7 +4,6 @@ import {
   Check,
   Copy,
   RefreshCw,
-  ShieldAlert,
   Sparkles,
   Undo2,
   X,
@@ -13,6 +12,8 @@ import { fetchNodes } from "../../api";
 import type { NodeInfo } from "../../types";
 import { ModalShell } from "../shared/ui";
 import { ConfigGuardSection } from "./ConfigGuardSection";
+import { MemoryMonitorSection } from "./MemoryMonitorSection";
+import { OpsPreviewSummary } from "./OpsJobCreatorModal";
 import {
   createOpsJobs,
   fetchOpsCoreAdblock,
@@ -535,6 +536,13 @@ export function OptimizerTab({
         onChanged={onOpsChanged}
       />
 
+      {/* Scheme 1: Memory Pressure & RAM Quota Comparison */}
+      <MemoryMonitorSection
+        coreId={selectedCoreId}
+        coreOnline={coreOnline}
+        refreshNonce={guardRefreshNonce}
+      />
+
       {/* Upper Section: Host Adblock & Persistent Firewall */}
       <section className="ops-section ops-opt-section" aria-labelledby="ops-adblock-heading">
         <div className="ops-section-header">
@@ -938,56 +946,11 @@ export function OptimizerTab({
             </div>
           </div>
 
-          {previewLoading ? (
-            <div className="ops-skeleton-rows ops-modal-skeleton" aria-label="正在执行任务预检">
-              <div className="ops-skeleton-line" />
-              <div className="ops-skeleton-line" />
-            </div>
-          ) : previewError ? (
-            <div className="ops-inline-error ops-modal-error" role="alert">
-              <AlertTriangle size={15} aria-hidden="true" />
-              <span>{previewError}</span>
-            </div>
-          ) : previewData ? (
-            <div className="ops-preview-summary">
-              {previewData.affected_running_nodes.length > 0 && (
-                <div className="ops-preview-block is-warn">
-                  <div className="ops-preview-title">
-                    <AlertTriangle size={14} aria-hidden="true" />
-                    <span>受影响的在跑实例（{previewData.affected_running_nodes.length} 台）</span>
-                  </div>
-                  <span className="mono">
-                    {previewData.affected_running_nodes.map((node) => node.node_key).join(", ")}
-                  </span>
-                </div>
-              )}
-
-              {previewData.conflicts.length > 0 && (
-                <div className="ops-preview-block is-error" role="alert">
-                  <div className="ops-preview-title">
-                    <ShieldAlert size={14} aria-hidden="true" />
-                    <span>预检阻塞冲突（{previewData.conflicts.length} 项）</span>
-                  </div>
-                  <ul>
-                    {previewData.conflicts.map((conflict, index) => (
-                      <li key={`${conflict.core_id}:${conflict.code}:${index}`}>
-                        <span className="mono">{conflict.target_key || conflict.core_id}</span>
-                        {" — "}
-                        <span>{conflict.code}</span>
-                        {conflict.detail ? `：${typeof conflict.detail === "string" ? conflict.detail : JSON.stringify(conflict.detail)}` : ""}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-
-              {previewData.ok && previewData.conflicts.length === 0 && previewData.affected_running_nodes.length === 0 && (
-                <div className="ops-preview-block is-ok">
-                  <span>预检通过，无冲突与在跑实例影响。</span>
-                </div>
-              )}
-            </div>
-          ) : null}
+          <OpsPreviewSummary
+            preview={previewData}
+            loading={previewLoading}
+            error={previewError}
+          />
 
           {submitError && (
             <div className="ops-inline-error ops-modal-error" role="alert">

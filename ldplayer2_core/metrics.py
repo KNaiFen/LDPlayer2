@@ -6,8 +6,9 @@ import threading
 import json
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from time import monotonic
 from typing import Any, Callable, Iterable, Iterator, Mapping, NamedTuple, TypeVar
 from uuid import uuid4
 
@@ -91,6 +92,9 @@ class DailyMetricsStore:
             "last_quarantined_file": None,
         }
         self._last_health_warning_at: datetime | None = None
+        self._detection_event_writes_since_prune = 0
+        self._detection_event_prune_nodes: set[str] = set()
+        self._last_vm_memory_prune_at = 0.0
         self._sqlite = SQLiteAccess(self.db_path, label="daily_metrics")
         self._background_writer = get_sqlite_background_writer()
         self._initialize_schema()
@@ -456,7 +460,7 @@ class DailyMetricsStore:
         need_click_json = json.dumps(need_click, ensure_ascii=False) if need_click is not None else None
         details_json = json.dumps(details or {}, ensure_ascii=False, default=str)
         def _record(conn: sqlite3.Connection) -> None:
-            conn.execute(
+            cursor = conn.execute(
                 """
                 INSERT INTO node_detection_events (
                     created_at, core_id, node_id, node_key, screenshot_name,
@@ -485,7 +489,13 @@ class DailyMetricsStore:
                     details_json,
                 ),
             )
-            self._prune_detection_events(conn, str(node_key))
+            self._detection_event_writes_since_prune += 1
+            self._detection_event_prune_nodes.add(str(node_key))
+            if self._detection_event_writes_since_prune == 100:
+                for prune_node_key in self._detection_event_prune_nodes:
+                    self._prune_detection_events(conn, prune_node_key)
+                self._detection_event_writes_since_prune = 0
+                self._detection_event_prune_nodes.clear()
         self._write_telemetry("record detection event", _record)
 
     def list_recent_detection_events(
@@ -529,8 +539,18 @@ class DailyMetricsStore:
         before_id: int | None = None, include_equal_created_at: bool = False,
     ) -> list[dict[str, Any]]:
         bounded_limit = max(1, int(limit))
-        clauses = ["node_key = ?"]
-        params: list[Any] = [str(node_key)]
+        # Keep the per-node read limit between physical pruning passes.
+        result_placeholders = ", ".join("?" for _ in TIMELINE_DETECTION_RESULTS)
+        clauses = [
+            "node_key = ?",
+            f"""(result IN ({result_placeholders}) OR id >= COALESCE((
+                SELECT id FROM node_detection_events WHERE node_key = ?
+                ORDER BY id DESC LIMIT 1 OFFSET ?
+            ), 0))""",
+        ]
+        params: list[Any] = [
+            str(node_key), *TIMELINE_DETECTION_RESULTS, str(node_key), DETECTION_EVENT_RETENTION_PER_NODE - 1,
+        ]
         if before is not None:
             before_text = before.isoformat() if isinstance(before, datetime) else before
             if before_id is not None:
@@ -892,6 +912,10 @@ class DailyMetricsStore:
                 )
             """)
             conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_daily_proxy_line_metrics_core_day "
+                "ON daily_proxy_line_metrics(core_id, day)"
+            )
+            conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS daily_node_metrics (
                     day TEXT NOT NULL,
@@ -1001,6 +1025,32 @@ class DailyMetricsStore:
             )
             conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS vm_memory_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    core_id TEXT NOT NULL,
+                    node_id INTEGER NOT NULL,
+                    log_mtime_ns INTEGER NOT NULL,
+                    recorded_at TEXT NOT NULL,
+                    ram_size_mb INTEGER,
+                    guest_phys_peak_mib REAL,
+                    vbox_duration_sec REAL,
+                    outcome TEXT NOT NULL DEFAULT 'unknown',
+                    plan_id TEXT,
+                    memory_trim_applied INTEGER,
+                    peak_host_ws_mib REAL,
+                    pressure_warn_count INTEGER,
+                    lmk_kill_total INTEGER,
+                    parse_quality TEXT NOT NULL DEFAULT 'complete',
+                    UNIQUE(core_id, node_id, log_mtime_ns)
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_vm_memory_runs_core_recorded "
+                "ON vm_memory_runs(core_id, recorded_at DESC)"
+            )
+            conn.execute(
+                """
                 CREATE INDEX IF NOT EXISTS idx_node_detection_events_node_key_id
                 ON node_detection_events(node_key, id DESC)
                 """
@@ -1013,11 +1063,127 @@ class DailyMetricsStore:
             )
             conn.execute(
                 """
+                CREATE INDEX IF NOT EXISTS idx_node_detection_events_created_result_node
+                ON node_detection_events(created_at DESC, result, node_key)
+                """
+            )
+            conn.execute(
+                """
                 CREATE INDEX IF NOT EXISTS idx_node_detection_events_node_created_id_result
                 ON node_detection_events(node_key, created_at DESC, id DESC, result)
                 """
             )
         self._write("init daily metrics schema", _init)
+
+    def record_vm_memory_run(self, record: dict[str, Any]) -> bool:
+        now = datetime.now(timezone.utc)
+        now_text = now.isoformat(timespec="seconds")
+        values = (
+            str(record["core_id"]), int(record["node_id"]), int(record["log_mtime_ns"]),
+            str(record.get("recorded_at") or now_text), record.get("ram_size_mb"),
+            record.get("guest_phys_peak_mib"), record.get("vbox_duration_sec"),
+            str(record.get("outcome", "unknown")), record.get("plan_id"),
+            None if record.get("memory_trim_applied") is None else int(bool(record["memory_trim_applied"])),
+            record.get("peak_host_ws_mib"), record.get("pressure_warn_count"),
+            record.get("lmk_kill_total"), str(record.get("parse_quality", "complete")),
+        )
+        should_prune = monotonic() - self._last_vm_memory_prune_at >= 3600
+
+        def _record(conn: sqlite3.Connection) -> bool:
+            cursor = conn.execute(
+                """
+                INSERT INTO vm_memory_runs(
+                    core_id,node_id,log_mtime_ns,recorded_at,ram_size_mb,guest_phys_peak_mib,
+                    vbox_duration_sec,outcome,plan_id,memory_trim_applied,peak_host_ws_mib,
+                    pressure_warn_count,lmk_kill_total,parse_quality
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(core_id,node_id,log_mtime_ns) DO UPDATE SET
+                    recorded_at=excluded.recorded_at,
+                    ram_size_mb=COALESCE(excluded.ram_size_mb, vm_memory_runs.ram_size_mb),
+                    guest_phys_peak_mib=COALESCE(excluded.guest_phys_peak_mib, vm_memory_runs.guest_phys_peak_mib),
+                    vbox_duration_sec=COALESCE(excluded.vbox_duration_sec, vm_memory_runs.vbox_duration_sec),
+                    outcome=CASE WHEN vm_memory_runs.outcome='unknown' THEN excluded.outcome ELSE vm_memory_runs.outcome END,
+                    plan_id=COALESCE(vm_memory_runs.plan_id, excluded.plan_id),
+                    memory_trim_applied=COALESCE(excluded.memory_trim_applied, vm_memory_runs.memory_trim_applied),
+                    peak_host_ws_mib=COALESCE(excluded.peak_host_ws_mib, vm_memory_runs.peak_host_ws_mib),
+                    pressure_warn_count=COALESCE(excluded.pressure_warn_count, vm_memory_runs.pressure_warn_count),
+                    lmk_kill_total=COALESCE(excluded.lmk_kill_total, vm_memory_runs.lmk_kill_total),
+                    parse_quality=excluded.parse_quality
+                WHERE vm_memory_runs.parse_quality != 'complete' AND excluded.parse_quality = 'complete'
+                """,
+                values,
+            )
+            if should_prune:
+                cutoff = (now - timedelta(days=30)).isoformat(timespec="seconds")
+                conn.execute("DELETE FROM vm_memory_runs WHERE recorded_at < ?", (cutoff,))
+            return cursor.rowcount == 1
+
+        inserted = self._write("record VM memory run", _record)
+        if should_prune:
+            self._last_vm_memory_prune_at = monotonic()
+        return inserted
+
+    def get_vm_memory_runs_summary(self, core_id: str, *, days: int = 7) -> dict[str, Any]:
+        days = int(days)
+        since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+        rows = self._read(
+            "read VM memory run summary",
+            lambda conn: [dict(row) for row in conn.execute(
+                "SELECT * FROM vm_memory_runs WHERE core_id=? AND recorded_at>=? "
+                "ORDER BY recorded_at DESC, id DESC", (str(core_id), since)
+            )],
+        )
+        grouped: dict[tuple[Any, Any, Any], list[dict[str, Any]]] = {}
+        for row in rows:
+            key = (row["ram_size_mb"], row["memory_trim_applied"], row["plan_id"])
+            grouped.setdefault(key, []).append(row)
+
+        def average(values: list[float]) -> float | None:
+            return round(sum(values) / len(values), 2) if values else None
+
+        groups = []
+        for (ram_size_mb, memory_trim_applied, plan_id), samples in sorted(
+            grouped.items(), key=lambda item: (str(item[0][0]), str(item[0][1]), str(item[0][2]))
+        ):
+            peaks = sorted(float(row["guest_phys_peak_mib"]) for row in samples
+                           if row["guest_phys_peak_mib"] is not None)
+            durations = [float(row["vbox_duration_sec"]) for row in samples if row["vbox_duration_sec"] is not None]
+            host_peaks = [float(row["peak_host_ws_mib"]) for row in samples if row["peak_host_ws_mib"] is not None]
+            pressure_counts = [float(row["pressure_warn_count"]) for row in samples if row["pressure_warn_count"] is not None]
+            success_count = sum(row["outcome"] in {"success", "succeeded", "clean_success"} for row in samples)
+            timeout_count = sum(row["outcome"] in {"timeout", "timed_out"} for row in samples)
+            nearest_rank = peaks[max(0, (95 * len(peaks) + 99) // 100 - 1)] if peaks else None
+            groups.append({
+                "ram_size_mb": ram_size_mb,
+                "memory_trim_applied": None if memory_trim_applied is None else bool(memory_trim_applied),
+                "plan_id": plan_id,
+                "sample_count": len(samples),
+                "avg_guest_phys_peak_mib": average(peaks),
+                "p95_guest_phys_peak_mib": nearest_rank,
+                "max_guest_phys_peak_mib": max(peaks) if peaks else None,
+                "avg_vbox_duration_sec": average(durations),
+                "success_rate": success_count / len(samples),
+                "timeout_rate": timeout_count / len(samples),
+                "avg_pressure_warn_count": average(pressure_counts),
+                "lmk_kill_total": sum(int(row["lmk_kill_total"] or 0) for row in samples),
+                "avg_peak_host_ws_mib": average(host_peaks),
+            })
+        recent_runs = [{
+            "node_id": row["node_id"],
+            "recorded_at": row["recorded_at"],
+            "ram_size_mb": row["ram_size_mb"],
+            "guest_phys_peak_mib": row["guest_phys_peak_mib"],
+            "vbox_duration_sec": row["vbox_duration_sec"],
+            "outcome": row["outcome"],
+            "plan_id": row["plan_id"],
+            "memory_trim_applied": None if row["memory_trim_applied"] is None else bool(row["memory_trim_applied"]),
+            "peak_host_ws_mib": row["peak_host_ws_mib"],
+            "pressure_warn_count": row["pressure_warn_count"],
+            "lmk_kill_total": row["lmk_kill_total"],
+            "parse_quality": row["parse_quality"],
+        } for row in rows[:50]]
+        return {"core_id": str(core_id), "days": days, "total_runs": len(rows),
+                "groups": groups, "recent_runs": recent_runs}
 
     def _initialize_schema(self) -> None:
         try:
@@ -1456,47 +1622,29 @@ class DailyMetricsStore:
         where, params = self._runtime_metric_where(start_day, end_day)
         return conn.execute(
             f"""
-            WITH filtered AS (
-                SELECT *
+            WITH ranked AS (
+                SELECT *, ROW_NUMBER() OVER (
+                    PARTITION BY node_key, plan_id, mode_id, cycle
+                    ORDER BY last_outcome_time IS NULL, last_outcome_time DESC, day DESC
+                ) AS latest_rank
                 FROM runtime_mode_metrics
                 WHERE {where}
-            ),
-            node_totals AS (
-                SELECT node_key, plan_id, MIN(plan_name) AS plan_name, mode_id, cycle,
-                       MIN(priority) AS priority, MAX(require_success) AS require_success,
-                       MAX(death_minutes) AS death_minutes,
-                       COALESCE(SUM(success_count), 0) AS success_count,
-                       COALESCE(SUM(success_run_seconds), 0) AS success_run_seconds,
-                       COALESCE(SUM(timeout_count), 0) AS timeout_count,
-                       COALESCE(SUM(error_count), 0) AS error_count,
-                       COUNT(DISTINCT day) AS sample_days
-                FROM filtered
-                GROUP BY node_key, plan_id, mode_id, cycle
-            ),
-            ranked_latest AS (
-                SELECT node_key, plan_id, mode_id, cycle, last_outcome, last_outcome_time,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY node_key, plan_id, mode_id, cycle
-                           ORDER BY last_outcome_time DESC, day DESC
-                       ) AS rn
-                FROM filtered
-                WHERE last_outcome_time IS NOT NULL
             )
-            SELECT node_totals.node_key, node_totals.plan_id, node_totals.plan_name,
-                   node_totals.mode_id, node_totals.cycle, node_totals.priority,
-                   node_totals.require_success, node_totals.death_minutes,
-                   node_totals.success_count, node_totals.success_run_seconds,
-                   node_totals.timeout_count, node_totals.error_count,
-                   node_totals.sample_days,
-                   ranked_latest.last_outcome, ranked_latest.last_outcome_time
-            FROM node_totals
-            LEFT JOIN ranked_latest
-              ON ranked_latest.node_key = node_totals.node_key
-             AND ranked_latest.plan_id = node_totals.plan_id
-             AND ranked_latest.mode_id = node_totals.mode_id
-             AND ranked_latest.cycle = node_totals.cycle
-             AND ranked_latest.rn = 1
-            ORDER BY node_totals.plan_id, node_totals.mode_id, node_totals.cycle, node_totals.node_key
+            SELECT node_key, plan_id, MIN(plan_name) AS plan_name, mode_id, cycle,
+                   MIN(priority) AS priority, MAX(require_success) AS require_success,
+                   MAX(death_minutes) AS death_minutes,
+                   COALESCE(SUM(success_count), 0) AS success_count,
+                   COALESCE(SUM(success_run_seconds), 0) AS success_run_seconds,
+                   COALESCE(SUM(timeout_count), 0) AS timeout_count,
+                   COALESCE(SUM(error_count), 0) AS error_count,
+                   COUNT(DISTINCT day) AS sample_days,
+                   MAX(CASE WHEN latest_rank = 1 AND last_outcome_time IS NOT NULL
+                            THEN last_outcome END) AS last_outcome,
+                   MAX(CASE WHEN latest_rank = 1 AND last_outcome_time IS NOT NULL
+                            THEN last_outcome_time END) AS last_outcome_time
+            FROM ranked
+            GROUP BY node_key, plan_id, mode_id, cycle
+            ORDER BY plan_id, mode_id, cycle, node_key
             """,
             params,
         ).fetchall()

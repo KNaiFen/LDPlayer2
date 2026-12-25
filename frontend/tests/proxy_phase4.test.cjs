@@ -1,4 +1,6 @@
 const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const path = require("node:path");
 const { test } = require("node:test");
 const { loadTsModule } = require("./ts-loader.cjs");
 
@@ -1108,4 +1110,152 @@ test("Phase A fixes: recovering_from_failures, sample_stale suffix, dual/single 
   assert.equal(dashboardLogic.resolveProxySummarySquareTone(dashSummaryBase), "yellow");
   assert.equal(dashboardLogic.resolveProxySummarySquareTone({ ...dashSummaryBase, egress_degraded: 0, egress_healthy: 5 }), "green");
   assert.equal(dashboardLogic.resolveProxySummarySquareTone({ ...dashSummaryBase, offline_or_error_cores: 1 }), "red");
+});
+
+test("binding preview debounce guard (#110) and unified egress_id + pinned_* filtering (#111)", () => {
+  const nodesLogic = loadTsModule("features/nodes/logic.ts");
+  const proxyLogic = loadTsModule("features/proxy/logic.ts");
+
+  // #110: stale host check during 350ms debounce window
+  assert.equal(proxyLogic.isBindingPreviewHostStale("172.16.1.3", "172.16.1.2"), true);
+  assert.equal(proxyLogic.isBindingPreviewHostStale(" 172.16.1.2 ", "172.16.1.2"), false);
+  assert.equal(proxyLogic.isBindingPreviewHostStale("", null), false);
+  assert.equal(proxyLogic.isBindingPreviewHostStale("172.16.1.2", null), true);
+
+  // #111: duplicate egress names stay distinct by egress_id and offline pinned egress stays visible
+  const nodes = [
+    {
+      core_id: "Core_1",
+      node_id: 1,
+      node_key: "Core_1:1",
+      index: 1,
+      name: "节点一",
+      plan_id: null,
+      group_id: null,
+      proxy: {
+        port: 38001,
+        gateway_enabled: true,
+        gateway_state: "running",
+        status_stale: false,
+        primary_slot_id: "s1",
+        primary_egress_id: "hk_a",
+        primary_egress_name: "香港专线",
+        active_egress_id: "hk_a",
+        active_egress_name: "香港专线",
+        active_egress_type: "socks5",
+        is_fallback: false,
+        unavailable_reason: null,
+        health_state: "healthy",
+        last_ok: true,
+        last_latency_ms: 20,
+        pinned_slot_id: "s1",
+        pinned_egress_id: "hk_a",
+        pinned_egress_name: "香港专线",
+      },
+    },
+    {
+      core_id: "Core_1",
+      node_id: 2,
+      node_key: "Core_1:2",
+      index: 2,
+      name: "节点二",
+      plan_id: null,
+      group_id: null,
+      proxy: {
+        port: 38002,
+        gateway_enabled: true,
+        gateway_state: "offline",
+        status_stale: true,
+        primary_slot_id: null,
+        primary_egress_id: null,
+        primary_egress_name: null,
+        active_egress_id: null,
+        active_egress_name: null,
+        active_egress_type: null,
+        is_fallback: false,
+        unavailable_reason: null,
+        health_state: "offline",
+        last_ok: null,
+        last_latency_ms: null,
+        pinned_slot_id: "s2",
+        pinned_egress_id: "hk_b",
+        pinned_egress_name: "香港专线",
+      },
+    },
+    {
+      core_id: "Core_1",
+      node_id: 3,
+      node_key: "Core_1:3",
+      index: 3,
+      name: "节点三",
+      plan_id: null,
+      group_id: null,
+      proxy: {
+        port: 38003,
+        gateway_enabled: true,
+        gateway_state: "offline",
+        status_stale: true,
+        primary_slot_id: null,
+        primary_egress_id: null,
+        primary_egress_name: null,
+        active_egress_id: null,
+        active_egress_name: null,
+        active_egress_type: null,
+        is_fallback: false,
+        unavailable_reason: null,
+        health_state: "offline",
+        last_ok: null,
+        last_latency_ms: null,
+        pinned_slot_id: "s3",
+        pinned_egress_id: "jp_pin",
+        pinned_egress_name: "日本固定 (198.51.100.9)",
+      },
+    },
+  ];
+
+  const options = nodesLogic.collectNodeProxyEgressOptions(nodes);
+  assert.deepStrictEqual(options, [
+    { id: "jp_pin", label: "日本固定 (198.51.100.9)" },
+    { id: "hk_a", label: "香港专线" },
+    { id: "hk_b", label: "香港专线" },
+  ]);
+
+  // Shared helper matches proxy page options
+  assert.deepStrictEqual(proxyLogic.collectProxyNodeEgressFilterOptions(nodes), options);
+
+  // Duplicate names get disambiguated with egress_id; IP is masked in privacyMode
+  assert.equal(nodesLogic.formatNodeProxyEgressOptionLabel(options[1], options, false), "香港专线 (hk_a)");
+  assert.equal(nodesLogic.formatNodeProxyEgressOptionLabel(options[2], options, false), "香港专线 (hk_b)");
+  assert.equal(nodesLogic.formatNodeProxyEgressOptionLabel(options[0], options, true), "日本固定 (•••.•••.•••.•••)");
+  assert.equal(nodesLogic.formatNodeProxyFilterLabel("egress-id:hk_b", true, options), "香港专线 (hk_b)");
+
+  // resolveNodeProxyFilter keeps offline pinned egress active
+  assert.equal(nodesLogic.resolveNodeProxyFilter("egress-id:jp_pin", options), "egress-id:jp_pin");
+  assert.equal(nodesLogic.resolveNodeProxyFilter("egress-id:missing", options), "all");
+
+  // Filtering by egress-id isolates duplicate-named egresses accurately
+  assert.deepStrictEqual(nodesLogic.filterNodes(nodes, "", "egress-id:hk_a").map((n) => n.node_id), [1]);
+  assert.deepStrictEqual(nodesLogic.filterNodes(nodes, "", "egress-id:hk_b").map((n) => n.node_id), [2]);
+  assert.deepStrictEqual(nodesLogic.filterNodes(nodes, "", "egress-id:jp_pin").map((n) => n.node_id), [3]);
+  assert.deepStrictEqual(proxyLogic.filterProxyCoreNodes(nodes, "Core_1", { egressIdFilter: "hk_b" }).map((n) => n.node_id), [2]);
+  assert.deepStrictEqual(proxyLogic.filterProxyCoreNodes(nodes, "Core_1", { egressIdFilter: "jp_pin" }).map((n) => n.node_id), [3]);
+
+  // Search covers pinned_egress_id / pinned_egress_name on nodes page too
+  assert.deepStrictEqual(nodesLogic.filterNodes(nodes, "jp_pin", "all").map((n) => n.node_id), [3]);
+  assert.deepStrictEqual(nodesLogic.filterNodes(nodes, "日本固定", "all").map((n) => n.node_id), [3]);
+});
+
+test("ProxyNodesSection resets egressFilter state when selected egress temporarily disappears", () => {
+  const src = readFileSync(
+    path.resolve(__dirname, "../src/features/proxy/ProxyNodesSection.tsx"),
+    "utf8",
+  );
+  assert.match(
+    src,
+    /useEffect\(\(\) => \{\s*if \(egressFilter !== "all" && !egressOptions\.some\(\(opt\) => opt\.id === egressFilter\)\) \{\s*setEgressFilter\("all"\);\s*\}\s*\}, \[egressFilter, egressOptions\]\);/,
+  );
+  assert.match(
+    src,
+    /const effectiveEgressFilter = egressFilter !== "all" && egressOptions\.some\(\(opt\) => opt\.id === egressFilter\)\s*\?\s*egressFilter\s*:\s*"all";/,
+  );
 });

@@ -13,7 +13,7 @@ from .android_sdk import AndroidSDK, ArtifactError
 from .config import parse_performance_mode
 from .config_recovery import atomic_write_bytes, serialize_json
 from .cpu_affinity import is_non_idle, read_list2
-from .disk_maintenance import DISK_JOBS, UNSAFE_DISK, DiskMaintenance, inventory
+from .disk_maintenance import DISK_JOBS, DISK_OPTIONS, UNSAFE_DISK, DiskMaintenance, inventory
 from .guest_maintenance import ArtifactCache, GuestMaintenance
 from .ld5_runtime import call_fresh_list2
 from .logger import log
@@ -78,6 +78,11 @@ class OpsExecutor:
                     return await call_fresh_list2(self.runtime)
                 return await read_list2([paths.ldconsole.strip('"'), "list2"], self.run, timeout=5)
 
+            async def poll_list2():
+                if self.runtime is not None:
+                    return await self.runtime.list2()
+                return await list2()
+
             async def quit_node(node):
                 if self.runtime is not None and (self.runtime.ops().launch_mode == "headless"
                                                   or await self.runtime.is_headless_instance(node)):
@@ -105,6 +110,7 @@ class OpsExecutor:
                 folder / "maintenance_instances.json", list2, quit_node, booted,
                 legacy_path=legacy, budget=self.budget, on_change=self.changed.set,
                 retire=self.runtime.shutdown if self.runtime else None,
+                poll_list2=poll_list2,
             )
             self._gates[install] = gate, paths
         return self._gates[install][0]
@@ -225,6 +231,15 @@ class OpsExecutor:
             raise ValueError("invalid recovery scope")
         if self._active:
             return {"ok": False, "error": "maintenance execution is active"}
+        disk_missing = payload.get("disk_missing_items", [])
+        if not isinstance(disk_missing, list):
+            raise ValueError("disk_missing_items must be a list")
+        if any(not isinstance(item, dict) for item in disk_missing):
+            raise ValueError("disk_missing_items entries must be objects")
+        for item in disk_missing:
+            if any(entry.get("job_id") == payload.get("job_id") and entry.get("item_id") == item.get("item_id")
+                   for entry in self.entries.values()):
+                return {"ok": False, "error": "disk item is already present in the accepted record"}
         if payload.get("job_id") and any(
                 entry["job_id"] == payload["job_id"] and entry["state"] == "recovery_required"
                 and entry["installation"] != self._installation() for entry in self.entries.values()):
@@ -282,6 +297,12 @@ class OpsExecutor:
                     self._event(entry, resolved, "recovered",
                                 result=detail, error_code=previous["error_code"],
                                 error_message=previous["error_message"])
+            if disk_missing:
+                result["confirmed_missing_items"] = await self._recover_missing_disk_items(
+                    payload["job_id"], disk_missing, gate,
+                )
+                if len(result["confirmed_missing_items"]) != len(disk_missing):
+                    result["recovery_required"] = True
             try:
                 sample = await gate.list2()
             except (CommandExecutionError, OSError, RecordError, ValueError) as error:
@@ -293,6 +314,48 @@ class OpsExecutor:
                     result["idle_targets"] = [node for node in payload["targets"]
                                               if node in sample and not is_non_idle(sample[node])]
         return result
+
+    async def _recover_missing_disk_items(self, job_id, items, gate):
+        if self.disks is None or self.runtime is None:
+            return []
+        sample = await gate.list2()
+        host_idle = not any(is_non_idle(row) for row in sample.values())
+        if not host_idle or await self.runtime.unknown_vms(sample=sample):
+            return []
+        confirmed = []
+        kit = self.runtime.kit()
+        for item in items:
+            target = item.get("target")
+            item_id = item.get("item_id")
+            if not isinstance(item_id, str) or not isinstance(target, dict):
+                continue
+            disk = {key: target[key] for key in (
+                "node_id", "vm_uuid", "disk_type", "disk_path", "tx_id", "size_bytes",
+            ) if key in target}
+            if not all(key in disk for key in ("node_id", "vm_uuid", "disk_type", "disk_path", "tx_id")):
+                continue
+            try:
+                path = await asyncio.to_thread(self.disks.address, disk, kit)
+                if disk.get("size_bytes") is not None and path.stat().st_size != disk["size_bytes"]:
+                    continue
+                entry = {"kind": "disk_compact", "job_id": job_id, "item_id": item_id,
+                         "state": "running", "cancel_requested": False}
+                reply = await self.disks.transaction(
+                    "Recover", entry, {**DISK_OPTIONS, "_disk": disk},
+                )
+            except (CommandExecutionError, OSError, RecordError, TimeoutError, ValueError, KeyError, ET.ParseError):
+                continue
+            rows = reply.get("disks") if isinstance(reply, dict) else None
+            if (isinstance(reply, dict) and reply.get("ok") is True
+                    and reply.get("recovery_required") is False
+                    and isinstance(rows, list) and len(rows) == 1
+                    and rows[0].get("recovery_status") == "no_transaction"):
+                confirmed.append(item_id)
+        final_sample = await gate.list2()
+        if (any(is_non_idle(row) for row in final_sample.values())
+                or await self.runtime.unknown_vms(sample=final_sample)):
+            return []
+        return confirmed
 
     def begin(self, payload, gate):
         job_id, item_id, attempt = (payload[key] for key in ("job_id", "item_id", "attempt"))
@@ -365,10 +428,20 @@ class OpsExecutor:
                     while gate._regular:
                         gate._regular_changed.clear()
                         await gate._regular_changed.wait()
-            results = await asyncio.gather(*(self._run_item(entry, params, gate, index)
-                                             for index, entry in enumerate(entries)))
-        except (RecordError, CommandExecutionError, OSError, ValueError, TimeoutError) as error:
-            results = [{"ok": False, "error": str(error), "recovery_required": gate.state == "conflict"}] * len(entries)
+            gathered = await asyncio.gather(*(self._run_item(entry, params, gate, index)
+                                               for index, entry in enumerate(entries)), return_exceptions=True)
+            results = [
+                result if isinstance(result, dict) else {
+                    "ok": False,
+                    "error": str(result) or type(result).__name__,
+                    "recovery_required": entry["kind"] in DISK_JOBS or gate.state == "conflict",
+                }
+                for entry, result in zip(entries, gathered)
+            ]
+        except Exception as error:
+            results = [{"ok": False, "error": str(error) or type(error).__name__,
+                        "recovery_required": gate.state == "conflict" or entry["kind"] in DISK_JOBS}
+                       for entry in entries]
         finally:
             if entered:
                 task = asyncio.create_task(gate.recover(finishing=True))
@@ -377,6 +450,8 @@ class OpsExecutor:
                 except asyncio.CancelledError:
                     await task
                     raise
+                except Exception as error:
+                    cleanup = {"ok": False, "error": str(error) or type(error).__name__}
         for entry, result in zip(entries, results):
             cleanup_failed = cleanup is not None and not cleanup["ok"]
             if cleanup_failed:
@@ -411,7 +486,7 @@ class OpsExecutor:
             return {"ok": False, "error_code": error.error_code, "error": error.message}
         except ArtifactError as error:
             return {"ok": False, "error_code": error.code, "error": str(error)}
-        except (RecordError, CommandExecutionError, OSError, TimeoutError, ValueError) as error:
+        except (RecordError, CommandExecutionError, OSError, TimeoutError, ValueError, KeyError, ET.ParseError) as error:
             return {"ok": False, "error": str(error) or type(error).__name__}
 
     async def _noop(self, entry, params, gate):
@@ -430,6 +505,7 @@ class OpsExecutor:
         guest = GuestMaintenance(paths.adb, node, self.run)
         with self.artifact_cache.use(params["sha256"], params["size_bytes"]) as local:
             root = None
+            config_guard_prechecked = False
             if apk and params["check_or_enable_root"]:
                 confirm = params["confirm_enable_instance_root"]
                 if self.config_guard is not None and self.runtime.ops().vm_config_guard_enabled:
@@ -441,6 +517,7 @@ class OpsExecutor:
                         self.config_guard.ensure_ready_for_launch(
                             node, is_node_running=False, host_idle=not any(is_non_idle(row) for row in sample.values()),
                         )
+                        config_guard_prechecked = True
                         root, changed = await guest.enable_instance_root_with_change(gate, node, confirm, sample=sample)
                         if changed:
                             self.config_guard.update_baseline_key(node, "basicSettings.rootMode", True)
@@ -448,8 +525,9 @@ class OpsExecutor:
                     root = await guest.instance_root(gate, node, confirm)
             gate.mark_launch(node)
             async with asyncio.timeout(gate.budget.boot):
-                await self.runtime.launch(node, hidden=True)
-                while not (row := (await gate.list2()).get(node)) or not row.android_started:
+                await self.runtime.launch(node, hidden=True, skip_config_guard=config_guard_prechecked)
+                sample_list2 = self.runtime.list2 if self.runtime is not None else gate.list2
+                while not (row := (await sample_list2()).get(node)) or not row.android_started:
                     await asyncio.sleep(1)
                 await guest.connect()
                 while await guest.shell("getprop", "sys.boot_completed") != "1":
@@ -502,7 +580,8 @@ class OpsExecutor:
         async with asyncio.timeout(gate.budget.boot):
             # guest_safe_trim.ps1 verifies a windowed dnplayer.exe + original leidian.vbox UUID.
             await self.runtime.launch(node, hidden=True, allow_headless=False)
-            while not (row := (await gate.list2()).get(node)) or not row.android_started:
+            sample_list2 = self.runtime.list2 if self.runtime is not None else gate.list2
+            while not (row := (await sample_list2()).get(node)) or not row.android_started:
                 await asyncio.sleep(1)
             while True:
                 try:

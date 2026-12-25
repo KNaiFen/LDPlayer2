@@ -17,6 +17,7 @@ import type {
   ProxyReceiverBoundCore,
   ProxyReceiverConfig,
   ProxyReceiverOverview,
+  ProxyReceiverTransport,
   ProxyRestartPayload,
   ProxyRevokeSourceResponse,
   ProxySlotBindingConfig,
@@ -25,16 +26,48 @@ import type {
 } from "../../types";
 import { formatDateTime, formatDuration } from "../../utils";
 import {
+  collectNodeProxyEgressOptions as collectSharedNodeProxyEgressOptions,
   formatNodeProxyBadge,
+  formatNodeProxyEgressOptionLabel,
   formatProxyHealthReason,
   isNodeProxyUnavailableOrOffline,
   nodeProxyHealthLabel,
+  nodeProxyMatchesEgressId,
+  nodeProxyMatchesEgressName,
+  nodeProxyMatchesSearchQuery,
+  type NodeProxyEgressOption,
 } from "../nodes/logic";
 import { maskIpsInText } from "../shared/privacy";
 import { extractErrorMessage } from "../settings/logic";
 import { DDNS_SOURCE_ID_PATTERN, isValidDdnsSourceId } from "../settings/proxyLogic";
 
-export { DDNS_SOURCE_ID_PATTERN, isValidDdnsSourceId, maskIpsInText };
+export {
+  collectSharedNodeProxyEgressOptions as collectProxyNodeEgressFilterOptions,
+  DDNS_SOURCE_ID_PATTERN,
+  formatNodeProxyEgressOptionLabel,
+  isValidDdnsSourceId,
+  maskIpsInText,
+  type NodeProxyEgressOption,
+};
+
+export function resolveReceiverTransport(value: unknown): ProxyReceiverTransport {
+  return value === "tcp" ? "tcp" : "http";
+}
+
+export function formatReceiverTransportLabel(transport: ProxyReceiverTransport): string {
+  return transport === "tcp" ? "明文 TCP" : "HTTP";
+}
+
+export function formatReceiverTransportTag(transport: ProxyReceiverTransport): string {
+  return transport === "tcp" ? "TCP" : "HTTP";
+}
+
+export function isBindingPreviewHostStale(
+  ssHost: string,
+  lastPreviewHost: string | null | undefined,
+): boolean {
+  return ssHost.trim() !== (lastPreviewHost ?? "");
+}
 
 export type ProxyStatusTone = "green" | "yellow" | "orange" | "red" | "gray";
 
@@ -544,6 +577,7 @@ export type ProxyReceiverDisplayRow = {
   id: string;
   name: string;
   protocolVersion: 1 | 2;
+  transport: ProxyReceiverTransport;
   config: ProxyReceiverConfig | null;
   status: string;
   endpoint: string | null;
@@ -745,6 +779,9 @@ export function resolveReceiverRows(
     const protocolVersion: 1 | 2 = (runtime?.protocol_version ?? receiver.protocol_version ?? overview?.protocol_version) === 2
       ? 2
       : 1;
+    const transport: ProxyReceiverTransport = resolveReceiverTransport(
+      receiver.transport ?? overview?.transport ?? (runtime?.endpoint?.startsWith("tcp://") ? "tcp" : "http"),
+    );
     const hasPort = receiver.ddns_api_port_lan !== null && receiver.ddns_api_port_lan !== undefined;
     const hasToken = Boolean(receiver.token_configured);
     const canExport = hasPort && hasToken;
@@ -761,17 +798,19 @@ export function resolveReceiverRows(
       ddns_api_port_wan: receiver.ddns_api_port_wan,
       token_configured: receiver.token_configured,
     });
+    const fallbackEndpoint = receiver.ddns_api_port_wan
+      ? transport === "tcp"
+        ? `tcp://${receiver.host}:${receiver.ddns_api_port_wan}${protocolVersion === 2 ? "/v2" : ""}`
+        : `http://${receiver.host}:${receiver.ddns_api_port_wan}${receiver.api_path}`
+      : null;
     rows.push({
       id: receiver.id,
       name: runtime?.name || receiver.name || receiver.id,
       protocolVersion,
+      transport,
       config: receiver,
       status: runtime?.status ?? (detail.ddns?.enabled ? "unreferenced" : "disabled"),
-      endpoint: runtime?.endpoint ?? (
-        receiver.ddns_api_port_wan
-          ? `http://${receiver.host}:${receiver.ddns_api_port_wan}${receiver.api_path}`
-          : null
-      ),
+      endpoint: runtime?.endpoint ?? fallbackEndpoint,
       syncedIp: runtime?.synced_ip ?? null,
       lastSyncedAt: runtime?.last_synced_at ?? (protocolVersion === 2 ? overview?.last_synced_at ?? null : null),
       lastError: runtime?.last_error ?? null,
@@ -795,11 +834,15 @@ export function resolveReceiverRows(
     if (seen.has(id)) continue;
     const overview = overviewById.get(id);
     const protocolVersion: 1 | 2 = (runtime.protocol_version ?? overview?.protocol_version) === 2 ? 2 : 1;
+    const transport: ProxyReceiverTransport = resolveReceiverTransport(
+      overview?.transport ?? (runtime.endpoint?.startsWith("tcp://") ? "tcp" : "http"),
+    );
     const revokeCap = getReceiverRevokeCapability(overview ?? null);
     rows.push({
       id,
       name: runtime.name || id,
       protocolVersion,
+      transport,
       config: null,
       status: runtime.status,
       endpoint: runtime.endpoint,
@@ -1164,6 +1207,7 @@ export type ProxyNodeStatusFilter = "all" | "issue" | "pending_sync" | "unbound"
 export type FilterProxyCoreNodesOptions = {
   statusFilter?: ProxyNodeStatusFilter;
   egressFilter?: string;
+  egressIdFilter?: string;
   query?: string;
 };
 
@@ -1206,19 +1250,21 @@ export function nodeMatchesProxyCoreFilters(
 ): boolean {
   const statusFilter = options.statusFilter ?? "all";
   const egressFilter = (options.egressFilter ?? "all").trim();
+  const egressIdFilter = (options.egressIdFilter ?? "all").trim();
   const query = (options.query ?? "").trim().toLowerCase();
 
   if (statusFilter === "issue" && !isProxyNodeIssue(node)) return false;
   if (statusFilter === "pending_sync" && !isProxyNodePendingSync(node)) return false;
   if (statusFilter === "unbound" && node.proxy != null) return false;
 
-  if (egressFilter && egressFilter !== "all") {
+  if (egressIdFilter && egressIdFilter !== "all") {
     const proxy = node.proxy;
-    if (!proxy) return false;
-    const pinned = (proxy.pinned_egress_name || proxy.pinned_egress_id || "").trim();
-    const primary = (proxy.primary_egress_name || proxy.primary_egress_id || "").trim();
-    const active = (proxy.active_egress_name || proxy.active_egress_id || "").trim();
-    if (pinned !== egressFilter && primary !== egressFilter && active !== egressFilter) {
+    if (!proxy || !nodeProxyMatchesEgressId(proxy, egressIdFilter)) {
+      return false;
+    }
+  } else if (egressFilter && egressFilter !== "all") {
+    const proxy = node.proxy;
+    if (!proxy || !nodeProxyMatchesEgressName(proxy, egressFilter)) {
       return false;
     }
   }
@@ -1230,15 +1276,7 @@ export function nodeMatchesProxyCoreFilters(
     return proxy != null && String(proxy.port).includes(portPart);
   }
   const nodeIdText = String(node.node_id ?? node.index);
-  const proxyMatched = proxy != null && (
-    String(proxy.port).includes(query)
-    || (proxy.pinned_egress_name ?? "").toLowerCase().includes(query)
-    || (proxy.pinned_egress_id ?? "").toLowerCase().includes(query)
-    || (proxy.primary_egress_name ?? "").toLowerCase().includes(query)
-    || (proxy.primary_egress_id ?? "").toLowerCase().includes(query)
-    || (proxy.active_egress_name ?? "").toLowerCase().includes(query)
-    || (proxy.active_egress_id ?? "").toLowerCase().includes(query)
-  );
+  const proxyMatched = proxy != null && nodeProxyMatchesSearchQuery(proxy, query);
   return nodeIdText.includes(query)
     || `#${nodeIdText}`.includes(query)
     || node.name.toLowerCase().includes(query)

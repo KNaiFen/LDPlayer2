@@ -26,36 +26,68 @@ export const DEFAULT_STUCK_PREVIEW_EVENT_TYPES = new Set<StuckPreviewEventType>(
 );
 
 export function mergeStuckPreviewResponses(current: StuckPreviewResponse, next: StuckPreviewResponse): StuckPreviewResponse {
-  const nodesByKey = new Map<string, StuckPreviewResponse["nodes"][number]>();
-  const eventIdsByNode = new Map<string, Set<string>>();
-  for (const response of [current, next]) {
-    for (const node of response.nodes) {
-      let target = nodesByKey.get(node.node_key);
-      if (!target) {
-        target = { ...node, events: [] };
-        nodesByKey.set(node.node_key, target);
-        eventIdsByNode.set(node.node_key, new Set());
-      }
-      const eventIds = eventIdsByNode.get(node.node_key);
-      if (!eventIds) continue;
-      for (const event of node.events) {
-        if (eventIds.has(event.id)) continue;
-        eventIds.add(event.id);
-        target.events.push(event);
-      }
-    }
+  const nodes = [...current.nodes];
+  const indexByKey = new Map<string, number>();
+  let totalPreviewCount = 0;
+  for (let idx = 0; idx < nodes.length; idx += 1) {
+    indexByKey.set(nodes[idx].node_key, idx);
+    totalPreviewCount += nodes[idx].preview_count;
   }
-  const nodes = Array.from(nodesByKey.values()).map((node) => {
-    const events = [...node.events].sort((left, right) => right.created_at.localeCompare(left.created_at));
-    return {
-      ...node,
-      events,
-      event_count: events.length,
-      preview_count: events.filter((event) => event.image_id).length,
+
+  let structureChanged = false;
+  for (const incoming of next.nodes) {
+    const existingIdx = indexByKey.get(incoming.node_key);
+    if (existingIdx === undefined) {
+      const seen = new Set<string>();
+      const uniqueEvents: StuckPreviewEvent[] = [];
+      let previewCount = 0;
+      for (const event of incoming.events) {
+        if (seen.has(event.id)) continue;
+        seen.add(event.id);
+        uniqueEvents.push(event);
+        if (event.image_id) previewCount += 1;
+      }
+      uniqueEvents.sort((left, right) => right.created_at.localeCompare(left.created_at));
+      indexByKey.set(incoming.node_key, nodes.length);
+      nodes.push({
+        ...incoming,
+        events: uniqueEvents,
+        event_count: uniqueEvents.length,
+        preview_count: previewCount,
+      });
+      totalPreviewCount += previewCount;
+      structureChanged = true;
+      continue;
+    }
+
+    const existing = nodes[existingIdx];
+    if (incoming.events.length === 0) continue;
+    const seen = new Set(existing.events.map((event) => event.id));
+    const additions: StuckPreviewEvent[] = [];
+    let addedPreviewCount = 0;
+    for (const event of incoming.events) {
+      if (seen.has(event.id)) continue;
+      seen.add(event.id);
+      additions.push(event);
+      if (event.image_id) addedPreviewCount += 1;
+    }
+    if (additions.length === 0) continue;
+    const mergedEvents = [...existing.events, ...additions].sort((left, right) =>
+      right.created_at.localeCompare(left.created_at),
+    );
+    const nextPreviewCount = existing.preview_count + addedPreviewCount;
+    nodes[existingIdx] = {
+      ...existing,
+      name: incoming.name || existing.name,
+      events: mergedEvents,
+      event_count: Math.max(existing.event_count, mergedEvents.length),
+      preview_count: nextPreviewCount,
     };
-  });
+    totalPreviewCount += addedPreviewCount;
+  }
+
   const availableNodes = next.available_nodes ?? current.available_nodes;
-  if (availableNodes) {
+  if (availableNodes && (structureChanged || (next.available_nodes && next.available_nodes !== current.available_nodes))) {
     const nodeOrder = new Map(availableNodes.map((node, index) => [node.node_key, index]));
     nodes.sort((left, right) => (nodeOrder.get(left.node_key) ?? nodeOrder.size) - (nodeOrder.get(right.node_key) ?? nodeOrder.size));
   }
@@ -64,7 +96,7 @@ export function mergeStuckPreviewResponses(current: StuckPreviewResponse, next: 
     summary_only: false,
     nodes,
     node_count: nodes.length,
-    preview_count: nodes.reduce((total, node) => total + node.preview_count, 0),
+    preview_count: totalPreviewCount,
     available_nodes: availableNodes,
     event_type_counts: next.event_type_counts ?? current.event_type_counts,
   };

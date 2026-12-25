@@ -327,6 +327,7 @@ class ReceiverEndpointConfig:
     max_clock_skew_seconds: float = 120.0
     api_path: str = "/sync-source-ip"
     monitor_probe_path: str = "/monitor-probe"
+    transport: Literal["http", "tcp"] = "http"
 
 
 @dataclass(frozen=True)
@@ -399,7 +400,7 @@ def _parse_entries(raw: Any, name: str, model: type[T]) -> dict[str, T]:
             else:
                 settings = _parse_ddns(item)
                 for attr in ("token", "header_name", "timestamp_header_name", "max_clock_skew_seconds",
-                             "api_path", "monitor_probe_path", "protocol_version"):
+                             "api_path", "monitor_probe_path", "protocol_version", "transport"):
                     item[attr] = getattr(settings, attr)
         result[key] = model(**item)
     return result
@@ -505,9 +506,16 @@ def diff_restart_required_fields(active: GatewayRuntimeConfig, desired: GatewayR
 
 
 def merge_hot_config(active: GatewayRuntimeConfig, desired: GatewayRuntimeConfig) -> GatewayRuntimeConfig:
+    port_range_changed = (
+        active.shadowsocks.listen_port_start != desired.shadowsocks.listen_port_start
+        or active.shadowsocks.listen_port_end != desired.shadowsocks.listen_port_end
+    )
     return replace(
         desired, config_version=active.config_version, shadowsocks=active.shadowsocks,
         proxy_defaults=replace(desired.proxy_defaults, listen_backlog=active.proxy_defaults.listen_backlog),
+        **({"slots": active.slots, "slot_overrides": active.slot_overrides,
+            "allocation_strategy": active.allocation_strategy}
+           if port_range_changed else {}),
     )
 
 
@@ -541,8 +549,25 @@ def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> N
 def atomic_write_json(path: Path, value: Any, *, last_good: bool = False) -> None:
     data = (json.dumps(_json_value(value), ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
     if last_good:
-        atomic_write_bytes(path.with_name(path.name + ".last-good"), data)
-    atomic_write_bytes(path, data)
+        backup = path.with_name(path.name + ".last-good")
+        try:
+            old_backup = backup.read_bytes()
+        except FileNotFoundError:
+            old_backup = None
+        atomic_write_bytes(backup, data)
+        try:
+            atomic_write_bytes(path, data)
+        except BaseException:
+            try:
+                if old_backup is None:
+                    backup.unlink(missing_ok=True)
+                else:
+                    atomic_write_bytes(backup, old_backup)
+            except OSError:
+                pass
+            raise
+    else:
+        atomic_write_bytes(path, data)
 
 
 def recover_json(path: Path, parse: Callable[[dict[str, Any]], T]) -> T | None:

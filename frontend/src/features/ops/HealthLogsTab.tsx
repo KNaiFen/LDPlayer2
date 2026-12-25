@@ -118,6 +118,7 @@ export function HealthLogsTab({
 
   const logsControllerRef = useRef<AbortController | null>(null);
   const logsRequestIdRef = useRef(0);
+  const lastFailedLogsRequestRef = useRef<{ filters: LogFilterDraft; cursor: string | null; append: boolean } | null>(null);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -178,10 +179,16 @@ export function HealthLogsTab({
         setAggregated([]);
       }
       setLogsError("");
+      lastFailedLogsRequestRef.current = null;
     } catch (err) {
       if (!mountedRef.current || controller.signal.aborted || requestId !== logsRequestIdRef.current) {
         return;
       }
+      lastFailedLogsRequestRef.current = {
+        filters,
+        cursor: options.cursor ?? null,
+        append: Boolean(options.append),
+      };
       setLogsError(formatOpsLogError(err));
     } finally {
       if (mountedRef.current && requestId === logsRequestIdRef.current) {
@@ -627,9 +634,16 @@ export function HealthLogsTab({
             <button
               className="secondary-button ops-inline-retry"
               type="button"
-              onClick={() => void loadLogs(appliedFilters)}
+              onClick={() => {
+                const failed = lastFailedLogsRequestRef.current;
+                if (failed) {
+                  void loadLogs(failed.filters, { cursor: failed.cursor, append: failed.append });
+                } else {
+                  void loadLogs(appliedFilters);
+                }
+              }}
             >
-              重试
+              {lastFailedLogsRequestRef.current?.append ? "重试加载更多" : "重试"}
             </button>
           </div>
         )}

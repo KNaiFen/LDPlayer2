@@ -131,6 +131,7 @@ class EventLoopOffloadAndGraceTests(unittest.IsolatedAsyncioTestCase):
     async def test_preview_health_offloads_cache_miss_metadata(self) -> None:
         loop_thread = threading.get_ident()
         observed_thread: int | None = None
+        index_thread: int | None = None
 
         with tempfile.TemporaryDirectory() as temp_dir:
             config = make_config(str(Path(temp_dir) / "metrics.sqlite3"))
@@ -141,15 +142,23 @@ class EventLoopOffloadAndGraceTests(unittest.IsolatedAsyncioTestCase):
                 observed_thread = threading.get_ident()
                 return {"exists": False}
 
+            def tracked_index() -> dict[str, object]:
+                nonlocal index_thread
+                index_thread = threading.get_ident()
+                return {"state": "pending"}
+
             with (
                 patch.object(api, "task_center", tc),
                 patch.dict(api.core_registry.preview_status, clear=True),
                 patch.object(api.core_registry, "latest_preview_metadata", side_effect=tracked_metadata),
+                patch.object(api, "preview_history_index_status", side_effect=tracked_index),
             ):
                 await api.dashboard_preview_health()
 
         self.assertIsNotNone(observed_thread)
         self.assertNotEqual(observed_thread, loop_thread)
+        self.assertIsNotNone(index_thread)
+        self.assertNotEqual(index_thread, loop_thread)
 
 
 class LD5RuntimeSingleflightAndMatchTests(unittest.IsolatedAsyncioTestCase):

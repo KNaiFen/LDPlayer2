@@ -8,7 +8,7 @@ from concurrent.futures import Future as ConcurrentFuture
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from copy import deepcopy
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import ipaddress
 import inspect
@@ -61,6 +61,7 @@ from ldplayer2_core.diagnostics import DiagnosticStore, Redactor, committed
 from ldplayer2_core.identity import node_key, validate_core_id
 from ldplayer2_core.config_backups import ConfigBackupStore
 from ldplayer2_core.live_capture import LIVE_INPUT_KEYCODES, validate_png_ihdr_dimensions
+from ldplayer2_core.metrics import NodeDailyMetrics
 from ldplayer2_core.logger import diagnostic_logging, log
 from ldplayer2_core.operational_events import OperationalEventStore
 from ldplayer2_core.proxy_config import (
@@ -167,6 +168,7 @@ runtime_windows_reconcile_task: asyncio.Task | None = None
 runtime_windows_reconcile_requested = False
 core_connect_tasks: set[asyncio.Task[None]] = set()
 config_guard_alert_tasks: set[asyncio.Task[None]] = set()
+tombstone_reconcile_tasks: set[asyncio.Task[None]] = set()
 proxy_receiver_revocations: dict[str, dict] = {}
 preview_round_cursors: dict[str, int] = {}
 preview_worker_state: dict[str, Any] = {
@@ -207,7 +209,7 @@ LIVE_INPUT_MAX_PER_SECOND = 12
 LIVE_FMP4_MAX_CHUNKS = 120
 LIVE_FMP4_MAX_BYTES = 4 * 1024 * 1024
 LIVE_KEYFRAME_COOLDOWN_SECONDS = 3.0
-LIVE_KEYFRAME_WAIT_SECONDS = 5.0
+LIVE_KEYFRAME_WAIT_SECONDS = 8.0
 LIVE_PREVIEW_ENDED_RETENTION_SECONDS = 60
 CARD_PREVIEW_COMMAND_TIMEOUT_SECONDS = 15
 PREVIEW_HISTORY_PRESET_SPANS: dict[str, timedelta | None] = {
@@ -314,17 +316,20 @@ class ReadSnapshotCache:
     def __init__(self, ttl_seconds: float) -> None:
         self.ttl_seconds = ttl_seconds
         self._generation = 0
-        self._entries: dict[str, tuple[float, Any]] = {}
+        self._entries: dict[str | tuple[str, str | None, str | None], tuple[float, Any]] = {}
 
     def invalidate(self) -> None:
         self._generation += 1
         self._entries.clear()
 
-    async def get(self, key: str, builder: Callable[[], Awaitable[Snapshot]]) -> Snapshot:
+    async def get(
+        self, key: str | tuple[str, str | None, str | None], builder: Callable[[], Awaitable[Snapshot]],
+    ) -> Snapshot:
         now = time.monotonic()
         entry = self._entries.get(key)
         if entry is not None and now < entry[0]:
             return deepcopy(entry[1])
+        self._entries = {key: value for key, value in self._entries.items() if now < value[0]}
         generation = self._generation
         value = await builder()
         if generation == self._generation:
@@ -338,10 +343,12 @@ config_limiter = EndpointLimiter(1)
 config_apply_lock = AsyncThreadLock()
 live_session_lock = AsyncThreadLock()
 read_snapshot_cache = ReadSnapshotCache(READ_SNAPSHOT_TTL_SECONDS)
+runtime_metrics_cache = ReadSnapshotCache(5.0)
 
 
 def _invalidate_read_snapshot_cache() -> None:
     read_snapshot_cache.invalidate()
+    runtime_metrics_cache.invalidate()
 
 
 def _preview_event() -> asyncio.Event:
@@ -1073,6 +1080,9 @@ def _initialize_backend_runtime() -> None:
             _record_event, next_notification_service.request_evaluate,
         )
         next_core_registry.node_reboot_request_listener = next_task_center.handle_core_node_reboot_request
+        next_core_registry.node_memory_run_listener = lambda core_id, payload: asyncio.to_thread(
+            next_task_center.record_core_memory_run, core_id, payload,
+        )
         next_core_registry.config_guard_event_listener = _handle_config_guard_event
         next_config_backups = ConfigBackupStore(PROJECT_ROOT / "data" / "config_backups")
         binding_state = BindingState(PROJECT_ROOT / "data" / "proxy_bindings_state.json")
@@ -1433,16 +1443,25 @@ class NodeManualOperationManager:
         return deepcopy(record) if record is not None else None
 
     def _prune(self) -> None:
-        now = datetime.now()
-        for op_id, record in tuple(self.records.items()):
-            finished_at = record["finished_at"]
-            if finished_at is not None and (now - datetime.fromisoformat(finished_at)).total_seconds() > 300:
-                self.records.pop(op_id, None)
-        if len(self.records) > 50:
-            keep = {record["op_id"] for record in sorted(
-                self.records.values(), key=lambda record: record["created_at"], reverse=True,
-            )[:50]}
-            self.records = {op_id: record for op_id, record in self.records.items() if op_id in keep}
+        now = datetime.now(timezone.utc)
+        active_ids = {op_id for op_id, record in self.records.items() if record["finished_at"] is None}
+        finished = []
+        for op_id, record in self.records.items():
+            if op_id in active_ids:
+                continue
+            finished_at = datetime.fromisoformat(record["finished_at"])
+            if finished_at.utcoffset() is None:
+                finished_at = finished_at.replace(tzinfo=timezone.utc)
+            if (now - finished_at).total_seconds() <= 300:
+                finished.append(record)
+        if len(active_ids) + len(finished) > 50:
+            finished.sort(key=lambda record: record["created_at"], reverse=True)
+            finished = finished[:max(0, 50 - len(active_ids))]
+        keep = active_ids | {record["op_id"] for record in finished}
+        for op_id in self.records.keys() - keep:
+            record = self.records.pop(op_id)
+            if self.active_by_node.get(record["node_key"]) == op_id:
+                del self.active_by_node[record["node_key"]]
 
     async def close(self) -> None:
         tasks = tuple(self.tasks.values())
@@ -1971,6 +1990,8 @@ def _schedule_preview_history_index_rebuild() -> None:
 
 def _schedule_runtime_windows_reconcile(reason: str) -> None:
     global runtime_windows_reconcile_task, runtime_windows_reconcile_requested
+    if task_center.lifecycle_state in {"paused", "stopped"}:
+        return
     runtime_windows_reconcile_requested = True
     task_center.request_replan(reason)
     if runtime_windows_reconcile_task is None or runtime_windows_reconcile_task.done():
@@ -2012,7 +2033,8 @@ async def _shutdown_backend_runtime() -> None:
     await node_manual_operations.close()
     await ops_runtime.supervisor.close()
     await ops_runtime.jobs.close()
-    connect_tasks = (*core_connect_tasks, *config_guard_alert_tasks)
+    await core_registry.close_connection_cleanup_tasks()
+    connect_tasks = (*core_connect_tasks, *config_guard_alert_tasks, *tombstone_reconcile_tasks)
     for task in connect_tasks:
         task.cancel()
     await asyncio.gather(*connect_tasks, return_exceptions=True)
@@ -2391,11 +2413,20 @@ async def start_live_preview(
         )
     now = datetime.now()
     async with live_session_lock:
+        node = task_center.nodes.get(node_key_value)
+        connection = core_registry.connections.get(core_id)
+        if (node is None or _node_is_config_tombstone(node_key_value)
+                or not core_registry.has_configured_node(core_id, node_id)):
+            raise HTTPException(status_code=404, detail="node not found")
+        if not bool(node.status):
+            raise HTTPException(status_code=409, detail="node is not running")
+        if (connection is None or connection.revoked_reason is not None or connection.capabilities.get("test_mode")
+                or core_id not in _connected_non_test_core_ids()):
+            raise HTTPException(status_code=409, detail="core is not connected")
         task_center.require_no_maintenance(node_key=node_key_value)
         if live_session is not None:
             raise HTTPException(status_code=409, detail="another live preview session is active")
-        connection = core_registry.connections.get(core_id)
-        capabilities = connection.capabilities if connection is not None else {}
+        capabilities = connection.capabilities
         stream_mode = "ws" if not capabilities.get("test_mode") and capabilities.get("live_stream") == "ws" else "poll"
         input_supported = stream_mode == "ws" and capabilities.get("live_input") is True
         codecs = capabilities.get("live_stream_codecs")
@@ -2744,6 +2775,8 @@ async def _send_live_viewer(websocket: WebSocket, session: dict[str, Any], token
     next_seq: int | None = None
     keyframe_requested_at: float | None = None
     waiting_init: bytes | None = None
+    keyframe_wait_started_at: float | None = None
+    last_status_sent_at = 0.0
 
     def still_current() -> bool:
         return (
@@ -2769,10 +2802,19 @@ async def _send_live_viewer(websocket: WebSocket, session: dict[str, Any], token
                 init = session["fmp4_init"]
                 init_gen = session["fmp4_init_gen"]
                 chunks = tuple(session["fmp4_chunks"])
-            if status != last_status and (is_h264 or last_status is None or codec != last_status["codec"]):
+            now = time.monotonic()
+            structural = {key: value for key, value in status.items() if key not in {
+                "fps", "last_frame_at", "frame_version", "lease_expires_at",
+            }}
+            prior_structural = None if last_status is None else {key: value for key, value in last_status.items() if key not in {
+                "fps", "last_frame_at", "frame_version", "lease_expires_at",
+            }}
+            status_changed = status != last_status
+            if last_status is None or structural != prior_structural or (status_changed and now - last_status_sent_at >= 0.5):
                 async with asyncio.timeout(2.0):
                     await websocket.send_json({"type": "status", "payload": status})
                 last_status = status
+                last_status_sent_at = now
             if not still_current() or session.get("codec", "jpeg") != codec:
                 continue
 
@@ -2796,6 +2838,7 @@ async def _send_live_viewer(websocket: WebSocket, session: dict[str, Any], token
                     sent_init_gen = 0
                     next_seq = None
                     keyframe_requested_at = None
+                    keyframe_wait_started_at = None
                 if init is not None:
                     pending = ()
                     if sent_init_gen == init_gen and next_seq is not None:
@@ -2816,9 +2859,12 @@ async def _send_live_viewer(websocket: WebSocket, session: dict[str, Any], token
                                 next_seq = seq
                                 pending = chunks[index:]
                                 keyframe_requested_at = None
+                                keyframe_wait_started_at = None
                                 break
-                        if sent_init_gen != init_gen and keyframe_requested_at is None:
+                        if sent_init_gen != init_gen:
                             now = time.monotonic()
+                            if keyframe_wait_started_at is None:
+                                keyframe_wait_started_at = now
                             grace_remaining = session["fmp4_init_at"] + 0.5 - now
                             if grace_remaining > 0 and not session["fmp4_gen_ready"]:
                                 wait_seconds = min(wait_seconds, grace_remaining)
@@ -2827,7 +2873,7 @@ async def _send_live_viewer(websocket: WebSocket, session: dict[str, Any], token
                                 if last_request is None or now - last_request >= LIVE_KEYFRAME_COOLDOWN_SECONDS:
                                     last_request = session["fmp4_keyframe_requested_at"] = now
                                     asyncio.create_task(_request_live_keyframe(session))
-                                keyframe_requested_at = last_request
+                                keyframe_requested_at = keyframe_wait_started_at
                     if sent_init_gen == init_gen:
                         for seq, _, _, packet in pending:
                             if not still_current() or session["fmp4_init"] is not init:
@@ -2841,19 +2887,15 @@ async def _send_live_viewer(websocket: WebSocket, session: dict[str, Any], token
                             next_seq = seq + 1
                         if sent_init_gen == 0:
                             continue
-                if keyframe_requested_at is not None and time.monotonic() - keyframe_requested_at >= LIVE_KEYFRAME_WAIT_SECONDS:
+                if keyframe_wait_started_at is not None and time.monotonic() - keyframe_wait_started_at >= LIVE_KEYFRAME_WAIT_SECONDS:
                     return
             else:
                 if data is not None and status["frame_version"] != frame_version:
                     async with asyncio.timeout(2.0):
                         await websocket.send_bytes(data)
                     frame_version = status["frame_version"]
-                if status != last_status and still_current():
-                    async with asyncio.timeout(2.0):
-                        await websocket.send_json({"type": "status", "payload": status})
-                    last_status = status
             if keyframe_requested_at is not None and is_h264:
-                wait_seconds = min(wait_seconds, keyframe_requested_at + LIVE_KEYFRAME_WAIT_SECONDS - time.monotonic())
+                wait_seconds = min(wait_seconds, keyframe_wait_started_at + LIVE_KEYFRAME_WAIT_SECONDS - time.monotonic())
             try:
                 async with asyncio.timeout(wait_seconds):
                     await event.wait()
@@ -2948,6 +2990,7 @@ async def viewer_live_stream(websocket: WebSocket, session_id: str) -> None:
     async with live_session_lock:
         current = live_session
         session = None
+        viewer_gen = None
         if (
             current is not None and _live_session_matches(session_id) and _live_session_is_active()
             and token in active_auth_tokens
@@ -2958,10 +3001,37 @@ async def viewer_live_stream(websocket: WebSocket, session_id: str) -> None:
             session["viewer_ws_gen"] += 1
             session["viewer_input_acks"].clear()
             session["frame_event"].set()  # Wake the previous sender so it can close its own socket.
-            sender = asyncio.create_task(_send_live_viewer(websocket, session, token))
-            session["viewer_ws_task"] = sender
+            viewer_gen = session["viewer_ws_gen"]
     if session is None:
         await _close_live_ws(websocket, 1008)
+        return
+
+    core_ws = session.get("core_ws")
+    if session["viewer_ws_gen"] > 1 and core_ws is not None and session.get("core_ws_ready"):
+        try:
+            async with session["core_ws_send_lock"]:
+                async with asyncio.timeout(1.0):
+                    await core_ws.send_json({
+                        "type": "live.viewer_gen", "session_id": session["session_id"],
+                        "viewer_gen": viewer_gen,
+                    })
+        except BaseException:
+            async with live_session_lock:
+                if live_session is session and session["viewer_ws"] is websocket and session["viewer_ws_gen"] == viewer_gen:
+                    session["viewer_ws"] = None
+                    session["viewer_ws_token"] = None
+            await _close_live_ws(websocket)
+            raise
+
+    async with live_session_lock:
+        if (live_session is not session or session["viewer_ws"] is not websocket
+                or session["viewer_ws_gen"] != viewer_gen):
+            sender = None
+        else:
+            sender = asyncio.create_task(_send_live_viewer(websocket, session, token))
+            session["viewer_ws_task"] = sender
+    if sender is None:
+        await _close_live_ws(websocket)
         return
 
     receiver = asyncio.create_task(_receive_live_viewer(websocket, session, token))
@@ -3049,7 +3119,7 @@ async def dashboard_preview_health(_: None = Depends(_require_auth)) -> dict[str
         "generated_at": datetime.now().isoformat(),
         "stale_after_seconds": _preview_stale_after_seconds(),
         "worker": preview_worker_status(),
-        "preview_history_index": preview_history_index_status(),
+        "preview_history_index": await asyncio.to_thread(preview_history_index_status),
         "nodes": [_preview_health_for_node(node, metadata[node.key]) for node in nodes],
     }
 
@@ -3169,7 +3239,12 @@ async def runtime_metrics(
     try:
         return await read_aggregation_limiter.run(
             "runtime_metrics",
-            lambda: asyncio.to_thread(task_center.get_runtime_metrics, range_name=range_name, day=day, month=month),
+            lambda: runtime_metrics_cache.get(
+                (range_name, day, month),
+                lambda: asyncio.to_thread(
+                    task_center.get_runtime_metrics, range_name=range_name, day=day, month=month,
+                ),
+            ),
         )
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
@@ -3259,7 +3334,7 @@ async def _quit_node_action(
     node_id: int,
     payload: ModeRequest | None,
 ) -> dict[str, Any]:
-    mode = payload.mode if payload and payload.mode else Mode.Quit_Good
+    mode = payload.mode if payload and payload.mode else Mode.Quit
     return await _run_node_action(
         core_id,
         node_id,
@@ -3310,6 +3385,7 @@ async def _screenshot_node_action(
         "screenshot",
         lambda: task_center.screenshot_node(node_id, screenshot_name, core_id=core_id),
         invalidate_cache=True,
+        wake_preview=True,
     )
 
 
@@ -3739,6 +3815,7 @@ async def get_core_node_detection_events(
     node_id: int,
     limit: int = Query(20, ge=1),
     before: str | None = None,
+    before_id: int | None = Query(None, ge=1, le=2**63 - 1),
     _: None = Depends(_require_auth),
 ) -> dict[str, Any]:
     core_id = _validate_core_id_for_http(core_id)
@@ -3751,6 +3828,7 @@ async def get_core_node_detection_events(
     key = node_key(core_id, node_id)
     probe_events = await asyncio.to_thread(
         task_center.metrics.list_detection_events, key, limit=bounded_limit + 1, before=parsed_before,
+        before_id=before_id,
     )
     events = probe_events[:bounded_limit]
     return {
@@ -3759,10 +3837,23 @@ async def get_core_node_detection_events(
         "node_key": key,
         "limit": bounded_limit,
         "before": parsed_before.isoformat() if parsed_before else None,
+        "before_id": before_id,
         "has_more": len(probe_events) > bounded_limit,
         "next_before": _next_before_from_events(events),
+        "next_before_id": events[-1]["id"] if len(probe_events) > bounded_limit and events else None,
         "events": events,
     }
+
+
+@router.get("/nodes/{index}/detection-events")
+async def get_legacy_node_detection_events(
+    index: int,
+    limit: int = Query(20, ge=1),
+    before: str | None = None,
+    before_id: int | None = Query(None, ge=1, le=2**63 - 1),
+    _: None = Depends(_require_auth),
+) -> dict[str, Any]:
+    return await get_core_node_detection_events("default", index, limit, before, before_id, _)
 
 
 @router.get("/cores/{core_id}/nodes/{node_id}/events")
@@ -3914,7 +4005,7 @@ async def start_core_node_operation(
         "reboot": "正在重启",
         "screenshot": "正在截图",
     }[payload.action]
-    now = datetime.now().isoformat()
+    now = datetime.now(timezone.utc).isoformat()
     record: dict[str, Any] = {
         "op_id": token_urlsafe(18), "core_id": core_id, "node_id": node_id, "node_key": key,
         "node_name": node_name, "action": payload.action,
@@ -3945,14 +4036,16 @@ async def start_core_node_operation(
                               error_code=str(detail["code"]) if detail.get("code") else None)
             else:
                 record.update(status="failed", phase="执行失败", error=str(detail))
-        except (MaintenanceConflict, TaskCenterStoppingError) as error:
+        except MaintenanceConflict as error:
+            record.update(status="failed", phase="执行失败", error=str(error), error_code="maintenance_active")
+        except TaskCenterStoppingError as error:
             record.update(status="failed", phase="执行失败", error=str(error), error_code="task_center_stopping")
         except RemoteCoreError as error:
             record.update(status="failed", phase="执行失败", error=str(error), error_code=error.error_code)
         except Exception as error:
             record.update(status="failed", phase="执行失败", error=str(error) or type(error).__name__)
         finally:
-            record["finished_at"] = datetime.now().isoformat()
+            record["finished_at"] = datetime.now(timezone.utc).isoformat()
             node_manual_operations.finish(record)
 
     task = asyncio.create_task(execute(), name=f"node-operation-{record['op_id']}")
@@ -4013,11 +4106,16 @@ async def set_nodes_runtime_windows(payload: BulkRuntimeWindowsRequest) -> dict[
                 next_config,
                 replan_reason="batch node runtime windows changed",
             )
-            nodes = [
-                node
-                for core_id, index, _windows in updates
-                if (node := task_center.get_node(index, core_id=core_id)) is not None
-            ]
+            daily = await asyncio.to_thread(task_center.metrics.get_daily)
+            metric_day = datetime.now().date().isoformat()
+            nodes = []
+            for core_id, index, _ in updates:
+                key = node_key(core_id, index)
+                node = task_center.get_node(
+                    index, core_id=core_id, daily=daily.get(key) or NodeDailyMetrics(day=metric_day, index=key),
+                )
+                if node is not None:
+                    nodes.append(node)
         _schedule_runtime_windows_reconcile("batch node runtime windows changed")
         for core_id, index, _windows in updates:
             _record_event(
@@ -4337,11 +4435,17 @@ def _performance_mode_changes(next_config):
         if core.paths != previous.paths or core.ops.toolkit_dir != previous.ops.toolkit_dir or core.token != previous.token:
             raise HTTPException(409, "请先保存并确认路径、工具包或凭据更改，再切换性能模式")
         options = asdict(mode)
-        changes[core.id] = {"target_enabled": options.pop("enabled"), "options": options}
+        target_enabled = options.pop("enabled")
+        change = {"target_enabled": target_enabled, "options": options}
+        if not target_enabled and previous.ops.launch_mode == "headless":
+            if core.ops.launch_mode not in {"standard", "hidden"}:
+                raise HTTPException(422, "关闭 headless 性能模式必须同时切换为 standard 或 hidden")
+            change["target_launch_mode"] = core.ops.launch_mode
+        changes[core.id] = change
     return changes
 
 
-async def _commit_verified_performance_mode(core_id, mode):
+async def _commit_verified_performance_mode(core_id, mode, target_launch_mode=None):
     async with config_apply_lock:
         current = load_raw_config()
         raw = deepcopy(current)
@@ -4349,15 +4453,36 @@ async def _commit_verified_performance_mode(core_id, mode):
         target = next((core for core in raw["cores"] if core["id"] == core_id), None)
         if target is None:
             raise ValueError("切换完成时 Core 已不存在")
-        if target["ops"]["performance_mode"] != asdict(mode):
+        if target_launch_mode is not None and target_launch_mode not in {"standard", "hidden", "headless"}:
+            raise ValueError("target_launch_mode 无效")
+        if (not mode.enabled and target["ops"].get("launch_mode") == "headless"
+                and target_launch_mode not in {"standard", "hidden"}):
+            raise ValueError("关闭 headless 性能模式必须同时切换为 standard 或 hidden")
+        launch_mode_changed = target_launch_mode is not None and target["ops"].get("launch_mode") != target_launch_mode
+        performance_mode_changed = target["ops"]["performance_mode"] != asdict(mode)
+        if performance_mode_changed:
             target["ops"]["performance_mode"] = asdict(mode)
+        if launch_mode_changed:
+            target["ops"]["launch_mode"] = target_launch_mode
+            target["ops"]["hide_window_enabled"] = target_launch_mode == "hidden"
+        if performance_mode_changed or launch_mode_changed:
             config_backups.create(current, reason="performance_mode_switch", changed_fields=["cores"])
-            await _apply_normalized_settings_config_locked(
-                raw, parse_config(raw), warnings=[], restart_required=False, replan_required=False,
-                changed_fields=["cores"],
+            await _apply_staged_config_update_locked(
+                raw, parse_config(raw), request_replan=False, reconcile_tombstones=False,
             )
-        else:
-            await _broadcast_core_config_updates()
+            _invalidate_read_snapshot_cache()
+            notification_service.request_evaluate("settings_updated")
+        await _broadcast_core_config_updates()
+    if task_center.node_tombstones:
+        async def reconcile() -> None:
+            try:
+                await task_center.reconcile_node_tombstones()
+            except Exception as error:
+                log.warning(f"node tombstone cleanup after performance mode switch failed: {error}")
+
+        task = asyncio.create_task(reconcile())
+        tombstone_reconcile_tasks.add(task)
+        task.add_done_callback(tombstone_reconcile_tasks.discard)
 
 
 async def _apply_idle_runtime_switches(changes, current_raw, incoming):
@@ -4405,6 +4530,9 @@ async def _apply_idle_runtime_switches(changes, current_raw, incoming):
     for core in expected["cores"]:
         if params := changes.get(core["id"]):
             core["ops"]["performance_mode"] = {"enabled": params["target_enabled"], **params["options"]}
+            if launch_mode := params.get("target_launch_mode"):
+                core["ops"]["launch_mode"] = launch_mode
+                core["ops"]["hide_window_enabled"] = launch_mode == "hidden"
     if load_raw_config() != expected:
         raise HTTPException(409, {"runtime_switch_job_ids": job_ids, "detail": "切换期间其他配置已修改，请重新编辑"})
     return await _put_settings_config(incoming, _expected_raw=expected)
@@ -4556,6 +4684,7 @@ async def _apply_staged_config_update_locked(
     reconcile_tombstones: bool = True,
 ) -> None:
     global config, operational_events
+    _validate_core_removals({core.id for core in next_config.cores}, next_config.nodes)
     previous_raw = load_raw_config()
     if ops_runtime is not None:
         ops_runtime.store.redact.add_config(next_config)
@@ -4608,7 +4737,7 @@ async def _apply_staged_config_update_locked(
     for core_id in previously_guarded - still_guarded:
         task_center.clear_config_guard_backoff(core_id)
     previous_endpoints, next_endpoints = (
-        {entry.id: (entry.protocol_version, entry.host, entry.ddns_api_port_wan, entry.api_path)
+        {entry.id: (entry.protocol_version, entry.transport, entry.host, entry.ddns_api_port_wan, entry.api_path)
          for entry in current.proxy.receivers}
         for current in (previous_config, next_config)
     )
@@ -4785,6 +4914,19 @@ def _settings_config_response(
     }
 
 
+def _validate_core_removals(next_core_ids: set[str], next_nodes: tuple[NodeConfig, ...]) -> None:
+    removed = {core.id for core in config.cores} - next_core_ids
+    if not removed:
+        return
+    referenced = {node.core_id for node in (*config.nodes, *next_nodes)}
+    referenced.update(
+        tombstone.key.rsplit(":", 1)[0] for tombstone in tuple(task_center.node_tombstones.values())
+        if tombstone.requires_quit
+    )
+    if blocked := removed & referenced:
+        raise HTTPException(409, f"无法删除 Core {', '.join(sorted(blocked))}：请先移除所属节点并等待停机确认")
+
+
 def _validate_settings_raw(
     incoming_raw: dict[str, Any],
     current_raw: dict[str, Any],
@@ -4867,6 +5009,7 @@ def _validate_settings_raw(
     else:
         raw.pop("notifications", None)
     nodes = parse_nodes(raw.get("nodes"))
+    _validate_core_removals({core["id"] for core in raw["cores"]}, nodes)
     raw["nodes"] = _validate_nodes(raw.get("nodes"))
     next_detection_raw = raw.get("screenshot_detection") or current_detection_raw
     _ensure_screenshot_detection_deletions_allowed(
@@ -4896,7 +5039,22 @@ def _validate_settings_raw(
         if missing:
             raise ValueError(f"Core {core['id']} 托管启动引用的哈希不存在：{missing}")
     if legacy_core_values_changed:
-        raw["cores"] = _apply_legacy_top_level_core_values(raw["cores"], raw["paths"], raw["global_settings"])
+        current_cores = cores_to_raw(parse_cores(current_raw.get("cores", [])))
+        next_target = next((core for core in raw["cores"] if core.get("id") == "default"),
+                           raw["cores"][0] if raw["cores"] else None)
+        current_target = next((core for core in current_cores if core.get("id") == "default"),
+                              current_cores[0] if current_cores else None)
+        matching_current = next((core for core in current_cores
+                                 if next_target is not None and core.get("id") == next_target.get("id")), None)
+        explicit_target = next_target is not None and current_target is not None and matching_current is not None
+        explicit_core_paths = ("cores" in incoming_raw and explicit_target
+                               and next_target.get("paths") != matching_current.get("paths"))
+        explicit_core_settings = ("cores" in incoming_raw and explicit_target
+                                  and next_target.get("global_settings") != matching_current.get("global_settings"))
+        raw["cores"] = _apply_legacy_top_level_core_values(
+            raw["cores"], raw["paths"], raw["global_settings"],
+            apply_paths=not explicit_core_paths, apply_global_settings=not explicit_core_settings,
+        )
     raw.pop("paths", None)
     raw.pop("global_settings", None)
 
@@ -5039,16 +5197,18 @@ def _apply_legacy_top_level_core_values(
     cores: list[dict[str, Any]],
     paths: dict[str, str],
     global_settings: dict[str, int],
+    *,
+    apply_paths: bool = True,
+    apply_global_settings: bool = True,
 ) -> list[dict[str, Any]]:
     if not cores:
         return cores
     target_index = next((index for index, core in enumerate(cores) if core.get("id") == "default"), 0)
     result = deepcopy(cores)
-    result[target_index] = {
-        **result[target_index],
-        "paths": deepcopy(paths),
-        "global_settings": deepcopy(global_settings),
-    }
+    if apply_paths:
+        result[target_index]["paths"] = deepcopy(paths)
+    if apply_global_settings:
+        result[target_index]["global_settings"] = deepcopy(global_settings)
     return result
 
 
@@ -5663,6 +5823,8 @@ async def _request_preview_round_for_core(
         nonlocal next_request_at, requested, skipped_stale, last_error
         queued_at = time.monotonic()
         stale_deadline = queued_at + PREVIEW_REQUEST_QUEUE_STALE_SECONDS
+        started_at = node.start_times
+        last_reboot_at = node.last_reboot_time
         async with semaphore:
             if _live_session_is_active():
                 core_registry.record_preview_skip(node.core_id, node.node_id, "live_paused")
@@ -5684,6 +5846,11 @@ async def _request_preview_round_for_core(
                     next_request_at = now + spacing
             if _live_session_is_active():
                 core_registry.record_preview_skip(node.core_id, node.node_id, "live_paused")
+                return
+            if (task_center.nodes.get(node.key) is not node or node.key in task_center.node_tombstones
+                    or not node.status or node.start_times != started_at
+                    or node.last_reboot_time != last_reboot_at):
+                core_registry.record_preview_skip(node.core_id, node.node_id, "node_state_changed")
                 return
             if task_center.is_maintenance_target(node.key):
                 return
@@ -6086,7 +6253,8 @@ def create_app() -> FastAPI:
 
     application.include_router(router)
     application.include_router(make_ops_router(lambda: ops_runtime, lambda: core_registry, _require_auth,
-                                               config_guard_action_recorded=_record_config_guard_action))
+                                               config_guard_action_recorded=_record_config_guard_action,
+                                               metrics=lambda: task_center.metrics))
     application.include_router(make_artifact_download_router(lambda: ops_runtime, lambda: core_registry))
     application.include_router(make_proxy_router(
         lambda: config, lambda: core_registry, _record_event, revocations=proxy_receiver_revocations,

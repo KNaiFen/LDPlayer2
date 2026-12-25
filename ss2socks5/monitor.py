@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, closing, contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from functools import partial
 from itertools import takewhile
@@ -27,6 +27,7 @@ from .ddns_receiver import (
     monitor_udp_probe_request, verify_monitor_udp_probe_response,
 )
 from .ddns_sender import ddns_auth_headers
+from . import ddns_tcp
 from .dns_resolver import AsyncDNSResolver, open_resolved_connection
 from .runtime_stats import percentile
 from .server import _env_int, direct_tcp_local_addr
@@ -41,9 +42,11 @@ LOG = logging.getLogger(__name__)
 WINDOWS = {"10m": 600, "1h": 3600, "24h": 86400, "7d": 604800}
 _SHORT_WINDOWS = ("10m", "1h")
 _LONG_WINDOWS = ("24h", "7d")
+_LONG_REFRESH_SECONDS = 300.0
+_PRUNE_INTERVAL_SECONDS = 60.0
 _LONG_WINDOW_BATCH_SIZE = 2
 DisableTarget = Literal["manual", "auto", "all"]
-PROBE_ERRORS = (OSError, asyncio.IncompleteReadError, Socks5UpstreamError, ValueError, ShadowsocksError)
+PROBE_ERRORS = (OSError, asyncio.IncompleteReadError, Socks5UpstreamError, ValueError, ShadowsocksError, TimeoutError)
 _SAMPLE_SCOPE = "core_id = ? AND egress_id = ? AND endpoint_fingerprint = ? AND probe_profile = ?"
 _HEALTH_PAGE_SIZE = 64
 
@@ -100,7 +103,9 @@ def _probe_target(config: GatewayRuntimeConfig, egress: EgressConfig) -> ProbeTa
     port = egress.monitor_probe_port or receiver.ddns_api_port_lan or egress.ddns_api_port_lan
     if port is None:
         raise ValueError("receiver monitor requires ddns_api_port_lan or monitor_probe_port")
-    return ProbeTarget(host, port, f"v1:{mode}:{host}:{port}:{receiver.monitor_probe_path}", receiver)
+    profile = (f"v1:{mode}:tcp:{host}:{port}" if receiver.transport == "tcp"
+               else f"v1:{mode}:{host}:{port}:{receiver.monitor_probe_path}")
+    return ProbeTarget(host, port, profile, receiver)
 
 
 @dataclass(frozen=True)
@@ -178,6 +183,20 @@ async def _probe_tcp(
 
         stage = "tcp_probe"
         nonce = secrets.token_urlsafe(24)
+        if target.receiver.transport == "tcp":
+            started_at = loop.time()
+            response = await ddns_tcp.exchange_on_stream(
+                reader, writer, token=target.receiver.token, op="monitor_probe",
+                body=json.loads(monitor_probe_body(nonce, protocol="tcp")), deadline=deadline,
+            )
+            payload = response.get("body")
+            if response.get("status") != 200 or not isinstance(payload, dict) or (
+                payload.get("kind") != MONITOR_PROBE_RESPONSE_KIND
+                or payload.get("protocol") != "tcp" or payload.get("nonce") != nonce
+                or payload.get("ok") is not True
+            ):
+                raise ValueError("invalid monitor TCP response")
+            return _ProbeResult((loop.time() - started_at) * 1000)
         body = monitor_probe_body(nonce, protocol="tcp")
         headers = {
             "Host": f"{target.host}:{target.port}",
@@ -319,59 +338,80 @@ async def close_writer(writer: asyncio.StreamWriter) -> None:
 class SQLiteHealthStore:
     """The monitor owns this store. One lock covers every SQLite transaction."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, persistent: bool = False) -> None:
         self.path = Path(path)
+        self._persistent = persistent
         self._lock = threading.Lock()
         self._initialized = False
+        self._connection: sqlite3.Connection | None = None
+        self._prune_after: dict[str, float] = {}
 
     @contextmanager
     def _transaction(self):
-        with self._lock, closing(sqlite3.connect(self.path)) as db, db:
-            db.row_factory = sqlite3.Row
-            if not self._initialized:
-                db.executescript("""
-                    CREATE TABLE IF NOT EXISTS probe_samples (
-                        id INTEGER PRIMARY KEY, timestamp REAL NOT NULL,
-                        core_id TEXT NOT NULL, egress_id TEXT NOT NULL,
-                        endpoint_fingerprint TEXT NOT NULL, ok INTEGER NOT NULL,
-                        latency_ms REAL, error TEXT
-                    );
-                    CREATE INDEX IF NOT EXISTS probe_sample_window
-                    ON probe_samples (core_id, egress_id, timestamp);
-                    CREATE TABLE IF NOT EXISTS egress_disables (
-                        core_id TEXT NOT NULL, egress_id TEXT NOT NULL,
-                        auto_endpoint_fingerprint TEXT, auto_disabled_until REAL,
-                        auto_reason TEXT, auto_created_at REAL, auto_released_at REAL,
-                        manual_disabled INTEGER NOT NULL DEFAULT 0,
-                        manual_disabled_until REAL, manual_reason TEXT,
-                        manual_created_at REAL, manual_released_at REAL,
-                        PRIMARY KEY (core_id, egress_id)
-                    );
-                """)
-                db.execute("BEGIN IMMEDIATE")
-                columns = {column["name"] for column in db.execute("PRAGMA table_info(probe_samples)")}
-                for name, type_ in (
-                    ("probe_profile", "TEXT"), ("tcp_ok", "INTEGER"), ("tcp_rtt_ms", "REAL"),
-                    ("udp_ok", "INTEGER"), ("udp_rtt_ms", "REAL"), ("error_stage", "TEXT"),
-                ):
-                    if name not in columns:
-                        db.execute(f"ALTER TABLE probe_samples ADD COLUMN {name} {type_}")
-                db.execute("""
-                    CREATE INDEX IF NOT EXISTS probe_sample_profile
-                    ON probe_samples (core_id, egress_id, endpoint_fingerprint, probe_profile, timestamp)
-                """)
-                db.execute("""
-                    CREATE INDEX IF NOT EXISTS probe_sample_prune ON probe_samples (core_id, timestamp)
-                """)
-                db.commit()
-                self._initialized = True
-            yield db
+        with self._lock:
+            if self._persistent and self._connection is None:
+                self._connection = sqlite3.connect(self.path, check_same_thread=False)
+            db = self._connection if self._persistent else sqlite3.connect(self.path)
+            try:
+                with db:
+                    self._initialize(db)
+                    yield db
+            finally:
+                if not self._persistent:
+                    db.close()
+
+    def _initialize(self, db: sqlite3.Connection) -> None:
+        db.row_factory = sqlite3.Row
+        if self._initialized:
+            return
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS probe_samples (
+                id INTEGER PRIMARY KEY, timestamp REAL NOT NULL,
+                core_id TEXT NOT NULL, egress_id TEXT NOT NULL,
+                endpoint_fingerprint TEXT NOT NULL, ok INTEGER NOT NULL,
+                latency_ms REAL, error TEXT
+            );
+            CREATE INDEX IF NOT EXISTS probe_sample_window
+            ON probe_samples (core_id, egress_id, timestamp);
+            CREATE TABLE IF NOT EXISTS egress_disables (
+                core_id TEXT NOT NULL, egress_id TEXT NOT NULL,
+                auto_endpoint_fingerprint TEXT, auto_disabled_until REAL,
+                auto_reason TEXT, auto_created_at REAL, auto_released_at REAL,
+                manual_disabled INTEGER NOT NULL DEFAULT 0,
+                manual_disabled_until REAL, manual_reason TEXT,
+                manual_created_at REAL, manual_released_at REAL,
+                PRIMARY KEY (core_id, egress_id)
+            );
+        """)
+        db.execute("BEGIN IMMEDIATE")
+        columns = {column["name"] for column in db.execute("PRAGMA table_info(probe_samples)")}
+        for name, type_ in (
+            ("probe_profile", "TEXT"), ("tcp_ok", "INTEGER"), ("tcp_rtt_ms", "REAL"),
+            ("udp_ok", "INTEGER"), ("udp_rtt_ms", "REAL"), ("error_stage", "TEXT"),
+        ):
+            if name not in columns:
+                db.execute(f"ALTER TABLE probe_samples ADD COLUMN {name} {type_}")
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS probe_sample_profile
+            ON probe_samples (core_id, egress_id, endpoint_fingerprint, probe_profile, timestamp)
+        """)
+        db.execute("CREATE INDEX IF NOT EXISTS probe_sample_prune ON probe_samples (core_id, timestamp)")
+        db.commit()
+        self._initialized = True
+
+    def close(self) -> None:
+        with self._lock:
+            if self._connection is not None:
+                self._connection.close()
+                self._connection = None
+                self._initialized = False
 
     def add_batch(
         self, core_id: str, items: list[tuple[str, str, ProbeSample]],
         *, config: GatewayRuntimeConfig | None = None, include_long_windows: bool = True,
     ) -> tuple[set[str], list[dict]] | None:
         now = time.time()
+        prune_at = time.monotonic()
         with self._transaction() as db:
             db.executemany(
                 """INSERT INTO probe_samples
@@ -389,10 +429,14 @@ class SQLiteHealthStore:
                 config.monitor.auto_disable_window_seconds if config else 0,
                 config.monitor.auto_disable_recovery_window_seconds if config else 0,
             )
-            self.prune(db, core_id, now - retention)
-            if config is not None:
-                return self._summarize(db, config, now, evaluate=True, include_long_windows=include_long_windows)
-        return None
+            pruned = prune_at >= self._prune_after.get(core_id, 0.0)
+            if pruned:
+                self.prune(db, core_id, now - retention)
+            result = self._summarize(db, config, now, evaluate=True, include_long_windows=include_long_windows) if config else None
+            if pruned:
+                db.commit()
+                self._prune_after[core_id] = prune_at + _PRUNE_INTERVAL_SECONDS
+            return result
 
     def prune(self, db: sqlite3.Connection, core_id: str, before: float) -> None:
         db.execute("DELETE FROM probe_samples WHERE core_id = ? AND timestamp < ?", (core_id, before))
@@ -666,7 +710,7 @@ def _window(samples=0, success=0, latency=None, tcp_rate=None, udp_rate=None, ud
 
 class ProxyMonitorService:
     def __init__(self, path: Path, on_state_change, *, resolver: AsyncDNSResolver | None = None) -> None:
-        self.store = SQLiteHealthStore(path)
+        self.store = SQLiteHealthStore(path, persistent=True)
         self.resolver = resolver if resolver is not None else AsyncDNSResolver()
         self._owns_resolver = resolver is None
         self.on_state_change = on_state_change
@@ -682,11 +726,13 @@ class ProxyMonitorService:
         self._window_scopes: dict[str, tuple[str, str, str]] = {}
         self._long_pending = False
         self._long_task: asyncio.Task | None = None
+        self._long_refreshed_at: float | None = None
         self._db_retry_step = 0
         self._probe_event = asyncio.Event()
         self._probe_concurrency = _env_int("SS2SOCKS5_MONITOR_MAX_CONCURRENCY", 16)
         self._task: asyncio.Task | None = None
         self._probing = False
+        self._force_long_after_probe = False
         self.probe_round = 0
         self.completed_probe_round = 0
         self.last_probe_completed_at: float | None = None
@@ -713,14 +759,22 @@ class ProxyMonitorService:
             self._task = self._long_task = None
             self._long_pending = False
             self._probe_event.clear()
+            self._force_long_after_probe = False
         if self._owns_resolver:
             self.resolver.close()
 
     async def close(self) -> None:
-        await self.stop()
-        if self._executor is not None:
-            self._executor.shutdown()
-            self._executor = None
+        try:
+            await self.stop()
+        finally:
+            if self._executor is None:
+                self.store.close()
+            else:
+                try:
+                    await self._sqlite(self.store.close)
+                finally:
+                    self._executor.shutdown()
+                    self._executor = None
 
     @asynccontextmanager
     async def _high_priority(self):
@@ -756,6 +810,7 @@ class ProxyMonitorService:
         if not self._probing:
             self.probe_round = self.completed_probe_round + 1
             self._probe_event.set()
+        self._force_long_after_probe = True
         return {"accepted": True, "probe_round": self.probe_round}
 
     async def set_manual_disable(self, egress_id: str, duration_seconds: float | None, reason: str) -> None:
@@ -777,6 +832,7 @@ class ProxyMonitorService:
 
     async def _refresh(self, *, notify=True, raise_on_error=False, samples=None, refresh_long=False) -> None:
         config = self.config
+        previous_scopes = self._window_scopes
         try:
             if samples is None:
                 result = await self._sqlite(self.store.summary, config, include_long_windows=False)
@@ -806,7 +862,12 @@ class ProxyMonitorService:
         self._db_retry_step = 0
         if notify and (changed or samples is not None):
             await self.on_state_change()
-        if scopes and (refresh_long or samples is not None):
+        if samples is not None:
+            refresh_long = refresh_long or self._force_long_after_probe
+            self._force_long_after_probe = False
+        long_running = self._long_task is not None and not self._long_task.done()
+        long_due = self._long_refreshed_at is None or time.monotonic() - self._long_refreshed_at >= _LONG_REFRESH_SECONDS
+        if scopes and (refresh_long or scopes != previous_scopes or (samples is not None and long_due and not long_running)):
             self._long_pending = True
             if self._long_task is None or self._long_task.done():
                 self._long_task = asyncio.create_task(self._refresh_long())
@@ -818,25 +879,31 @@ class ProxyMonitorService:
             self._long_pending = False
             config, scopes = self.config, self._window_scopes
             ids = list(scopes)
+            completed = True
             for start in range(0, len(ids), _LONG_WINDOW_BATCH_SIZE):
                 # Submit only one slice at a time, after all queued control work.
                 while self._high_waiters:
                     await self._high_idle.wait()
                 if self.config is not config or self.error is not None:
+                    completed = False
                     break
                 try:
                     result = await self._sqlite(self.store.long_windows, config, ids[start:start + _LONG_WINDOW_BATCH_SIZE])
                 except sqlite3.Error as exc:
                     self._degrade(exc)
+                    completed = False
                     break
                 while self._high_waiters:
                     await self._high_idle.wait()
                 if self.config.config_version != config.config_version or self.error is not None:
+                    completed = False
                     break
                 for row in self.egresses:
                     id_ = row["egress_id"]
                     if id_ in result and scopes[id_] == self._window_scopes.get(id_):
                         row["windows"].update({name: result[id_][name] for name in _LONG_WINDOWS})
+            if completed:
+                self._long_refreshed_at = time.monotonic()
 
     def _degrade(self, exc: sqlite3.Error) -> None:
         self.error = f"{type(exc).__name__}: {exc}"

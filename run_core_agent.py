@@ -4,6 +4,7 @@ import argparse
 import asyncio
 from contextlib import aclosing, suppress
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -75,6 +76,16 @@ from ldplayer2_core.screenshot_paths import resolve_screenshot_path, validate_sc
 from ldplayer2_core.ops_executor import DONE, OPS_COMMANDS, OpsExecutor
 from ldplayer2_core.ops_kit import OpsKit
 from ldplayer2_core.ld5_runtime import LD5Runtime, host_memory_snapshot
+from ldplayer2_core.guest_memory import (
+    GUEST_MEMORY_SAMPLE_CMD,
+    MemoryPressureTracker,
+    diff_guest_memory_samples,
+    find_best_vbox_log_summary,
+    find_vbox_log_path,
+    parse_guest_memory_sample,
+    parse_vbox_log_memory_summary,
+    read_host_process_memory_cpu,
+)
 from ldplayer2_core.supervision import Progress, SubsystemSupervisor
 from ldplayer2_core.supervisor_job import probe_job_breakaway
 from ldplayer2_core.utils import CommandExecutionError, async_run_exec
@@ -102,6 +113,7 @@ SKIPPED_TEST_COMMANDS = {
     "adb_restart",
     "delete_all_temp_files",
     "delete_number_temp_files",
+    "memory_probe",
 }
 LIVE_STATS_INTERVAL_SECONDS = 5.0
 LIVE_INPUT_TEXT_MAX_BYTES = 4096
@@ -495,6 +507,9 @@ class PendingCommand:
 
 
 class CoreAgent:
+    MEMORY_RUN_RETRY_WAIT_SECONDS = 4.0
+    MEMORY_RUN_RETRY_POLL_INTERVAL_SECONDS = 0.4
+
     def __init__(
         self,
         config: CoreAgentConfig,
@@ -519,6 +534,16 @@ class CoreAgent:
         self.logger = logger or logging.getLogger(f"{CORE_AGENT_LOGGER_NAME}.{config.core_id}")
         self._redact = redact or Redactor(config)
         self._diagnostics = CoreDiagnosticsForwarder(config.core_id, self._redact)
+        self.memory_pressure_tracker = MemoryPressureTracker()
+        self._memory_trim_by_node: dict[int, bool | None] = {}
+        self._memory_run_send_tasks: set[asyncio.Task] = set()
+        self._memory_run_retry_tasks: dict[int, asyncio.Task] = {}
+        self._memory_run_retry_include_rotated: set[int] = set()
+        self._memory_run_log_mtimes: dict[int, int] = {}
+        self._pending_memory_run_logs: OrderedDict[tuple[int, int], dict[str, Any]] = OrderedDict()
+        self._memory_run_flush_lock = asyncio.Lock()
+        self._memory_probe_active = False
+        self._memory_probe_tasks: set[asyncio.Task] = set()
         self._breakaway_status = "blocked"
         self._unknown_running_vms: bool | None = False if test_mode else None
         self._host_memory_snapshot: dict | None = None
@@ -548,7 +573,8 @@ class CoreAgent:
                                   global_settings=lambda: self.config.global_settings,
                                   hidden=lambda: self.ops.maintenance_hidden,
                                   breakaway=lambda: self._breakaway_status in ("verified", "not_required"),
-                                  config_guard=self.config_guard)
+                                  config_guard=self.config_guard,
+                                  on_vm_memory_log=None if test_mode else self._on_vm_memory_log)
         if not test_mode:
             self.commands.runtime = self.runtime
         self.ops = OpsExecutor(config.core_id, ops_dir,
@@ -578,12 +604,17 @@ class CoreAgent:
             self._raw_live_commands = self.commands
         self._live_stream_task: asyncio.Task | None = None
         self._live_stream_session_id: str | None = None
+        self._live_stream_node_id: int | None = None
+        self._live_stream_codec: str | None = None
         self._live_stream_keyframe_event: asyncio.Event | None = None
         self._retiring_live_tasks: set[asyncio.Task] = set()
+        self._retiring_h264_tasks: dict[int, set[asyncio.Task]] = {}
+        self._retiring_h264_task_nodes: dict[asyncio.Task, int] = {}
         self.cpu_affinity = CPUAffinityController(records_provider=lambda _timeout: self.runtime.list2())
         self._cpu_affinity_tasks: dict[int, asyncio.Task[dict[str, Any]]] = {}
         self._boot_flow_tasks: dict[int, asyncio.Task] = {}
         self._signal_watch_tasks: dict[int, asyncio.Task] = {}
+        self._signal_pending_delete: set[int] = set()
         self._boot_flow_match_context: dict | None = None
         self.last_boot_flow_status: dict[str, Any] | None = None
         self._active_websocket: Any | None = None
@@ -671,6 +702,9 @@ class CoreAgent:
         self._cancel_boot_flows()
         self._cancel_signal_watches()
         self._cancel_all_cpu_affinity_tasks()
+        for task in self._memory_run_retry_tasks.values():
+            task.cancel()
+        self._memory_run_retry_tasks.clear()
         if self.host_shm_capturer is not None:
             self.host_shm_capturer.close()
         with self._preview_http_lock:
@@ -705,6 +739,7 @@ class CoreAgent:
                 raise RuntimeError("unexpected backend hello")
             self.logger.info("backend hello accepted")
             await self._apply_config_message(websocket, hello)
+            self._schedule_memory_run_flush(websocket)
             self.logger.info("core connected to backend")
             self._status("核心已连接后端，正在等待后端命令")
             self._command_sequence = count()
@@ -764,6 +799,16 @@ class CoreAgent:
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
+                memory_probe_tasks = tuple(self._memory_probe_tasks)
+                for task in memory_probe_tasks:
+                    task.cancel()
+                if memory_probe_tasks:
+                    await asyncio.gather(*memory_probe_tasks, return_exceptions=True)
+                memory_run_tasks = tuple(self._memory_run_send_tasks)
+                for task in memory_run_tasks:
+                    task.cancel()
+                if memory_run_tasks:
+                    await asyncio.gather(*memory_run_tasks, return_exceptions=True)
                 if managed is not None:
                     await managed.close(wait_for_exit=True)
                     self._connection_supervisor = None
@@ -811,6 +856,9 @@ class CoreAgent:
                         await self._handle_ops_restart(websocket, message)
                         continue
                     command = str(message["command"])
+                    if command == "memory_probe":
+                        await self._start_memory_probe_command(websocket, message)
+                        continue
                     if command in PROXY_COMMANDS:
                         queue = proxy_queue or command_queue
                     elif command in {"screenshot", "screenshot_inspect", "capture_preview", "capture_live_preview", "publish_screenshot_preview"}:
@@ -879,8 +927,12 @@ class CoreAgent:
             self.logger.warning("live capture subsystem is unavailable")
             return
         await self._stop_live_stream()
+        if codec == "h264" and (retiring := self._retiring_h264_tasks.get(node_id)):
+            await asyncio.gather(*tuple(retiring), return_exceptions=True)
         fps_limit = 8.0 if compression_mode == "core" else 3.0
         self._live_stream_session_id = session_id
+        self._live_stream_node_id = node_id
+        self._live_stream_codec = codec
         keyframe_event = self._live_stream_keyframe_event = asyncio.Event()
         self._capture_progress.advance(budget=30, detail="starting live capture")
         self._live_stream_task = asyncio.create_task(self._run_live_stream(
@@ -892,8 +944,13 @@ class CoreAgent:
         task = self._live_stream_task
         if task is None or (session_id is not None and session_id != self._live_stream_session_id):
             return
+        node_id, codec = self._live_stream_node_id, self._live_stream_codec
         self._live_stream_task = self._live_stream_session_id = self._live_stream_keyframe_event = None
+        self._live_stream_node_id = self._live_stream_codec = None
         self._retiring_live_tasks.add(task)
+        if codec == "h264" and node_id is not None:
+            self._retiring_h264_tasks.setdefault(node_id, set()).add(task)
+            self._retiring_h264_task_nodes[task] = node_id
         task.add_done_callback(self._retire_live_stream)
         if not task.cancelling():
             task.cancel()
@@ -902,6 +959,12 @@ class CoreAgent:
 
     def _retire_live_stream(self, task: asyncio.Task) -> None:
         self._retiring_live_tasks.discard(task)
+        if (node_id := self._retiring_h264_task_nodes.pop(task, None)) is not None:
+            tasks = self._retiring_h264_tasks.get(node_id)
+            if tasks is not None:
+                tasks.discard(task)
+                if not tasks:
+                    self._retiring_h264_tasks.pop(node_id, None)
         if not task.cancelled() and (error := task.exception()) is not None:
             self.logger.warning("live stream cleanup failed: %s", error, exc_info=error)
 
@@ -933,6 +996,7 @@ class CoreAgent:
 
                 send_lock = asyncio.Lock()
                 inputs: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=2)
+                current_viewer_gen = 0
                 display_state: dict[str, tuple[int, int] | None] = {"display": None, "sent_frame": None}
                 force_next_frame = asyncio.Event()
 
@@ -950,6 +1014,7 @@ class CoreAgent:
                         self.logger.warning("live input ack failed node_id=%s: %s", node_id, error)
 
                 async def receive_until_closed() -> None:
+                    nonlocal current_viewer_gen
                     async for message in websocket:
                         if not isinstance(message, str) or len(message) > LIVE_INPUT_TEXT_MAX_BYTES:
                             continue
@@ -959,7 +1024,20 @@ class CoreAgent:
                             payload = json.loads(message)
                         except (ValueError, RecursionError):
                             continue
-                        if not isinstance(payload, dict) or payload.get("type") != "live.input":
+                        if not isinstance(payload, dict):
+                            continue
+                        if payload.get("type") == "live.viewer_gen":
+                            current_viewer_gen = self._advance_live_viewer_generation(
+                                inputs, current_viewer_gen, payload.get("viewer_gen"),
+                            )
+                            continue
+                        if payload.get("type") != "live.input":
+                            continue
+                        current_viewer_gen = self._advance_live_viewer_generation(
+                            inputs, current_viewer_gen, payload.get("viewer_gen"),
+                        )
+                        viewer_gen = payload.get("viewer_gen")
+                        if type(viewer_gen) is int and viewer_gen < current_viewer_gen:
                             continue
                         try:
                             inputs.put_nowait(payload)
@@ -967,8 +1045,11 @@ class CoreAgent:
                             await send_ack(self._live_input_ack(payload, ok=False, error="操作队列繁忙，请稍候"))
 
                 async def process_inputs() -> None:
+                    nonlocal current_viewer_gen
                     while True:
                         payload = await inputs.get()
+                        if type(payload.get("viewer_gen")) is int and payload["viewer_gen"] < current_viewer_gen:
+                            continue
                         try:
                             ack = await self._execute_live_input(node_id, payload, display_state)
                             if ack["ok"]:
@@ -982,7 +1063,9 @@ class CoreAgent:
                     if codec == "h264":
                         capturer = self._active_h264_capturer()
                         if capturer is not None:
-                            if await self._send_live_h264_frames(send, capturer, node_id, max_edge, display_state, keyframe_event):
+                            if await self._send_live_h264_frames(
+                                send, capturer, node_id, max_edge, display_state, keyframe_event, clock=perf_counter,
+                            ):
                                 return
                         else:
                             self.logger.warning("live H.264 unavailable node_id=%s, switching to JPEG", node_id)
@@ -1010,6 +1093,7 @@ class CoreAgent:
         finally:
             if self._live_stream_task is asyncio.current_task():
                 self._live_stream_task = self._live_stream_session_id = self._live_stream_keyframe_event = None
+                self._live_stream_node_id = self._live_stream_codec = None
                 self._capture_progress.idle(detail="waiting for live capture requests")
 
     @staticmethod
@@ -1018,6 +1102,21 @@ class CoreAgent:
             "type": "live.input.ack", "action": payload.get("action"), "viewer_gen": payload.get("viewer_gen"),
             **({"id": payload["id"]} if "id" in payload else {}), **result,
         }
+
+    @staticmethod
+    def _advance_live_viewer_generation(
+        inputs: asyncio.Queue[dict[str, Any]], current_viewer_gen: int, viewer_gen: int,
+    ) -> int:
+        if type(viewer_gen) is not int or viewer_gen <= current_viewer_gen:
+            return current_viewer_gen
+        retained = []
+        while not inputs.empty():
+            item = inputs.get_nowait()
+            if type(item.get("viewer_gen")) is int and item["viewer_gen"] >= viewer_gen:
+                retained.append(item)
+        for item in retained:
+            inputs.put_nowait(item)
+        return viewer_gen
 
     async def _execute_live_input(
         self, node_id: int, payload: dict[str, Any], display_state: dict[str, tuple[int, int] | None],
@@ -1108,10 +1207,11 @@ class CoreAgent:
     async def _send_live_h264_frames(
         self, send: Callable[[str | bytes], Awaitable[None]], capturer: AdbH264StreamCapturer, node_id: int,
         max_edge: int, display_state: dict[str, tuple[int, int] | None], keyframe_event: asyncio.Event,
+        *, clock: Callable[[], float] | None = None,
     ) -> bool:
         """Return False only when JPEG should take over before the first media packet."""
         bitrate = h264_target_bitrate(max_edge)
-        muxer = Fmp4Muxer()
+        muxer = Fmp4Muxer(clock=clock)
         sent_media = False
         failures = 0
         stats_started = perf_counter()
@@ -1123,8 +1223,10 @@ class CoreAgent:
             segment_sent = False
             try:
                 probed = await capturer.probe_display_size(node_id)
+                if probed is None:
+                    raise AdbH264CaptureError("unable to determine emulator display size")
                 display_state["display"] = probed
-                width, height = compute_h264_dimensions(*(probed or (1280, 720)), max_edge)
+                width, height = compute_h264_dimensions(*probed, max_edge)
                 async with aclosing(capturer.stream_segment(
                     node_id, width, height, bitrate, cancel_event=keyframe_event,
                 )) as stream:
@@ -1191,6 +1293,7 @@ class CoreAgent:
                     self.logger.warning("live H.264 failed to resume node_id=%s: %s", node_id, error)
                     await send(json.dumps({"type": "live.error", "error": str(error)[:512]}))
                     return True
+                await asyncio.sleep(0.5)
 
     async def _send_live_frames(
         self, send: Callable[[str | bytes], Awaitable[None]], node_id: int, max_edge: int, quality: int,
@@ -1209,6 +1312,7 @@ class CoreAgent:
             force_next_frame = asyncio.Event()
         reported_capture_mode: str | None = None
         first_raw_succeeded = False
+        raw_retry_after = 0.0
         failures = 0
         stats_window_started = perf_counter()
         stat_captured = 0
@@ -1321,8 +1425,9 @@ class CoreAgent:
             while True:
                 tick = perf_counter()
                 host_capturer = self._active_host_shm_capturer()
-                capture_mode = "host_shm" if host_capturer is not None else ("raw" if capturer is not None else "fallback_png")
-                interval = 1.0 / (min(fps, 2.0) if host_capturer is None and capturer is None else fps)
+                raw_available = capturer is not None and tick >= raw_retry_after
+                capture_mode = "host_shm" if host_capturer is not None else ("raw" if raw_available else "fallback_png")
+                interval = 1.0 / (min(fps, 2.0) if host_capturer is None and not raw_available else fps)
                 if static_since is not None and tick - static_since >= 1.5:
                     interval = max(interval, 0.5)
                 try:
@@ -1334,14 +1439,20 @@ class CoreAgent:
                         try:
                             async with self._capture_mutex():
                                 async with asyncio.timeout(max(host_capturer.timeout_seconds + 1.0, 1.5)):
-                                    raw = await host_capturer.capture_raw(node_id)
-                                view, _, _, pixel_format = decode_raw_screencap_view(raw)
-                            order = "rgb"
+                                    live_capture = getattr(host_capturer, "capture_live_frame", None)
+                                    if callable(live_capture):
+                                        view = await live_capture(node_id, max_edge)
+                                        pixel_format = None
+                                        order = "bgr"
+                                    else:
+                                        raw = await host_capturer.capture_raw(node_id)
+                                        view, _, _, pixel_format = decode_raw_screencap_view(raw)
+                                        order = "rgb"
                             capture_mode = "host_shm"
                             first_raw_succeeded = True
                         except (HostShmCaptureError, OSError, TimeoutError, ValueError, RuntimeError, cv2.error):
                             pass
-                    if view is None and capturer is not None:
+                    if view is None and capturer is not None and tick >= raw_retry_after:
                         try:
                             # First frame allows extra time for cold `adb start-server` bootstrap on Windows.
                             raw_timeout = 12.0 if not first_raw_succeeded else 4.5
@@ -1358,14 +1469,14 @@ class CoreAgent:
                                 node_id,
                                 raw_error,
                             )
-                            capturer = None
                             capture_mode = "fallback_png"
-                            interval = 1.0 / min(fps, 2.0)
+                            raw_retry_after = perf_counter() + 5.0
                     if view is None:
                         view = await self._capture_live_fallback(node_id, session_id=session_id)
                         pixel_format = None
                         order = "bgr"
                         capture_mode = "fallback_png"
+                        interval = max(interval, 0.5)
                     capture_ms = (perf_counter() - t_cap0) * 1000.0
                     if in_flight is not None:
                         await in_flight
@@ -1989,6 +2100,7 @@ class CoreAgent:
             **({"proxy_gateway": True} if self.proxy_bridge is not None else {}),
             **self.ops.capabilities(),
             "vm_config_guard": True,
+            "guest_memory_monitor": True,
             "preview_upload": "http",
             "local_detection": True,
             "live_stream": "ws",
@@ -2086,6 +2198,9 @@ class CoreAgent:
             else:
                 self.logger.info("test-mode config update applied in memory only")
             self.config = next_config
+            if not next_config.ops.performance_mode.enabled and self.host_shm_capturer is not None:
+                self.host_shm_capturer.close()
+                self.host_shm_capturer = None
             self._boot_flow_match_context = payload.get("boot_flow_match_context")
             if previous_boot_mode == "managed" and next_config.ops.boot_flow.mode != "managed":
                 self._cancel_boot_flows()
@@ -2191,10 +2306,274 @@ class CoreAgent:
             self._retiring_affinity_tasks.add(task)
             task.add_done_callback(self._retiring_affinity_tasks.discard)
             task.cancel()
+            self._affinity_progress.advance(budget=120, queue_depth=len(self._cpu_affinity_tasks))
+            if not self._cpu_affinity_tasks:
+                self._affinity_progress.idle(detail="waiting for emulator starts")
 
     def _cancel_all_cpu_affinity_tasks(self) -> None:
         for node_id in tuple(self._cpu_affinity_tasks):
             self._cancel_cpu_affinity_task(node_id)
+
+    async def _start_memory_probe_command(self, websocket: Any, message: dict[str, Any]) -> None:
+        if self._memory_probe_active:
+            await self._send_json(websocket, self._rejected_command_result(message, "memory probe is already running"))
+            return
+        operation_key = self._command_operation_key(message)
+        pending = self._pending_commands.get(operation_key)
+        if pending is not None:
+            error = ("idempotency key reused with different command or payload" if pending.channel != "command"
+                     else "memory probe is already running")
+            await self._send_json(websocket, self._rejected_command_result(message, error))
+            return
+        self._pending_commands[operation_key] = PendingCommand("command", asyncio.Event())
+        self._memory_probe_active = True
+
+        async def execute() -> None:
+            try:
+                await self._process_command_message(websocket, message)
+            finally:
+                self._memory_probe_active = False
+
+        task = asyncio.create_task(execute(), name="memory-probe-command")
+        self._memory_probe_tasks.add(task)
+
+        def completed(done: asyncio.Task) -> None:
+            self._memory_probe_tasks.discard(done)
+            if not done.cancelled() and (error := done.exception()) is not None:
+                self.logger.warning("memory_probe command task failed error_type=%s", type(error).__name__)
+
+        task.add_done_callback(completed)
+
+    async def _read_guest_memory_sample(self, node_id: int):
+        adb = self.config.paths.adb.strip('"')
+        serial = f"127.0.0.1:{5555 + 2 * node_id}"
+        quiet = self.runtime._quiet(timeout=5, log_output=False)
+        await self.runtime.run([adb, "connect", serial], **quiet)
+        output = await self.runtime.run(
+            [adb, "-s", serial, "shell", GUEST_MEMORY_SAMPLE_CMD], **self.runtime._quiet(timeout=12, log_output=False),
+        )
+        return parse_guest_memory_sample(str(output))
+
+    def _read_vm_ram_size(self, node_id: int) -> int | None:
+        kit = self.runtime.kit()
+        log_path = find_vbox_log_path(
+            node_id, headless_root=Path(kit.work) / "headless", install_dir=Path(kit.install),
+        )
+        summary = parse_vbox_log_memory_summary(log_path) if log_path is not None else None
+        return summary.ram_size_mb if summary is not None else None
+
+    async def _read_memory_probe_snapshot(self, node_id: int, semaphore: asyncio.Semaphore) -> dict[str, Any]:
+        async with semaphore:
+            sample = await self._read_guest_memory_sample(node_id)
+            pid = await self.cpu_affinity.current_vbox_pid(node_id, self.commands.paths.ldconsole)
+            if pid is None:
+                raise RuntimeError("VM host process PID unavailable")
+            host_ws_mib, host_cpu_seconds = read_host_process_memory_cpu(pid)
+            return {
+                "sample": sample,
+                "pid": pid,
+                "host_ws_mib": host_ws_mib,
+                "host_cpu_seconds": host_cpu_seconds,
+                "ram_size_mb": self._read_vm_ram_size(node_id),
+            }
+
+    async def _memory_probe(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.test_mode:
+            raise ValueError("测试 Core 不支持内存体检")
+        duration = payload.get("duration_seconds", 10)
+        if type(duration) is not int or not 3 <= duration <= 30:
+            raise ValueError("duration_seconds 必须为 3 到 30 的整数")
+        raw_node_ids = payload.get("node_ids")
+        if raw_node_ids is None or raw_node_ids == []:
+            node_ids = await self.commands.get_running_list()
+        elif (not isinstance(raw_node_ids, list)
+              or any(type(node_id) is not int or node_id < 0 for node_id in raw_node_ids)):
+            raise ValueError("node_ids 必须为非负整数列表")
+        else:
+            node_ids = list(dict.fromkeys(raw_node_ids))
+        semaphore = asyncio.Semaphore(8)
+        starts = await asyncio.gather(*(
+            self._read_memory_probe_snapshot(node_id, semaphore) for node_id in node_ids
+        ), return_exceptions=True)
+        for node_id, start in zip(node_ids, starts):
+            if not isinstance(start, BaseException) and start["pid"] is not None:
+                self.memory_pressure_tracker.probe_rating(
+                    diff_guest_memory_samples(None, start["sample"]), node_id=node_id, pid=start["pid"],
+                    host_cpu_seconds=start["host_cpu_seconds"], now=perf_counter(),
+                )
+        await asyncio.sleep(duration)
+        end_indexes = [index for index, start in enumerate(starts) if not isinstance(start, BaseException)]
+        ends = await asyncio.gather(*(
+            self._read_memory_probe_snapshot(node_ids[index], semaphore) for index in end_indexes
+        ), return_exceptions=True)
+        end_by_index = dict(zip(end_indexes, ends))
+        items = []
+        for index, node_id in enumerate(node_ids):
+            start = starts[index]
+            end = end_by_index.get(index)
+            item = {
+                "node_id": node_id, "ram_size_mb": None, "mem_avail_mb": None, "low_free_mb": None,
+                "host_cpu_pct": None, "host_ws_mb": None, "d_maj_fault": None, "d_alloc_stall": None,
+                "d_direct_scan": None, "d_kswapd_scan": None, "d_refault": None, "lmk_kills": None,
+                "dmesg_wrapped": False, "rating": "unknown", "error": None,
+            }
+            if isinstance(start, BaseException):
+                item["error"] = str(start) or type(start).__name__
+            elif isinstance(end, BaseException):
+                item["ram_size_mb"] = start["ram_size_mb"]
+                item["error"] = str(end) or type(end).__name__
+            elif (start["pid"] is not None or end["pid"] is not None) and start["pid"] != end["pid"]:
+                item["error"] = "探测期间虚拟机重启，样本已失效"
+            else:
+                sample_delta = diff_guest_memory_samples(start["sample"], end["sample"])
+                cpu = self.memory_pressure_tracker.probe_rating(
+                    sample_delta, node_id=node_id, pid=end["pid"],
+                    host_cpu_seconds=end["host_cpu_seconds"], now=perf_counter(),
+                )
+                item.update({
+                    "ram_size_mb": end["ram_size_mb"],
+                    "mem_avail_mb": sample_delta.mem_available_mib,
+                    "low_free_mb": sample_delta.low_free_mib,
+                    "host_cpu_pct": cpu["host_cpu_pct"],
+                    "host_ws_mb": end["host_ws_mib"],
+                    "d_maj_fault": sample_delta.d_pgmajfault,
+                    "d_alloc_stall": sample_delta.d_alloc_stall,
+                    "d_direct_scan": sample_delta.d_direct_scan,
+                    "d_kswapd_scan": sample_delta.d_kswapd_scan,
+                    "d_refault": sample_delta.d_workingset_refault,
+                    "lmk_kills": sample_delta.lmk_kills,
+                    "dmesg_wrapped": sample_delta.dmesg_wrapped,
+                    "rating": cpu["rating"],
+                })
+            items.append(item)
+        return {
+            "core_id": self.config.core_id,
+            "duration_seconds": duration,
+            "probed_at": datetime.now(timezone.utc).isoformat(),
+            "node_count": len(items),
+            "items": items,
+        }
+
+    async def _sample_memory_pressure(self, node_id: int) -> None:
+        if self.test_mode or not self.config.ops.memory_pressure_patrol_enabled:
+            return
+        pid = await self.cpu_affinity.current_vbox_pid(node_id, self.commands.paths.ldconsole)
+        if pid is None:
+            return
+        sample = await self._read_guest_memory_sample(node_id)
+        host_ws_mib, _ = read_host_process_memory_cpu(pid)
+        update = self.memory_pressure_tracker.update(
+            node_id, pid, sample,
+            memory_trim_applied=self._memory_trim_by_node.get(node_id), host_ws_mib=host_ws_mib,
+        )
+        if update.should_alert:
+            level = "CRITICAL" if update.pressure == "critical" else "WARNING"
+            self._diagnostics.emit({
+                "node_id": node_id, "level": level, "subsystem": "memory_pressure",
+                "error_code": f"guest_memory_{update.pressure}",
+                "message": (f"Guest memory pressure {update.pressure}: MemAvailable="
+                            f"{update.delta.mem_available_mib} MiB, LowFree={update.delta.low_free_mib} MiB, "
+                            f"allocstall={update.delta.d_alloc_stall}, direct_scan={update.delta.d_direct_scan}, "
+                            f"lmk_kills={update.delta.lmk_kills}"),
+            })
+
+    def _cancel_memory_run_retry(self, node_id: int) -> None:
+        self._memory_run_retry_include_rotated.discard(int(node_id))
+        task = self._memory_run_retry_tasks.pop(int(node_id), None)
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+        for key, payload in tuple(self._pending_memory_run_logs.items()):
+            if key[0] == int(node_id) and payload["parse_quality"] != "complete":
+                self._pending_memory_run_logs.pop(key, None)
+
+    def _queue_memory_run_summary(self, node_id: int, summary: Any) -> None:
+        node_id, log_mtime_ns = int(node_id), int(summary.log_mtime_ns)
+        complete = summary.parse_quality == "complete"
+        if self._memory_run_log_mtimes.get(node_id) == log_mtime_ns:
+            return
+        key = (node_id, log_mtime_ns)
+        pending = self._pending_memory_run_logs.get(key)
+        if pending is not None:
+            if pending["parse_quality"] == "complete" or not complete:
+                return
+        payload = {
+            "node_id": int(node_id), "log_mtime_ns": int(summary.log_mtime_ns),
+            "ram_size_mb": summary.ram_size_mb, "guest_phys_peak_mib": summary.guest_phys_peak_mib,
+            "vbox_duration_sec": summary.vbox_duration_sec,
+            **self.memory_pressure_tracker.run_summary(int(node_id)),
+            "parse_quality": summary.parse_quality,
+        }
+        if payload["memory_trim_applied"] is None:
+            payload["memory_trim_applied"] = self._memory_trim_by_node.get(int(node_id))
+        self._pending_memory_run_logs[key] = payload
+        if len(self._pending_memory_run_logs) > 64:
+            self._pending_memory_run_logs.popitem(last=False)
+        websocket = self._active_websocket
+        if websocket is not None:
+            self._schedule_memory_run_flush(websocket)
+
+    def _on_vm_memory_log(self, node_id: int, summary: Any) -> None:
+        if self.test_mode:
+            return
+        node_id = int(node_id)
+        if self._memory_run_log_mtimes.get(node_id) == int(summary.log_mtime_ns):
+            return
+        if summary.parse_quality == "complete":
+            self._cancel_memory_run_retry(node_id)
+            self._queue_memory_run_summary(node_id, summary)
+            return
+        existing = self._memory_run_retry_tasks.get(node_id)
+        if existing is not None and not existing.done():
+            return
+        allow_rotated = node_id in self._memory_run_retry_include_rotated
+
+        async def retry() -> None:
+            latest = summary
+            deadline = asyncio.get_running_loop().time() + self.MEMORY_RUN_RETRY_WAIT_SECONDS
+            try:
+                while asyncio.get_running_loop().time() < deadline:
+                    remaining = deadline - asyncio.get_running_loop().time()
+                    await asyncio.sleep(min(self.MEMORY_RUN_RETRY_POLL_INTERVAL_SECONDS, remaining))
+                    kit = self.runtime.kit()
+                    exclude_mtime_ns = self._memory_run_log_mtimes.get(node_id)
+                    candidate = find_best_vbox_log_summary(
+                        node_id,
+                        headless_root=Path(kit.work) / "headless",
+                        install_dir=Path(kit.install),
+                        include_rotated=allow_rotated,
+                        exclude_mtime_ns=exclude_mtime_ns,
+                    )
+                    if candidate is not None and candidate.log_mtime_ns != exclude_mtime_ns:
+                        latest = candidate
+                        if candidate.parse_quality == "complete":
+                            break
+                self._queue_memory_run_summary(node_id, latest)
+            finally:
+                self._memory_run_retry_include_rotated.discard(node_id)
+                if self._memory_run_retry_tasks.get(node_id) is asyncio.current_task():
+                    self._memory_run_retry_tasks.pop(node_id, None)
+
+        self._memory_run_retry_tasks[node_id] = asyncio.create_task(retry(), name=f"memory-run-retry-{node_id}")
+
+    def _schedule_memory_run_flush(self, websocket: Any) -> None:
+        async def flush() -> None:
+            async with self._memory_run_flush_lock:
+                while self._active_websocket is websocket and self._pending_memory_run_logs:
+                    key, payload = next(iter(self._pending_memory_run_logs.items()))
+                    try:
+                        await self._send_json(websocket, {"type": "core.node.memory_run", "payload": payload})
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as error:
+                        self.logger.debug("VM memory run event send failed error_type=%s", type(error).__name__)
+                        return
+                    if payload["parse_quality"] == "complete":
+                        self._memory_run_log_mtimes[key[0]] = key[1]
+                    self._pending_memory_run_logs.pop(key, None)
+
+        task = asyncio.create_task(flush(), name="memory-run-flush")
+        self._memory_run_send_tasks.add(task)
+        task.add_done_callback(self._memory_run_send_tasks.discard)
 
     async def _stop_cpu_affinity_tasks(self) -> None:
         self._cancel_all_cpu_affinity_tasks()
@@ -2330,6 +2709,8 @@ class CoreAgent:
             return await self._handle_config_guard_command(command, payload)
         if self.test_mode:
             return await self._handle_test_command(command, payload)
+        if command == "memory_probe":
+            return await self._memory_probe(payload)
         if command in OPS_COMMANDS:
             return await self.ops.command(command, payload)
         if command in PROXY_COMMANDS:
@@ -2338,12 +2719,11 @@ class CoreAgent:
             return await self.proxy_bridge.command(command, payload)
         node_id = int(payload.get("node_id", 0) or 0)
         if command in {"launch", "reboot"}:
-            if command == "reboot":
-                self._cancel_boot_flow(node_id)
             if self.ops.host_locked:
                 return {"error_code": "launch_gate_busy", "error": "宿主机正在维护"}
-            return await self.ops.gate.regular(node_id, lambda: self._handle_vm_command(command, payload, node_id),
-                                               reboot=command == "reboot")
+            return await self.ops.gate.regular(
+                node_id, lambda: self._handle_vm_command(command, payload, node_id), reboot=command == "reboot",
+            )
         return await self._handle_vm_command(command, payload, node_id)
 
     async def _handle_config_guard_command(self, command: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -2406,7 +2786,9 @@ class CoreAgent:
 
     async def _handle_vm_command(self, command: str, payload: dict[str, Any], node_id: int) -> dict[str, Any]:
         payload = self._prepare_screenshot_payload(command, payload, node_id)
-        if command in {"quit", "reboot"}:
+        if command in {"launch", "reboot"}:
+            self._cancel_memory_run_retry(node_id)
+        if command == "quit":
             self._cancel_boot_flow(node_id)
         elif command == "quitall":
             self._cancel_boot_flows()
@@ -2431,16 +2813,40 @@ class CoreAgent:
             }
         if command == "quit":
             self.logger.info("executing command quit node_id=%s", node_id)
+            self._memory_run_retry_include_rotated.discard(int(node_id))
             output = await self.commands.quit(node_id)
+            try:
+                self.runtime._collect_vm_memory_log(node_id)
+            except Exception as error:
+                self.logger.debug("post-quit memory log read failed node_id=%s error_type=%s",
+                                  node_id, type(error).__name__)
+            if self.host_shm_capturer is not None:
+                self.host_shm_capturer.release_node(node_id)
             self.ops.gate.notify_regular_stopped(node_id)
             return {"output": output}
         if command == "quitall":
             self.logger.info("executing command quitall")
+            self._memory_run_retry_include_rotated.clear()
+            try:
+                rows = await self.runtime.list2()
+                stopped_nodes = [node for node, row in rows.items() if is_non_idle(row)]
+            except Exception as error:
+                self.logger.debug("could not list nodes for post-quit memory logs error_type=%s", type(error).__name__)
+                stopped_nodes = []
             output = await self.commands.quitall()
+            for stopped_node in stopped_nodes:
+                try:
+                    self.runtime._collect_vm_memory_log(stopped_node)
+                except Exception as error:
+                    self.logger.debug("post-quitall memory log read failed node_id=%s error_type=%s",
+                                      stopped_node, type(error).__name__)
+            if self.host_shm_capturer is not None:
+                self.host_shm_capturer.release_all()
             self.ops.gate.notify_regular_stopped()
             return {"output": output}
         if command == "reboot":
             self.logger.info("executing command reboot node_id=%s", node_id)
+            self._memory_run_retry_include_rotated.add(int(node_id))
             previous_pid: int | None = None
             if self.config.cpu_affinity_enabled:
                 try:
@@ -2456,7 +2862,27 @@ class CoreAgent:
                         node_id,
                         type(error).__name__,
                     )
-            output = await self.commands.reboot(node_id)
+            def before_stop() -> None:
+                self._cancel_boot_flow(node_id)
+                if self.host_shm_capturer is not None:
+                    self.host_shm_capturer.release_node(node_id)
+
+            reboot_params = inspect.signature(self.commands.reboot).parameters
+            supports_before_stop = "before_stop" in reboot_params or any(
+                param.kind is inspect.Parameter.VAR_KEYWORD for param in reboot_params.values()
+            )
+            if supports_before_stop:
+                output = await self.commands.reboot(node_id, before_stop=before_stop)
+            else:
+                before_stop()
+                output = await self.commands.reboot(node_id)
+            try:
+                self.runtime._collect_vm_memory_log(node_id, include_rotated=True)
+            except Exception as error:
+                self.logger.debug("post-reboot memory log read failed node_id=%s error_type=%s",
+                                  node_id, type(error).__name__)
+            if self.host_shm_capturer is not None:
+                self.host_shm_capturer.release_node(node_id)
             self._schedule_boot_flow(node_id)
             return {
                 "output": output,
@@ -2547,6 +2973,14 @@ class CoreAgent:
                 bool(result.get("moved_to_host") or result.get("moved")),
                 len(actions),
             )
+            if not self.test_mode and self.config.ops.memory_pressure_patrol_enabled:
+                try:
+                    await self._sample_memory_pressure(node_id)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    self.logger.debug("memory patrol sample failed node_id=%s error_type=%s",
+                                      node_id, type(error).__name__)
             return result
         if command in {"capture_preview", "capture_live_preview"}:
             capture_id = str(payload.get("capture_id") or "") if command == "capture_live_preview" else None
@@ -2627,14 +3061,30 @@ class CoreAgent:
         if command == "delete_all_temp_files":
             self.logger.info("executing command delete_all_temp_files")
             async with self._capture_mutex():
-                await self.commands.delete_all_temp_files()
-            self._invalidate_all_inspect_cache()
+                deletion = asyncio.create_task(self.commands.delete_all_temp_files())
+                try:
+                    await asyncio.shield(deletion)
+                except asyncio.CancelledError:
+                    await asyncio.shield(deletion)
+                    raise
+                finally:
+                    if deletion.done():
+                        self._invalidate_all_inspect_cache()
             return {"ok": True}
         if command == "delete_number_temp_files":
             self.logger.info("executing command delete_number_temp_files target_number=%s", payload.get("target_number"))
             async with self._capture_mutex():
-                await self.commands.delete_number_temp_files(str(payload["target_number"]))
-            self._invalidate_inspect_cache_node(int(payload["target_number"]))
+                deletion = asyncio.create_task(
+                    self.commands.delete_number_temp_files(str(payload["target_number"]))
+                )
+                try:
+                    await asyncio.shield(deletion)
+                except asyncio.CancelledError:
+                    await asyncio.shield(deletion)
+                    raise
+                finally:
+                    if deletion.done():
+                        self._invalidate_inspect_cache_node(int(payload["target_number"]))
             return {"ok": True}
         raise ValueError(f"unknown command: {command}")
 
@@ -2651,7 +3101,9 @@ class CoreAgent:
         self._cancel_signal_watches()
 
     def _cancel_signal_watch(self, node_id: int) -> None:
-        task = self._signal_watch_tasks.pop(int(node_id), None)
+        idx = int(node_id)
+        self._signal_pending_delete.discard(idx)
+        task = self._signal_watch_tasks.pop(idx, None)
         if task is not None and not task.done():
             task.cancel()
 
@@ -2717,6 +3169,17 @@ class CoreAgent:
         adb = self.config.paths.adb.strip('"')
         remote_path = script_signal_remote_path(executor_package)
         quiet = {"log_error": False} if self.runtime.run is async_run_exec else {}
+        if int(node_id) in self._signal_pending_delete:
+            try:
+                await self.runtime.run(
+                    [adb, "-s", serial, "shell", "rm", "-f", remote_path],
+                    timeout=5, log_output=False, **quiet,
+                )
+            except (CommandExecutionError, OSError, TimeoutError) as error:
+                self.logger.warning("delivered script signal could not be removed node=%s error=%s", node_id, error)
+                return False
+            self._signal_pending_delete.discard(int(node_id))
+            return True
         try:
             raw = await self.runtime.run(
                 [adb, "-s", serial, "shell", "cat", remote_path],
@@ -2735,19 +3198,24 @@ class CoreAgent:
             return False
         raw_reason = str(data.get("reason") or "login_network_error").strip() or "login_network_error"
         detail = str(data.get("detail") or f"script signaled reboot ({raw_reason})").strip()
-        try:
-            await self.runtime.run(
-                [adb, "-s", serial, "shell", "rm", "-f", remote_path],
-                timeout=5, log_output=False, **quiet,
-            )
-        except (CommandExecutionError, OSError, TimeoutError):
-            pass
         reason_code = raw_reason if raw_reason.startswith("script_") else f"script_{raw_reason}"
         self.logger.warning(
             "script signal requested node reboot node=%s reason=%s detail=%s",
             node_id, reason_code, detail,
         )
-        await self._send_node_reboot_request(node_id, reason=reason_code, detail=detail)
+        sent = await self._send_node_reboot_request(node_id, reason=reason_code, detail=detail)
+        if not sent:
+            return False
+        self._signal_pending_delete.add(int(node_id))
+        try:
+            await self.runtime.run(
+                [adb, "-s", serial, "shell", "rm", "-f", remote_path],
+                timeout=5, log_output=False, **quiet,
+            )
+        except (CommandExecutionError, OSError, TimeoutError) as error:
+            self.logger.warning("delivered script signal could not be removed node=%s error=%s", node_id, error)
+            return False
+        self._signal_pending_delete.discard(int(node_id))
         return True
 
     def _schedule_signal_watch(
@@ -2766,8 +3234,20 @@ class CoreAgent:
             loop = asyncio.get_running_loop()
             deadline = loop.time() + max(1.0, float(duration_seconds))
             try:
-                while loop.time() < deadline:
-                    await asyncio.sleep(min(max(0.5, float(interval_seconds)), max(0.1, deadline - loop.time())))
+                while True:
+                    interval = float(interval_seconds) if loop.time() < deadline else 45.0
+                    await asyncio.sleep(max(0.5, interval))
+                    if idx in self._signal_pending_delete:
+                        if await self._poll_script_signal_once(idx):
+                            return
+                        continue
+                    try:
+                        row = (await self.runtime.list2()).get(idx)
+                    except (CommandExecutionError, OSError, TimeoutError, ValueError):
+                        row = None
+                    else:
+                        if row is None or not is_non_idle(row):
+                            return
                     if await self._poll_script_signal_once(idx):
                         return
             except asyncio.CancelledError:
@@ -2789,6 +3269,18 @@ class CoreAgent:
                     int(node_id), self.config.ops.boot_flow, match_context=self._boot_flow_match_context,
                     is_headless=await self.runtime.is_headless_instance(node_id),
                 )
+                trim_applied = status.get("memory_trim_applied")
+                self._memory_trim_by_node[int(node_id)] = trim_applied if type(trim_applied) is bool else None
+                try:
+                    pid = await self.cpu_affinity.current_vbox_pid(int(node_id), self.commands.paths.ldconsole)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    pid = None
+                    self.logger.debug("could not bind boot-flow memory result node_id=%s error_type=%s",
+                                      node_id, type(error).__name__)
+                if pid is not None:
+                    self.memory_pressure_tracker.set_memory_trim_applied(int(node_id), pid, self._memory_trim_by_node[int(node_id)])
                 self.last_boot_flow_status = {**status, "updated_at": self._timestamp()}
                 if status.get("ok"):
                     self.logger.info(
@@ -2799,9 +3291,9 @@ class CoreAgent:
                 else:
                     error_text = str(status.get("error") or "")
                     self.logger.warning(
-                        "managed boot_flow failed node=%s game_package=%s error=%s steps=%s retryable=%s",
+                        "managed boot_flow failed node=%s game_package=%s error=%s steps=%s retryable=%s warnings=%s",
                         node_id, status.get("game_package") or "", error_text, status.get("steps"),
-                        status.get("retryable", True),
+                        status.get("retryable", True), status.get("warnings"),
                     )
                     if status.get("retryable", True):
                         await self._send_node_reboot_request(

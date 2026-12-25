@@ -106,6 +106,9 @@ class PreparedTaskCenterConfigUpdate:
 TaskCenterEventRecorder = Callable[..., None]
 RUNNING_LIST_SYNC_GRACE_SECONDS = 120
 DRAIN_SYNC_GRACE_SECONDS = 10
+RELAUNCH_BACKOFF_SECONDS = (15, 30, 60, 120, 120)
+MAX_RELAUNCH_PER_RUN = len(RELAUNCH_BACKOFF_SECONDS)
+CORE_REBOOT_RETRY_SECONDS = 5
 BURST_WINDOW_MINUTES = 20
 BURST_WINDOW = timedelta(minutes=BURST_WINDOW_MINUTES)
 BURST_MIN_NODES = 4
@@ -210,17 +213,20 @@ class TaskCenter:
         self.replan_event = asyncio.Event()
         self.lifecycle_state = "stopped"
         self.resume_available = False
+        self._resume_memory_state_unpersisted = False
         self.resume_loaded_at: datetime | None = None
         self._last_runtime_snapshot_saved_at: datetime | None = None
         self.restored_snapshot_status: str | None = None
         self._lifecycle_lock = asyncio.Lock()
         self._lifecycle_generation = 0
+        self._stop_epoch = 0
         self._lifecycle_operation: str | None = None
         self.operational_event_recorder: TaskCenterEventRecorder | None = None
         self._node_decision_locks: dict[str, asyncio.Lock] = {}
-        self._core_auto_reboot_state: dict[str, tuple[float | None, int, float]] = {}
+        self._core_auto_reboot_retries: dict[str, asyncio.Task] = {}
         self._running_list_stop_grace_until: dict[str, datetime] = {}
         self.node_tombstones: dict[str, NodeTombstone] = {}
+        self._recent_memory_run_contexts: dict[str, dict[str, Any]] = {}
         self._node_tombstone_lock = asyncio.Lock()
         self._config_generation = 0
         self._runtime_fingerprint_cache: tuple[AppConfig, int, str] | None = None
@@ -325,7 +331,6 @@ class TaskCenter:
         del self.nodes[node.key]
         self.node_configs.pop(node.key, None)
         self._node_decision_locks.pop(node.key, None)
-        self._core_auto_reboot_state.pop(node.key, None)
         self._running_list_stop_grace_until.pop(node.key, None)
         self.indexes = tuple(item for item in self.indexes if item != node.key)
         self.node_plan_by_index = self._build_node_plan_map()
@@ -410,8 +415,11 @@ class TaskCenter:
         node = self._require_node(index, core_id)
         if blocked := self.admission.launch_block(node.key):
             raise MaintenanceConflict(blocked.reason)
+        can_dispatch = self._manual_launch_guard(node)
         await self._running_indexes_by_core()
-        result = await self._run_node(node, self.get_death_time(node, mode), mode=mode)
+        if not can_dispatch():
+            raise TaskCenterStoppingError("manual launch superseded")
+        result = await self._run_node(node, self.get_death_time(node, mode), mode=mode, can_dispatch=can_dispatch)
         if isinstance(result, LaunchDeferred):
             raise MaintenanceConflict(result.reason)
         if not result:
@@ -420,7 +428,7 @@ class TaskCenter:
         self.request_replan(f"node {node.key} manually launched")
         return self._node_to_dict(node)
 
-    async def quit_node(self, index: int, mode: Mode = Mode.Quit_Good, core_id: str = "default") -> dict[str, Any]:
+    async def quit_node(self, index: int, mode: Mode = Mode.Quit, core_id: str = "default") -> dict[str, Any]:
         self._require_node_actions_allowed()
         node = self._require_node(index, core_id)
         self.require_no_maintenance(node_key=node.key)
@@ -435,7 +443,15 @@ class TaskCenter:
         node = self._require_node(index, core_id)
         if blocked := self.admission.launch_block(node.key):
             raise MaintenanceConflict(blocked.reason)
-        result = await self._reboot_node(node, mode=mode, refresh_sample=True)
+        can_dispatch = self._manual_launch_guard(node)
+        sampled = await self._running_indexes_by_core()
+        if not can_dispatch():
+            raise TaskCenterStoppingError("manual reboot superseded")
+        if (not node.status and node.core_id in sampled
+                and self.admission.confirm_sampled_idle(node.key)):
+            result = await self._run_node(node, self.get_death_time(node, Mode.Run), can_dispatch=can_dispatch)
+        else:
+            result = await self._reboot_node(node, mode=mode, can_dispatch=can_dispatch, sample_refreshed=True)
         if isinstance(result, LaunchDeferred):
             raise MaintenanceConflict(result.reason)
         if not result:
@@ -443,6 +459,14 @@ class TaskCenter:
             raise TaskCenterStoppingError("task center is stopping")
         self.request_replan(f"node {node.key} manually rebooted")
         return self._node_to_dict(node)
+
+    def _manual_launch_guard(self, node: EmulatorNode) -> Callable[[], bool]:
+        generation, stop_epoch = self._lifecycle_generation, self._stop_epoch
+        return lambda: (
+            not self._hard_stop_in_progress()
+            and self._lifecycle_generation == generation and self._stop_epoch == stop_epoch
+            and self.nodes.get(node.key) is node and node.key not in self.node_tombstones
+        )
 
     async def click_node(self, index: int, x: int, y: int, core_id: str = "default") -> dict[str, Any]:
         self._require_node_actions_allowed()
@@ -599,6 +623,11 @@ class TaskCenter:
                 setattr(self, attribute, None)
 
     async def _settle_runtime_workers(self) -> None:
+        retries = tuple(self._core_auto_reboot_retries.values())
+        for task in retries:
+            task.cancel()
+        if retries:
+            await asyncio.gather(*retries, return_exceptions=True)
         # The worker owns reconciler creation, so settle it first to close that race.
         await self._settle_owned_task("worker_task")
         await self._settle_owned_task("reconciler_task")
@@ -618,6 +647,11 @@ class TaskCenter:
                 if not self.node_tombstones:
                     self.runtime_store.clear()
                 self._reset_runtime_tracking()
+                for node in self.nodes.values():
+                    node.core_auto_reboot_count = 0
+                    node.core_auto_reboot_run_identity = None
+                    node.core_auto_reboot_last_at = None
+                    node.core_auto_reboot_fused = False
                 generation = self._next_lifecycle_generation()
                 self._transition_lifecycle_state("starting", generation=generation)
                 if self.node_tombstones:
@@ -635,6 +669,7 @@ class TaskCenter:
 
     async def stop(self) -> bool:
         async with self._lifecycle_lock:
+            self._stop_epoch += 1
             if (
                 self.lifecycle_state == "stopped"
                 and not self._task_is_running(self.worker_task)
@@ -713,7 +748,12 @@ class TaskCenter:
                 await self._settle_runtime_workers()
                 self._transition_lifecycle_state("paused", generation=generation)
                 self.resume_available = False
-                self._save_runtime_snapshot("paused", required=True)
+                try:
+                    self._save_runtime_snapshot("paused", required=True)
+                except Exception:
+                    self._resume_memory_state_unpersisted = True
+                    raise
+                self._resume_memory_state_unpersisted = False
                 self.resume_available = True
             finally:
                 self._lifecycle_operation = None
@@ -754,12 +794,17 @@ class TaskCenter:
                 return False
             if self._task_is_running(self.worker_task):
                 return False
-            if not self.resume_available:
+            if not self.resume_available and not self._resume_memory_state_unpersisted:
                 self._restore_runtime_snapshot()
-            if not self.resume_available or self.lifecycle_state != "paused":
+            if (not self.resume_available and not self._resume_memory_state_unpersisted
+                    or self.lifecycle_state != "paused"):
                 return False
             self._lifecycle_operation = "resume"
             try:
+                if self._resume_memory_state_unpersisted:
+                    self._save_runtime_snapshot("paused", required=True)
+                    self._resume_memory_state_unpersisted = False
+                    self.resume_available = True
                 if self._set_active_windows(self.get_active_windows()):
                     self._save_runtime_snapshot()
                 generation = self._next_lifecycle_generation()
@@ -1226,6 +1271,16 @@ class TaskCenter:
         if self.is_maintenance_target(node.key):
             return
         scheduler_mode = active_window.mode if active_window else self.scheduler.modes.get("Run")
+        if (node.status and node.run_source == "manual" and self.admission.is_intercepted(node.key)
+                and running_by_core is not None and node.core_id in running_by_core
+                and node.node_id not in running_by_core[node.core_id]
+                and not self._within_running_list_sync_grace(node, sampled_at, seconds=DRAIN_SYNC_GRACE_SECONDS)):
+            actor = self._actor_for(node.key)
+            if (actor.state_version == expected_state_version and actor.current_action is None
+                    and self.admission.confirm_sampled_idle(node.key)):
+                actor.reset_after_quitall()
+                self._confirm_node_quit(node)
+            return
         if node.status and self._should_stop_for_policy(node, active_window):
             if node.run_source == "manual" and self.admission.is_intercepted(node.key):
                 return
@@ -1324,8 +1379,12 @@ class TaskCenter:
             if node.need_quit or node.need_reboot or node.key in self._pending_window_exit_stops:
                 continue
             elapsed_seconds = int((now - node.run_action_epoch_started_at).total_seconds())
+            action_epoch = node.run_action_epoch_started_at
             for due_action in self._due_active_task_actions(node, elapsed_seconds):
-                await self._execute_active_task_action(node, due_action, elapsed_seconds)
+                if (self.nodes.get(node.key) is not node or node.key in self.node_tombstones
+                        or not node.status or node.run_action_epoch_started_at != action_epoch):
+                    break
+                await self._execute_active_task_action(node, due_action, elapsed_seconds, action_epoch)
 
     def _due_active_task_actions(self, node: EmulatorNode, elapsed_seconds: int) -> list[dict[str, Any]]:
         due: list[dict[str, Any]] = []
@@ -1372,7 +1431,11 @@ class TaskCenter:
         node: EmulatorNode,
         due_action: dict[str, Any],
         elapsed_seconds: int,
+        action_epoch: datetime,
     ) -> None:
+        if (self.nodes.get(node.key) is not node or node.key in self.node_tombstones
+                or not node.status or node.run_action_epoch_started_at != action_epoch):
+            return
         action = due_action["action"]
         action_key = str(due_action["action_key"])
         payload = self._node_event_payload(
@@ -1399,9 +1462,15 @@ class TaskCenter:
             if action.get("type") == "invalid":
                 raise ValueError(str(action.get("error") or "invalid active task action"))
             result = await self._actor_for(node.key).ask(NodeEventType.ACTIVE_TASK_ACTION_REQUESTED, action=action)
+            if (self.nodes.get(node.key) is not node or node.key in self.node_tombstones
+                    or not node.status or node.run_action_epoch_started_at != action_epoch):
+                return
             if not result.accepted:
                 return
         except Exception as error:
+            if (self.nodes.get(node.key) is not node or node.key in self.node_tombstones
+                    or not node.status or node.run_action_epoch_started_at != action_epoch):
+                return
             node.run_active_task_results[action_key] = {
                 "status": "failed",
                 "error": str(error),
@@ -1790,7 +1859,46 @@ class TaskCenter:
             stability_event_recorder=self._record_stability_event,
             core_available=self._core_available,
             admission=self.admission,
+            memory_run_context_recorder=self._record_memory_run_context,
         )
+
+    def _record_memory_run_context(self, node: EmulatorNode, outcome: str, plan_id: str | None) -> None:
+        context = node.runtime_metric_context()
+        self._recent_memory_run_contexts[node.key] = {
+            "outcome": outcome if outcome in {"clean_success", "timeout", "reboot", "manual"} else "unknown",
+            "plan_id": plan_id or (context.get("plan_id") if context else None),
+            "recorded_at": time.monotonic(),
+        }
+
+    def record_core_memory_run(self, core_id: str, payload: dict[str, Any]) -> bool:
+        if (not isinstance(payload, dict) or type(payload.get("node_id")) is not int or payload["node_id"] < 0
+                or type(payload.get("log_mtime_ns")) is not int):
+            return False
+        key = node_key(core_id, payload["node_id"])
+        now = time.monotonic()
+        context = self._recent_memory_run_contexts.get(key)
+        if context is not None and now - context["recorded_at"] > 120:
+            self._recent_memory_run_contexts.pop(key, None)
+            context = None
+        node = self.nodes.get(key)
+        if context is None and node is not None and node.status:
+            actor = self.actors.get(key)
+            event = actor._current_event if actor is not None else None
+            event_payload = event.payload if event is not None else {}
+            context = {
+                "outcome": "timeout" if event_payload.get("reason") == "timeout" else
+                           "manual" if event_payload.get("event_source") == "manual" else
+                           "reboot" if actor is not None and actor.state.value == "rebooting" else "unknown",
+                "plan_id": (node.runtime_metric_context() or {}).get("plan_id"),
+                "recorded_at": now,
+            }
+        record = {
+            **payload,
+            "core_id": core_id,
+            "outcome": context["outcome"] if context else "unknown",
+            "plan_id": context["plan_id"] if context else None,
+        }
+        return self.metrics.record_vm_memory_run(record)
 
     def _actor_for(self, index: str) -> NodeActor:
         try:
@@ -1805,6 +1913,7 @@ class TaskCenter:
         *,
         expected_state_version: int | None,
         before_ask: Callable[[], None] | None = None,
+        decision_lock_held: bool = False,
         **payload: Any,
     ) -> NodeActionResult | None:
         actor = self._actor_for(node.key)
@@ -1827,6 +1936,15 @@ class TaskCenter:
             if before_ask is not None:
                 before_ask()
             return await actor.ask(event_type, **payload)
+
+        if decision_lock_held:
+            if actor.state_version != expected_state_version:
+                return None
+            if before_ask is not None:
+                before_ask()
+            return await actor.ask(
+                event_type, expected_state_version=expected_state_version, **payload,
+            )
 
         decision_lock = self._node_decision_locks.setdefault(node.key, asyncio.Lock())
         async with decision_lock:
@@ -1956,8 +2074,9 @@ class TaskCenter:
                     pass
                 else:
                     if callable(save_async):
+                        saved_at = snapshot.saved_at
                         def saved() -> None:
-                            self._last_runtime_snapshot_saved_at = snapshot.saved_at
+                            self._last_runtime_snapshot_saved_at = saved_at
 
                         def failed(error: Exception) -> None:
                             self._runtime_snapshot_save_error_count += 1
@@ -2118,6 +2237,7 @@ class TaskCenter:
     def _reset_runtime_tracking(self) -> None:
         self._pending_window_exit_stops.clear()
         self._window_metric_recovery_blocked.clear()
+        self._resume_memory_state_unpersisted = False
         for key in self.window_node_next_cycles.keys() | set(self.current_window_keys):
             self._window_progress_generation[key] = self._window_progress_generation.get(key, 0) + 1
         self.current_window = None
@@ -2149,11 +2269,18 @@ class TaskCenter:
         parsed = dict(state)
         parsed.setdefault("run_window_key", None)
         parsed.setdefault("run_occurrence_date", None)
+        parsed.setdefault("relaunch_count", 0)
+        parsed.setdefault("accumulated_run_seconds", 0.0)
+        parsed.setdefault("core_auto_reboot_count", 0)
+        parsed.setdefault("core_auto_reboot_run_identity", None)
+        parsed.setdefault("core_auto_reboot_last_at", None)
+        parsed.setdefault("core_auto_reboot_fused", False)
         parsed.pop("config_tombstone", None)
         parsed.pop("config_tombstone_requires_quit", None)
         for key in (
             "death_time", "last_screen_time", "last_end_time", "last_reboot_time",
             "run_action_epoch_started_at", "need_quit_detected_at",
+            "relaunch_backoff_until", "initial_death_time", "core_auto_reboot_last_at",
         ):
             value = parsed.get(key)
             if isinstance(value, str) and value:
@@ -2906,10 +3033,13 @@ class TaskCenter:
             return blocked
         if self._admission_resample or self.admission.needs_initial_sample():
             await self._running_indexes_by_core()
+        if can_dispatch is not None and not can_dispatch():
+            return False
         payload: dict[str, Any] = {
             "death_time": death_time,
             "mode": mode,
             "run_source": "manual",
+            "can_dispatch": can_dispatch,
         }
         if plan is not None:
             event_payload = self._node_event_payload(node, plan=plan, source="scheduler", reason="scheduler_launch", mode=Mode.Run)
@@ -2968,7 +3098,13 @@ class TaskCenter:
         *,
         expected_state_version: int | None = None,
     ) -> bool:
-        if self._config_guard_in_backoff(node.key) or self.admission.launch_block(node.key):
+        def below_relaunch_limit() -> bool:
+            return node.relaunch_count < MAX_RELAUNCH_PER_RUN and (
+                node.relaunch_backoff_until is None or datetime.now() >= node.relaunch_backoff_until
+            )
+
+        if (not below_relaunch_limit() or self._config_guard_in_backoff(node.key)
+                or self.admission.launch_block(node.key)):
             return False
         confirmed = await self._running_indexes_by_core()
         if (node.core_id not in confirmed or node.node_id in confirmed[node.core_id]
@@ -2997,11 +3133,31 @@ class TaskCenter:
             }
         if active_window is not None:
             payload.update(self._launch_window_payload(node, active_window, keep_context=plan is not None))
-        if preserved_death_time is not None:
-            window_is_current = payload.get("can_dispatch")
-            payload["can_dispatch"] = lambda: datetime.now() < preserved_death_time and (
-                window_is_current is None or window_is_current()
-            )
+        window_is_current = payload.get("can_dispatch")
+        payload["can_dispatch"] = lambda: (
+            self.nodes.get(node.key) is node and node.key not in self.node_tombstones
+            and below_relaunch_limit()
+            and (preserved_death_time is None or datetime.now() < preserved_death_time)
+            and (window_is_current is None or window_is_current())
+        )
+        confirm_window = payload.get("on_confirmed")
+
+        def confirmed_relaunch() -> None:
+            node.relaunch_backoff_until = datetime.now() + timedelta(seconds=RELAUNCH_BACKOFF_SECONDS[node.relaunch_count])
+            node.relaunch_count += 1
+            if node.relaunch_count == MAX_RELAUNCH_PER_RUN:
+                node.health_status = "critical"
+                self._emit_node_operational_event(
+                    node, action="scheduler_relaunch_limit_reached",
+                    message=f"node {node.key} reached relaunch limit ({MAX_RELAUNCH_PER_RUN})",
+                    severity="warning", payload=event_payload,
+                )
+            if confirm_window is not None:
+                confirm_window()
+            else:
+                self._save_runtime_snapshot()
+
+        payload["on_confirmed"] = confirmed_relaunch
         event_payload = self._node_event_payload(node, source="scheduler", reason="unexpected_stopped", mode=Mode.Run_Patch)
         requested_severity = self._scheduler_restart_request_severity(node.core_id)
         try:
@@ -3029,8 +3185,6 @@ class TaskCenter:
             raise
         if result is None or not result.accepted:
             return False
-        if "on_confirmed" not in payload:
-            self._save_runtime_snapshot()
         return True
 
     async def _quit_unexpected_running_node(
@@ -3196,16 +3350,32 @@ class TaskCenter:
         *,
         max_auto_reboots_per_run: int = 2,
         cooldown_seconds: float = 30.0,
+        _retry: bool = False,
     ) -> bool:
         key = node_key(core_id, int(node_id))
         node = self.nodes.get(key)
         if node is None:
             return False
+        generation, start_times = self._lifecycle_generation, node.start_times
+        actor = self._actor_for(key)
+        expected_state_version = actor.state_version
+
+        def can_dispatch() -> bool:
+            return (
+                self._lifecycle_generation == generation
+                and self.lifecycle_state == "running" and not self.stop_requested
+                and self.nodes.get(key) is node and key not in self.node_tombstones
+                and node.status and node.start_times == start_times
+                and not node.need_quit and node.need_quit_detected_at is None
+                and key not in self._pending_window_exit_stops
+                and (node.death_time is None or datetime.now() < node.death_time)
+            )
+
         decision_lock = self._node_decision_locks.setdefault(key, asyncio.Lock())
         async with decision_lock:
-            if not node.status or self._config_guard_in_backoff(key):
+            if (actor.state_version != expected_state_version or not can_dispatch() or self._config_guard_in_backoff(key)
+                    or (key in self._core_auto_reboot_retries and not _retry)):
                 return False
-            actor = self._actor_for(key)
             if actor.state in {NodeState.STOPPING, NodeState.REBOOTING, NodeState.STARTING}:
                 return False
             if node.run_source == "manual":
@@ -3222,16 +3392,23 @@ class TaskCenter:
                     ),
                 )
                 return False
-            now_mono = time.monotonic()
-            prev_start, prev_count, prev_at = self._core_auto_reboot_state.get(key, (None, 0, 0.0))
-            if prev_start != node.start_times:
-                prev_count = 0
-                prev_at = 0.0
-            if prev_at > 0.0 and now_mono - prev_at < max(0.0, float(cooldown_seconds)):
+            now = datetime.now()
+            run_clock = node.initial_death_time or node.death_time
+            run_identity = run_clock.isoformat() if run_clock is not None else (
+                f"{start_times:.6f}" if start_times is not None else None
+            )
+            prev_run = node.core_auto_reboot_run_identity
+            prev_count = node.core_auto_reboot_count if prev_run == run_identity else 0
+            prev_at = node.core_auto_reboot_last_at if prev_run == run_identity else None
+            if prev_at is not None and (now - prev_at).total_seconds() < max(0.0, float(cooldown_seconds)):
                 return False
             limit = max(1, int(max_auto_reboots_per_run))
             if prev_count >= limit:
+                node.core_auto_reboot_run_identity = run_identity
+                node.core_auto_reboot_count = prev_count
+                node.core_auto_reboot_fused = True
                 node.health_status = "critical"
+                self._save_runtime_snapshot()
                 self._emit_node_operational_event(
                     node,
                     action="auto_reboot_limit_reached",
@@ -3252,7 +3429,11 @@ class TaskCenter:
                     ),
                 )
                 return False
-            self._core_auto_reboot_state[key] = (node.start_times, prev_count + 1, now_mono)
+            node.core_auto_reboot_run_identity = run_identity
+            node.core_auto_reboot_count = prev_count + 1
+            node.core_auto_reboot_last_at = now
+            node.core_auto_reboot_fused = False
+            self._save_runtime_snapshot()
             self._emit_node_operational_event(
                 node,
                 action="core_auto_reboot",
@@ -3277,12 +3458,35 @@ class TaskCenter:
                     Mode.ReBoot,
                     event_source="scheduler",
                     reason=reason,
+                    expected_state_version=expected_state_version,
+                    decision_lock_held=True,
+                    can_dispatch=can_dispatch,
                 )
-            except Exception:
-                self._core_auto_reboot_state[key] = (node.start_times, prev_count, now_mono)
+            except (Exception, asyncio.CancelledError):
+                node.core_auto_reboot_count = prev_count
+                node.core_auto_reboot_last_at = prev_at
+                self._save_runtime_snapshot()
                 raise
             if outcome is not True:
-                self._core_auto_reboot_state[key] = (node.start_times, prev_count, now_mono)
+                node.core_auto_reboot_count = prev_count
+                node.core_auto_reboot_last_at = prev_at
+                self._save_runtime_snapshot()
+                if isinstance(outcome, LaunchDeferred) and not _retry and can_dispatch():
+                    async def retry() -> None:
+                        await asyncio.sleep(CORE_REBOOT_RETRY_SECONDS)
+                        if can_dispatch():
+                            try:
+                                await self.handle_core_node_reboot_request(
+                                    core_id, node_id, reason, detail, _retry=True,
+                                    max_auto_reboots_per_run=max_auto_reboots_per_run,
+                                    cooldown_seconds=cooldown_seconds,
+                                )
+                            except Exception as error:
+                                log.warning(f"node {key} delayed Core reboot failed: {error}")
+
+                    task = asyncio.create_task(retry())
+                    self._core_auto_reboot_retries[key] = task
+                    task.add_done_callback(lambda _: self._core_auto_reboot_retries.pop(key))
                 return False
             return True
 
@@ -3294,12 +3498,16 @@ class TaskCenter:
         event_source: str = "manual",
         reason: str | None = None,
         expected_state_version: int | None = None,
-        refresh_sample: bool = False,
+        decision_lock_held: bool = False,
+        can_dispatch: Callable[[], bool] | None = None,
+        sample_refreshed: bool = False,
     ) -> bool | LaunchDeferred:
         if event_source == "scheduler" and self._config_guard_in_backoff(node.key):
             return False
-        if (refresh_sample or not node.status) and not self.admission.launch_block(node.key):
+        if not sample_refreshed and not node.status and not self.admission.launch_block(node.key):
             await self._running_indexes_by_core()
+        if can_dispatch is not None and not can_dispatch():
+            return False
         event_payload = self._node_event_payload(node, source=event_source, reason=reason, mode=mode)
         before_ask = None
         if event_source == "scheduler":
@@ -3315,10 +3523,12 @@ class TaskCenter:
                 node,
                 NodeEventType.REBOOT_REQUESTED,
                 expected_state_version=expected_state_version,
+                decision_lock_held=decision_lock_held,
                 before_ask=before_ask,
                 mode=mode,
                 event_source=event_source,
                 reason=reason,
+                can_dispatch=can_dispatch,
                 proxy_route_snapshot=(
                     self._proxy_route_snapshot(node)
                     if event_source == "scheduler" and reason in {"detection_reboot", "script_login_network_error"}
@@ -3752,6 +3962,8 @@ class TaskCenter:
                 realtime.append((80, f"最近断联 {connection_error_count} 次"))
         if node.need_reboot:
             realtime.append((85, "等待重启"))
+        if node.core_auto_reboot_fused:
+            realtime.append((95, "Core 自动重启已熔断"))
         if (warning := node.screenshot_warn or 0) > 0:
             realtime.append((85 if warning >= 2 else 45, f"卡死警告分 {warning}"))
         if node.status and node.death_time:

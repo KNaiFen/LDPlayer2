@@ -1,10 +1,12 @@
 import React, { useState } from "react";
 import { AlertTriangle, X } from "lucide-react";
 import type { ProxyEgressStatus, ProxyReleaseEgressPayload } from "../../types";
-import { ConfirmModal, ModalShell } from "../shared/ui";
+import { ModalShell } from "../shared/ui";
 import {
   buildDisableEgressPayload,
   DISABLE_DURATION_PRESETS,
+  formatReceiverTransportLabel,
+  formatReceiverTransportTag,
   formatRestartFieldLabel,
   maskIpsInText,
   maskProxyHost,
@@ -91,12 +93,16 @@ export function RestartGatewayConfirmModal({
 export function DisableEgressModal({
   egress,
   privacyMode = false,
+  error = "",
+  onClearError,
   busy,
   onCancel,
   onConfirm,
 }: {
   egress: ProxyEgressStatus;
   privacyMode?: boolean;
+  error?: string;
+  onClearError?: () => void;
   busy: boolean;
   onCancel: () => void;
   onConfirm: (payload: { duration_seconds?: number | null; reason?: string }) => void;
@@ -105,6 +111,7 @@ export function DisableEgressModal({
   const [customMinutes, setCustomMinutes] = useState("30");
   const [reason, setReason] = useState("");
   const [localError, setLocalError] = useState("");
+  const displayError = localError || (error ? maskIpsInText(error, privacyMode) : "");
 
   function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
@@ -114,6 +121,7 @@ export function DisableEgressModal({
       return;
     }
     setLocalError("");
+    onClearError?.();
     onConfirm(built.payload);
   }
 
@@ -141,6 +149,7 @@ export function DisableEgressModal({
                 onClick={() => {
                   setPreset(item.id);
                   setLocalError("");
+                  onClearError?.();
                 }}
                 disabled={busy}
               >
@@ -160,6 +169,7 @@ export function DisableEgressModal({
               onChange={(event) => {
                 setCustomMinutes(event.target.value);
                 setLocalError("");
+                onClearError?.();
               }}
               disabled={busy}
               data-modal-focus
@@ -173,12 +183,15 @@ export function DisableEgressModal({
             maxLength={1024}
             value={reason}
             placeholder="例如：上游链路抖动，临时摘除排查"
-            onChange={(event) => setReason(event.target.value)}
+            onChange={(event) => {
+              setReason(event.target.value);
+              if (error) onClearError?.();
+            }}
             disabled={busy}
             data-modal-focus={preset !== "custom" ? true : undefined}
           />
         </label>
-        {localError && <div className="form-error">{localError}</div>}
+        {displayError && <div className="form-error" role="alert">{displayError}</div>}
         <div className="button-row confirm-actions">
           <button className="secondary-button" type="button" onClick={onCancel} disabled={busy}>取消</button>
           <button className="dark-button" type="submit" disabled={busy}>
@@ -193,12 +206,16 @@ export function DisableEgressModal({
 export function ReleaseEgressModal({
   egress,
   privacyMode = false,
+  error = "",
+  onClearError,
   busy,
   onCancel,
   onConfirm,
 }: {
   egress: ProxyEgressStatus;
   privacyMode?: boolean;
+  error?: string;
+  onClearError?: () => void;
   busy: boolean;
   onCancel: () => void;
   onConfirm: (payload: ProxyReleaseEgressPayload) => void;
@@ -206,9 +223,11 @@ export function ReleaseEgressModal({
   const [target, setTarget] = useState<"manual" | "auto" | "all">(() => resolveReleaseDefaultTarget(egress));
   const [reason, setReason] = useState("");
   const bothDisabled = egress.manual_disabled && egress.auto_disabled;
+  const displayError = error ? maskIpsInText(error, privacyMode) : "";
 
   function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
+    onClearError?.();
     onConfirm({ target, reason: reason.trim() });
   }
 
@@ -238,7 +257,10 @@ export function ReleaseEgressModal({
                   type="button"
                   className={target === option.value ? "active" : ""}
                   aria-pressed={target === option.value}
-                  onClick={() => setTarget(option.value)}
+                  onClick={() => {
+                    setTarget(option.value);
+                    if (error) onClearError?.();
+                  }}
                   disabled={busy}
                 >
                   {option.label}
@@ -259,11 +281,15 @@ export function ReleaseEgressModal({
             maxLength={1024}
             value={reason}
             placeholder="例如：链路验证已恢复"
-            onChange={(event) => setReason(event.target.value)}
+            onChange={(event) => {
+              setReason(event.target.value);
+              if (error) onClearError?.();
+            }}
             disabled={busy}
             data-modal-focus
           />
         </label>
+        {displayError && <div className="form-error" role="alert">{displayError}</div>}
         <div className="button-row confirm-actions">
           <button className="secondary-button" type="button" onClick={onCancel} disabled={busy}>取消</button>
           <button className="primary-button" type="submit" disabled={busy}>
@@ -278,36 +304,64 @@ export function ReleaseEgressModal({
 export function ExportReceiverConfirmModal({
   receiver,
   privacyMode,
+  error = "",
   busy,
   onCancel,
   onConfirm,
 }: {
   receiver: ProxyReceiverDisplayRow;
   privacyMode: boolean;
+  error?: string;
   busy: boolean;
   onCancel: () => void;
   onConfirm: () => void;
 }) {
   const maskedName = maskIpsInText(receiver.name, privacyMode);
+  const transportLabel = formatReceiverTransportLabel(receiver.transport);
+  const transportTag = formatReceiverTransportTag(receiver.transport);
+  const displayError = error ? maskIpsInText(error, privacyMode) : "";
+
   return (
-    <ConfirmModal
-      title={`确认下载 ${maskedName} VPS 配置？`}
-      confirmText="下载配置"
-      busy={busy}
-      onCancel={onCancel}
-      onConfirm={onConfirm}
-      body={(
+    <ModalShell
+      className="small"
+      backdropClassName={`confirm-modal-backdrop ${privacyMode ? "privacy-mode" : ""}`.trim()}
+      onClose={() => { if (!busy) onCancel(); }}
+    >
+      <div className="modal-header">
+        <div>
+          <h2>{`确认下载 ${maskedName} VPS 配置？`}</h2>
+        </div>
+        <button className="icon-button" type="button" title="关闭" aria-label="关闭" onClick={onCancel} disabled={busy}>
+          <X size={18} />
+        </button>
+      </div>
+      <div className="modal-warning">
         <div className="action-impact-body">
           <p>导出的 JSON 文件包含该 Receiver 的明文 DDNS Token，仅限直接拷贝至对应 VPS 部署，前端不会缓存或展示该凭据。</p>
           <div className="action-impact-panel">
             <strong>{maskedName} ({receiver.id})</strong>
             <span className="mono">
+              传输模式：{transportLabel}（{transportTag}） · 协议 v{receiver.protocolVersion}
+            </span>
+            <span className="mono">
               主机：{maskProxyHost(receiver.config?.host, privacyMode)} · LAN 端口：{receiver.config?.ddns_api_port_lan ?? "—"} · WAN 端口：{receiver.config?.ddns_api_port_wan ?? "—"}
             </span>
+            {receiver.transport === "tcp" && (
+              <span className="impact-warning warning">
+                纯明文 TCP 无加密，请确保 VPS Receiver 与 Core 已升级到支持 TCP 模式的版本。
+              </span>
+            )}
           </div>
         </div>
-      )}
-    />
+      </div>
+      {displayError && <div className="form-error" role="alert">{displayError}</div>}
+      <div className="button-row confirm-actions">
+        <button className="secondary-button" type="button" data-modal-focus onClick={onCancel} disabled={busy}>取消</button>
+        <button className="dark-button" type="button" onClick={onConfirm} disabled={busy}>
+          {busy ? "处理中..." : "下载配置"}
+        </button>
+      </div>
+    </ModalShell>
   );
 }
 

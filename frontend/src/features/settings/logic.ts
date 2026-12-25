@@ -365,6 +365,7 @@ export function defaultBootFlowConfig(): BootFlowConfig {
     script_trigger_mode: "executor_intent",
     script_auto_confirm_ui: true,
     script_tap_steps: [],
+    guest_memory_trim_enabled: false,
   };
 }
 
@@ -453,6 +454,9 @@ export function normalizeBootFlowConfig(raw?: Partial<BootFlowConfig> | null): B
       ? src.script_auto_confirm_ui
       : defaults.script_auto_confirm_ui,
     script_tap_steps: tapSteps,
+    guest_memory_trim_enabled: typeof src.guest_memory_trim_enabled === "boolean"
+      ? src.guest_memory_trim_enabled
+      : defaults.guest_memory_trim_enabled,
   };
 }
 
@@ -705,6 +709,7 @@ export function defaultCoreOpsConfig(): CoreOpsConfig {
     hide_window_enabled: false,
     graceful_shutdown_enabled: false,
     vm_config_guard_enabled: false,
+    memory_pressure_patrol_enabled: false,
     maintenance_concurrency: 4,
     performance_mode: defaultPerformanceModeConfig(),
     disk_compact_schedule: defaultDiskCompactScheduleConfig(),
@@ -748,6 +753,7 @@ export function normalizeCoreOps(raw?: Partial<CoreOpsConfig> | null): CoreOpsCo
     hide_window_enabled: rawLaunchMode === "hidden",
     graceful_shutdown_enabled: Boolean(raw?.graceful_shutdown_enabled),
     vm_config_guard_enabled: Boolean(raw?.vm_config_guard_enabled),
+    memory_pressure_patrol_enabled: Boolean(raw?.memory_pressure_patrol_enabled),
     maintenance_concurrency: typeof raw?.maintenance_concurrency === "number"
       ? raw.maintenance_concurrency
       : 4,
@@ -800,6 +806,9 @@ export function shouldShowAffinityWarning(
   return Boolean(core.ops?.performance_mode?.enabled) || core.global_settings.fps > 24;
 }
 
+export const RUNTIME_SWITCH_MIXED_CHANGES_NOTICE =
+  "本次确认仅执行性能模式（及配套启动模式）切换，其余未保存修改暂未落盘；切换完成后请留在本页继续保存。";
+
 export function extractPendingRuntimeSwitchInstances(instances: PendingRuntimeSwitchInstance[]): number[] {
   const ids = new Set<number>();
   for (const item of instances) {
@@ -836,12 +845,17 @@ export function parsePendingRuntimeSwitch(payload: unknown): PendingRuntimeSwitc
     const hiddenIdleDelayMs = typeof rawOpts.hidden_idle_delay_ms === "number" && Number.isFinite(rawOpts.hidden_idle_delay_ms)
       ? rawOpts.hidden_idle_delay_ms
       : perfDefaults.hidden_idle_delay_ms;
+    const targetLaunchMode: LaunchMode | undefined = typeof raw.target_launch_mode === "string"
+      && VALID_LAUNCH_MODES.has(raw.target_launch_mode)
+      ? raw.target_launch_mode as LaunchMode
+      : undefined;
     items.push({
       core_id: raw.core_id,
       running_instances: Array.isArray(raw.running_instances)
         ? raw.running_instances as PendingRuntimeSwitchInstance[]
         : [],
       target_enabled: raw.target_enabled,
+      ...(targetLaunchMode ? { target_launch_mode: targetLaunchMode } : {}),
       options: {
         etc_to_bc: Boolean(rawOpts.etc_to_bc),
         downsample_format: fmt,
@@ -856,6 +870,88 @@ export function parsePendingRuntimeSwitch(payload: unknown): PendingRuntimeSwitc
     });
   }
   return items;
+}
+
+export function enrichPendingRuntimeSwitchWithDraft(
+  items: PendingRuntimeSwitchItem[],
+  draft: AppSettingsConfig | null,
+  saved: AppSettingsConfig | null,
+): PendingRuntimeSwitchItem[] {
+  return items.map((item) => {
+    if (item.target_launch_mode && VALID_LAUNCH_MODES.has(item.target_launch_mode)) {
+      return item;
+    }
+    if (item.target_enabled || !draft || !saved) return item;
+    const draftCore = draft.cores.find((core) => core.id === item.core_id);
+    const savedCore = saved.cores.find((core) => core.id === item.core_id);
+    if (!draftCore || !savedCore) return item;
+    const savedOps = normalizeCoreOps(savedCore.ops);
+    const draftOps = normalizeCoreOps(draftCore.ops);
+    if (
+      savedOps.launch_mode === "headless"
+      && (draftOps.launch_mode === "standard" || draftOps.launch_mode === "hidden")
+    ) {
+      return { ...item, target_launch_mode: draftOps.launch_mode };
+    }
+    return item;
+  });
+}
+
+function stripSwitchedFieldsForCompare(
+  config: AppSettingsConfig,
+  switchCoreSet: ReadonlySet<string> | null,
+  includeLaunchModeCoreSet: ReadonlySet<string> | null,
+): AppSettingsConfig {
+  const normalized = normalizeSettingsForCompare(config);
+  normalized.cores = normalized.cores.map((core) => {
+    const coreSwitched = switchCoreSet === null || switchCoreSet.has(core.id);
+    if (!coreSwitched || !core.ops) return core;
+    const ops = { ...core.ops };
+    delete (ops as Partial<CoreOpsConfig>).performance_mode;
+    const launchSwitched = includeLaunchModeCoreSet === null || includeLaunchModeCoreSet.has(core.id);
+    if (launchSwitched) {
+      delete (ops as Partial<CoreOpsConfig>).launch_mode;
+      delete (ops as Partial<CoreOpsConfig>).hide_window_enabled;
+    }
+    return { ...core, ops };
+  });
+  return normalized;
+}
+
+export function hasNonPerformanceSwitchChanges(
+  draft: AppSettingsConfig | null,
+  saved: AppSettingsConfig | null,
+  switchItems?: ReadonlyArray<Pick<PendingRuntimeSwitchItem, "core_id" | "target_launch_mode">> | null,
+): boolean {
+  if (!draft || !saved) return false;
+  if (switchItems && switchItems.length > 0) {
+    const switchCoreSet = new Set(switchItems.map((item) => item.core_id));
+    const launchModeCoreSet = new Set(
+      switchItems
+        .filter((item) => item.target_launch_mode === "standard" || item.target_launch_mode === "hidden" || item.target_launch_mode === "headless")
+        .map((item) => item.core_id),
+    );
+    return !plainValuesEqual(
+      stripSwitchedFieldsForCompare(draft, switchCoreSet, launchModeCoreSet),
+      stripSwitchedFieldsForCompare(saved, switchCoreSet, launchModeCoreSet),
+    );
+  }
+  const normalizedDraft = normalizeSettingsForCompare(draft);
+  const normalizedSaved = normalizeSettingsForCompare(saved);
+  const launchModeCoreSet = new Set<string>();
+  for (const draftCore of normalizedDraft.cores) {
+    const savedCore = normalizedSaved.cores.find((core) => core.id === draftCore.id);
+    if (!savedCore) continue;
+    const savedLaunch = normalizeCoreOps(savedCore.ops).launch_mode;
+    const draftLaunch = normalizeCoreOps(draftCore.ops).launch_mode;
+    if (savedLaunch === "headless" && (draftLaunch === "standard" || draftLaunch === "hidden")) {
+      launchModeCoreSet.add(draftCore.id);
+    }
+  }
+  return !plainValuesEqual(
+    stripSwitchedFieldsForCompare(draft, null, launchModeCoreSet),
+    stripSwitchedFieldsForCompare(saved, null, launchModeCoreSet),
+  );
 }
 
 export function parseRuntimeSwitchJobs(payload: unknown): string[] | null {
@@ -958,16 +1054,28 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function indexIdentifiedArray(items: unknown[]): Map<unknown, Record<string, unknown>> | null {
-  const indexed = new Map<unknown, Record<string, unknown>>();
+function isCredentialFieldPath(path: readonly string[]): boolean {
+  if (path.length === 2 && path[0] === "console" && path[1] === "auth_password") return true;
+  if (path.length === 3 && path[0] === "notifications" && path[1] === "email" && path[2] === "password") return true;
+  if (path.length === 3 && path[0] === "cores" && path[1] === "[]" && path[2] === "token") return true;
+  if (path.length === 4 && path[0] === "proxy" && path[1] === "receivers" && path[2] === "[]" && path[3] === "token") return true;
+  if (path.length === 4 && path[0] === "proxy" && path[1] === "egresses" && path[2] === "[]" && path[3] === "password") return true;
+  if (path.length === 5 && path[0] === "proxy" && path[1] === "cores" && path[3] === "shadowsocks" && path[4] === "password") return true;
+  return false;
+}
+
+function credentialTrimmedEqual(left: unknown, right: unknown): boolean {
+  const normLeft = left === undefined || left === null ? "" : typeof left === "string" ? left.trim() : left;
+  const normRight = right === undefined || right === null ? "" : typeof right === "string" ? right.trim() : right;
+  return normLeft === normRight;
+}
+
+function indexIdentifiedArray(items: unknown[]): Map<string, Record<string, unknown>> | null {
+  const indexed = new Map<string, Record<string, unknown>>();
   for (const item of items) {
     if (!isPlainRecord(item)) return null;
-    const key = Object.prototype.hasOwnProperty.call(item, "id")
-      ? item.id
-      : Object.prototype.hasOwnProperty.call(item, "slot_id")
-        ? item.slot_id
-        : undefined;
-    if (key === undefined || indexed.has(key)) {
+    const key = recordIdentityKey(item);
+    if (key === null || indexed.has(key)) {
       return null;
     }
     indexed.set(key, item);
@@ -975,13 +1083,19 @@ function indexIdentifiedArray(items: unknown[]): Map<unknown, Record<string, unk
   return indexed;
 }
 
-function rebaseIdentifiedArray(saved: unknown[], submitted: unknown[], current: unknown[]): unknown[] | null {
+function rebaseIdentifiedArray(
+  saved: unknown[],
+  submitted: unknown[],
+  current: unknown[],
+  path: readonly string[],
+): unknown[] | null {
   const savedById = indexIdentifiedArray(saved);
   const submittedById = indexIdentifiedArray(submitted);
   const currentById = indexIdentifiedArray(current);
   if (!savedById || !submittedById || !currentById) return null;
 
-  const rebasedById = new Map<unknown, unknown>();
+  const itemPath = [...path, "[]"];
+  const rebasedById = new Map<string, unknown>();
   for (const [id, currentItem] of currentById) {
     if (!submittedById.has(id)) {
       rebasedById.set(id, cloneRebaseValue(currentItem));
@@ -994,7 +1108,7 @@ function rebaseIdentifiedArray(saved: unknown[], submitted: unknown[], current: 
       }
       continue;
     }
-    rebasedById.set(id, rebaseSavedValue(savedById.get(id)!, submittedItem, currentItem));
+    rebasedById.set(id, rebaseSavedValue(savedById.get(id)!, submittedItem, currentItem, itemPath));
   }
   for (const [id, savedItem] of savedById) {
     if (!submittedById.has(id) && !currentById.has(id)) {
@@ -1007,7 +1121,7 @@ function rebaseIdentifiedArray(saved: unknown[], submitted: unknown[], current: 
   const primaryOrder = plainValuesEqual(currentIds, submittedIds) ? savedById : currentById;
   const secondaryOrder = primaryOrder === savedById ? currentById : savedById;
   const orderedIds = [...primaryOrder.keys(), ...secondaryOrder.keys()];
-  const emittedIds = new Set<unknown>();
+  const emittedIds = new Set<string>();
   const rebased: unknown[] = [];
   for (const id of orderedIds) {
     if (emittedIds.has(id) || !rebasedById.has(id)) continue;
@@ -1017,10 +1131,14 @@ function rebaseIdentifiedArray(saved: unknown[], submitted: unknown[], current: 
   return rebased;
 }
 
-function rebaseSavedValue(saved: unknown, submitted: unknown, current: unknown): unknown {
+function rebaseSavedValue(saved: unknown, submitted: unknown, current: unknown, path: readonly string[] = []): unknown {
+  if (isCredentialFieldPath(path)) {
+    if (credentialTrimmedEqual(current, submitted)) return cloneRebaseValue(saved, current ?? null);
+    return cloneRebaseValue(current);
+  }
   if (plainValuesEqual(current, submitted)) return cloneRebaseValue(saved, current ?? null);
   if (Array.isArray(saved) && Array.isArray(submitted) && Array.isArray(current)) {
-    return rebaseIdentifiedArray(saved, submitted, current) ?? cloneRebaseValue(current);
+    return rebaseIdentifiedArray(saved, submitted, current, path) ?? cloneRebaseValue(current);
   }
   if (!isPlainRecord(saved) || !isPlainRecord(submitted) || !isPlainRecord(current)) {
     return cloneRebaseValue(current);
@@ -1029,8 +1147,23 @@ function rebaseSavedValue(saved: unknown, submitted: unknown, current: unknown):
   const rebased: Record<string, unknown> = { ...saved };
   const keys = new Set([...Object.keys(submitted), ...Object.keys(current)]);
   for (const key of keys) {
+    const childPath = [...path, key];
     const submittedHasKey = Object.prototype.hasOwnProperty.call(submitted, key);
     const currentHasKey = Object.prototype.hasOwnProperty.call(current, key);
+    if (isCredentialFieldPath(childPath)) {
+      if (credentialTrimmedEqual(current[key], submitted[key])) {
+        if (Object.prototype.hasOwnProperty.call(saved, key) && saved[key] !== undefined) {
+          rebased[key] = cloneRebaseValue(saved[key], current[key] ?? null);
+        } else {
+          delete rebased[key];
+        }
+      } else if (currentHasKey && current[key] !== undefined) {
+        rebased[key] = cloneRebaseValue(current[key]);
+      } else {
+        delete rebased[key];
+      }
+      continue;
+    }
     if (!currentHasKey) {
       if (submittedHasKey) delete rebased[key];
       continue;
@@ -1039,7 +1172,7 @@ function rebaseSavedValue(saved: unknown, submitted: unknown, current: unknown):
       rebased[key] = cloneRebaseValue(current[key]);
       continue;
     }
-    const nextValue = rebaseSavedValue(saved[key], submitted[key], current[key]);
+    const nextValue = rebaseSavedValue(saved[key], submitted[key], current[key], childPath);
     if (nextValue === undefined) {
       delete rebased[key];
     } else {
@@ -1050,7 +1183,7 @@ function rebaseSavedValue(saved: unknown, submitted: unknown, current: unknown):
 }
 
 export function rebaseSettingsDraftAfterSave<T>(saved: T, submitted: T, current: T): T {
-  return rebaseSavedValue(saved, submitted, current) as T;
+  return rebaseSavedValue(saved, submitted, current, []) as T;
 }
 
 export function clearCredentialDraftFields(config: AppSettingsConfig): AppSettingsConfig {
@@ -1640,10 +1773,6 @@ export type SettingsDiffEntry = {
   after: string;
 };
 
-function formatDiffBool(value: unknown): string {
-  return value ? "开启" : "关闭";
-}
-
 function formatDiffScalar(value: unknown): string {
   if (value === null || value === undefined || value === "") return "空";
   if (typeof value === "boolean") return value ? "开启" : "关闭";
@@ -1655,16 +1784,93 @@ function formatDiffScalar(value: unknown): string {
   }
 }
 
+const CORE_OPS_SCALAR_DIFF_LABELS: ReadonlyArray<[string, string]> = [
+  ["vm_config_guard_enabled", "启动前配置守护（严格模式）"],
+  ["memory_pressure_patrol_enabled", "巡检顺带内存压力预警"],
+  ["graceful_shutdown_enabled", "优雅退场"],
+  ["launch_mode", "启动形态"],
+  ["hide_window_enabled", "隐身窗口"],
+  ["maintenance_concurrency", "维护并发上限"],
+  ["toolkit_dir", "工具包目录"],
+];
+
+const CORE_PERF_DIFF_LABELS: ReadonlyArray<[string, string]> = [
+  ["enabled", "性能优化模式"],
+  ["etc_to_bc", "ETC 转 BC 纹理"],
+  ["downsample_format", "降采样格式"],
+  ["skip_minimized_present", "最小化跳过 Present"],
+  ["tune_running", "运行中异步调优"],
+  ["allow_third_party_layers", "允许第三方 Vulkan 层"],
+  ["affinity_mode", "运行中亲和模式"],
+  ["hidden_active_fps", "隐藏态活跃帧率"],
+  ["hidden_idle_fps", "隐藏态静置帧率"],
+  ["hidden_idle_delay_ms", "隐藏态静置延时"],
+];
+
+const CORE_BOOT_FLOW_DIFF_LABELS: ReadonlyArray<[string, string]> = [
+  ["mode", "开机启动流程模式"],
+  ["guest_memory_trim_enabled", "开机 ROOT 内存轻量化"],
+  ["proxy_enabled", "托管开机启用代理"],
+  ["proxy_connect_mode", "代理连接方式"],
+  ["proxy_verify_vpn", "校验 tun0 在线"],
+  ["executor_enabled", "托管开机启用执行器"],
+  ["game_wait_mode", "游戏就绪判定方式"],
+  ["game_wait_seconds", "游戏定时等待秒数"],
+  ["script_trigger_mode", "脚本触发方式"],
+  ["script_auto_confirm_ui", "自动确认脚本弹窗"],
+];
+
+const CORE_OPS_DIFF_LABEL_MAP = new Map<string, string>([
+  ...CORE_OPS_SCALAR_DIFF_LABELS.map(([key, label]): [string, string] => [`ops.${key}`, label]),
+  ...CORE_PERF_DIFF_LABELS.map(([key, label]): [string, string] => [`ops.performance_mode.${key}`, `性能模式 · ${label}`]),
+  ...CORE_BOOT_FLOW_DIFF_LABELS.map(([key, label]): [string, string] => [`ops.boot_flow.${key}`, `托管开机 · ${label}`]),
+]);
+
 export function formatSettingsDiffPathLabel(path: string): string {
-  const dottedCoreGuard = /^cores\.([^.]+)\.ops\.vm_config_guard_enabled$/.exec(path);
-  if (dottedCoreGuard) {
-    return `核心 ${dottedCoreGuard[1]} · 启动前配置守护（严格模式）`;
+  const dottedCoreOps = /^cores\.([^.]+)\.(ops\..+)$/.exec(path);
+  if (dottedCoreOps) {
+    const label = CORE_OPS_DIFF_LABEL_MAP.get(dottedCoreOps[2]);
+    if (label) return `核心 ${dottedCoreOps[1]} · ${label}`;
   }
-  const indexedCoreGuard = /^cores\[(\d+)\]\.ops\.vm_config_guard_enabled$/.exec(path);
-  if (indexedCoreGuard) {
-    return `核心 #${Number(indexedCoreGuard[1]) + 1} · 启动前配置守护（严格模式）`;
+  const indexedCoreOps = /^cores\[(\d+)\]\.(ops\..+)$/.exec(path);
+  if (indexedCoreOps) {
+    const label = CORE_OPS_DIFF_LABEL_MAP.get(indexedCoreOps[2]);
+    if (label) return `核心 #${Number(indexedCoreOps[1]) + 1} · ${label}`;
   }
   return path;
+}
+
+function diffRecordFields(
+  entries: SettingsDiffEntry[],
+  coreId: string,
+  prefix: string,
+  beforeObj: Record<string, unknown>,
+  afterObj: Record<string, unknown>,
+  fields: ReadonlyArray<[string, string]>,
+  labelPrefix = "",
+): Set<string> {
+  const handled = new Set<string>();
+  for (const [key, label] of fields) {
+    handled.add(key);
+    const bVal = beforeObj[key];
+    const aVal = afterObj[key];
+    if (JSON.stringify(bVal) === JSON.stringify(aVal)) continue;
+    entries.push({
+      key: `cores.${coreId}.${prefix}.${key}`,
+      label: `核心 ${coreId} · ${labelPrefix}${label}`,
+      before: formatDiffScalar(bVal),
+      after: formatDiffScalar(aVal),
+    });
+  }
+  return handled;
+}
+
+function stripHandledKeys(obj: Record<string, unknown>, handled: ReadonlySet<string>): Record<string, unknown> {
+  const rest: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (!handled.has(key)) rest[key] = value;
+  }
+  return rest;
 }
 
 export function formatSettingsDiffEntries(
@@ -1681,36 +1887,95 @@ export function formatSettingsDiffEntries(
       for (const item of change.after) {
         if (isPlainRecord(item) && typeof item.id === "string") afterById.set(item.id, item);
       }
-      let expandedGuardOnly = beforeById.size === afterById.size && beforeById.size > 0;
-      const guardEntries: SettingsDiffEntry[] = [];
-      let hasOtherCoreChange = false;
+      const sameCoreSet = beforeById.size === afterById.size && beforeById.size > 0;
+      const expandedEntries: SettingsDiffEntry[] = [];
+      let hasOtherCoreChange = !sameCoreSet;
       for (const [id, afterCore] of afterById) {
         const beforeCore = beforeById.get(id);
         if (!beforeCore) {
-          expandedGuardOnly = false;
+          hasOtherCoreChange = true;
           continue;
         }
         const beforeOps = isPlainRecord(beforeCore.ops) ? beforeCore.ops : {};
         const afterOps = isPlainRecord(afterCore.ops) ? afterCore.ops : {};
-        const beforeGuard = Boolean(beforeOps.vm_config_guard_enabled);
-        const afterGuard = Boolean(afterOps.vm_config_guard_enabled);
-        if (beforeGuard !== afterGuard) {
-          guardEntries.push({
-            key: `cores.${id}.ops.vm_config_guard_enabled`,
-            label: `核心 ${id} · 启动前配置守护（严格模式）`,
-            before: formatDiffBool(beforeGuard),
-            after: formatDiffBool(afterGuard),
+
+        const handledOps = diffRecordFields(
+          expandedEntries,
+          id,
+          "ops",
+          beforeOps,
+          afterOps,
+          CORE_OPS_SCALAR_DIFF_LABELS,
+        );
+
+        const beforePerf = isPlainRecord(beforeOps.performance_mode) ? beforeOps.performance_mode : {};
+        const afterPerf = isPlainRecord(afterOps.performance_mode) ? afterOps.performance_mode : {};
+        const handledPerf = diffRecordFields(
+          expandedEntries,
+          id,
+          "ops.performance_mode",
+          beforePerf,
+          afterPerf,
+          CORE_PERF_DIFF_LABELS,
+          "性能模式 · ",
+        );
+
+        const beforeBoot = isPlainRecord(beforeOps.boot_flow) ? beforeOps.boot_flow : {};
+        const afterBoot = isPlainRecord(afterOps.boot_flow) ? afterOps.boot_flow : {};
+        const handledBoot = diffRecordFields(
+          expandedEntries,
+          id,
+          "ops.boot_flow",
+          beforeBoot,
+          afterBoot,
+          CORE_BOOT_FLOW_DIFF_LABELS,
+          "托管开机 · ",
+        );
+
+        // Also surface any other changed boot_flow fields not in the label list.
+        for (const key of new Set([...Object.keys(beforeBoot), ...Object.keys(afterBoot)])) {
+          if (handledBoot.has(key)) continue;
+          const bVal = beforeBoot[key];
+          const aVal = afterBoot[key];
+          if (JSON.stringify(bVal) === JSON.stringify(aVal)) continue;
+          expandedEntries.push({
+            key: `cores.${id}.ops.boot_flow.${key}`,
+            label: `核心 ${id} · 托管开机 · ${key}`,
+            before: formatDiffScalar(bVal),
+            after: formatDiffScalar(aVal),
           });
+          handledBoot.add(key);
         }
-        const strippedBefore = { ...beforeCore, ops: { ...beforeOps, vm_config_guard_enabled: false } };
-        const strippedAfter = { ...afterCore, ops: { ...afterOps, vm_config_guard_enabled: false } };
-        if (JSON.stringify(strippedBefore) !== JSON.stringify(strippedAfter)) {
+
+        const strippedBeforeOps = stripHandledKeys(beforeOps, new Set([...handledOps, "performance_mode", "boot_flow"]));
+        const strippedAfterOps = stripHandledKeys(afterOps, new Set([...handledOps, "performance_mode", "boot_flow"]));
+        const strippedBeforePerf = stripHandledKeys(beforePerf, handledPerf);
+        const strippedAfterPerf = stripHandledKeys(afterPerf, handledPerf);
+        const strippedBeforeBoot = stripHandledKeys(beforeBoot, handledBoot);
+        const strippedAfterBoot = stripHandledKeys(afterBoot, handledBoot);
+        const strippedBeforeCore = {
+          ...beforeCore,
+          ops: {
+            ...strippedBeforeOps,
+            ...(Object.keys(strippedBeforePerf).length > 0 ? { performance_mode: strippedBeforePerf } : {}),
+            ...(Object.keys(strippedBeforeBoot).length > 0 ? { boot_flow: strippedBeforeBoot } : {}),
+          },
+        };
+        const strippedAfterCore = {
+          ...afterCore,
+          ops: {
+            ...strippedAfterOps,
+            ...(Object.keys(strippedAfterPerf).length > 0 ? { performance_mode: strippedAfterPerf } : {}),
+            ...(Object.keys(strippedAfterBoot).length > 0 ? { boot_flow: strippedAfterBoot } : {}),
+          },
+        };
+        if (JSON.stringify(strippedBeforeCore) !== JSON.stringify(strippedAfterCore)) {
           hasOtherCoreChange = true;
         }
       }
-      if (guardEntries.length > 0) {
-        entries.push(...guardEntries);
-        if (expandedGuardOnly && !hasOtherCoreChange) {
+      if (expandedEntries.length > 0) {
+        entries.push(...expandedEntries);
+        if (!hasOtherCoreChange) {
           continue;
         }
         entries.push({

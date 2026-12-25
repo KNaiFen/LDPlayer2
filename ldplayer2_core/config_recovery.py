@@ -155,7 +155,7 @@ def atomic_write_bytes(path: str | Path, data: bytes) -> None:
                 pass
         try:
             temporary_path.unlink(missing_ok=True)
-        except OSError:
+        except Exception:
             pass
         raise
 
@@ -178,8 +178,22 @@ def write_json_with_last_good(
     primary = Path(primary_path)
     last_good = last_good_config_path(primary)
     data = serialize_json(raw)
+    try:
+        old_last_good = last_good.read_bytes()
+    except FileNotFoundError:
+        old_last_good = None
     last_good_changed = atomic_write_bytes_if_changed(last_good, data)
-    atomic_write_bytes(primary, data)
+    try:
+        atomic_write_bytes(primary, data)
+    except BaseException:
+        try:
+            if old_last_good is None:
+                last_good.unlink(missing_ok=True)
+            else:
+                atomic_write_bytes(last_good, old_last_good)
+        except OSError:
+            pass
+        raise
     return ConfigPersistenceResult(
         primary_path=primary,
         last_good_path=last_good,

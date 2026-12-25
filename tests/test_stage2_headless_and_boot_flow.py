@@ -330,6 +330,27 @@ class HeadlessRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("--delete", args[0])
         self.assertFalse(load_states(self.work))
 
+    async def test_windowed_shutdown_and_direct_reboot_collect_memory_log(self):
+        self.ops = CoreOpsConfig()
+        active = LDPlayerProcessRecord(1, "vm1", True, 11, 12)
+        idle = LDPlayerProcessRecord(1, "vm1", False, None, None)
+        summary = SimpleNamespace(log_mtime_ns=8)
+        callback = Mock()
+        self.runtime.on_vm_memory_log = callback
+        self.runtime.processes = AsyncMock(return_value=[])
+        with patch("ldplayer2_core.ld5_runtime.call_fresh_list2", new=AsyncMock(
+            side_effect=[{1: active}, {1: idle}],
+        )), patch("ldplayer2_core.ld5_runtime.find_best_vbox_log_summary", return_value=summary):
+            await self.runtime.shutdown(1)
+        callback.assert_called_once_with(1, summary)
+
+        callback.reset_mock()
+        self.runtime.is_headless_instance = AsyncMock(return_value=False)
+        self.runtime._launch_locked = AsyncMock(return_value="rebooted")
+        with patch("ldplayer2_core.ld5_runtime.find_best_vbox_log_summary", return_value=summary):
+            self.assertEqual(await self.runtime.reboot(2), "rebooted")
+        callback.assert_called_once_with(2, summary)
+
     async def test_headless_tune_uses_host_tuner_directly(self):
         self.ops = replace(self.ops, performance_mode=PerformanceModeConfig(enabled=True, tune_running=True,
                                                                               affinity_mode="ccd"))
@@ -455,6 +476,67 @@ class HeadlessRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
 
 class BootFlowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_tun0_unknown_is_never_toggled_and_reconnect_can_confirm_up(self):
+        offline = CommandExecutionError("ADB failed", stderr="error: device offline")
+        for probes, ok, toggles, reconnects in (
+            ([TimeoutError(), offline, offline], False, 0, 2),
+            ([offline, "tun0: UP"], True, 0, 1),
+            ([CommandExecutionError("ip failed", stderr='Device "tun0" does not exist.'), offline,
+              "tun0: UP"], True, 1, 1),
+        ):
+            with self.subTest(ok=ok, toggles=toggles):
+                values = iter(probes)
+                calls = []
+
+                async def run(argv, **kwargs):
+                    calls.append(argv)
+                    if argv[-2:] == ["getprop", "sys.boot_completed"]:
+                        return "1"
+                    if argv[-4:] == ["ip", "link", "show", "tun0"]:
+                        value = next(values)
+                        if isinstance(value, Exception):
+                            raise value
+                        return value
+                    return ""
+
+                flow = parse_boot_flow({"mode": "managed", "proxy_enabled": True, "proxy_verify_vpn": True,
+                                        "executor_enabled": False, "game_package": ""})
+                result = await BootFlowRunner("adb.exe", run=run, sleep=AsyncMock()).run_for_node(0, flow)
+                self.assertEqual(result["ok"], ok)
+                self.assertEqual(sum("QuickToggleShortcut" in str(call) for call in calls), toggles)
+                self.assertEqual(sum("disconnect" in call for call in calls), reconnects)
+                if not ok:
+                    self.assertTrue(result["retryable"])
+                    self.assertIn("ADB 通信异常", result["error"])
+
+    async def test_vpn_verify_deadline_bounds_persistent_offline(self):
+        tick = [0]
+        probes, toggles = 0, 0
+
+        async def sleep(seconds):
+            tick[0] += seconds
+
+        async def run(argv, **kwargs):
+            nonlocal probes, toggles
+            if argv[-2:] == ["getprop", "sys.boot_completed"]:
+                return "1"
+            if argv[-4:] == ["ip", "link", "show", "tun0"]:
+                probes += 1
+                if probes == 1:
+                    return "tun0: DOWN"
+                raise CommandExecutionError("device offline")
+            if "QuickToggleShortcut" in str(argv):
+                toggles += 1
+            return ""
+
+        flow = parse_boot_flow({"mode": "managed", "proxy_enabled": True, "proxy_verify_vpn": True,
+                                "proxy_timeout_seconds": 3})
+        async with asyncio.timeout(1):
+            result = await BootFlowRunner("adb.exe", run=run, sleep=sleep, clock=lambda: tick[0]).run_for_node(0, flow)
+        self.assertFalse(result["ok"])
+        self.assertIn("限定时间", result["error"])
+        self.assertEqual((probes, toggles), (5, 1))
+
     async def test_proxy_up_skips_toggle_and_executor_intent_runs(self):
         calls = []
 
@@ -837,8 +919,98 @@ class BootFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("rm" in cmd and "ldp_signal.json" in cmd[-1] for cmd in adb_cmds))
         agent.close()
 
+    async def test_script_signal_survives_disconnect_and_is_deleted_after_send(self):
+        agent = CoreAgent(test_config(), test_mode=False)
+        self.addCleanup(agent.close)
+        actions = []
+
+        async def run(argv, **kwargs):
+            if "cat" in argv:
+                actions.append("read")
+                return '{"action":"reboot","reason":"login_network_error"}'
+            self.assertIn("rm", argv)
+            actions.append("delete")
+            return ""
+
+        async def send(websocket, message):
+            self.assertIs(websocket, agent._active_websocket)
+            self.assertEqual(message["payload"]["reason"], "script_login_network_error")
+            actions.append("send")
+
+        agent.runtime.run = run
+        agent._send_json = send
+        self.assertFalse(await agent._poll_script_signal_once(37))
+        self.assertEqual(actions, ["read"])
+        agent._active_websocket = object()
+        self.assertTrue(await agent._poll_script_signal_once(37))
+        self.assertEqual(actions, ["read", "read", "send", "delete"])
+
+    async def test_script_signal_retries_delete_without_resending_reboot_request(self):
+        agent = CoreAgent(test_config(), test_mode=False)
+        self.addCleanup(agent.close)
+        actions = []
+        delete_attempts = 0
+        sent = []
+
+        async def run(argv, **kwargs):
+            nonlocal delete_attempts
+            if "cat" in argv:
+                actions.append("read")
+                return '{"action":"reboot","reason":"login_network_error"}'
+            self.assertIn("rm", argv)
+            delete_attempts += 1
+            actions.append("delete")
+            if delete_attempts == 1:
+                raise TimeoutError("rm timed out")
+            return ""
+
+        async def send(_websocket, message):
+            sent.append(message)
+
+        agent.runtime.run = run
+        agent._active_websocket = object()
+        agent._send_json = send
+
+        self.assertFalse(await agent._poll_script_signal_once(37))
+        self.assertEqual(actions, ["read", "delete"])
+        self.assertEqual(len(sent), 1)
+        self.assertIn(37, agent._signal_pending_delete)
+        self.assertTrue(await agent._poll_script_signal_once(37))
+        self.assertEqual(actions, ["read", "delete", "delete"])
+        self.assertEqual(len(sent), 1)
+        self.assertNotIn(37, agent._signal_pending_delete)
+
 
 class SharedRuntimeConsumersTests(unittest.IsolatedAsyncioTestCase):
+    async def test_headless_missing_never_falls_back_to_ld_exe(self):
+        commands = object.__new__(LDPlayerCommandAPI)
+        commands.runtime = SimpleNamespace(ops=lambda: CoreOpsConfig(launch_mode="headless"),
+                                           is_headless_instance=AsyncMock(return_value=False), run=AsyncMock())
+        base = LDPlayerCommandAPI.__mro__[1]
+        for name, args in (("tap", (0, 2, 3)), ("start_app", (0, "com.example.app")),
+                           ("screencap_to_shared_pictures", (0, "shot"))):
+            with self.subTest(name=name), patch.object(base, name, new_callable=AsyncMock) as fallback:
+                with self.assertRaisesRegex(CommandExecutionError, "headless instance 0 is not running"):
+                    await getattr(commands, name)(*args)
+                fallback.assert_not_awaited()
+        commands.runtime.run.assert_not_awaited()
+
+    async def test_headless_screenshot_reconnects_once_but_tap_does_not_repeat(self):
+        commands = object.__new__(LDPlayerCommandAPI)
+        commands.paths = test_paths()
+        run = AsyncMock(side_effect=["", CommandExecutionError("offline"), "", "", "captured"])
+        commands.runtime = SimpleNamespace(ops=lambda: CoreOpsConfig(launch_mode="headless"),
+                                           is_headless_instance=AsyncMock(return_value=True), run=run)
+        self.assertEqual(await commands.screencap_to_shared_pictures(0, "shot"), "captured")
+        self.assertEqual([call.args[0][1] for call in run.await_args_list],
+                         ["connect", "-s", "disconnect", "connect", "-s"])
+
+        run.reset_mock()
+        run.side_effect = ["", CommandExecutionError("offline"), ""]
+        with self.assertRaisesRegex(CommandExecutionError, "offline"):
+            await commands.tap(0, 2, 3)
+        self.assertEqual([call.args[0][1] for call in run.await_args_list], ["connect", "-s", "disconnect"])
+
     async def test_safe_api_uses_runtime_for_lists_and_direct_adb_for_headless_commands(self):
         commands = object.__new__(LDPlayerCommandAPI)
         commands.paths = test_paths()

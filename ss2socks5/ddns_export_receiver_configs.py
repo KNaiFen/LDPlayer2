@@ -17,7 +17,7 @@ def build_receiver_export_payload(receiver: ReceiverEndpointConfig | DDNSReceive
         "ddns": {
             **{key: getattr(settings, key) for key in (
                 "token", "header_name", "timestamp_header_name", "max_clock_skew_seconds",
-                "api_path", "monitor_probe_path", "protocol_version",
+                "api_path", "monitor_probe_path", "protocol_version", "transport",
             )},
             "receiver_listen_host": defaults.receiver_listen_host,
             "danted_config_path": defaults.danted_config_path,

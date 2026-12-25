@@ -4747,6 +4747,15 @@
   min-width: 0;
 }
 
+.ops-cg-batch-note {
+  flex: 1 0 100%;
+  color: var(--warning-text);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
 /* Hairline Instance List */
 .ops-cg-table {
   width: 100%;
@@ -4876,9 +4885,30 @@
   font-weight: 600;
 }
 
+.ops-cg-circuit-meta {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
 .ops-cg-error-text {
   color: var(--error-text);
   font-weight: 500;
+}
+
+.ops-cg-error-detail {
+  color: var(--error-text);
+  font-size: 11.5px;
+  font-weight: 400;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.ops-cg-row-hint {
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.35;
+  white-space: nowrap;
 }
 
 .ops-cg-muted-text {
@@ -5178,5 +5208,417 @@
 
   .ops-cg-row-btn:active:not(:disabled) {
     transform: none;
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Scheme 1 — Memory Pressure & RAM Quota Comparison                          */
+/* -------------------------------------------------------------------------- */
+
+.ops-mem-section {
+  min-width: 0;
+}
+
+.ops-mem-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ops-mem-day-tabs {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.ops-mem-day-btn {
+  min-height: 30px;
+  height: 30px;
+  padding: 0 11px;
+  border: 0;
+  border-right: 1px solid var(--line);
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition:
+    background-color var(--motion-fast) var(--ease-smooth),
+    color var(--motion-fast) var(--ease-smooth);
+}
+
+.ops-mem-day-btn:last-child {
+  border-right: 0;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ops-mem-day-btn:not(.active):hover {
+    background: var(--hover-tint);
+    color: var(--foreground);
+  }
+}
+
+.ops-mem-day-btn.active {
+  background: var(--dark);
+  color: var(--dark-fg);
+}
+
+.ops-mem-day-btn:focus-visible {
+  outline: 2px solid var(--focus-border);
+  outline-offset: -2px;
+}
+
+.ops-mem-table {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.ops-mem-head,
+.ops-mem-row {
+  display: grid;
+  align-items: center;
+  gap: 10px 12px;
+  padding: 9px 28px;
+  border-bottom: 1px solid var(--line);
+  min-width: 0;
+}
+
+.ops-mem-head {
+  padding-top: 8px;
+  padding-bottom: 8px;
+  background: var(--bg-secondary);
+  color: var(--faint);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.ops-mem-head > span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ops-mem-head > span.is-num,
+.ops-mem-head > span.is-right {
+  text-align: right;
+}
+
+.ops-mem-row:last-child {
+  border-bottom: 0;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ops-mem-row:hover {
+    background: var(--hover-tint);
+  }
+}
+
+.ops-mem-head.is-groups,
+.ops-mem-row.is-groups {
+  grid-template-columns:
+    minmax(82px, 0.72fr)
+    minmax(78px, 0.7fr)
+    minmax(84px, 0.9fr)
+    minmax(56px, 0.45fr)
+    minmax(178px, 1.45fr)
+    minmax(68px, 0.55fr)
+    minmax(62px, 0.5fr)
+    minmax(62px, 0.5fr)
+    minmax(58px, 0.45fr)
+    minmax(66px, 0.5fr);
+}
+
+.ops-mem-head.is-probe,
+.ops-mem-row.is-probe {
+  grid-template-columns:
+    minmax(54px, 0.45fr)
+    minmax(72px, 0.62fr)
+    minmax(126px, 1.05fr)
+    minmax(118px, 0.95fr)
+    minmax(74px, 0.62fr)
+    minmax(74px, 0.62fr)
+    minmax(78px, 0.66fr)
+    minmax(86px, 0.72fr)
+    minmax(66px, 0.55fr)
+    minmax(78px, 0.66fr)
+    minmax(108px, 0.9fr);
+}
+
+.ops-mem-cell {
+  min-width: 0;
+  font-size: 12px;
+  color: var(--foreground);
+  white-space: nowrap;
+}
+
+.ops-mem-cell.is-num {
+  text-align: right;
+}
+
+.ops-mem-cell.is-right {
+  text-align: right;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.ops-mem-cell.is-warn-num {
+  color: var(--warning-text);
+  font-weight: 600;
+}
+
+.ops-mem-cell.is-critical-num {
+  color: var(--error-text);
+  font-weight: 700;
+}
+
+.ops-mem-primary {
+  font-weight: 700;
+}
+
+.ops-mem-ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ops-mem-error-span {
+  grid-column: 2 / -2;
+  color: var(--error-text);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+}
+
+.ops-mem-lmk-cell {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+}
+
+.ops-mem-wrapped-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 4px;
+  border: 1px solid var(--warning-border);
+  border-radius: var(--radius-xs);
+  background: var(--warning-bg);
+  color: var(--warning-text);
+  font-family: var(--font-sans);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ops-mem-probe-block {
+  border-top: 1px solid var(--line);
+}
+
+.ops-mem-probe-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 20px;
+  flex-wrap: wrap;
+  padding: 12px 28px;
+  background: var(--bg);
+}
+
+.ops-mem-probe-lead {
+  display: flex;
+  align-items: baseline;
+  gap: 8px 14px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.ops-mem-subheading {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--foreground);
+  white-space: nowrap;
+}
+
+.ops-mem-probing-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--accent-text);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.ops-mem-probing-status .sq.is-pulsing {
+  animation: status-pulse 1.6s ease-in-out infinite;
+}
+
+.ops-mem-notice {
+  border-top: 1px solid var(--line);
+}
+
+.ops-mem-filter-bar {
+  display: flex;
+  align-items: center;
+  padding: 0 28px;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-secondary);
+  overflow-x: auto;
+}
+
+@media (max-width: 1180px) {
+  .ops-mem-head,
+  .ops-mem-row,
+  .ops-mem-probe-toolbar,
+  .ops-mem-filter-bar {
+    padding-left: 20px;
+    padding-right: 20px;
+  }
+
+  .ops-mem-head.is-groups,
+  .ops-mem-row.is-groups {
+    grid-template-columns:
+      minmax(72px, 0.7fr)
+      minmax(68px, 0.65fr)
+      minmax(68px, 0.75fr)
+      minmax(46px, 0.4fr)
+      minmax(152px, 1.35fr)
+      minmax(58px, 0.5fr)
+      minmax(56px, 0.46fr)
+      minmax(56px, 0.46fr)
+      minmax(52px, 0.42fr)
+      minmax(54px, 0.45fr);
+    gap: 8px;
+  }
+
+  .ops-mem-head.is-probe {
+    display: none;
+  }
+
+  .ops-mem-row.is-probe {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px 14px;
+    padding-top: 11px;
+    padding-bottom: 11px;
+    align-items: center;
+  }
+
+  .ops-mem-row.is-probe .ops-mem-primary {
+    grid-row: 1;
+    grid-column: 1 / 3;
+  }
+
+  .ops-mem-row.is-probe .ops-mem-cell.is-right {
+    grid-row: 1;
+    grid-column: 3 / -1;
+    justify-content: flex-end;
+  }
+
+  .ops-mem-row.is-probe .ops-mem-error-span {
+    grid-column: 1 / -1;
+    order: 2;
+  }
+
+  .ops-mem-row.is-probe .ops-mem-cell.is-num {
+    text-align: left;
+    justify-content: flex-start;
+  }
+
+  .ops-mem-row.is-probe .ops-mem-cell[data-label]::before {
+    content: attr(data-label) " ";
+    color: var(--faint);
+    font-family: var(--font-sans);
+    font-size: 10.5px;
+    font-weight: 500;
+    margin-right: 4px;
+  }
+}
+
+@media (max-width: 960px) {
+  .ops-mem-head.is-groups {
+    display: none;
+  }
+
+  .ops-mem-row.is-groups {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px 12px;
+    padding: 11px 20px;
+  }
+
+  .ops-mem-row.is-groups .ops-mem-cell.is-num {
+    text-align: left;
+  }
+
+  .ops-mem-row.is-groups .ops-mem-cell[data-label]::before {
+    content: attr(data-label) " ";
+    color: var(--faint);
+    font-family: var(--font-sans);
+    font-size: 10.5px;
+    font-weight: 500;
+    margin-right: 4px;
+  }
+
+  .ops-mem-row.is-probe {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .ops-mem-row.is-probe .ops-mem-primary {
+    grid-column: 1;
+  }
+
+  .ops-mem-row.is-probe .ops-mem-cell.is-right {
+    grid-column: 2;
+  }
+}
+
+@media (max-width: 767px) {
+  .ops-mem-row.is-groups,
+  .ops-mem-row.is-probe,
+  .ops-mem-probe-toolbar,
+  .ops-mem-filter-bar {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+
+  .ops-mem-row.is-groups {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px 12px;
+  }
+
+  .ops-mem-row.is-groups .ops-mem-cell[data-label="物理页 (MiB)"] {
+    grid-column: 1 / -1;
+  }
+
+  .ops-mem-probe-lead .ops-cursor-hint {
+    white-space: normal;
+    line-height: 1.45;
+  }
+
+  .ops-mem-header-actions {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .ops-mem-header-actions > .secondary-button {
+    flex: 0 0 auto;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ops-mem-probing-status .sq.is-pulsing {
+    animation: none;
   }
 }

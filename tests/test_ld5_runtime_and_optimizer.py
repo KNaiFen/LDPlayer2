@@ -21,6 +21,7 @@ from ldplayer2_core.config import CoreOpsConfig, PerformanceModeConfig
 from ldplayer2_core.cpu_affinity import LDPlayerProcessRecord
 from ldplayer2_core.diagnostics import Redactor
 from ldplayer2_core.ld5_runtime import LD5Runtime
+from ldplayer2_core.ld5_headless import save_state
 from ldplayer2_core.ops_kit import FLEET
 from ldplayer2_core.ops_executor import OpsExecutor
 from ldplayer2_core.remote_commands import RemoteCommandAPI, RemoteCoreRegistry
@@ -167,6 +168,16 @@ class LD5RuntimeTests(unittest.IsolatedAsyncioTestCase):
             "service_owner_record": owner,
         }
         self.kit._last_status = status_snapshot
+        (root / "bin").mkdir(parents=True)
+        save_state(self.work, {
+            "index": 0, "vm_uuid": "uuid", "vm_name": "leidian0", "vbox_path": "vbox",
+            "stop_file": "stop", "broker_config_path": "broker", "adb_port": 5555,
+            "headless_pid": 5601, "headless_start_ticks": 111,
+            "broker_pid": 5602, "broker_start_ticks": 112, "install_dir": str(self.work),
+        })
+        self.runtime.list2 = AsyncMock(return_value={
+            0: LDPlayerProcessRecord(0, "leidian0", True, None, 5601),
+        })
         probe = {
             "features": {"runtime_vulkan": {"available": True}, "headless_broker": {"available": True}},
             "active_service": {"pid": 5500},
@@ -187,7 +198,11 @@ class LD5RuntimeTests(unittest.IsolatedAsyncioTestCase):
             "name": "LdVBoxHeadless.exe", "pid": 5601, "start_ticks": 111,
             "path": str(root / "runtime" / "LdVBoxHeadless.exe"),
         }
-        self.runtime.processes = AsyncMock(return_value=[svc_proc, vm_proc])
+        broker_proc = {
+            "name": "ld5_headless_broker.exe", "pid": 5602, "start_ticks": 112,
+            "path": str(root / "bin" / "ld5_headless_broker.exe"),
+        }
+        self.runtime.processes = AsyncMock(return_value=[svc_proc, vm_proc, broker_proc])
         self.assertTrue(await self.runtime._try_fast_verified_vulkan(self.kit, mode, require_headless=True))
         # Changing only tune_running / affinity_mode still keeps warm fast path valid
         self.assertTrue(await self.runtime._try_fast_verified_vulkan(
@@ -209,7 +224,7 @@ class LD5RuntimeTests(unittest.IsolatedAsyncioTestCase):
         # 5. Bundle manifest update or SVC PID change invalidates fast path
         self.runtime._record_verified_vulkan(self.kit, mode, status_snapshot, headless_available=True)
         manifest_path.write_text('{"bundle_version":"2026.12.8","changed":true}', encoding="utf-8")
-        self.runtime.processes = AsyncMock(return_value=[svc_proc, vm_proc])
+        self.runtime.processes = AsyncMock(return_value=[svc_proc, vm_proc, broker_proc])
         self.assertFalse(await self.runtime._try_fast_verified_vulkan(self.kit, mode, require_headless=True))
         self.assertIsNone(self.runtime._verified_vulkan)
 
@@ -219,10 +234,10 @@ class LD5RuntimeTests(unittest.IsolatedAsyncioTestCase):
         machine.write_text('<VirtualBox><Machine uuid="test-uuid"/></VirtualBox>', encoding="utf-8")
         self.kit.invoke.return_value = {"ok": True}
         self.runtime.launch = AsyncMock()
+        self.runtime.list2 = AsyncMock(side_effect=[{0: self.idle}, {0: self.active}])
         executor = OpsExecutor("a", self.work, SimpleNamespace(paths=test_paths()), run=self.run, runtime=self.runtime)
         gate = SimpleNamespace(
             budget=SimpleNamespace(boot=1), mark_launch=Mock(),
-            list2=AsyncMock(side_effect=[{0: self.idle}, {0: self.active}]),
             booted=AsyncMock(side_effect=[CommandExecutionError("not ready", signed_return_code=-1), True]),
         )
         serial = "127.0.0.1:5555"
@@ -230,6 +245,7 @@ class LD5RuntimeTests(unittest.IsolatedAsyncioTestCase):
         with patch("ldplayer2_core.ops_executor.asyncio.sleep", new=AsyncMock()):
             reply = await executor._guest_trim({"target": 0}, {"action": "audit", "tier": 1}, gate)
         self.assertEqual(reply, {"ok": True})
+        self.assertEqual([call.kwargs for call in self.runtime.list2.await_args_list], [{}, {}])
         self.assertEqual(gate.booted.await_count, 2)
         self.assertEqual([call.args[0][1:] for call in self.run.await_args_list], [
             ["start-server"],

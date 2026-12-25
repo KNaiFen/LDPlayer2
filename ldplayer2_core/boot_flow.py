@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from fnmatch import fnmatchcase
 from pathlib import Path
+import re
 from time import monotonic
 from typing import Any, Awaitable, Callable
 
@@ -11,7 +12,7 @@ import numpy as np
 
 from .config import _ANDROID_ACTIVITY_RE, _ANDROID_PACKAGE_RE, BootFlowConfig, parse_game_package_patterns
 from .image_hash import get_hanming, phash_image
-from .utils import CommandExecutionError, async_run_exec
+from .utils import CommandExecutionError, CommandTimeoutError, async_run_exec
 
 DEFAULT_EXECUTOR_PACKAGE = "com.xxexecutor.app"
 DEFAULT_EXECUTOR_MAIN_ACTIVITY = "com.xxexecutor.app/com.xxexecutor.ui.MainActivity"
@@ -96,6 +97,7 @@ class BootFlowRunner:
         steps: list[str] = []
         warnings: list[str] = []
         resolved_game_package: str | None = None
+        memory_trim_applied = False
 
         async def command(*args: str, quiet: bool = False, timeout: float = 15) -> str:
             kwargs = {"timeout": timeout, "log_output": False}
@@ -127,6 +129,29 @@ class BootFlowRunner:
             except (CommandExecutionError, OSError, TimeoutError):
                 pass
 
+        async def _probe_tun0() -> str:
+            try:
+                output = await command("ip", "link", "show", "tun0", quiet=True, timeout=8)
+            except (CommandTimeoutError, OSError, TimeoutError):
+                return "unknown"
+            except CommandExecutionError as error:
+                text = f"{error}\n{error.stdout}\n{error.stderr}".lower()
+                if "tun0" in text and any(marker in text for marker in (
+                    "does not exist", "can't find device", "cannot find device", "no such device",
+                )):
+                    return "down"
+                return "unknown"
+            return "up" if "UP" in output.upper() else "down"
+
+        async def probe_tun0_with_reconnect() -> str:
+            state = await _probe_tun0()
+            for delay in COMMAND_RETRY_BACKOFFS:
+                if state != "unknown":
+                    return state
+                await reconnect_with_backoff(delay)
+                state = await _probe_tun0()
+            return state
+
         async def command_retry(*args: str, timeout: float = 15,
                                 backoffs: tuple[float, ...] = COMMAND_RETRY_BACKOFFS) -> str:
             total_attempts = 1 + len(backoffs)
@@ -145,6 +170,7 @@ class BootFlowRunner:
                 "ok": False, "node_id": int(node_id), "status": "failed",
                 "retryable": bool(retryable),
                 "steps": steps, "warnings": warnings, "error": message,
+                "memory_trim_applied": memory_trim_applied,
             }
             if resolved_game_package:
                 result["game_package"] = resolved_game_package
@@ -186,12 +212,54 @@ class BootFlowRunner:
             if self.post_boot_settle_seconds > 0:
                 await self.sleep(self.post_boot_settle_seconds)
 
-            if config.proxy_enabled:
+            if config.guest_memory_trim_enabled:
+                trim_cmd = (
+                    "stop cameraserver; service_camera=$?; stop drm; service_drm=$?; "
+                    "stop mediadrm; service_mediadrm=$?; "
+                    "if [ $service_camera -eq 0 ] && [ $service_drm -eq 0 ] && [ $service_mediadrm -eq 0 ]; "
+                    "then echo MEMORY_TRIM_1=ok; else echo MEMORY_TRIM_1=failed; fi; "
+                    "setprop phone.disable_audio 1 && echo MEMORY_TRIM_2=ok || echo MEMORY_TRIM_2=failed; "
+                    "logcat -G 64K && echo MEMORY_TRIM_3=ok || echo MEMORY_TRIM_3=failed; "
+                    "found=0; failed=0; "
+                    "for f in /sys/block/sd*/queue/read_ahead_kb; do [ -w $f ] || continue; "
+                    "found=1; echo 16 > $f || failed=1; done; "
+                    "if [ $found -eq 1 ] && [ $failed -eq 0 ]; then echo MEMORY_TRIM_4=ok; "
+                    "else echo MEMORY_TRIM_4=failed; fi; "
+                    "failed=0; echo 200 > /proc/sys/vm/vfs_cache_pressure || failed=1; "
+                    "echo 2 > /proc/sys/vm/dirty_background_ratio || failed=1; "
+                    "echo 5 > /proc/sys/vm/dirty_ratio || failed=1; "
+                    "echo 100 > /proc/sys/vm/dirty_expire_centisecs || failed=1; "
+                    "if [ $failed -eq 0 ]; then echo MEMORY_TRIM_5=ok; else echo MEMORY_TRIM_5=failed; fi"
+                )
                 try:
-                    link = await command("ip", "link", "show", "tun0", quiet=True, timeout=8)
-                except (CommandExecutionError, OSError, TimeoutError):
-                    link = ""
-                if "UP" in link.upper():
+                    uid = (await command("id", "-u", quiet=True, timeout=5)).strip()
+                    if uid != "0":
+                        warnings.append("客机轻量化未执行：ADB shell 不是 UID 0")
+                    else:
+                        output = await command(trim_cmd, timeout=20)
+                        statuses = re.findall(
+                            r"(?m)^MEMORY_TRIM_([1-5])=(ok|failed)\r?$",
+                            output.replace("\r\n", "\n"),
+                        )
+                        memory_trim_applied = (
+                            {number for number, _ in statuses} == {"1", "2", "3", "4", "5"}
+                            and all(status == "ok" for _, status in statuses)
+                        )
+                        if not memory_trim_applied:
+                            failed_steps = [f"步骤 {number} {status}" for number, status in statuses if status != "ok"]
+                            reported = {number for number, _ in statuses}
+                            failed_steps.extend(f"步骤 {number} 无结果" for number in "12345" if number not in reported)
+                            warnings.append("客机轻量化部分操作失败：" + ", ".join(failed_steps))
+                        else:
+                            steps.append("guest_memory_trim_applied")
+                except Exception as error:
+                    warnings.append(f"客机轻量化未执行：{error}")
+
+            if config.proxy_enabled:
+                tun_state = await probe_tun0_with_reconnect()
+                if tun_state == "unknown":
+                    return await failed("检查代理 VPN tun0 状态时 ADB 通信异常", retryable=True)
+                if tun_state == "up":
                     steps.append("proxy_already_up")
                 else:
                     if config.proxy_connect_mode == "quick_toggle":
@@ -202,11 +270,10 @@ class BootFlowRunner:
                                 await reconnect_with_backoff(COMMAND_RETRY_BACKOFFS[attempt - 1])
                                 # QuickToggleShortcut is a toggle: check tun0 before retrying so an already-applied
                                 # slow cold-boot toggle is never toggled back OFF.
-                                try:
-                                    post_link = await command("ip", "link", "show", "tun0", quiet=True, timeout=8)
-                                except (CommandExecutionError, OSError, TimeoutError):
-                                    post_link = ""
-                                if "UP" in post_link.upper():
+                                post_state = await probe_tun0_with_reconnect()
+                                if post_state == "unknown":
+                                    return await failed("检查代理 VPN tun0 状态时 ADB 通信异常", retryable=True)
+                                if post_state == "up":
                                     break
                             try:
                                 await command("am", "start", "-n", f"{config.proxy_package}/.QuickToggleShortcut",
@@ -216,12 +283,11 @@ class BootFlowRunner:
                                 if is_last:
                                     # Final check in case the last toggle succeeded right as ADB timed out.
                                     await reconnect_with_backoff(1.0)
-                                    try:
-                                        final_link = await command("ip", "link", "show", "tun0", quiet=True, timeout=8)
-                                    except (CommandExecutionError, OSError, TimeoutError):
-                                        final_link = ""
-                                    if "UP" in final_link.upper():
+                                    final_state = await probe_tun0_with_reconnect()
+                                    if final_state == "up":
                                         break
+                                    if final_state == "unknown":
+                                        return await failed("检查代理 VPN tun0 状态时 ADB 通信异常", retryable=True)
                                     raise
                     else:
                         await command_retry("monkey", "-p", config.proxy_package, "-c",
@@ -231,15 +297,15 @@ class BootFlowRunner:
                     if config.proxy_verify_vpn:
                         deadline = self.clock() + config.proxy_timeout_seconds
                         while True:
-                            try:
-                                link = await command("ip", "link", "show", "tun0", quiet=True, timeout=8)
-                            except (CommandExecutionError, OSError, TimeoutError):
-                                link = ""
-                            if "UP" in link.upper():
+                            tun_state = await _probe_tun0()
+                            if tun_state == "up":
                                 break
                             if self.clock() >= deadline:
                                 return await failed("代理 VPN tun0 在限定时间内未进入 UP 状态", retryable=True)
-                            await self.sleep(1)
+                            if tun_state == "unknown":
+                                await reconnect_with_backoff(1.0)
+                            else:
+                                await self.sleep(1)
                     steps.append("proxy_started")
 
             if config.executor_enabled:
@@ -282,7 +348,7 @@ class BootFlowRunner:
                 if config.game_activity:
                     if "/" in config.game_activity:
                         activity_pkg = config.game_activity.split("/", 1)[0]
-                        if not needs_resolve or activity_pkg == resolved_game_package:
+                        if activity_pkg == resolved_game_package:
                             component = config.game_activity
                             use_activity = True
                     else:
@@ -361,7 +427,8 @@ class BootFlowRunner:
                     await self.sleep(step.delay_ms / 1000)
             steps.append("script_triggered")
             result: dict[str, Any] = {"ok": True, "node_id": int(node_id), "status": "succeeded",
-                                      "steps": steps, "warnings": warnings}
+                                      "steps": steps, "warnings": warnings,
+                                      "memory_trim_applied": memory_trim_applied}
             if resolved_game_package:
                 result["game_package"] = resolved_game_package
             return result

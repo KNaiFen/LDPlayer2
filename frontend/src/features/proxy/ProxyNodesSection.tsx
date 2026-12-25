@@ -3,12 +3,12 @@ import { ChevronDown, ChevronUp, Search, X } from "lucide-react";
 import type { NodeInfo } from "../../types";
 import { formatDateTime } from "../../utils";
 import {
-  collectProxyNodeEgressOptions,
+  collectProxyNodeEgressFilterOptions,
   filterNodesByCore,
   filterProxyCoreNodes,
+  formatNodeProxyEgressOptionLabel,
   formatProxyNodeActiveRoute,
   formatProxyNodePinnedLabel,
-  maskIpsInText,
   nodeSyncStateMeta,
   PROXY_NODES_COLLAPSED_LIMIT,
   type ProxyNodeStatusFilter,
@@ -53,16 +53,21 @@ export function ProxyNodesSection({
     [coreId, nodes],
   );
   const egressOptions = useMemo(
-    () => collectProxyNodeEgressOptions(coreNodes),
+    () => collectProxyNodeEgressFilterOptions(coreNodes),
     [coreNodes],
   );
-  const effectiveEgressFilter = egressFilter !== "all" && egressOptions.includes(egressFilter)
+  useEffect(() => {
+    if (egressFilter !== "all" && !egressOptions.some((opt) => opt.id === egressFilter)) {
+      setEgressFilter("all");
+    }
+  }, [egressFilter, egressOptions]);
+  const effectiveEgressFilter = egressFilter !== "all" && egressOptions.some((opt) => opt.id === egressFilter)
     ? egressFilter
     : "all";
   const filteredNodes = useMemo(
     () => filterProxyCoreNodes(coreNodes, coreId, {
       statusFilter,
-      egressFilter: effectiveEgressFilter,
+      egressIdFilter: effectiveEgressFilter === "all" ? undefined : effectiveEgressFilter,
       query,
     }),
     [coreId, coreNodes, effectiveEgressFilter, query, statusFilter],
@@ -92,9 +97,9 @@ export function ProxyNodesSection({
             onChange={(event) => setEgressFilter(event.target.value)}
           >
             <option value="all">全部线路</option>
-            {egressOptions.map((name) => (
-              <option key={name} value={name}>
-                {maskIpsInText(name, privacyMode)}
+            {egressOptions.map((option) => (
+              <option key={option.id} value={option.id}>
+                {formatNodeProxyEgressOptionLabel(option, egressOptions, privacyMode)}
               </option>
             ))}
           </select>

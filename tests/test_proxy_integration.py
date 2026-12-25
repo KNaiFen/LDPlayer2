@@ -19,7 +19,7 @@ import httpx
 import websockets
 
 from backend import api
-from backend.proxy_service import _status
+from backend.proxy_service import _status, attach_nodes_proxy_info
 from ldplayer2_core.auto_restart import ProcessSupervisor
 from ldplayer2_core.config import load_raw_config, parse_config, write_raw_config
 from ldplayer2_core.proxy_bridge import ProxyBridge
@@ -267,6 +267,7 @@ class ProxySettingsIntegrationTests(unittest.TestCase):
             self.assertEqual(overview["receivers"][0], {
                 "id": "receiverA", "name": "receiverA", "protocol_version": 2, "host": HOST,
                 "ddns_api_port_lan": 8080, "ddns_api_port_wan": 8081, "api_path": "/sync-source-ip",
+                "transport": "http",
                 "token_configured": True, "bound_ddns_cores": [
                     {"core_id": first.id, "name": first.name, "source_id": "token", "enabled": True},
                     {"core_id": second.id, "name": second.name, "source_id": "username", "enabled": False},
@@ -276,6 +277,51 @@ class ProxySettingsIntegrationTests(unittest.TestCase):
             })
             exported = client.post("/proxy/receivers/receiverA/export-config", headers=headers)
             self.assertEqual(exported.json()["ddns"]["protocol_version"], 2)
+
+    def test_tcp_receiver_revoke_maps_errors_and_validates_v2_envelope(self):
+        with seeded_backend_client() as client:
+            headers = auth_headers(client)
+            proxy = {"receivers": [{
+                "id": "tcp", "host": HOST, "protocol_version": 2, "transport": "tcp",
+                "ddns_api_port_wan": 8081, "token": RECEIVER_TOKEN,
+            }]}
+            saved = client.put("/settings/config", json={"config": {"proxy": proxy}}, headers=headers)
+            self.assertEqual(saved.status_code, 200, saved.text)
+            valid_body = {
+                "ok": True, "protocol_version": 2, "action": "remove", "source_id": "token",
+                "changed": True, "sources": {},
+            }
+            exchange = AsyncMock(side_effect=[
+                {"status": 500, "detail": "failed"}, TimeoutError(), OSError("offline"),
+                {"status": 200, "body": {}}, {"status": 200, "body": valid_body},
+            ])
+            with patch("backend.proxy_service.ddns_tcp.exchange_tcp", exchange):
+                results = [client.post("/proxy/receivers/tcp/revoke-source", json={"source_id": "token"}, headers=headers)
+                           for _ in range(5)]
+            self.assertEqual([result.status_code for result in results], [502, 503, 503, 502, 200])
+            self.assertEqual(exchange.await_args.kwargs["op"], "ddns_v2")
+
+    def test_node_proxy_attachment_builds_status_and_name_maps_once_per_core(self):
+        with seeded_backend_client() as client:
+            headers = auth_headers(client)
+            core = api.config.cores[0]
+            nodes = [node for node in api.config.nodes if node.core_id == core.id]
+            proxy = proxy_config(core.id)
+            proxy["cores"][core.id]["node_ports"] = {str(node.node_id): 8388 for node in nodes}
+            saved = client.put("/settings/config", json={"config": {"proxy": proxy}}, headers=headers)
+            self.assertEqual(saved.status_code, 200, saved.text)
+            import backend.proxy_service as service
+            with (
+                patch.object(service, "proxy_egress_statuses", wraps=service.proxy_egress_statuses) as status_maps,
+                patch.object(service, "bound_egress_names", wraps=service.bound_egress_names) as name_maps,
+            ):
+                attached = attach_nodes_proxy_info(
+                    [{"core_id": core.id, "node_id": nodes[index % len(nodes)].node_id} for index in range(72)],
+                    api.config, api.core_registry,
+                )
+            self.assertEqual(len(attached), 72)
+            self.assertEqual(status_maps.call_count, 1)
+            self.assertEqual(name_maps.call_count, 1)
 
     def test_v2_revoke_unbound_receiver_checks_protocol_records_event_and_prunes_on_deletion(self):
         with seeded_backend_client() as client:

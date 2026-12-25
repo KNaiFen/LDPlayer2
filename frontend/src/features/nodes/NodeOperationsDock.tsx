@@ -13,12 +13,16 @@ import {
 
 export function NodeOperationsDock({
   operations,
+  syncError = "",
+  notice = "",
   privacyMode,
   onOpenNodeByKey,
   onDismissOperation,
   onClearFinished,
 }: {
   operations: readonly NodeOperationRecord[];
+  syncError?: string;
+  notice?: string;
   privacyMode: boolean;
   onOpenNodeByKey: (nodeKey: string) => void;
   onDismissOperation: (opId: string) => void;
@@ -36,9 +40,11 @@ export function NodeOperationsDock({
     return () => window.clearInterval(timer);
   }, [activeCount]);
 
-  if (operations.length === 0) return null;
+  if (operations.length === 0 && !syncError && !notice) return null;
 
-  const summaryTone = dockSummarySquareTone(operations);
+  const summaryTone = syncError && activeCount === 0 && operations.length === 0
+    ? "yellow"
+    : dockSummarySquareTone(operations);
   const summaryCountText = `${activeCount}/${operations.length}`;
 
   return (
@@ -83,7 +89,20 @@ export function NodeOperationsDock({
         </div>
       </div>
 
-      {expanded && (
+      {syncError && (
+        <div className="node-ops-dock-sync" role="status" aria-live="polite">
+          <span className="sq yellow" aria-hidden="true" />
+          <span>{syncError}</span>
+        </div>
+      )}
+
+      {notice && (
+        <div className="node-ops-dock-notice" role="status" aria-live="polite">
+          <span>{notice}</span>
+        </div>
+      )}
+
+      {expanded && operations.length > 0 && (
         <ul className="node-ops-dock-list" aria-live="polite">
           {operations.map((op) => {
             const active = isNodeOperationActive(op);

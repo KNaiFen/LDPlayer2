@@ -103,3 +103,159 @@ test("card preview request enforces its 18 second deadline", { timeout: 3000 }, 
   expire();
   await assert.rejects(request, { name: "TimeoutError" });
 });
+
+test("scheduler disposes late resolved values after abort and never reuses delivered entries", async () => {
+  const { createCardPreviewScheduler } = loadTsModule("features/nodes/cardPreviewScheduler.ts");
+  const scheduler = createCardPreviewScheduler({ maxConcurrentTotal: 1, maxConcurrentPerCore: 1 });
+  const gate1 = deferred();
+  const gate2 = deferred();
+  const disposed = [];
+  const starts = [];
+
+  const controller1 = new AbortController();
+  const first = scheduler.schedule(
+    { coreId: "a", nodeKey: "a:1" },
+    async () => {
+      starts.push("first");
+      return gate1.promise;
+    },
+    controller1.signal,
+    { dispose: (value) => disposed.push(value) },
+  );
+  await new Promise(setImmediate);
+  assert.deepEqual(starts, ["first"]);
+
+  controller1.abort();
+  await assert.rejects(first, { name: "AbortError" });
+
+  // While first is still cleaning up in flight, a fresh schedule for the same key must NOT reuse the rejected promise.
+  const second = scheduler.schedule(
+    { coreId: "a", nodeKey: "a:1" },
+    async () => {
+      starts.push("second");
+      return gate2.promise;
+    },
+  );
+  await new Promise(setImmediate);
+  assert.deepEqual(starts, ["first"]);
+
+  gate1.resolve("blob:stale");
+  await new Promise(setImmediate);
+  assert.deepEqual(disposed, ["blob:stale"]);
+  assert.deepEqual(starts, ["first", "second"]);
+
+  gate2.resolve("blob:fresh");
+  assert.equal(await second, "blob:fresh");
+});
+
+test("scheduler skips entry.run when aborted before microtask executes", async () => {
+  const { createCardPreviewScheduler } = loadTsModule("features/nodes/cardPreviewScheduler.ts");
+  const scheduler = createCardPreviewScheduler({ maxConcurrentTotal: 1, maxConcurrentPerCore: 1 });
+  const controller = new AbortController();
+  let ranFirst = false;
+  const first = scheduler.schedule(
+    { coreId: "a", nodeKey: "a:1" },
+    async () => {
+      ranFirst = true;
+      return "should-not-run";
+    },
+    controller.signal,
+  );
+  const second = scheduler.schedule(
+    { coreId: "a", nodeKey: "a:2" },
+    async () => "second-ok",
+  );
+  // Abort synchronously right after pump queued the microtask.
+  controller.abort();
+  await assert.rejects(first, { name: "AbortError" });
+  assert.equal(await second, "second-ok");
+  assert.equal(ranFirst, false);
+});
+
+test("fetchCardPreviewObjectUrl checks abort before URL.createObjectURL", async (t) => {
+  const api = loadTsModule("api.ts");
+  const prevStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { value: { getItem: () => null }, configurable: true });
+  t.after(() => {
+    if (prevStorage) Object.defineProperty(globalThis, "localStorage", prevStorage);
+    else delete globalThis.localStorage;
+  });
+  let created = 0;
+  t.mock.method(URL, "createObjectURL", () => {
+    created += 1;
+    return "blob:leaked";
+  });
+  const controller = new AbortController();
+  t.mock.method(globalThis, "fetch", async () => ({
+    ok: true,
+    status: 200,
+    blob: async () => {
+      controller.abort();
+      return new Blob(["img"], { type: "image/jpeg" });
+    },
+  }));
+  await assert.rejects(
+    api.fetchCardPreviewObjectUrl({ core_id: "c1", node_id: 1, index: 1 }, controller.signal),
+    { name: "AbortError" },
+  );
+  assert.equal(created, 0);
+});
+
+test("latestScreenshotPath uses stable latest_file_mtime version and fetchLatestScreenshotObjectUrl enforces timeout and abort safety", async (t) => {
+  const api = loadTsModule("api.ts");
+  assert.equal(
+    api.latestScreenshotPath({ core_id: "east", node_id: 3, index: 3 }, "2026-12-25T10:00:00Z"),
+    "/cores/east/nodes/3/preview/latest?v=2026-12-25T10%3A00%3A00Z",
+  );
+  assert.equal(
+    api.latestScreenshotPath({ core_id: "east", node_id: 3, index: 3 }, null),
+    "/cores/east/nodes/3/preview/latest",
+  );
+  assert.doesNotMatch(api.latestScreenshotPath({ core_id: "east", node_id: 3, index: 3 }), /[?&]t=/);
+
+  const prevStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { value: { getItem: () => null }, configurable: true });
+  t.after(() => {
+    if (prevStorage) Object.defineProperty(globalThis, "localStorage", prevStorage);
+    else delete globalThis.localStorage;
+  });
+
+  let expire;
+  const timers = new Map();
+  t.mock.method(globalThis, "setTimeout", (cb, delay) => {
+    assert.equal(delay, api.READ_TIMEOUT_MS);
+    expire = cb;
+    const id = Symbol();
+    timers.set(id, cb);
+    return id;
+  });
+  t.mock.method(globalThis, "clearTimeout", (id) => timers.delete(id));
+  t.mock.method(globalThis, "fetch", (_url, init) => new Promise((_, reject) => {
+    init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true });
+  }));
+  const timed = api.fetchLatestScreenshotObjectUrl({ core_id: "east", node_id: 3, index: 3 }, undefined, "v1");
+  await new Promise(setImmediate);
+  expire();
+  await assert.rejects(timed, { name: "TimeoutError" });
+  assert.equal(timers.size, 0);
+
+  let created = 0;
+  t.mock.method(URL, "createObjectURL", () => {
+    created += 1;
+    return "blob:latest-leaked";
+  });
+  const controller = new AbortController();
+  t.mock.method(globalThis, "fetch", async () => ({
+    ok: true,
+    status: 200,
+    blob: async () => {
+      controller.abort();
+      return new Blob(["img"], { type: "image/jpeg" });
+    },
+  }));
+  await assert.rejects(
+    api.fetchLatestScreenshotObjectUrl({ core_id: "east", node_id: 3, index: 3 }, controller.signal, "v1"),
+    { name: "AbortError" },
+  );
+  assert.equal(created, 0);
+});

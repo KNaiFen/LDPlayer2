@@ -339,4 +339,65 @@ test("NodeModal activates single-node disk compact and graceful_now requires exp
   assert.match(diskTabSource, /不随在线刷新变化/);
   assert.match(diskTabSource, /fetchSettingsConfig/);
   assert.match(diskTabSource, /saveSettingsConfig/);
+  // #76 immediate clear on Core switch + #77 scan_error warning preserving selections
+  assert.match(diskTabSource, /setData\(null\);\s*setLoadError\(""\);/);
+  assert.match(diskTabSource, /setActionModal\(null\);\s*setCleanupModalOpen\(false\);/);
+  assert.match(diskTabSource, /if \(!scanError\) \{\s*const validIds = new Set/);
+  assert.match(diskTabSource, /重试扫描/);
+  assert.match(diskTabSource, /已保留勾选/);
+});
+
+test("repaired disk audit status and invalid_image refusal code map to industrial Chinese labels", () => {
+  const logic = loadTsModule("features/ops/logic.ts");
+  assert.deepStrictEqual(logic.formatDiskAuditStatusMeta("repaired"), {
+    label: "已修复",
+    squareTone: "green",
+    className: "is-succeeded",
+    isDanger: false,
+  });
+  assert.deepStrictEqual(logic.formatDiskAuditStatusMeta("REPAIRED"), {
+    label: "已修复",
+    squareTone: "green",
+    className: "is-succeeded",
+    isDanger: false,
+  });
+  assert.equal(logic.resolveOpsErrorCodeLabel("invalid_image"), "磁盘镜像无效或已损坏");
+});
+
+test("DiskCompactTab guards schedule save and loadCoreDisks against cross-Core races", () => {
+  const src = readSource("features/ops/DiskCompactTab.tsx");
+
+  // Keeps selectedCoreIdRef synchronized with current selectedCoreId during render.
+  assert.match(src, /const selectedCoreIdRef = useRef\(selectedCoreId\);/);
+  assert.match(src, /selectedCoreIdRef\.current = selectedCoreId;/);
+
+  // Disables Core selector while saving schedule config.
+  assert.match(src, /aria-label="选择目标 Core"[\s\S]*?disabled=\{coreIds\.length === 0 \|\| scheduleSaving\}/);
+
+  // loadCoreDisks checks coreId against selectedCoreIdRef at entry, resolution, rejection, and finally.
+  const loadStart = src.indexOf("const loadCoreDisks = useCallback(");
+  const loadEnd = src.indexOf("useEffect(() => {\n    reqControllerRef.current?.abort();", loadStart);
+  assert.ok(loadStart >= 0 && loadEnd > loadStart);
+  const loadBody = src.slice(loadStart, loadEnd);
+  assert.match(loadBody, /if \(coreId !== selectedCoreIdRef\.current\) \{\s*return;\s*\}/);
+  const mismatchChecks = loadBody.match(/coreId !== selectedCoreIdRef\.current/g) ?? [];
+  assert.ok(mismatchChecks.length >= 3, "expected entry/resolve/reject coreId guards in loadCoreDisks");
+  assert.match(loadBody, /finally\s*\{[\s\S]*?coreId === selectedCoreIdRef\.current && reqId === reqIdRef\.current/);
+
+  // handleSaveSchedule freezes savingCoreId and guards state writes/reload after every await.
+  const saveStart = src.indexOf("async function handleSaveSchedule(");
+  const saveEnd = src.indexOf("function handleResetSchedule()", saveStart);
+  assert.ok(saveStart >= 0 && saveEnd > saveStart);
+  const saveBody = src.slice(saveStart, saveEnd);
+  assert.match(saveBody, /const savingCoreId = selectedCoreId;/);
+  assert.equal(
+    (saveBody.match(/\bselectedCoreId\b/g) ?? []).length,
+    1,
+    "handleSaveSchedule must only read selectedCoreId once when capturing savingCoreId",
+  );
+  const saveGuards = saveBody.match(/selectedCoreIdRef\.current !== savingCoreId/g) ?? [];
+  assert.ok(saveGuards.length >= 3, "expected guards after fetchSettingsConfig, saveSettingsConfig, and loadCoreDisks");
+  assert.match(saveBody, /catch \(err\) \{\s*if \(mountedRef\.current && selectedCoreIdRef\.current === savingCoreId\)/);
+  assert.match(saveBody, /await loadCoreDisks\(savingCoreId, \{ silent: true, forceSyncSchedule: true \}\);/);
+  assert.match(saveBody, /finally \{\s*if \(mountedRef\.current\) setScheduleSaving\(false\);\s*\}/);
 });

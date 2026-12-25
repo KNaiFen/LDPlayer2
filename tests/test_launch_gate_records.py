@@ -42,6 +42,7 @@ class LaunchGateTests(unittest.IsolatedAsyncioTestCase):
         actual = GateBudget()
         self.assertEqual((actual.drain, actual.observe, actual.stagger, actual.boot, actual.operation,
                           actual.quit_retry, actual.quit, actual.group), (60, 4, 5, 90, 120, 15, 35, 330))
+        self.assertEqual(actual.poll, 1.0)
 
     async def test_freeze_at_most_twelve_and_allow_a_regular_turn(self):
         with self.assertRaises(ValueError):

@@ -24,11 +24,7 @@ import {
   fetchProxyOverview,
   fetchRuntimeMetrics,
   formatHttpErrorMessage,
-  launchNode,
   previewProxyBindings,
-  quitNode,
-  rebootNode,
-  screenshotNode,
   setNodeWindows,
   updateProxyBindingRoutes,
 } from "../../api";
@@ -37,6 +33,8 @@ import type {
   DetectionEvent,
   NodeActionImpact,
   NodeInfo,
+  NodeOperationAction,
+  NodeOperationRecord,
   NodePreviewHealth,
   ProxyAllocationStrategy,
   ProxyBindingPreviewResponse,
@@ -105,6 +103,14 @@ import {
 } from "../ops/logic";
 import type { OpsCreatorMode, VmConfigGuardAction, VmConfigGuardInspectResponse } from "../ops/types";
 import { nodeIdentity, syncWindowsFromNode } from "./utils";
+import {
+  formatOperationElapsed,
+  isNodeOperationActive,
+  nodeOperationActionLabel,
+  nodeOperationPhaseLabel,
+  nodeOperationSquareTone,
+} from "./nodeOperationsLogic";
+import type { SubmitNodeOperationPayload, SubmitNodeOperationResult } from "./useNodeOperations";
 
 type NodeDetailTab = "overview" | "runtime" | "logs";
 type NodeLogSubTab = "events" | "detection";
@@ -115,6 +121,10 @@ export function NodeModal({
   runtimeMetrics,
   runtimeMetricsRange,
   privacyMode,
+  activeOperation = null,
+  latestOperation = null,
+  onSubmitOperation,
+  onDismissOperation,
   onLivePreviewActiveChange,
   onClose,
   onChanged,
@@ -126,6 +136,10 @@ export function NodeModal({
   runtimeMetrics: RuntimeMetricsResponse | null;
   runtimeMetricsRange: RuntimeMetricsRange;
   privacyMode: boolean;
+  activeOperation?: NodeOperationRecord | null;
+  latestOperation?: NodeOperationRecord | null;
+  onSubmitOperation: (node: NodeInfo, payload: SubmitNodeOperationPayload) => Promise<SubmitNodeOperationResult>;
+  onDismissOperation: (opId: string) => void;
   onLivePreviewActiveChange: (active: boolean) => void;
   onClose: () => void;
   onChanged: () => void;
@@ -141,6 +155,8 @@ export function NodeModal({
   const [windows, setWindows] = useState(syncWindowsFromNode(node));
   const [windowsDirty, setWindowsDirty] = useState(false);
   const [busy, setBusy] = useState("");
+  const [submittingAction, setSubmittingAction] = useState<NodeOperationAction | "">("");
+  const [operationNowMs, setOperationNowMs] = useState(() => Date.now());
   const [error, setError] = useState("");
   const [pendingAction, setPendingAction] = useState<NodeAction | null>(null);
   const [actionImpact, setActionImpact] = useState<NodeActionImpact | null>(null);
@@ -168,7 +184,17 @@ export function NodeModal({
   const runtimeMetricsRequestIdRef = useRef(0);
   const detailRequestGenerationRef = useRef(0);
   const windowsEditVersionRef = useRef(0);
+  const trackedActiveOpIdRef = useRef<string | null>(null);
+  const previousOpRef = useRef<{ opId: string; status: NodeOperationRecord["status"] } | null>(null);
   const busyFlag = Boolean(busy);
+  const statusBarOp = activeOperation ?? latestOperation;
+  const statusBarOpActive = Boolean(statusBarOp && isNodeOperationActive(statusBarOp));
+  const nodeActionDisabled = busyFlag || Boolean(submittingAction) || Boolean(activeOperation);
+  const nodeActionDisabledTitle = activeOperation
+    ? `${nodeOperationPhaseLabel(activeOperation)}，完成后可再次操作`
+    : submittingAction
+      ? "正在提交操作…"
+      : undefined;
   const nodeLabel = nodeIdentity(nodeState);
   const nodeRuntimeMetricGroups = nodeRuntimeMetricGroupsForNode(nodeRuntimeMetricsData, nodeState);
   const pendingActionCopy = pendingAction ? NODE_ACTION_CONFIRMATION[pendingAction] : null;
@@ -189,6 +215,46 @@ export function NodeModal({
   useEffect(() => {
     if (!windowsDirty) setWindows(syncWindowsFromNode(nodeState));
   }, [nodeState.runtime_windows, windowsDirty]);
+
+  useEffect(() => {
+    if (!statusBarOpActive) return undefined;
+    setOperationNowMs(Date.now());
+    const timer = window.setInterval(() => setOperationNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [statusBarOpActive]);
+
+  useEffect(() => {
+    if (activeOperation?.op_id) {
+      trackedActiveOpIdRef.current = activeOperation.op_id;
+    }
+    const previous = previousOpRef.current;
+    const candidate = activeOperation ?? latestOperation;
+    const settledHere = Boolean(
+      candidate
+      && !isNodeOperationActive(candidate)
+      && (
+        (previous && previous.opId === candidate.op_id && (previous.status === "queued" || previous.status === "running"))
+        || trackedActiveOpIdRef.current === candidate.op_id
+      ),
+    );
+    previousOpRef.current = candidate ? { opId: candidate.op_id, status: candidate.status } : null;
+    if (!settledHere) return undefined;
+    trackedActiveOpIdRef.current = null;
+    let cancelled = false;
+    const detailGeneration = detailRequestGenerationRef.current;
+    void fetchNode(node)
+      .then((refreshed) => {
+        if (!cancelled && detailGeneration === detailRequestGenerationRef.current) {
+          setNodeState(refreshed);
+        }
+      })
+      .catch(() => {
+        // Parent onOperationSettled refreshes the node list as well.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeOperation, latestOperation, node]);
 
   useEffect(() => {
     let cancelled = false;
@@ -461,15 +527,31 @@ export function NodeModal({
   }
 
   async function executePendingAction() {
-    if (!pendingAction) return;
+    if (!pendingAction || submittingAction) return;
     const action = pendingAction;
-    const runners: Record<NodeAction, () => Promise<unknown>> = {
-      launch: () => launchNode(nodeState),
-      quit: () => quitNode(nodeState),
-      reboot: () => rebootNode(nodeState),
-    };
-    await runAction(action, runners[action]);
-    setPendingAction(null);
+    setSubmittingAction(action);
+    setError("");
+    try {
+      await onSubmitOperation(nodeState, { action });
+    } catch (err) {
+      setError(formatHttpErrorMessage(err, "操作提交失败"));
+    } finally {
+      setSubmittingAction("");
+      setPendingAction(null);
+    }
+  }
+
+  async function triggerScreenshotOperation() {
+    if (nodeActionDisabled) return;
+    setSubmittingAction("screenshot");
+    setError("");
+    try {
+      await onSubmitOperation(nodeState, { action: "screenshot" });
+    } catch (err) {
+      setError(formatHttpErrorMessage(err, "截图提交失败"));
+    } finally {
+      setSubmittingAction("");
+    }
   }
 
   async function saveRuntimeWindows() {
@@ -513,19 +595,68 @@ export function NodeModal({
           <button className="primary-button node-action-button node-live-preview-button" type="button" disabled={busyFlag || livePreviewOpen} onClick={() => setLivePreviewOpen(true)}>
             <Radio size={14} aria-hidden="true" /><span>直播</span>
           </button>
-          <button className="secondary-button node-action-button" type="button" disabled={busyFlag} onClick={() => setPendingAction("launch")}>
+          <button className="secondary-button node-action-button" type="button" disabled={nodeActionDisabled} title={nodeActionDisabledTitle} onClick={() => setPendingAction("launch")}>
             <Play size={14} aria-hidden="true" /><span>启动</span>
           </button>
-          <button className="secondary-button node-action-button" type="button" disabled={busyFlag} onClick={() => setPendingAction("reboot")}>
+          <button className="secondary-button node-action-button" type="button" disabled={nodeActionDisabled} title={nodeActionDisabledTitle} onClick={() => setPendingAction("reboot")}>
             <RotateCw size={14} aria-hidden="true" /><span>重启</span>
           </button>
-          <button className="secondary-button node-action-button" type="button" disabled={busyFlag} onClick={() => runAction("screenshot", () => screenshotNode(nodeState))}>
+          <button className="secondary-button node-action-button" type="button" disabled={nodeActionDisabled} title={nodeActionDisabledTitle} onClick={() => void triggerScreenshotOperation()}>
             <Camera size={14} aria-hidden="true" /><span>截图</span>
           </button>
-          <button className="danger-button node-action-button node-action-quit" type="button" disabled={busyFlag} onClick={() => setPendingAction("quit")}>
+          <button className="danger-button node-action-button node-action-quit" type="button" disabled={nodeActionDisabled} title={nodeActionDisabledTitle} onClick={() => setPendingAction("quit")}>
             <Power size={14} aria-hidden="true" /><span>退出</span>
           </button>
         </div>
+
+        {statusBarOp && (() => {
+          const opActive = isNodeOperationActive(statusBarOp);
+          const opTone = nodeOperationSquareTone(statusBarOp);
+          const opActionText = nodeOperationActionLabel(statusBarOp.action);
+          const opPhaseText = nodeOperationPhaseLabel(statusBarOp);
+          const opElapsed = formatOperationElapsed(statusBarOp, operationNowMs);
+          const opErrorText = statusBarOp.error ? maskIpsInText(statusBarOp.error, privacyMode) : "";
+          return (
+            <div
+              className={`node-op-bar is-${statusBarOp.status}`.trim()}
+              role={statusBarOp.status === "failed" ? "alert" : "status"}
+              aria-live="polite"
+            >
+              <div className="node-op-bar-main">
+                <span className={`sq ${opTone} ${opActive ? "is-pulsing" : ""}`.trim()} aria-hidden="true" />
+                <span className="node-op-bar-text">
+                  {opActive ? (
+                    <>
+                      <strong>{opPhaseText}</strong>
+                      <span className="node-op-bar-sep" aria-hidden="true">·</span>
+                      <span className="mono tabular-nums">已耗时 {opElapsed}</span>
+                    </>
+                  ) : (
+                    <>
+                      <strong>{opActionText} · {opPhaseText}</strong>
+                      <span className="node-op-bar-sep" aria-hidden="true">·</span>
+                      <span className="mono tabular-nums">{opElapsed}</span>
+                    </>
+                  )}
+                </span>
+                {!opActive && (
+                  <button
+                    className="node-op-bar-close"
+                    type="button"
+                    title="关闭状态提示"
+                    aria-label="关闭状态提示"
+                    onClick={() => onDismissOperation(statusBarOp.op_id)}
+                  >
+                    <X size={13} aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+              {statusBarOp.status === "failed" && opErrorText && (
+                <div className="node-op-bar-error">{opErrorText}</div>
+              )}
+            </div>
+          );
+        })()}
 
         <div className="node-kpi-strip tabular-nums">
           <div className="node-kpi-cell">
@@ -833,9 +964,9 @@ export function NodeModal({
           description={`节点 ${nodeLabel}`}
           body={<NodeActionImpactBody body={pendingActionCopy.body} impact={actionImpact} error={actionImpactError} />}
           confirmText={pendingActionCopy.confirmText}
-          busy={busyFlag}
+          busy={Boolean(submittingAction)}
           onCancel={() => {
-            if (!busyFlag) setPendingAction(null);
+            if (!submittingAction) setPendingAction(null);
           }}
           onConfirm={() => void executePendingAction()}
         />,

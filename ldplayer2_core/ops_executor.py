@@ -15,6 +15,7 @@ from .config_recovery import atomic_write_bytes, serialize_json
 from .cpu_affinity import is_non_idle, read_list2
 from .disk_maintenance import DISK_JOBS, UNSAFE_DISK, DiskMaintenance, inventory
 from .guest_maintenance import ArtifactCache, GuestMaintenance
+from .ld5_runtime import call_fresh_list2
 from .logger import log
 from .operation_records import GateBudget, LaunchGate, OperationRecords, RecordError
 from .ops_kit import ADBLOCK, GUEST, supports_disk_transactions
@@ -74,7 +75,7 @@ class OpsExecutor:
         if install not in self._gates:
             async def list2():
                 if self.runtime is not None:
-                    return await self.runtime.list2()
+                    return await call_fresh_list2(self.runtime)
                 return await read_list2([paths.ldconsole.strip('"'), "list2"], self.run, timeout=5)
 
             async def quit_node(node):

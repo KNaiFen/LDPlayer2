@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
 import ctypes
 from dataclasses import asdict
 import json
@@ -12,7 +13,7 @@ import time
 
 from .config_recovery import atomic_write_bytes, serialize_json
 from .config import parse_performance_mode
-from .cpu_affinity import LDPlayerProcessRecord, is_non_idle, read_list2
+from .cpu_affinity import LDPlayerProcessRecord, get_list2_lock, is_non_idle, read_list2
 from . import ld5_headless
 from .ld5_headless import build_headless_env, clear_state, load_states, prepare_ephemeral_vbox, save_state, spawn_detached
 from .logger import log
@@ -21,18 +22,86 @@ from .utils import CommandExecutionError, async_run_exec
 from .vm_config_guard import VMConfigGuard
 
 
-_PROCESS_QUERY = """
-$ErrorActionPreference = 'Stop'
-$rows = @(Get-CimInstance Win32_Process -Filter "Name='dnplayer.exe' OR Name='LdVBoxHeadless.exe' OR Name='ld5_headless_broker.exe' OR Name='LdVBoxSVC.exe' OR Name='dnmultiplayer.exe' OR Name='dnmultiplayerex.exe'" |
- ForEach-Object {
-    $p = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue
-    if ($p) {
-        try { $ticks = $p.StartTime.ToUniversalTime().Ticks } catch { $ticks = $null }
-        [ordered]@{ name = $_.Name; pid = $_.ProcessId; path = $_.ExecutablePath; start_ticks = $ticks; command_line = $_.CommandLine }
-    }
- })
-ConvertTo-Json -InputObject $rows -Compress
-"""
+_PROCESS_NAMES = frozenset({
+    "dnplayer.exe", "ldvboxheadless.exe", "ld5_headless_broker.exe",
+    "ldvboxsvc.exe", "dnmultiplayer.exe", "dnmultiplayerex.exe",
+})
+_FILETIME_EPOCH_TICKS = 504911232000000000
+_LIST2_FORCE_FRESH: ContextVar[bool] = ContextVar("_LIST2_FORCE_FRESH", default=False)
+
+
+async def call_fresh_list2(runtime):
+    token = _LIST2_FORCE_FRESH.set(True)
+    try:
+        return await runtime.list2()
+    finally:
+        _LIST2_FORCE_FRESH.reset(token)
+
+
+def _enumerate_windows_processes() -> list[dict]:
+    if os.name != "nt":
+        raise ValueError("LD5 进程归属核验需要 Windows")
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)), ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD), ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD), ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    class FILETIME(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel32.Process32FirstW.restype = wintypes.BOOL
+    kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel32.Process32NextW.restype = wintypes.BOOL
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE, ctypes.POINTER(FILETIME), ctypes.POINTER(FILETIME), ctypes.POINTER(FILETIME), ctypes.POINTER(FILETIME)]
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
+    snapshot = kernel32.CreateToolhelp32Snapshot(2, 0)
+    if snapshot == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    rows: list[dict] = []
+    entry = PROCESSENTRY32W()
+    entry.dwSize = ctypes.sizeof(entry)
+    try:
+        has_entry = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+        while has_entry:
+            name = str(entry.szExeFile)
+            if name.casefold() in _PROCESS_NAMES:
+                pid = int(entry.th32ProcessID)
+                handle = kernel32.OpenProcess(0x1000, False, pid)
+                if not handle:
+                    error = ctypes.get_last_error()
+                    if error != 87:
+                        rows.append({"name": name, "pid": pid, "path": None, "start_ticks": None, "command_line": None})
+                else:
+                    try:
+                        path_buffer = ctypes.create_unicode_buffer(32768)
+                        path_size = wintypes.DWORD(len(path_buffer))
+                        created, exited, kernel_time, user_time = (FILETIME() for _ in range(4))
+                        if (kernel32.QueryFullProcessImageNameW(handle, 0, path_buffer, ctypes.byref(path_size))
+                                and kernel32.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
+                                                            ctypes.byref(kernel_time), ctypes.byref(user_time))):
+                            start_ticks = _FILETIME_EPOCH_TICKS + (created.dwHighDateTime << 32) + created.dwLowDateTime
+                            rows.append({"name": name, "pid": pid, "path": path_buffer.value,
+                                         "start_ticks": start_ticks, "command_line": None})
+                        else:
+                            rows.append({"name": name, "pid": pid, "path": None, "start_ticks": None, "command_line": None})
+                    finally:
+                        kernel32.CloseHandle(handle)
+            has_entry = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snapshot)
+    return rows
 
 
 def host_memory_snapshot(core_running_vms: int) -> dict | None:
@@ -93,6 +162,7 @@ class LD5Runtime:
         self._boot_cache = {}
         self._last_vm_exit_at: float | None = None
         self._verified_vulkan: dict | None = None
+        self._list2_inflight: asyncio.Task[dict[int, LDPlayerProcessRecord]] | None = None
 
     def console(self, command, *args):
         return [self.paths().ldconsole.strip('"'), command, *map(str, args)]
@@ -141,8 +211,32 @@ class LD5Runtime:
         return index, LDPlayerProcessRecord(index, state.get("vm_name", f"leidian{index}"),
                                             booted, None, pid, starting=not booted)
 
-    async def list2(self):
-        rows = await read_list2(self.console("list2"), self.run, timeout=3)
+    async def list2(self, fresh: bool = False):
+        force_fresh = fresh or _LIST2_FORCE_FRESH.get()
+        task = self._list2_inflight
+        if not force_fresh and task is not None and not task.done():
+            return dict(await asyncio.shield(task))
+        async with get_list2_lock():
+            task = self._list2_inflight
+            if not force_fresh and task is not None and not task.done():
+                pass
+            else:
+                task = asyncio.create_task(self._list2_once(lock_held=True))
+                if not force_fresh:
+                    self._list2_inflight = task
+                    task.add_done_callback(lambda completed: setattr(self, "_list2_inflight", None)
+                                           if self._list2_inflight is completed else None)
+            try:
+                return dict(await asyncio.shield(task))
+            except asyncio.CancelledError:
+                try:
+                    await asyncio.shield(task)
+                except Exception:
+                    pass
+                raise
+
+    async def _list2_once(self, *, lock_held: bool = False):
+        rows = await read_list2(self.console("list2"), self.run, timeout=3, lock_held=lock_held)
         states = load_states(self.kit().work)
         if not states:
             return rows
@@ -171,7 +265,8 @@ class LD5Runtime:
                     and process.get("pid") == state.get("headless_pid")
                     and process.get("start_ticks") == state.get("headless_start_ticks")
                     and process.get("path") and Path(process["path"]).resolve() == expected_path.resolve()
-                    and f"--comment leidian{index}".casefold() in str(process.get("command_line", "")).casefold()):
+                    and (process.get("command_line") is None
+                         or f"--comment leidian{index}".casefold() in str(process["command_line"]).casefold())):
                 return process
         return None
 
@@ -200,12 +295,9 @@ class LD5Runtime:
         return result.strip() == "1"
 
     async def processes(self):
-        if os.name != "nt":
-            raise ValueError("LD5 进程归属核验需要 Windows")
-        return json.loads(await self.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", _PROCESS_QUERY],
-                                         timeout=5, log_output=False))
+        return await asyncio.to_thread(_enumerate_windows_processes)
 
-    async def unknown_vms(self, *, sample=None, processes=None):
+    async def unknown_vms(self, *, sample=None, processes=None, fresh: bool = False):
         install = Path(self.paths().ldconsole.strip('"')).absolute().parent
         kit = self.kit()
         allowed = {"dnplayer.exe": {install / "dnplayer.exe"},
@@ -213,7 +305,9 @@ class LD5Runtime:
         if kit.root is not None:
             allowed["ldvboxheadless.exe"].add(kit.root / "runtime" / "LdVBoxHeadless.exe")
         states = load_states(kit.work)
-        sample = await self.list2() if sample is None else sample
+        sample = (
+            await call_fresh_list2(self) if fresh else await self.list2()
+        ) if sample is None else sample
         self.running_vm_count = sum(is_non_idle(row) for row in sample.values())
         known = {pid: name for row in sample.values()
                  for pid, name in ((row.dnplayer_pid, "dnplayer.exe"), (row.vbox_pid, "ldvboxheadless.exe")) if pid}
@@ -295,7 +389,7 @@ class LD5Runtime:
         retry_at = loop.time() + 15
         output = None
         async with asyncio.timeout(35):
-            row = (await self.list2()).get(index)
+            row = (await call_fresh_list2(self)).get(index)
             if row is None or not is_non_idle(row):
                 return None
             pids = {row.dnplayer_pid, row.vbox_pid} - {None}
@@ -313,7 +407,7 @@ class LD5Runtime:
                 except CommandExecutionError as error:
                     log.warning("VM {} 退出命令失败，继续确认进程：{}", index, error)
                 while True:
-                    row = (await self.list2()).get(index)
+                    row = (await call_fresh_list2(self)).get(index)
                     if row is None:
                         raise ValueError(f"实例 {index} 在退出时消失，无法确认状态")
                     if not is_non_idle(row):
@@ -602,7 +696,7 @@ class LD5Runtime:
                 self._check_vulkan_options(kit, mode, status)
                 self._record_verified_vulkan(kit, mode, status, headless_available=headless_available)
                 return True
-        if status["Instances"] or any(is_non_idle(r) for r in (await self.list2()).values()):
+        if status["Instances"] or any(is_non_idle(r) for r in (await call_fresh_list2(self)).values()):
             raise ValueError("已有原版或归属不明的 LD5 进程，拒绝混跑 Vulkan")
         release_idle_stock = False
         if status["ServicePids"]:
@@ -639,7 +733,7 @@ class LD5Runtime:
 
     async def check_launch_config(self, index, *, after_stop=False):
         try:
-            rows = await self.list2()
+            rows = await call_fresh_list2(self)
         except (CommandExecutionError, OSError, ValueError, TimeoutError) as error:
             raise self.config_guard.report_restore_failure(index, "无法确认实例运行状态，拒绝覆盖配置",
                                                            after_stop=after_stop) from error
@@ -787,14 +881,14 @@ class LD5Runtime:
                 return {"ok": False, "error": "无法确认宿主运行时归属"}
             if mode.enabled and not probe["features"]["runtime_vulkan"]["available"]:
                 return {"ok": False, "error": probe["features"]["runtime_vulkan"]["reason"]}
-            if await self.unknown_vms():
+            if await self.unknown_vms(fresh=True):
                 return {"ok": False, "error": "宿主机存在归属不明的 LD5 实例"}
-            running = [index for index, row in (await self.list2()).items() if is_non_idle(row)]
+            running = [index for index, row in (await call_fresh_list2(self)).items() if is_non_idle(row)]
             if running and not allow_drain:
                 return {"ok": False, "error": "现在有运行实例，请确认后提交切换任务"}
             for index in running:
                 await self.shutdown(index)
-            if any(is_non_idle(row) for row in (await self.list2()).values()) or await self.unknown_vms():
+            if any(is_non_idle(row) for row in (await call_fresh_list2(self)).values()) or await self.unknown_vms(fresh=True):
                 return {"ok": False, "error": "未确认宿主机实例全部停止"}
             release_idle_stock = False
             if mode.enabled and not await self.wait_idle_service(kit, stock=True, timeout=5):

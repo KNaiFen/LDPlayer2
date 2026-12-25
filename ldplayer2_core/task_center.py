@@ -266,12 +266,14 @@ class TaskCenter:
         key = self._node_key(core_id, index)
         return key in self.nodes and key not in self.node_tombstones
 
-    def get_node(self, index: int, core_id: str = "default") -> dict[str, Any] | None:
+    def get_node(
+        self, index: int, core_id: str = "default", daily: NodeDailyMetrics | None = None,
+    ) -> dict[str, Any] | None:
         key = self._node_key(core_id, index)
         if key in self.node_tombstones:
             return None
         node = self.nodes.get(key)
-        return self._node_to_dict(node) if node else None
+        return self._node_to_dict(node, metrics=daily) if node else None
 
     async def set_node_state(self, index: int, core_id: str = "default", **state: Any) -> dict[str, Any]:
         self._require_node_actions_allowed()
@@ -619,7 +621,7 @@ class TaskCenter:
                 generation = self._next_lifecycle_generation()
                 self._transition_lifecycle_state("starting", generation=generation)
                 if self.node_tombstones:
-                    self._save_runtime_snapshot("starting")
+                    self._save_runtime_snapshot("starting", sync=True)
                 self.stop_requested = True
                 await self._settle_owned_task("worker_task")
                 await self._settle_owned_task("reconciler_task")
@@ -691,7 +693,7 @@ class TaskCenter:
                     self._admission_resample = True
                     self._transition_lifecycle_state("stopped", generation=generation)
                     if self.node_tombstones:
-                        self._save_runtime_snapshot("stopped")
+                        self._save_runtime_snapshot("stopped", sync=True)
                     else:
                         self.runtime_store.clear()
                 finally:
@@ -1936,9 +1938,43 @@ class TaskCenter:
             window_metric_recovery_blocked=set(self._window_metric_recovery_blocked),
         )
 
-    def _save_runtime_snapshot(self, status: str | None = None, *, required: bool = False) -> bool:
+    def _save_runtime_snapshot(
+        self,
+        status: str | None = None,
+        *,
+        required: bool = False,
+        sync: bool = False,
+    ) -> bool:
+        snapshot = None
         try:
             snapshot = self.build_runtime_snapshot(status or self.lifecycle_state)
+            if not required and not sync:
+                save_async = getattr(self.runtime_store, "save_async", None)
+                try:
+                    asyncio.get_running_loop()
+                except RuntimeError:
+                    pass
+                else:
+                    if callable(save_async):
+                        def saved() -> None:
+                            self._last_runtime_snapshot_saved_at = snapshot.saved_at
+
+                        def failed(error: Exception) -> None:
+                            self._runtime_snapshot_save_error_count += 1
+                            now = datetime.now()
+                            if (self._last_runtime_snapshot_save_error_at is None
+                                    or now - self._last_runtime_snapshot_save_error_at >= timedelta(minutes=1)):
+                                self._last_runtime_snapshot_save_error_at = now
+                                log.warning(
+                                    "task center runtime snapshot save failed "
+                                    f"count={self._runtime_snapshot_save_error_count} "
+                                    f"status={status or self.lifecycle_state} error={error}"
+                                )
+
+                        submitted = bool(save_async(snapshot, on_success=saved, on_error=failed))
+                        if submitted:
+                            self._last_runtime_snapshot_saved_at = snapshot.saved_at
+                        return submitted
             self.runtime_store.save(snapshot)
         except Exception as error:
             self._runtime_snapshot_save_error_count += 1
@@ -4253,7 +4289,7 @@ class TaskCenter:
 
         self._config_generation += 1
         prepared.committed = True
-        self._save_runtime_snapshot()
+        self._save_runtime_snapshot(sync=True)
 
     async def abort_config_update(self, prepared: PreparedTaskCenterConfigUpdate) -> None:
         self._validate_prepared_config_update(prepared, require_current=False)
@@ -4264,7 +4300,7 @@ class TaskCenter:
         if prepared.commit_started:
             await self._restore_config_update_state(prepared.previous_state)
             self._config_generation += 1
-            self._save_runtime_snapshot()
+            self._save_runtime_snapshot(sync=True)
         prepared.aborted = True
 
     async def finalize_config_update(

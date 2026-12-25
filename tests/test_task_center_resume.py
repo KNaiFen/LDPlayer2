@@ -2011,6 +2011,7 @@ class TaskCenterResumeTests(unittest.IsolatedAsyncioTestCase):
 
         await task_center._capture_and_inspect_screen(node, "1_60")
 
+        await asyncio.to_thread(flush_sqlite_background_writes, 5)
         snapshot = task_center.runtime_store.load(task_center.runtime_fingerprint())
         self.assertIsNotNone(snapshot)
         assert snapshot is not None

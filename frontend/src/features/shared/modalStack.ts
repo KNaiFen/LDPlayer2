@@ -52,11 +52,21 @@ function handleFocusIn(event: FocusEvent) {
 }
 
 let previousOverflow = "";
+let previousPaddingRight = "";
 
 export function registerModalLayer(layer: ModalLayer): () => void {
   const trigger = document.activeElement;
   if (layers.length === 0) {
     previousOverflow = document.body.style.overflow;
+    previousPaddingRight = document.body.style.paddingRight ?? "";
+    const clientWidth = document.documentElement?.clientWidth;
+    const scrollbarWidth = typeof window.innerWidth === "number" && typeof clientWidth === "number"
+      ? Math.max(0, window.innerWidth - clientWidth)
+      : 0;
+    if (scrollbarWidth > 0) {
+      const basePaddingRight = Number.parseFloat(getComputedStyle(document.body)?.paddingRight || "") || 0;
+      document.body.style.paddingRight = `${basePaddingRight + scrollbarWidth}px`;
+    }
     document.body.style.overflow = "hidden";
     window.addEventListener("keydown", handleKeyDown, true);
     window.addEventListener("focusin", handleFocusIn, true);
@@ -70,6 +80,7 @@ export function registerModalLayer(layer: ModalLayer): () => void {
     layers.splice(index, 1);
     if (layers.length === 0) {
       document.body.style.overflow = previousOverflow;
+      document.body.style.paddingRight = previousPaddingRight;
       window.removeEventListener("keydown", handleKeyDown, true);
       window.removeEventListener("focusin", handleFocusIn, true);
     }

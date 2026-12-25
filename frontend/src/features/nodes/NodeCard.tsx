@@ -11,6 +11,7 @@ import {
 } from "../../utils";
 import { previewHealthText, previewHealthTone, stalePreviewAgeText } from "../shared/previewHealth";
 import { maskIpsInText } from "../shared/privacy";
+import { cardPreviewScheduler, computeCardPreviewInitialDelayMs } from "./cardPreviewScheduler";
 import { formatNodeProxyBadge, formatNodeProxyIssueSuffix, formatPlan } from "./logic";
 import { isActiveNode } from "./utils";
 
@@ -149,20 +150,28 @@ export function NodeCard({
     };
   }, [activeNode, cardPreviewPaused, commitImageUrl, coreId, node.index, nodeId, pageVisible, previewHealth?.latest_file_mtime, previewInView]);
 
+  const previewStartupWarmup = previewHealth?.state === "startup_warmup";
+
   useEffect(() => {
-    if (!previewInView || !pageVisible || !activeNode || cardPreviewPaused) return undefined;
+    if (!previewInView || !pageVisible || !activeNode || cardPreviewPaused || previewStartupWarmup) {
+      return undefined;
+    }
     let cancelled = false;
     let timer: number | null = null;
     let controller: AbortController | null = null;
 
-    const schedule = () => {
-      timer = window.setTimeout(() => void capture(), cardPreviewIntervalMs);
+    const schedule = (delayMs: number) => {
+      timer = window.setTimeout(() => void capture(), delayMs);
     };
     const capture = async () => {
       if (cancelled) return;
       controller = new AbortController();
       try {
-        const nextUrl = await fetchCardPreviewObjectUrl({ core_id: coreId, node_id: nodeId, index: node.index }, controller.signal);
+        const nextUrl = await cardPreviewScheduler.schedule(
+          { coreId, nodeKey: node.node_key },
+          (requestSignal) => fetchCardPreviewObjectUrl({ core_id: coreId, node_id: nodeId, index: node.index }, requestSignal),
+          controller.signal,
+        );
         if (cancelled) {
           URL.revokeObjectURL(nextUrl);
           return;
@@ -172,17 +181,17 @@ export function NodeCard({
         if (error instanceof DOMException && error.name === "AbortError") return;
       } finally {
         controller = null;
-        if (!cancelled) schedule();
+        if (!cancelled) schedule(cardPreviewIntervalMs);
       }
     };
 
-    schedule();
+    schedule(computeCardPreviewInitialDelayMs(node.node_key, cardPreviewIntervalMs));
     return () => {
       cancelled = true;
       if (timer !== null) window.clearTimeout(timer);
       controller?.abort();
     };
-  }, [activeNode, cardPreviewIntervalMs, cardPreviewPaused, commitImageUrl, coreId, node.index, nodeId, pageVisible, previewInView]);
+  }, [activeNode, cardPreviewIntervalMs, cardPreviewPaused, commitImageUrl, coreId, node.index, node.node_key, nodeId, pageVisible, previewInView, previewStartupWarmup]);
 
   function openPopover() {
     const rect = actionRef.current?.getBoundingClientRect();

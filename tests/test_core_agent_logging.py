@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from ldplayer2_core.config import EmulatorPaths
 from run_core_agent import CoreAgent, CoreAgentConfig, configure_core_agent_logging
+from ldplayer2_core.proxy_bridge import PROXY_COMMANDS
 from tests.test_core_agent_test_mode import (
     FakeAffinityController,
     LaunchFakeCommands,
@@ -76,6 +77,45 @@ def close_logger(logger) -> None:
 
 
 class CoreAgentLoggingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_worker_channels_run_independently_while_control_command_waits(self) -> None:
+        agent = CoreAgent(test_config(), test_mode=True)
+        control_waiting = asyncio.Event()
+        release_control = asyncio.Event()
+        completed: set[str] = set()
+        proxy_command = next(iter(PROXY_COMMANDS))
+
+        async def process(_websocket, message):  # type: ignore[no-untyped-def]
+            command = message["command"]
+            if command == "launch":
+                control_waiting.set()
+                await release_control.wait()
+            completed.add(command)
+
+        agent._process_command_message = process
+        command_queue = asyncio.PriorityQueue()
+        capture_queue = asyncio.PriorityQueue()
+        query_queue = asyncio.Queue()
+        proxy_queue = asyncio.Queue()
+        for index, (queue, command) in enumerate((
+            (command_queue, "launch"), (capture_queue, "capture_preview"),
+            (query_queue, "get_running_list"), (proxy_queue, proxy_command),
+        )):
+            await agent._enqueue_command(queue, {"request_id": f"request-{index}", "command": command, "payload": {}})
+        workers = [asyncio.create_task(agent._command_worker(FakeWebSocket(), queue)) for queue in
+                   (command_queue, capture_queue, query_queue, proxy_queue)]
+        try:
+            await asyncio.wait_for(control_waiting.wait(), 0.2)
+            for _ in range(10):
+                if {"capture_preview", "get_running_list", proxy_command}.issubset(completed):
+                    break
+                await asyncio.sleep(0)
+            self.assertTrue({"capture_preview", "get_running_list", proxy_command}.issubset(completed))
+        finally:
+            release_control.set()
+            for worker in workers:
+                worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+
     def test_default_file_logging_filters_info_details(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             log_file = Path(temp_dir) / "core.log"

@@ -1162,6 +1162,28 @@ export type NodeInfo = {
   proxy?: NodeProxyInfo | null;
 };
 
+export type NodeOperationAction = "launch" | "quit" | "reboot" | "screenshot";
+export type NodeOperationStatus = "queued" | "running" | "succeeded" | "failed";
+
+export type NodeOperationRecord = {
+  op_id: string;
+  core_id: string;
+  node_id: number;
+  node_key: string;
+  node_name: string;
+  action: NodeOperationAction;
+  status: NodeOperationStatus;
+  phase: string;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  error: string | null;
+  error_code: string | null;
+};
+
+export type NodeOperationsResponse = { operations: NodeOperationRecord[] };
+export type NodeOperationResponse = { operation: NodeOperationRecord };
+
 export type LiveStreamStats = {
   capture_ms: number;
   encode_ms: number;

@@ -13,3 +13,6 @@ require("./ops_optimizer_and_settings.test.cjs");
 require("./ops_artifacts_and_distribute.test.cjs");
 require("./ops_disks.test.cjs");
 require("./config_guard.test.cjs");
+require("./card_preview_scheduler.test.cjs");
+require("./modal_stack_scrollbar.test.cjs");
+require("./node_operations.test.cjs");

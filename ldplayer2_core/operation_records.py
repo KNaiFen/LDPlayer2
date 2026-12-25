@@ -33,7 +33,7 @@ class GateBudget:
     quit: float = 35
     quit_retry: float = 15
     group: float = 330
-    poll: float = 0.5
+    poll: float = 1.0
     regular_turn: float = 2
 
 

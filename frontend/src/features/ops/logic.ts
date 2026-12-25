@@ -81,6 +81,8 @@ export const BACKEND_RESTARTABLE_SUBSYSTEMS: ReadonlySet<string> = new Set([
 export const CORE_RESTARTABLE_SUBSYSTEMS: ReadonlySet<string> = new Set([
   "control_connection",
   "command_worker",
+  "capture_command_worker",
+  "query_command_worker",
   "proxy_command_worker",
   "diagnostics_forwarder",
   "frame_capture",
@@ -133,6 +135,8 @@ const SUBSYSTEM_DISPLAY_NAMES: Record<string, string> = {
   reconciler: "状态对账",
   control_connection: "控制连接",
   command_worker: "命令执行",
+  capture_command_worker: "截图与预览执行",
+  query_command_worker: "状态查询执行",
   proxy_command_worker: "代理命令执行",
   diagnostics_forwarder: "诊断上报",
   frame_capture: "帧采集",

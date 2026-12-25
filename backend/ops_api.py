@@ -142,8 +142,9 @@ class OpsRuntime:
         status = "failed" if "failed" in statuses else "degraded" if faults or any(
             not core["online"] or core["job_breakaway_verified"]["status"] == "blocked" for core in cores.values()
         ) else "healthy"
+        job_counts = await asyncio.to_thread(self.jobs.store.counts) if self.jobs else {}
         result = {"status": status, "unread_baseline_latest_id": latest, "faulted_subsystems": faults,
-                  "recovery_required_jobs": self.jobs.store.counts()["recovery_required_jobs"] if self.jobs else 0,
+                  "recovery_required_jobs": job_counts.get("recovery_required_jobs", 0),
                   "core_process_restart_enabled": CORE_PROCESS_RESTART_ENABLED, "backend": backend, "cores": cores}
         if since_id is not None:
             result["error_count_since"] = errors

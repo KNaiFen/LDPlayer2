@@ -282,8 +282,12 @@ def parse_ldplayer_list2(output: str, *, strict: bool = False) -> dict[int, LDPl
     return records
 
 
-async def read_list2(command, run, *, timeout):
-    async with _list2_locks.setdefault(asyncio.get_running_loop(), asyncio.Lock()):
+def get_list2_lock() -> asyncio.Lock:
+    return _list2_locks.setdefault(asyncio.get_running_loop(), asyncio.Lock())
+
+
+async def read_list2(command, run, *, timeout, lock_held: bool = False):
+    async def read():
         output = await run(command, timeout=timeout, encoding="gbk", log_output=False)
         try:
             return parse_ldplayer_list2(output, strict=True)
@@ -291,6 +295,11 @@ async def read_list2(command, run, *, timeout):
             await asyncio.sleep(0.15)
         output = await run(command, timeout=timeout, encoding="gbk", log_output=False)
         return parse_ldplayer_list2(output, strict=True)
+
+    if lock_held:
+        return await read()
+    async with get_list2_lock():
+        return await read()
 
 
 def is_non_idle(record: LDPlayerProcessRecord) -> bool:

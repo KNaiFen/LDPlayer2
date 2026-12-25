@@ -11,6 +11,7 @@ from typing import Any, Callable, Iterator, TypeVar
 
 from .logger import log
 from .sqlite_helpers import SQLiteAccess
+from .sqlite_helpers import get_sqlite_background_writer
 
 
 RUNTIME_STATE_VERSION = 3
@@ -59,9 +60,26 @@ class TaskCenterRuntimeStore:
             label="task_center_runtime_state",
             synchronous="FULL",
         )
+        self._background_writer = get_sqlite_background_writer()
+        self._pending_lock = threading.Lock()
+        self._generation = 0
+        self._pending_snapshot: tuple[int, TaskCenterRuntimeSnapshot] | None = None
+        self._drain_queued = False
+        self._pending_success_callbacks: list[Callable[[], None]] = []
+        self._pending_error_callbacks: list[Callable[[Exception], None]] = []
         self._init_schema()
 
     def save(self, snapshot: TaskCenterRuntimeSnapshot) -> None:
+        with self._pending_lock:
+            self._generation += 1
+            self._pending_snapshot = None
+            self._pending_success_callbacks.clear()
+            self._pending_error_callbacks.clear()
+        if not self._background_writer.flush():
+            raise RuntimeError("unable to flush pending task center runtime snapshots")
+        self._save_now(snapshot)
+
+    def _save_now(self, snapshot: TaskCenterRuntimeSnapshot) -> None:
         payload = _snapshot_to_payload(snapshot)
         def _save(conn: sqlite3.Connection) -> None:
             conn.execute(
@@ -84,6 +102,64 @@ class TaskCenterRuntimeStore:
                 ),
             )
         self._write("save runtime snapshot", _save)
+
+    def save_async(
+        self,
+        snapshot: TaskCenterRuntimeSnapshot,
+        *,
+        on_success: Callable[[], None] = lambda: None,
+        on_error: Callable[[Exception], None] = lambda _error: None,
+    ) -> bool:
+        with self._pending_lock:
+            self._generation += 1
+            self._pending_snapshot = (self._generation, snapshot)
+            self._pending_success_callbacks.append(on_success)
+            self._pending_error_callbacks.append(on_error)
+            if self._drain_queued:
+                return True
+            self._drain_queued = True
+
+        def drain() -> None:
+            try:
+                while True:
+                    with self._pending_lock:
+                        pending = self._pending_snapshot
+                        self._pending_snapshot = None
+                        if pending is None:
+                            self._drain_queued = False
+                            return
+                        current_generation = self._generation
+                    if pending[0] == current_generation:
+                        self._save_now(pending[1])
+            except Exception:
+                with self._pending_lock:
+                    self._drain_queued = False
+                raise
+
+        def notify_success() -> None:
+            with self._pending_lock:
+                callbacks = self._pending_success_callbacks
+                self._pending_success_callbacks = []
+                self._pending_error_callbacks = []
+            for callback in callbacks:
+                callback()
+
+        def notify_error(error: Exception) -> None:
+            with self._pending_lock:
+                callbacks = self._pending_error_callbacks
+                self._pending_success_callbacks = []
+                self._pending_error_callbacks = []
+            for callback in callbacks:
+                callback(error)
+
+        submitted = self._background_writer.submit(
+            drain, action="save task center runtime snapshot", on_success=notify_success, on_error=notify_error,
+        )
+        if not submitted:
+            with self._pending_lock:
+                self._pending_snapshot = None
+                self._drain_queued = False
+        return submitted
 
     def load(self, fingerprint: str) -> TaskCenterRuntimeSnapshot | None:
         def _load(conn: sqlite3.Connection) -> sqlite3.Row | None:
@@ -114,6 +190,13 @@ class TaskCenterRuntimeStore:
         return replace(snapshot, fingerprint_matched=snapshot.fingerprint == fingerprint)
 
     def clear(self) -> None:
+        with self._pending_lock:
+            self._generation += 1
+            self._pending_snapshot = None
+            self._pending_success_callbacks.clear()
+            self._pending_error_callbacks.clear()
+        if not self._background_writer.flush():
+            raise RuntimeError("unable to flush pending task center runtime snapshots")
         def _clear(conn: sqlite3.Connection) -> None:
             conn.execute("DELETE FROM task_center_runtime_state WHERE id = 'task_center'")
         self._write("clear runtime snapshot", _clear)

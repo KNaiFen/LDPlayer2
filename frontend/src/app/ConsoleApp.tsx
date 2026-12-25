@@ -8,6 +8,8 @@ import {
   resolveNodeProxyFilter,
   type NodeProxyFilterValue,
 } from "../features/nodes/logic";
+import { NodeOperationsDock } from "../features/nodes/NodeOperationsDock";
+import { useNodeOperations } from "../features/nodes/useNodeOperations";
 import { nodeIdentity } from "../features/nodes/utils";
 import { BrandMark, ConfirmModal, ModalShell } from "../features/shared/ui";
 import { OpsErrorBoundary } from "../features/ops/OpsErrorBoundary";
@@ -79,6 +81,11 @@ export function ConsoleApp({
   } = useConsoleData(page, { autoRefreshPaused, viewerPingPaused: livePreviewActive });
 
   const opsHealth = useOpsHealthBadge();
+  const nodeOperations = useNodeOperations({
+    onOperationSettled: () => {
+      void refresh({ force: true });
+    },
+  });
 
   function applyPageChange(nextPage: Page) {
     if (page === "settings") setSettingsDirty(false);
@@ -202,6 +209,11 @@ export function ConsoleApp({
   function openNodeModal(node: NodeInfo) {
     setSelectedNodeKey(nodeIdentity(node));
     setSelectedNodeSnapshot(node);
+  }
+
+  function openNodeByKey(nodeKey: string) {
+    const matched = nodes.find((item) => nodeIdentity(item) === nodeKey);
+    if (matched) openNodeModal(matched);
   }
 
   function closeNodeModal() {
@@ -404,6 +416,13 @@ export function ConsoleApp({
           onConfirm={confirmSettingsDiscard}
         />
       )}
+      <NodeOperationsDock
+        operations={nodeOperations.visibleOperations}
+        privacyMode={privacyMode}
+        onOpenNodeByKey={openNodeByKey}
+        onDismissOperation={nodeOperations.dismissOperation}
+        onClearFinished={nodeOperations.clearFinishedOperations}
+      />
       {selectedNode && (
         <Suspense fallback={<LoadingModal title="加载节点详情..." />}>
           <LazyNodeModal
@@ -413,6 +432,10 @@ export function ConsoleApp({
             runtimeMetrics={runtimeMetrics}
             runtimeMetricsRange={runtimeMetricsRange}
             privacyMode={privacyMode}
+            activeOperation={selectedNodeKey ? nodeOperations.getActiveOperationForNode(selectedNodeKey) : null}
+            latestOperation={selectedNodeKey ? nodeOperations.getLatestOperationForNode(selectedNodeKey) : null}
+            onSubmitOperation={nodeOperations.submitNodeOperation}
+            onDismissOperation={nodeOperations.dismissOperation}
             onLivePreviewActiveChange={setLivePreviewActive}
             onClose={closeNodeModal}
             onChanged={() => void refresh({ force: true })}

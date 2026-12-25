@@ -531,20 +531,25 @@ class SchedulerExitTests(unittest.IsolatedAsyncioTestCase):
             patch.object(center, "reconcile_emulator_status_forever", new_callable=AsyncMock),
             patch.object(center, "_sleep", side_effect=tick),
             patch.object(center.runtime_store, "save", wraps=center.runtime_store.save) as save,
+            patch.object(center.runtime_store, "save_async", wraps=center.runtime_store.save_async) as save_async,
         ):
             await center.run_forever()
             self.assertEqual(waits, [0.5] * 3)
-            save.assert_called_once()
+            save.assert_not_called()
+            save_async.assert_called_once()
+        self.assertTrue(center.runtime_store._background_writer.flush(timeout=5.0))
         center.stop_requested = False
         waits.clear()
         with (
             patch.object(center, "get_active_windows", return_value=()),
             patch("ldplayer2_core.task_center.asyncio.sleep", side_effect=tick),
             patch.object(center.runtime_store, "save", wraps=center.runtime_store.save) as save,
+            patch.object(center.runtime_store, "save_async", wraps=center.runtime_store.save_async) as save_async,
         ):
             await center.reconcile_emulator_status_forever()
             self.assertEqual(len(waits), 3)
             save.assert_not_called()
+            save_async.assert_not_called()
 
     async def test_auto_tap_rejects_an_older_actor_state_version(self) -> None:
         center = self.make_center()

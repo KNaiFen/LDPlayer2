@@ -485,9 +485,13 @@ def load_core_agent_config(path: str | Path) -> CoreAgentConfig:
 
 @dataclass
 class PendingCommand:
-    proxy: bool
+    channel: str | bool
     cancellation: asyncio.Event
     count: int = 1
+
+    def __post_init__(self) -> None:
+        if isinstance(self.channel, bool):
+            self.channel = "proxy" if self.channel else "command"
 
 
 class CoreAgent:
@@ -598,12 +602,22 @@ class CoreAgent:
         self._pending_commands: dict[str, PendingCommand] = {}
         self._idempotency_results: OrderedDict[str, tuple[str, dict[str, Any]]] = OrderedDict()
         self._inspect_frame_cache: OrderedDict[int, tuple[str, np.ndarray, int, str]] = OrderedDict()
+        self._inspect_cache_epochs: dict[int, int] = {}
+        self._inspect_cache_global_epoch = 0
+        self._capture_lock = asyncio.Lock()
         self._online_node_count = 0
         self._preview_http_client: httpx.Client | None = None
         self._preview_http_lock = Lock()
         self._closed = False
         self.status_stream = status_stream if status_stream is not None else sys.stdout
         self._exit_status_printed = False
+
+    def _capture_mutex(self) -> asyncio.Lock:
+        lock = getattr(self, "_capture_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._capture_lock = lock
+        return lock
 
     async def run_forever(self) -> None:
         stopped = self._stopped
@@ -697,8 +711,16 @@ class CoreAgent:
             command_queue: asyncio.PriorityQueue[tuple[int, int, dict[str, Any] | None]] = asyncio.PriorityQueue(
                 maxsize=CORE_COMMAND_QUEUE_LIMIT
             )
+            capture_queue: asyncio.PriorityQueue[tuple[int, int, dict[str, Any] | None]] = asyncio.PriorityQueue(maxsize=64)
+            query_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=64)
             proxy_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=PROXY_COMMAND_QUEUE_LIMIT)
-            reader_task = asyncio.create_task(self._websocket_reader(websocket, command_queue, proxy_queue))
+            self._worker_channels = {
+                id(command_queue): "command_worker", id(capture_queue): "capture_command_worker",
+                id(query_queue): "query_command_worker", id(proxy_queue): "proxy_command_worker",
+            }
+            reader_task = asyncio.create_task(self._websocket_reader(
+                websocket, command_queue, proxy_queue, capture_queue, query_queue,
+            ))
             heartbeat_task = asyncio.create_task(self._heartbeat_loop(websocket))
             tasks = {reader_task, heartbeat_task}
             if not self.test_mode:
@@ -707,12 +729,14 @@ class CoreAgent:
             managed = None
             if self._control_supervisor is None:
                 # Direct, single-connection callers still own the original fail-fast lifecycle.
-                worker_task = asyncio.create_task(self._command_worker(websocket, command_queue))
-                proxy_worker_task = asyncio.create_task(self._command_worker(websocket, proxy_queue))
-                tasks.update((worker_task, proxy_worker_task))
+                worker_tasks = [asyncio.create_task(self._command_worker(websocket, queue)) for queue in
+                                (command_queue, capture_queue, query_queue, proxy_queue)]
+                tasks.update(worker_tasks)
             else:
                 managed = self._connection_supervisor = SubsystemSupervisor(self._redact)
                 managed.register("command_worker", lambda _: self._command_worker(websocket, command_queue))
+                managed.register("capture_command_worker", lambda _: self._command_worker(websocket, capture_queue))
+                managed.register("query_command_worker", lambda _: self._command_worker(websocket, query_queue))
                 managed.register("proxy_command_worker", lambda _: self._command_worker(websocket, proxy_queue))
                 managed.register("diagnostics_forwarder", lambda progress: self._forward_diagnostics(websocket, progress))
                 managed.start()
@@ -728,10 +752,11 @@ class CoreAgent:
                     exception = task.exception()
                     if exception is not None:
                         raise exception
-                if managed is None and worker_task in done:
-                    raise RuntimeError("core command worker exited unexpectedly")
-                if managed is None and proxy_worker_task in done:
-                    raise RuntimeError("core proxy command worker exited unexpectedly")
+                if managed is None:
+                    for task in worker_tasks:
+                        if task in done:
+                            task.result()
+                            raise RuntimeError("core command worker exited unexpectedly")
                 if heartbeat_task in done:
                     raise RuntimeError("core heartbeat loop exited unexpectedly")
             finally:
@@ -743,6 +768,8 @@ class CoreAgent:
                     await managed.close(wait_for_exit=True)
                     self._connection_supervisor = None
                 self._inspect_frame_cache.clear()
+                self._inspect_cache_epochs.clear()
+                self._inspect_cache_global_epoch += 1
                 await self._stop_live_stream()
                 self._pending_commands.clear()
                 self._active_websocket = None
@@ -769,6 +796,8 @@ class CoreAgent:
         websocket: Any,
         command_queue: Any,
         proxy_queue: asyncio.Queue[dict[str, Any]] | None = None,
+        capture_queue: Any | None = None,
+        query_queue: asyncio.Queue[dict[str, Any] | None] | None = None,
     ) -> None:
         async for raw_message in websocket:
             message = json.loads(raw_message)
@@ -781,7 +810,15 @@ class CoreAgent:
                     if message["command"] == "ops_restart_subsystem":
                         await self._handle_ops_restart(websocket, message)
                         continue
-                    queue = proxy_queue if proxy_queue is not None and message["command"] in PROXY_COMMANDS else command_queue
+                    command = str(message["command"])
+                    if command in PROXY_COMMANDS:
+                        queue = proxy_queue or command_queue
+                    elif command in {"screenshot", "screenshot_inspect", "capture_preview", "capture_live_preview", "publish_screenshot_preview"}:
+                        queue = capture_queue or command_queue
+                    elif command in {"get_running_list", "config_guard_inspect", "diagnostic_ping"}:
+                        queue = query_queue or command_queue
+                    else:
+                        queue = command_queue
                     await self._enqueue_command(queue, message)
                 except asyncio.QueueFull:
                     await self._send_json(websocket, self._rejected_command_result(message, "command queue is full"))
@@ -1215,7 +1252,8 @@ class CoreAgent:
                 return False, thumb, source_size, encoded, out_w, out_h
 
             t_enc0 = perf_counter()
-            is_static, thumb, source_size, data, out_w, out_h = await asyncio.to_thread(_prepare_frame)
+            async with self._capture_mutex():
+                is_static, thumb, source_size, data, out_w, out_h = await asyncio.to_thread(_prepare_frame)
             encode_ms = (perf_counter() - t_enc0) * 1000.0
             stat_captured += 1
             stat_capture_ms += frame_capture_ms
@@ -1294,9 +1332,10 @@ class CoreAgent:
                     order = "bgr"
                     if host_capturer is not None:
                         try:
-                            async with asyncio.timeout(max(host_capturer.timeout_seconds + 1.0, 1.5)):
-                                raw = await host_capturer.capture_raw(node_id)
-                            view, _, _, pixel_format = decode_raw_screencap_view(raw)
+                            async with self._capture_mutex():
+                                async with asyncio.timeout(max(host_capturer.timeout_seconds + 1.0, 1.5)):
+                                    raw = await host_capturer.capture_raw(node_id)
+                                view, _, _, pixel_format = decode_raw_screencap_view(raw)
                             order = "rgb"
                             capture_mode = "host_shm"
                             first_raw_succeeded = True
@@ -1306,9 +1345,10 @@ class CoreAgent:
                         try:
                             # First frame allows extra time for cold `adb start-server` bootstrap on Windows.
                             raw_timeout = 12.0 if not first_raw_succeeded else 4.5
-                            async with asyncio.timeout(raw_timeout):
-                                raw = await capturer.capture_raw(node_id)
-                            view, _, _, pixel_format = decode_raw_screencap_view(raw)
+                            async with self._capture_mutex():
+                                async with asyncio.timeout(raw_timeout):
+                                    raw = await capturer.capture_raw(node_id)
+                                view, _, _, pixel_format = decode_raw_screencap_view(raw)
                             first_raw_succeeded = True
                             order = "rgb" if pixel_format == 3 else "rgba"
                             capture_mode = "raw"
@@ -1372,6 +1412,12 @@ class CoreAgent:
     async def _capture_temporary_png(
         self, node_id: int, screenshot_name: str, *, status: dict[str, Any] | None = None,
     ) -> bytes | None:
+        async with self._capture_mutex():
+            return await self._capture_temporary_png_locked(node_id, screenshot_name, status=status)
+
+    async def _capture_temporary_png_locked(
+        self, node_id: int, screenshot_name: str, *, status: dict[str, Any] | None = None,
+    ) -> bytes | None:
         paths = self.commands.paths
 
         async def move_and_read() -> bytes | None:
@@ -1399,8 +1445,8 @@ class CoreAgent:
     async def _enqueue_command(self, command_queue: Any, message: dict[str, Any] | None) -> None:
         operation_key = self._command_operation_key(message) if message is not None else None
         pending = self._pending_commands.get(operation_key) if operation_key is not None else None
-        proxy = message is not None and str(message.get("command") or "") in PROXY_COMMANDS
-        if pending is not None and pending.proxy != proxy:
+        channel = self._command_channel(message)
+        if pending is not None and pending.channel != channel:
             raise IdempotencyConflictError("idempotency key reused with different command or payload")
         if isinstance(command_queue, asyncio.PriorityQueue):
             if message is not None and str(message.get("command") or "") == "capture_live_preview":
@@ -1420,7 +1466,7 @@ class CoreAgent:
             command_queue.put_nowait(message)
         if operation_key is not None:
             if pending is None:
-                self._pending_commands[operation_key] = PendingCommand(proxy, asyncio.Event())
+                self._pending_commands[operation_key] = PendingCommand(channel, asyncio.Event())
             else:
                 pending.count += 1
 
@@ -1495,11 +1541,22 @@ class CoreAgent:
             return COMMAND_PRIORITY_LIVE
         return COMMAND_PRIORITY_NORMAL
 
+    @staticmethod
+    def _command_channel(message: dict[str, Any] | None) -> str:
+        command = str(message.get("command") or "") if isinstance(message, dict) else ""
+        if command in PROXY_COMMANDS:
+            return "proxy"
+        if command in {"screenshot", "screenshot_inspect", "capture_preview", "capture_live_preview", "publish_screenshot_preview"}:
+            return "capture"
+        if command in {"get_running_list", "config_guard_inspect", "diagnostic_ping"}:
+            return "query"
+        return "command"
+
     async def _command_worker(self, websocket: Any, command_queue: Any) -> None:
         managed = self._connection_supervisor
-        progress = None if managed is None else managed.progress(
-            "command_worker" if isinstance(command_queue, asyncio.PriorityQueue) else "proxy_command_worker",
-        )
+        default_name = "command_worker" if isinstance(command_queue, asyncio.PriorityQueue) else "proxy_command_worker"
+        worker_name = getattr(self, "_worker_channels", {}).get(id(command_queue), default_name)
+        progress = None if managed is None else managed.progress(worker_name)
         while True:
             if progress is not None:
                 progress.idle()
@@ -2354,11 +2411,11 @@ class CoreAgent:
         elif command == "quitall":
             self._cancel_boot_flows()
         if command in {"launch", "quit", "reboot"}:
-            self._inspect_frame_cache.pop(node_id, None)
+            self._invalidate_inspect_cache_node(node_id)
             self._clear_adb_serial_caches(node_id)
             self._cancel_cpu_affinity_task(node_id)
         elif command == "quitall":
-            self._inspect_frame_cache.clear()
+            self._invalidate_all_inspect_cache()
             self._clear_adb_serial_caches()
             self._cancel_all_cpu_affinity_tasks()
         if command == "globalsetting":
@@ -2428,9 +2485,10 @@ class CoreAgent:
             screenshot_name = str(payload["screenshot_name"])
             self.logger.info("screenshot request received node_id=%s screenshot_name=%s", node_id, screenshot_name)
             try:
-                output = await self.commands.screencap_to_shared_pictures(node_id, screenshot_name)
-                self.logger.info("screenshot command finished node_id=%s screenshot_name=%s output=%s", node_id, screenshot_name, _safe_log_value(output))
-                moved = await self.commands.move_shared_screenshot_to_temp(screenshot_name)
+                async with self._capture_mutex():
+                    output = await self.commands.screencap_to_shared_pictures(node_id, screenshot_name)
+                    self.logger.info("screenshot command finished node_id=%s screenshot_name=%s output=%s", node_id, screenshot_name, _safe_log_value(output))
+                    moved = await self.commands.move_shared_screenshot_to_temp(screenshot_name)
             except Exception as error:
                 self._record_screenshot_status(command, node_id, screenshot_name, False, 0, str(error))
                 self.logger.error(
@@ -2568,13 +2626,15 @@ class CoreAgent:
             return {"running": running, "non_idle": non_idle} if non_idle is not None else {"running": running}
         if command == "delete_all_temp_files":
             self.logger.info("executing command delete_all_temp_files")
-            await self.commands.delete_all_temp_files()
-            self._inspect_frame_cache.clear()
+            async with self._capture_mutex():
+                await self.commands.delete_all_temp_files()
+            self._invalidate_all_inspect_cache()
             return {"ok": True}
         if command == "delete_number_temp_files":
             self.logger.info("executing command delete_number_temp_files target_number=%s", payload.get("target_number"))
-            await self.commands.delete_number_temp_files(str(payload["target_number"]))
-            self._inspect_frame_cache.pop(int(payload["target_number"]), None)
+            async with self._capture_mutex():
+                await self.commands.delete_number_temp_files(str(payload["target_number"]))
+            self._invalidate_inspect_cache_node(int(payload["target_number"]))
             return {"ok": True}
         raise ValueError(f"unknown command: {command}")
 
@@ -2810,32 +2870,35 @@ class CoreAgent:
         self, node_id: int, timeout: float, convert: Callable[[bytes], T], *,
         accept_host_frame: Callable[[T], bool] | None = None,
     ) -> tuple[T, str] | None:
-        host_capturer = self._active_host_shm_capturer()
-        if host_capturer is not None:
+        async with self._capture_mutex():
+            host_capturer = self._active_host_shm_capturer()
+            if host_capturer is not None:
+                try:
+                    async with asyncio.timeout(timeout):
+                        raw = await host_capturer.capture_raw(node_id)
+                        converted = await asyncio.to_thread(convert, raw)
+                    if accept_host_frame is None or accept_host_frame(converted):
+                        return converted, "host_shm"
+                except (HostShmCaptureError, OSError, TimeoutError, ValueError, RuntimeError, cv2.error):
+                    pass
+            capturer = self._active_raw_capturer()
+            if capturer is None:
+                return None
             try:
                 async with asyncio.timeout(timeout):
-                    raw = await host_capturer.capture_raw(node_id)
+                    raw = await capturer.capture_raw(node_id)
                     converted = await asyncio.to_thread(convert, raw)
-                if accept_host_frame is None or accept_host_frame(converted):
-                    return converted, "host_shm"
-            except (HostShmCaptureError, OSError, TimeoutError, ValueError, RuntimeError, cv2.error):
-                pass
-        capturer = self._active_raw_capturer()
-        if capturer is None:
-            return None
-        try:
-            async with asyncio.timeout(timeout):
-                raw = await capturer.capture_raw(node_id)
-                converted = await asyncio.to_thread(convert, raw)
-                return converted, "raw"
-        except (OSError, ValueError, RuntimeError, cv2.error) as error:
-            clear = getattr(capturer, "clear_serial_cache", None)
-            if callable(clear):
-                clear(node_id)
-            self.logger.warning("raw screenshot failed; using shared PNG node_id=%s error=%s", node_id, error)
-            return None
+                    return converted, "raw"
+            except (OSError, ValueError, RuntimeError, cv2.error) as error:
+                clear = getattr(capturer, "clear_serial_cache", None)
+                if callable(clear):
+                    clear(node_id)
+                self.logger.warning("raw screenshot failed; using shared PNG node_id=%s error=%s", node_id, error)
+                return None
 
     async def _screenshot_inspect(self, node_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+        cache_global_epoch = self._inspect_cache_global_epoch
+        cache_node_epoch = self._inspect_cache_epochs.get(node_id, 0)
         screenshot_name, _ = self._resolve_screenshot_target(payload["screenshot_name"])
         previous_name = payload.get("previous_screenshot_name")
         if previous_name is not None:
@@ -2888,9 +2951,10 @@ class CoreAgent:
         else:
             now_image, now_size = None, 0
             capture_mode = "fallback_png"
-            output = await self.commands.screencap_to_shared_pictures(node_id, screenshot_name)
-            self.logger.info("screenshot_inspect capture finished node_id=%s screenshot_name=%s output=%s", node_id, screenshot_name, _safe_log_value(output))
-            moved = await self.commands.move_shared_screenshot_to_temp(screenshot_name)
+            async with self._capture_mutex():
+                output = await self.commands.screencap_to_shared_pictures(node_id, screenshot_name)
+                self.logger.info("screenshot_inspect capture finished node_id=%s screenshot_name=%s output=%s", node_id, screenshot_name, _safe_log_value(output))
+                moved = await self.commands.move_shared_screenshot_to_temp(screenshot_name)
         captured_at = self._timestamp() if moved else None
         log_method = self.logger.info if moved else self.logger.warning
         log_method("screenshot_inspect moved node_id=%s screenshot_name=%s moved_to_host=%s", node_id, screenshot_name, bool(moved))
@@ -2960,9 +3024,10 @@ class CoreAgent:
                 result["inspection"]["skipped_reason"] = "invalid_screenshot"
                 self.logger.warning("screenshot_inspect missing baseline node_id=%s previous_name=%s", node_id, previous_name)
                 return result
-            inspection = await asyncio.to_thread(
-                inspect_screenshot_images_detailed, before, now, detection, hash_list, click_targets,
-            )
+            async with self._capture_mutex():
+                inspection = await asyncio.to_thread(
+                    inspect_screenshot_images_detailed, before, now, detection, hash_list, click_targets,
+                )
             result["inspection"] = {**inspection, "details": details}
             result["actions"] = inspection["actions"]
             self.logger.info(
@@ -2972,7 +3037,7 @@ class CoreAgent:
             )
             return result
         finally:
-            if captured_at is not None:
+            if captured_at is not None and cache_global_epoch == self._inspect_cache_global_epoch and cache_node_epoch == self._inspect_cache_epochs.get(node_id, 0):
                 if now_image is None:
                     self._inspect_frame_cache.pop(node_id, None)
                 else:
@@ -2984,6 +3049,15 @@ class CoreAgent:
         limit = min(INSPECT_FRAME_CACHE_MAX_LIMIT, max(INSPECT_FRAME_CACHE_MIN_LIMIT, self._online_node_count))
         while len(self._inspect_frame_cache) > limit:
             self._inspect_frame_cache.popitem(last=False)
+
+    def _invalidate_inspect_cache_node(self, node_id: int) -> None:
+        self._inspect_cache_epochs[node_id] = self._inspect_cache_epochs.get(node_id, 0) + 1
+        self._inspect_frame_cache.pop(node_id, None)
+
+    def _invalidate_all_inspect_cache(self) -> None:
+        self._inspect_cache_global_epoch += 1
+        self._inspect_frame_cache.clear()
+        self._inspect_cache_epochs.clear()
 
     def _record_screenshot_status(
         self,
@@ -3081,7 +3155,8 @@ class CoreAgent:
             image_bytes = png_bytes
             if encoded:
                 try:
-                    image_bytes = await asyncio.to_thread(self._encode_preview_jpeg, png_bytes, quality, max_edge)
+                    async with self._capture_mutex():
+                        image_bytes = await asyncio.to_thread(self._encode_preview_jpeg, png_bytes, quality, max_edge)
                 except ValueError as error:
                     return {**status, "encoded": False, "error": str(error)}
         if encoded:
@@ -3166,16 +3241,19 @@ class CoreAgent:
         try:
             if frame is not None:
                 if encoded:
-                    image_bytes = await asyncio.to_thread(self._encode_preview_bgr_jpeg, frame[1], quality, max_edge)
+                    async with self._capture_mutex():
+                        image_bytes = await asyncio.to_thread(self._encode_preview_bgr_jpeg, frame[1], quality, max_edge)
                 else:
-                    png, _, _ = await asyncio.to_thread(
-                        encode_bgr_frame, frame[1], compression_mode="backend", quality=quality, max_edge=0,
-                    )
+                    async with self._capture_mutex():
+                        png, _, _ = await asyncio.to_thread(
+                            encode_bgr_frame, frame[1], compression_mode="backend", quality=quality, max_edge=0,
+                        )
                     image_bytes = png
             else:
-                image_bytes = await asyncio.to_thread(png_path.read_bytes)
-                if encoded:
-                    image_bytes = await asyncio.to_thread(self._encode_preview_jpeg, image_bytes, quality, max_edge)
+                async with self._capture_mutex():
+                    image_bytes = await asyncio.to_thread(png_path.read_bytes)
+                    if encoded:
+                        image_bytes = await asyncio.to_thread(self._encode_preview_jpeg, image_bytes, quality, max_edge)
         except (OSError, ValueError, cv2.error) as error:
             self.logger.warning("publish preview encoding failed node_id=%s screenshot_name=%s: %s", node_id, screenshot_name, error)
             return {**status, "encoded": False, "error": str(error)}

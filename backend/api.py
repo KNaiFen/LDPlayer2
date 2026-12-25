@@ -186,7 +186,7 @@ preview_worker_state: dict[str, Any] = {
 EVENT_STORE_WARNING_INTERVAL_SECONDS = 60.0
 
 READ_SNAPSHOT_TTL_SECONDS = 1.0
-PREVIEW_STARTUP_GRACE_SECONDS = 120
+PREVIEW_STARTUP_GRACE_SECONDS = 45
 PREVIEW_REFRESH_PENDING_MIN_SECONDS = 120
 PREVIEW_HISTORY_REBUILD_BATCH_SIZE = 200
 PREVIEW_HISTORY_REBUILD_PAUSE_SECONDS = 0.2
@@ -209,7 +209,7 @@ LIVE_FMP4_MAX_BYTES = 4 * 1024 * 1024
 LIVE_KEYFRAME_COOLDOWN_SECONDS = 3.0
 LIVE_KEYFRAME_WAIT_SECONDS = 5.0
 LIVE_PREVIEW_ENDED_RETENTION_SECONDS = 60
-CARD_PREVIEW_COMMAND_TIMEOUT_SECONDS = 20
+CARD_PREVIEW_COMMAND_TIMEOUT_SECONDS = 15
 PREVIEW_HISTORY_PRESET_SPANS: dict[str, timedelta | None] = {
     "1h": timedelta(hours=1),
     "6h": timedelta(hours=6),
@@ -332,7 +332,7 @@ class ReadSnapshotCache:
         return value
 
 
-read_aggregation_limiter = EndpointLimiter(2)
+read_aggregation_limiter = EndpointLimiter(2, acquire_timeout_seconds=2.5)
 preview_history_limiter = EndpointLimiter(2)
 config_limiter = EndpointLimiter(1)
 config_apply_lock = AsyncThreadLock()
@@ -611,7 +611,7 @@ async def _get_card_preview(core_id: str, node_id: int) -> bytes:
         task = card_preview_tasks.get(node_key_value)
         if task is None or task.done() or task.get_loop() is not loop:
             interval = max(1, int(config.console.preview_active_interval_seconds))
-            deadline = time.monotonic() + interval
+            deadline = time.monotonic() + min(interval, CARD_PREVIEW_COMMAND_TIMEOUT_SECONDS)
             task = loop.create_task(_run_card_preview_capture(core_id, node_id, deadline))
             card_preview_tasks[node_key_value] = task
             task.add_done_callback(lambda completed, key=node_key_value: _remove_card_preview_task(key, completed))
@@ -1392,6 +1392,68 @@ class ModeRequest(BaseModel):
     mode: Mode | None = None
 
 
+class NodeOperationRequest(BaseModel):
+    action: Literal["launch", "quit", "reboot", "screenshot"]
+    mode: Mode | None = None
+    screenshot_name: str | None = None
+
+
+class NodeManualOperationManager:
+    def __init__(self) -> None:
+        self.records: dict[str, dict[str, Any]] = {}
+        self.active_by_node: dict[str, str] = {}
+        self.tasks: dict[str, asyncio.Task[None]] = {}
+
+    def active(self, key: str) -> dict[str, Any] | None:
+        op_id = self.active_by_node.get(key)
+        return deepcopy(self.records[op_id]) if op_id in self.records else None
+
+    def add(self, record: dict[str, Any], task: asyncio.Task[None]) -> None:
+        self.records[record["op_id"]] = record
+        self.active_by_node[record["node_key"]] = record["op_id"]
+        self.tasks[record["op_id"]] = task
+        task.add_done_callback(lambda _task, op_id=record["op_id"]: self.tasks.pop(op_id, None))
+        self._prune()
+
+    def finish(self, record: dict[str, Any]) -> None:
+        if self.active_by_node.get(record["node_key"]) == record["op_id"]:
+            self.active_by_node.pop(record["node_key"], None)
+        self._prune()
+
+    def list(self, *, core_id: str | None = None, node_id: int | None = None) -> list[dict[str, Any]]:
+        self._prune()
+        rows = [record for record in self.records.values()
+                if (core_id is None or record["core_id"] == core_id)
+                and (node_id is None or record["node_id"] == node_id)]
+        return deepcopy(sorted(rows, key=lambda record: record["created_at"], reverse=True))
+
+    def get(self, op_id: str) -> dict[str, Any] | None:
+        self._prune()
+        record = self.records.get(op_id)
+        return deepcopy(record) if record is not None else None
+
+    def _prune(self) -> None:
+        now = datetime.now()
+        for op_id, record in tuple(self.records.items()):
+            finished_at = record["finished_at"]
+            if finished_at is not None and (now - datetime.fromisoformat(finished_at)).total_seconds() > 300:
+                self.records.pop(op_id, None)
+        if len(self.records) > 50:
+            keep = {record["op_id"] for record in sorted(
+                self.records.values(), key=lambda record: record["created_at"], reverse=True,
+            )[:50]}
+            self.records = {op_id: record for op_id, record in self.records.items() if op_id in keep}
+
+    async def close(self) -> None:
+        tasks = tuple(self.tasks.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+node_manual_operations = NodeManualOperationManager()
+
+
 class SchedulerConfigRequest(BaseModel):
     modes: Any
     plans: list[dict[str, Any]]
@@ -1947,6 +2009,7 @@ async def _startup_backend_runtime() -> None:
 
 
 async def _shutdown_backend_runtime() -> None:
+    await node_manual_operations.close()
     await ops_runtime.supervisor.close()
     await ops_runtime.jobs.close()
     connect_tasks = (*core_connect_tasks, *config_guard_alert_tasks)
@@ -2970,12 +3033,24 @@ async def dashboard_scheduler_preview(_: None = Depends(_require_auth)) -> dict[
 
 @router.get("/dashboard/preview-health")
 async def dashboard_preview_health(_: None = Depends(_require_auth)) -> dict[str, Any]:
+    nodes = _configured_preview_nodes()
+    hits = []
+    misses = []
+    for node in nodes:
+        (hits if core_registry.get_preview_status(node.core_id, node.node_id).get("last_success_at") else misses).append(node)
+    metadata = {
+        node.key: core_registry.latest_preview_metadata(node.core_id, node.node_id) for node in hits
+    }
+    if misses:
+        metadata.update(await asyncio.to_thread(lambda: {
+            node.key: core_registry.latest_preview_metadata(node.core_id, node.node_id) for node in misses
+        }))
     return {
         "generated_at": datetime.now().isoformat(),
         "stale_after_seconds": _preview_stale_after_seconds(),
         "worker": preview_worker_status(),
         "preview_history_index": preview_history_index_status(),
-        "nodes": [_preview_health_for_node(node) for node in _configured_preview_nodes()],
+        "nodes": [_preview_health_for_node(node, metadata[node.key]) for node in nodes],
     }
 
 
@@ -3649,7 +3724,10 @@ async def latest_core_node_preview(core_id: str, node_id: int) -> FileResponse:
 @router.get("/cores/{core_id}/nodes/{node_id}")
 async def get_core_node(core_id: str, node_id: int) -> dict[str, Any]:
     core_id = _validate_core_id_for_http(core_id)
-    node = task_center.get_node(node_id, core_id=core_id)
+    if not task_center.has_node(node_id, core_id=core_id):
+        raise HTTPException(status_code=404, detail="node not found")
+    daily = await asyncio.to_thread(task_center.metrics.get_node_daily, node_key(core_id, node_id))
+    node = task_center.get_node(node_id, core_id=core_id, daily=daily)
     if node is None:
         raise HTTPException(status_code=404, detail="node not found")
     return {**node, "proxy": build_node_proxy_info(config, core_registry, core_id, node_id, proxy_bindings.state.verified)}
@@ -3671,7 +3749,9 @@ async def get_core_node_detection_events(
     if before and parsed_before is None:
         raise HTTPException(status_code=400, detail="invalid before")
     key = node_key(core_id, node_id)
-    probe_events = task_center.metrics.list_detection_events(key, limit=bounded_limit + 1, before=parsed_before)
+    probe_events = await asyncio.to_thread(
+        task_center.metrics.list_detection_events, key, limit=bounded_limit + 1, before=parsed_before,
+    )
     events = probe_events[:bounded_limit]
     return {
         "core_id": core_id,
@@ -3795,6 +3875,106 @@ async def screenshot_core_node(core_id: str, node_id: int, screenshot_name: str 
     return await _screenshot_node_action(core_id, node_id, screenshot_name)
 
 
+@router.post("/cores/{core_id}/nodes/{node_id}/operations", status_code=202)
+async def start_core_node_operation(
+    core_id: str, node_id: int, payload: NodeOperationRequest,
+) -> dict[str, Any]:
+    core_id = _validate_core_id_for_http(core_id)
+    if payload.action == "screenshot" and payload.screenshot_name is not None:
+        paths = _configured_core_paths(core_id)
+        if paths is None and core_id == "default":
+            paths = config.paths
+        screenshot_name, _ = _validate_screenshot_name_for_http(payload.screenshot_name, paths)
+    else:
+        screenshot_name = payload.screenshot_name
+    if not task_center.has_node(node_id, core_id=core_id):
+        raise HTTPException(status_code=404, detail="node not found")
+    if task_center._hard_stop_in_progress():
+        raise HTTPException(status_code=409, detail={"code": "task_center_stopping", "message": "任务中心正在停止"})
+    key = node_key(core_id, node_id)
+    try:
+        task_center.require_no_maintenance(node_key=key)
+    except MaintenanceConflict as error:
+        raise HTTPException(status_code=409, detail={"code": "maintenance_active", "message": str(error)}) from error
+    if core_id not in _connected_non_test_core_ids():
+        raise HTTPException(status_code=409, detail={
+            "code": "core_offline", "message": f"核心 {core_id} 当前离线，无法执行节点操作",
+        })
+    active = node_manual_operations.active(key)
+    if active is not None:
+        raise HTTPException(status_code=409, detail={
+            "code": "node_operation_in_progress", "message": "该节点已有手动操作正在执行", "operation": active,
+        })
+
+    node_config = task_center.node_configs.get(key)
+    node_name = str((node_config.name if node_config is not None else "") or node_id)
+    running_phase = {
+        "launch": "正在启动",
+        "quit": "正在退出",
+        "reboot": "正在重启",
+        "screenshot": "正在截图",
+    }[payload.action]
+    now = datetime.now().isoformat()
+    record: dict[str, Any] = {
+        "op_id": token_urlsafe(18), "core_id": core_id, "node_id": node_id, "node_key": key,
+        "node_name": node_name, "action": payload.action,
+        "status": "running", "phase": running_phase, "created_at": now, "started_at": now,
+        "finished_at": None, "error": None, "error_code": None,
+    }
+
+    async def execute() -> None:
+        try:
+            mode_request = ModeRequest(mode=payload.mode) if payload.mode is not None else None
+            if payload.action == "launch":
+                await _launch_node_action(core_id, node_id, mode_request)
+            elif payload.action == "quit":
+                await _quit_node_action(core_id, node_id, mode_request)
+            elif payload.action == "reboot":
+                await _reboot_node_action(core_id, node_id, mode_request)
+            else:
+                await _screenshot_node_action(core_id, node_id, screenshot_name)
+            record.update(status="succeeded", phase="已完成")
+        except asyncio.CancelledError:
+            record.update(status="failed", phase="已取消", error="操作已取消（任务中心停止或服务关闭）",
+                          error_code="operation_cancelled")
+            raise
+        except HTTPException as error:
+            detail = error.detail
+            if isinstance(detail, dict):
+                record.update(status="failed", phase="执行失败", error=str(detail.get("message") or detail),
+                              error_code=str(detail["code"]) if detail.get("code") else None)
+            else:
+                record.update(status="failed", phase="执行失败", error=str(detail))
+        except (MaintenanceConflict, TaskCenterStoppingError) as error:
+            record.update(status="failed", phase="执行失败", error=str(error), error_code="task_center_stopping")
+        except RemoteCoreError as error:
+            record.update(status="failed", phase="执行失败", error=str(error), error_code=error.error_code)
+        except Exception as error:
+            record.update(status="failed", phase="执行失败", error=str(error) or type(error).__name__)
+        finally:
+            record["finished_at"] = datetime.now().isoformat()
+            node_manual_operations.finish(record)
+
+    task = asyncio.create_task(execute(), name=f"node-operation-{record['op_id']}")
+    node_manual_operations.add(record, task)
+    return {"operation": deepcopy(record)}
+
+
+@router.get("/nodes/operations")
+async def list_node_operations(core_id: str | None = None, node_id: int | None = None) -> dict[str, Any]:
+    if core_id is not None:
+        core_id = _validate_core_id_for_http(core_id)
+    return {"operations": node_manual_operations.list(core_id=core_id, node_id=node_id)}
+
+
+@router.get("/nodes/operations/{op_id}")
+async def get_node_operation(op_id: str) -> dict[str, Any]:
+    operation = node_manual_operations.get(op_id)
+    if operation is None:
+        raise HTTPException(status_code=404, detail="node operation not found")
+    return {"operation": operation}
+
+
 @router.patch("/nodes")
 async def patch_nodes(payload: BatchNodeStatePatch) -> dict[str, list[dict[str, Any]]]:
     try:
@@ -3859,7 +4039,10 @@ async def set_nodes_runtime_windows(payload: BulkRuntimeWindowsRequest) -> dict[
 
 @router.get("/nodes/{index}")
 async def get_node(index: int) -> dict[str, Any]:
-    node = task_center.get_node(index)
+    if not task_center.has_node(index, core_id="default"):
+        raise HTTPException(status_code=404, detail="node not found")
+    daily = await asyncio.to_thread(task_center.metrics.get_node_daily, node_key("default", index))
+    node = task_center.get_node(index, daily=daily)
     if node is None:
         raise HTTPException(status_code=404, detail="node not found")
     return {**node, "proxy": build_node_proxy_info(config, core_registry, "default", index, proxy_bindings.state.verified)}
@@ -5209,11 +5392,11 @@ def _preview_startup_remaining_seconds(node: Any, now: datetime | None = None) -
     return max(1, int(PREVIEW_STARTUP_GRACE_SECONDS - elapsed))
 
 
-def _preview_health_for_node(node: Any) -> dict[str, Any]:
+def _preview_health_for_node(node: Any, latest_metadata: dict[str, Any] | None = None) -> dict[str, Any]:
     now = datetime.now()
     key = f"{node.core_id}:{node.node_id}"
     status = core_registry.get_preview_status(node.core_id, node.node_id)
-    latest_metadata = core_registry.latest_preview_metadata(node.core_id, node.node_id)
+    latest_metadata = latest_metadata or core_registry.latest_preview_metadata(node.core_id, node.node_id)
     latest_exists = bool(latest_metadata.get("exists"))
     last_request_at = _parse_iso_datetime(status.get("last_request_at"))
     last_success_at = _parse_iso_datetime(status.get("last_success_at"))

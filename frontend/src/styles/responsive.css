@@ -13,6 +13,11 @@
   .modal.node-detail-modal,
   .status-dot.healthy,
   .status-dot.critical,
+  .node-op-bar .sq.is-pulsing,
+  .node-ops-dock .sq.is-pulsing,
+  .node-ops-dock,
+  .node-ops-dock-list,
+  .node-op-bar,
   .settings-savebar-dot.dirty,
   .icon-button.is-refreshing svg {
     animation: none !important;
@@ -334,6 +339,23 @@
 
   .node-modal-feedback {
     padding: 10px 16px 0;
+  }
+
+  .node-op-bar {
+    padding: 8px 16px;
+  }
+
+  .node-ops-dock {
+    left: 12px;
+    right: 12px;
+    bottom: calc(64px + env(safe-area-inset-bottom));
+    width: auto;
+    max-width: none;
+    transform-origin: bottom center;
+  }
+
+  .node-ops-dock-list {
+    max-height: min(220px, 34dvh);
   }
 
   .node-modal-body {

@@ -9,6 +9,9 @@ import type {
   NodeActionImpact,
   NodeEventsResponse,
   NodeInfo,
+  NodeOperationAction,
+  NodeOperationResponse,
+  NodeOperationsResponse,
   NodesResponse,
   OperationalEventsResponse,
   NotificationEmailConfig,
@@ -52,6 +55,7 @@ export const AUTH_KEY = "ldplayer2.console.auth";
 export const LEGACY_AUTH_KEY = "ldp-auth-token";
 export const AUTH_EXPIRED_EVENT = "ldplayer2-auth-expired";
 export const READ_TIMEOUT_MS = 15000;
+export const CARD_PREVIEW_TIMEOUT_MS = 18000;
 const VIEWER_TIMEOUT_MS = 8000;
 const LIVE_START_TIMEOUT_MS = 15000;
 
@@ -473,18 +477,41 @@ export async function fetchLivePreviewFrameObjectUrl(sessionId: string, signal?:
 }
 
 export async function fetchCardPreviewObjectUrl(node: NodeTarget, signal?: AbortSignal): Promise<string> {
-  const response = await authedFetch("/viewer/card-preview", {
-    method: "POST",
-    body: JSON.stringify(nodeTarget(node)),
-    headers: { Accept: "image/jpeg" },
-    cache: "no-store",
-    signal,
+  return withRequestTimeout(CARD_PREVIEW_TIMEOUT_MS, signal, async (requestSignal) => {
+    const response = await authedFetch("/viewer/card-preview", {
+      method: "POST",
+      body: JSON.stringify(nodeTarget(node)),
+      headers: { Accept: "image/jpeg" },
+      cache: "no-store",
+      signal: requestSignal,
+    });
+    if (!response.ok) {
+      const text = await response.text();
+      throw new HttpStatusError(response.status, text || `HTTP ${response.status}`);
+    }
+    return URL.createObjectURL(await response.blob());
   });
-  if (!response.ok) {
-    const text = await response.text();
-    throw new HttpStatusError(response.status, text || `HTTP ${response.status}`);
-  }
-  return URL.createObjectURL(await response.blob());
+}
+
+export function startNodeOperation(
+  node: NodeTarget,
+  payload: { action: NodeOperationAction; mode?: string; screenshot_name?: string },
+): Promise<NodeOperationResponse> {
+  return request<NodeOperationResponse>(nodePath(node, "/operations"), {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchNodeOperations(
+  filter: { coreId?: string; nodeId?: number } = {},
+  signal?: AbortSignal,
+): Promise<NodeOperationsResponse> {
+  const params = new URLSearchParams();
+  if (filter.coreId !== undefined) params.set("core_id", filter.coreId);
+  if (filter.nodeId !== undefined) params.set("node_id", String(filter.nodeId));
+  const query = params.size ? `?${params.toString()}` : "";
+  return request<NodeOperationsResponse>(`/nodes/operations${query}`, { signal });
 }
 
 export function launchNode(node: NodeInfo): Promise<NodeInfo> {

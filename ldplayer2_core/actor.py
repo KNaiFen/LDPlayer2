@@ -481,6 +481,12 @@ class NodeActor:
             context = self.node.runtime_metric_context() or self._runtime_context_from_event(event) or {}
             self._memory_run_context_recorder(self.node, "reboot", context.get("plan_id"))
         def confirmed() -> None:
+            if event.payload.get("event_source") == "manual":
+                self.node.reset_core_auto_reboot_backoff()
+                self.node.core_auto_reboot_count = 0
+                self.node.core_auto_reboot_run_identity = None
+                self.node.core_auto_reboot_last_at = None
+                self.node.core_auto_reboot_fused = False
             now = datetime.now()
             self._emit_stability_event("reboot", self.node.current_reboot_count, now)
             proxy = {}
@@ -493,7 +499,7 @@ class NodeActor:
 
         deferred = await self.node.reboot(
             self.commands, mode=mode, runtime=self.runtime, on_confirmed=confirmed,
-            extend_deadline=event.payload.get("reason") != "boot_flow_failed",
+            extend_deadline=event.payload.get("reason") not in {"boot_flow_failed", "script_login_network_error"},
         )
         if deferred:
             self.state = previous_state

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
+import math
 import re
 import sqlite3
 from typing import Annotated, Any, Callable, Literal
@@ -28,6 +29,12 @@ CoreState = Literal["healthy", "degraded", "restarting", "failed", "stopped"]
 _HOST_MEMORY_KEYS = ("phys_total_mib", "phys_avail_mib", "phys_used_mib", "commit_total_mib",
                      "commit_limit_mib", "core_running_vms", "headroom_additional_vms",
                      "estimated_safe_max_vms", "per_vm_budget_mib", "host_reserve_mib")
+
+
+def _validated_cpu_percent(value: Any) -> float | None:
+    if type(value) not in (int, float) or not 0.0 <= value <= 100.0 or not math.isfinite(value):
+        return None
+    return round(float(value), 1)
 
 
 def _validated_host_memory(value: Any) -> dict | None:
@@ -124,6 +131,7 @@ class OpsRuntime:
                     subsystems.append(health)
             cores[core.id] = {"online": online, "subsystems": subsystems,
                               "host_memory": host_memory,
+                              "host_cpu_percent": _validated_cpu_percent(heartbeat.get("host_cpu_percent")),
                               "unknown_running_vms": heartbeat.get("unknown_running_vms"),
                               "last_boot_flow": heartbeat.get("last_boot_flow"),
                               "performance_mode_enabled": core.ops.performance_mode.enabled,
@@ -314,6 +322,52 @@ def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable
                             automation_enabled=node.automation_enabled if node else None)
             response.update(inspection)
         return response
+
+    @router.get("/cores/{core_id}/resource-history")
+    async def resource_history(
+        core_id: str,
+        preset: Literal["1h", "6h", "12h", "today", "yesterday", "3d", "7d"] | None = None,
+        start: str | None = None,
+        end: str | None = None,
+        max_points: int = Query(180, ge=30, le=400),
+    ) -> dict:
+        try:
+            core_id = validate_core_id(core_id)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
+        if not any(item.id == core_id for item in registry().config.cores):
+            raise HTTPException(404, "找不到 Core")
+        if (start is None) != (end is None):
+            raise HTTPException(400, "起止时间必须同时提供")
+        if start is not None and end is not None:
+            try:
+                start_at, end_at = (datetime.fromisoformat(value).astimezone(timezone.utc) for value in (start, end))
+            except (ValueError, OverflowError, OSError) as error:
+                raise HTTPException(400, "起止时间必须是有效的 ISO8601 时间") from error
+            if not timedelta(0) < end_at - start_at <= timedelta(days=14):
+                raise HTTPException(400, "开始时间必须早于结束时间，且跨度不得超过 14 天")
+            preset = None
+        else:
+            preset = preset or "6h"
+            now = datetime.now()
+            today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+            end_at = now.astimezone(timezone.utc)
+            if preset.endswith("h"):
+                start_at = end_at - timedelta(hours=int(preset[:-1]))
+            elif preset == "yesterday":
+                start_at = (today - timedelta(days=1)).astimezone(timezone.utc)
+                end_at = (today - timedelta(seconds=1)).astimezone(timezone.utc)
+            else:
+                days_before_today = {"today": 0, "3d": 2, "7d": 6}[preset]
+                start_at = (today - timedelta(days=days_before_today)).astimezone(timezone.utc)
+        if metrics is None:
+            raise HTTPException(503, "宿主机资源指标不可用")
+        result = await asyncio.to_thread(
+            metrics().query_host_resource_history, core_id,
+            start_ts=math.floor(start_at.timestamp()), end_ts=math.floor(end_at.timestamp()), max_points=max_points,
+        )
+        return {"core_id": core_id, "preset": preset, "start_at": start_at.isoformat(),
+                "end_at": end_at.isoformat(), **result}
 
     @router.get("/cores/{core_id}/memory-runs")
     async def memory_runs(core_id: str, days: int = Query(7, ge=1, le=30)) -> dict:

@@ -1157,6 +1157,9 @@ export type NodeInfo = {
   current_reboot_count: number;
   last_reboot_time: string | null;
   current_run_seconds: number;
+  current_run_started_at?: string | null;
+  core_auto_reboot_fuse_count?: number;
+  core_auto_reboot_backoff_until?: string | null;
   daily_metrics: DailyMetrics;
   current_plan: CurrentPlan | null;
   attention_level: "critical" | "warning" | "active" | "normal" | string;
@@ -1572,6 +1575,8 @@ export type NodePreviewHealth = {
   latest_file_mtime: string | null;
   age_seconds: number | null;
   stale_after_seconds: number;
+  current_run_started_at?: string | null;
+  is_current_run_preview?: boolean;
 };
 
 export type PreviewWorkerStatus = {

@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { ModalShell } from "../shared/ui";
 import { exportOpsDiagnostics, fetchOpsLogs, restartOpsSubsystem } from "./api";
+import { HostResourceMonitorSection } from "./HostResourceMonitorSection";
 import {
   evaluateCoreProcessRestart,
   formatMibToGib,
@@ -358,6 +359,9 @@ export function HealthLogsTab({
           </button>
         </div>
       )}
+
+      {/* Host System CPU & Memory Trend Chart */}
+      <HostResourceMonitorSection health={health} />
 
       {/* Section 1: Subsystem Health */}
       <section className="ops-section" aria-labelledby="ops-health-heading">

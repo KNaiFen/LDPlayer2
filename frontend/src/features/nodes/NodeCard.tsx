@@ -12,7 +12,12 @@ import {
 import { previewHealthText, previewHealthTone, stalePreviewAgeText } from "../shared/previewHealth";
 import { maskIpsInText } from "../shared/privacy";
 import { cardPreviewScheduler, computeCardPreviewInitialDelayMs } from "./cardPreviewScheduler";
-import { formatNodeProxyBadge, formatNodeProxyIssueSuffix, formatPlan } from "./logic";
+import {
+  formatNodeProxyBadge,
+  formatNodeProxyIssueSuffix,
+  formatPlan,
+  isCurrentRunPreviewAvailable,
+} from "./logic";
 import { isActiveNode } from "./utils";
 
 export const NodeCard = React.memo(function NodeCard({
@@ -34,6 +39,7 @@ export const NodeCard = React.memo(function NodeCard({
 }) {
   const [imageOk, setImageOk] = useState(true);
   const [imageUrl, setImageUrl] = useState<string | null>(null);
+  const [imageSource, setImageSource] = useState<"persistent" | "card" | null>(null);
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [popoverPlacement, setPopoverPlacement] = useState<"down" | "up">("down");
   const [popoverMaxHeight, setPopoverMaxHeight] = useState(420);
@@ -45,11 +51,20 @@ export const NodeCard = React.memo(function NodeCard({
   const actionRef = useRef<HTMLDivElement | null>(null);
   const imageUrlRef = useRef<string | null>(null);
   const imageSourceRef = useRef<"persistent" | "card" | null>(null);
+  const activeNode = isActiveNode(node);
+  const runStartedAt = node.current_run_started_at ?? previewHealth?.current_run_started_at ?? "";
+  const canShowPersistentPreview = isCurrentRunPreviewAvailable(node, previewHealth);
+  const prevRunStateRef = useRef<{ nodeKey: string; active: boolean; runStartedAt: string }>({
+    nodeKey: node.node_key,
+    active: activeNode,
+    runStartedAt,
+  });
   const planLabel = formatPlan(node);
   const compactPlanLabel = compactRunPlanText(node.current_plan, node.current_action ?? "未运行");
-  const primaryReason = node.attention_reasons[0] ?? (isActiveNode(node) ? "当前运行中" : "暂无异常");
-  const stalePreviewAgeLabel = imageOk && imageUrl ? stalePreviewAgeText(previewHealth) : "";
-  const activeNode = isActiveNode(node);
+  const primaryReason = node.attention_reasons[0] ?? (activeNode ? "当前运行中" : "暂无异常");
+  const stalePreviewAgeLabel = imageOk && imageUrl && (!activeNode || (canShowPersistentPreview && imageSource === "persistent"))
+    ? stalePreviewAgeText(previewHealth)
+    : "";
   const coreId = node.core_id ?? "default";
   const nodeId = node.node_id ?? node.index;
   const cardPreviewIntervalMs = Math.max(1, Math.floor(cardPreviewIntervalSeconds)) * 1000;
@@ -60,6 +75,7 @@ export const NodeCard = React.memo(function NodeCard({
     const previousUrl = imageUrlRef.current;
     imageUrlRef.current = nextUrl;
     imageSourceRef.current = source;
+    setImageSource(source);
     setImageUrl(nextUrl);
     setImageOk(true);
     if (previousUrl && previousUrl !== nextUrl) URL.revokeObjectURL(previousUrl);
@@ -70,6 +86,7 @@ export const NodeCard = React.memo(function NodeCard({
     const currentUrl = imageUrlRef.current;
     imageUrlRef.current = null;
     imageSourceRef.current = null;
+    setImageSource(null);
     setImageUrl(null);
     setImageOk(true);
     if (currentUrl) URL.revokeObjectURL(currentUrl);
@@ -106,6 +123,7 @@ export const NodeCard = React.memo(function NodeCard({
     const previousUrl = imageUrlRef.current;
     imageUrlRef.current = null;
     imageSourceRef.current = null;
+    setImageSource(null);
     setImageUrl(null);
     setImageOk(true);
     if (previousUrl) URL.revokeObjectURL(previousUrl);
@@ -118,7 +136,25 @@ export const NodeCard = React.memo(function NodeCard({
   }, [node.node_key]);
 
   useEffect(() => {
+    const prev = prevRunStateRef.current;
+    if (prev.nodeKey !== node.node_key) {
+      prevRunStateRef.current = { nodeKey: node.node_key, active: activeNode, runStartedAt };
+      return;
+    }
+    const startedNow = !prev.active && activeNode;
+    const restarted = activeNode && Boolean(prev.runStartedAt) && Boolean(runStartedAt) && prev.runStartedAt !== runStartedAt;
+    if (startedNow || restarted) {
+      releaseImageUrl();
+    }
+    prevRunStateRef.current = { nodeKey: node.node_key, active: activeNode, runStartedAt };
+  }, [activeNode, node.node_key, releaseImageUrl, runStartedAt]);
+
+  useEffect(() => {
     if (!previewInView || !pageVisible) return undefined;
+    if (activeNode && !canShowPersistentPreview) {
+      releaseImageUrl("persistent");
+      return undefined;
+    }
     if (activeNode && imageSourceRef.current === "card") return undefined;
     if (previewHealth && !previewHealth.latest_file_mtime) {
       if (!imageUrlRef.current) setImageOk(false);
@@ -152,7 +188,7 @@ export const NodeCard = React.memo(function NodeCard({
       cancelled = true;
       controller.abort();
     };
-  }, [activeNode, commitImageUrl, coreId, node.index, nodeId, pageVisible, previewHealth?.latest_file_mtime, previewInView]);
+  }, [activeNode, canShowPersistentPreview, commitImageUrl, coreId, node.index, nodeId, pageVisible, previewHealth?.latest_file_mtime, previewInView, releaseImageUrl]);
 
   const skipCardPreviewSchedule =
     previewHealth?.state === "startup_warmup"
@@ -202,7 +238,7 @@ export const NodeCard = React.memo(function NodeCard({
       if (timer !== null) window.clearTimeout(timer);
       controller?.abort();
     };
-  }, [activeNode, cardPreviewIntervalMs, cardPreviewPaused, commitImageUrl, coreId, node.index, node.node_key, nodeId, pageVisible, previewInView, skipCardPreviewSchedule]);
+  }, [activeNode, cardPreviewIntervalMs, cardPreviewPaused, commitImageUrl, coreId, node.index, node.node_key, nodeId, pageVisible, previewInView, runStartedAt, skipCardPreviewSchedule]);
 
   function openPopover() {
     const rect = actionRef.current?.getBoundingClientRect();
@@ -346,7 +382,11 @@ export const NodeCard = React.memo(function NodeCard({
         ) : (
           <div className="screenshot-empty">
             <Camera size={24} />
-            <span>暂无截图</span>
+            <span>
+              {activeNode && !canShowPersistentPreview
+                ? (previewHealth?.state === "startup_warmup" ? "启动预热中…" : "等待本次预览…")
+                : "暂无截图"}
+            </span>
           </div>
         )}
         {privacyMode && imageOk && imageUrl && <div className="privacy-preview-mask" aria-hidden="true" />}

@@ -114,6 +114,38 @@ def _enumerate_windows_processes() -> list[dict]:
     return rows
 
 
+class HostCpuSampler:
+    def __init__(self) -> None:
+        self._previous: tuple[int, int, int] | None = None
+
+    @staticmethod
+    def _read_times() -> tuple[int, int, int] | None:
+        if os.name != "nt":
+            return None
+        idle, kernel, user = wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME()
+        try:
+            if not ctypes.windll.kernel32.GetSystemTimes(
+                ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user),
+            ):
+                return None
+        except (AttributeError, OSError):
+            return None
+        return tuple((value.dwHighDateTime << 32) | value.dwLowDateTime for value in (idle, kernel, user))
+
+    def sample(self) -> float | None:
+        current = self._read_times()
+        if current is None:
+            return None
+        previous, self._previous = self._previous, current
+        if previous is None:
+            return None
+        idle, kernel, user = (end - start for end, start in zip(current, previous))
+        total = kernel + user
+        if min(idle, kernel, user) < 0 or total <= 0:
+            return None
+        return round(min(100.0, max(0.0, (total - idle) / total * 100.0)), 1)
+
+
 def host_memory_snapshot(core_running_vms: int) -> dict | None:
     if os.name != "nt" or type(core_running_vms) is not int or core_running_vms < 0:
         return None
@@ -883,6 +915,9 @@ class LD5Runtime:
         if allow_headless and ops.launch_mode == "headless":
             if not ops.performance_mode.enabled:
                 raise ValueError("纯无头启动必须启用性能模式")
+            state = load_states(kit.work).get(int(index))
+            if state is not None and self._matching_headless_process(int(index), state, await self.processes(), kit=kit):
+                raise CommandExecutionError(f"实例 {index} 已在运行中，无法重复启动（请先停止或使用重启）")
             if not await self._try_fast_verified_vulkan(kit, ops.performance_mode, require_headless=True):
                 probe = await kit.probe()
                 if not probe["features"]["headless_broker"]["available"]:

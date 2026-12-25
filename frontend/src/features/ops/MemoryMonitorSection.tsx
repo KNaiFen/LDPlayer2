@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Activity, AlertTriangle, RefreshCw, Square, X } from "lucide-react";
+import { Activity, AlertTriangle, ChevronDown, ChevronRight, RefreshCw, Square, X } from "lucide-react";
 import { isAbortError } from "../../api";
 import { fetchCoreMemoryRuns, runCoreMemoryProbe } from "./api";
 import {
@@ -50,6 +50,7 @@ export function MemoryMonitorSection({
   const [probeError, setProbeError] = useState("");
   const [probeNotice, setProbeNotice] = useState("");
   const [probeFilter, setProbeFilter] = useState<MemoryProbeFilter>("all");
+  const [probeDetailsExpanded, setProbeDetailsExpanded] = useState(true);
 
   const mountedRef = useRef(true);
   const runsControllerRef = useRef<AbortController | null>(null);
@@ -129,6 +130,7 @@ export function MemoryMonitorSection({
       setProbeError("");
       setProbeNotice("");
       setProbeFilter("all");
+      setProbeDetailsExpanded(true);
       setRunsData(null);
     }
     void loadRuns(coreId, days);
@@ -158,6 +160,7 @@ export function MemoryMonitorSection({
       );
       if (!mountedRef.current || reqId !== probeReqIdRef.current) return;
       setProbeData(result);
+      setProbeDetailsExpanded(true);
       setProbeError("");
     } catch (err) {
       if (!mountedRef.current || reqId !== probeReqIdRef.current) return;
@@ -345,6 +348,17 @@ export function MemoryMonitorSection({
             )}
           </div>
           <div className="ops-opt-actions">
+            {probeData && !probeRunning && (
+              <button
+                className="ops-collapse-toggle-btn"
+                type="button"
+                aria-expanded={probeDetailsExpanded}
+                onClick={() => setProbeDetailsExpanded((open) => !open)}
+              >
+                {probeDetailsExpanded ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+                <span>{probeDetailsExpanded ? `收起体检明细 (${probeItems.length})` : `展开体检明细 (${probeItems.length})`}</span>
+              </button>
+            )}
             {probeRunning ? (
               <>
                 <span className="ops-mem-probing-status mono tabular-nums" role="status">
@@ -397,7 +411,7 @@ export function MemoryMonitorSection({
           </div>
         )}
 
-        {probeData && (
+        {probeData && probeDetailsExpanded && (
           <div className="ops-mem-filter-bar">
             <div className="ops-cg-filter-tabs" role="tablist" aria-label="体检结果筛选">
               {PROBE_FILTER_TABS.map((tab) => {
@@ -434,7 +448,7 @@ export function MemoryMonitorSection({
               ? "点击「开始 10 秒体检」采集当前在线实例的 /proc 压力增量与 dmesg LMK 杀进程计数。"
               : "Core 当前离线，上线后可执行实时压力体检。"}
           </div>
-        ) : filteredProbeItems.length === 0 ? (
+        ) : !probeDetailsExpanded ? null : filteredProbeItems.length === 0 ? (
           <div className="ops-group-empty">当前筛选条件下无匹配实例。</div>
         ) : (
           <div className="ops-mem-table ops-mem-probe-table tabular-nums" role="table" aria-label="10 秒实时压力体检明细表">

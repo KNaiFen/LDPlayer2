@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   AlertTriangle,
   Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
   RefreshCw,
   Sparkles,
@@ -36,6 +38,7 @@ import {
   resolveGuestTrimActionLabel,
   resolveOpsStateMeta,
   resolveVerifiedRuntimeModeMeta,
+  summarizeAdblockDetail,
   summarizeLatestGuestTrimByNode,
 } from "./logic";
 import type {
@@ -113,6 +116,9 @@ export function OptimizerTab({
   const [adblockError, setAdblockError] = useState("");
   const [adblockConflicts, setAdblockConflicts] = useState<OpsAdblockConflictItem[]>([]);
   const [adblockConflictJobId, setAdblockConflictJobId] = useState<string | null>(null);
+  const [adblockExpanded, setAdblockExpanded] = useState(false);
+  const [trimListExpanded, setTrimListExpanded] = useState(false);
+  const adblockUserToggledCoreRef = useRef<string>("");
 
   const [coreNodes, setCoreNodes] = useState<NodeInfo[]>([]);
   const [trimHistory, setTrimHistory] = useState<Record<string, NodeGuestTrimSummary>>({});
@@ -283,6 +289,9 @@ export function OptimizerTab({
 
   useEffect(() => {
     setSelectedNodeIds([]);
+    setAdblockExpanded(false);
+    setTrimListExpanded(false);
+    adblockUserToggledCoreRef.current = "";
     if (!selectedCoreId) return;
     void loadAdblock(selectedCoreId);
     void loadTrimData(selectedCoreId);
@@ -296,6 +305,15 @@ export function OptimizerTab({
     () => (adblock?.firewall?.rules ?? []).map((row) => normalizeFirewallRule(row)),
     [adblock?.firewall?.rules],
   );
+  const adblockSummary = useMemo(
+    () => summarizeAdblockDetail(adblock, adblockConflicts.length),
+    [adblock, adblockConflicts.length],
+  );
+
+  useEffect(() => {
+    if (!adblock || adblockUserToggledCoreRef.current === selectedCoreId) return;
+    setAdblockExpanded(!adblockSummary.isClean);
+  }, [adblock, adblockSummary.isClean, selectedCoreId]);
   const coreOnline = selectedCoreId ? Boolean(health?.cores?.[selectedCoreId]?.online) : false;
   const runtimeModeMeta = resolveVerifiedRuntimeModeMeta(adblock?.verified_runtime_mode);
 
@@ -626,117 +644,154 @@ export function OptimizerTab({
           </div>
         ) : adblock ? (
           <>
-            {/* 8-Key Audit Table */}
-            <div className="ops-opt-table" role="table" aria-label="8 键去广告配置审计明细">
-              <div className="ops-opt-head is-keys" role="row">
-                <span role="columnheader">键名</span>
-                <span role="columnheader">当前值</span>
-                <span role="columnheader">目标值</span>
-                <span role="columnheader">匹配状态</span>
-              </div>
-              {normalizedKeys.length === 0 ? (
-                <div className="ops-group-empty">未返回配置键明细。</div>
-              ) : (
-                normalizedKeys.map((row) => (
-                  <div className="ops-opt-row is-keys" key={row.key} role="row">
-                    <span className="ops-opt-cell mono ops-opt-key" role="cell" data-label="键名">{row.key}</span>
-                    <span className="ops-opt-cell mono" role="cell" data-label="当前值">
-                      {formatAdblockJsonValue(row.value, row.present)}
+            <div className="ops-collapse-summary-bar tabular-nums" role="region" aria-label="宿主机去广告与防火墙汇总">
+              <div className="ops-collapse-meta">
+                <span className={`ops-collapse-stat ${adblockSummary.mismatchedKeys > 0 || !adblock.config_applied ? "is-warn" : "is-ok"}`}>
+                  8 键已对齐 <strong>{adblockSummary.matchedKeys}/{adblockSummary.totalKeys}</strong>
+                </span>
+                <span className="ops-collapse-sep" aria-hidden="true">·</span>
+                <span className={`ops-collapse-stat ${adblockSummary.conflictRules > 0 ? "is-alert" : ""}`}>
+                  防火墙生效 <strong>{adblockSummary.activeRules}/{adblockSummary.totalRules}</strong>
+                  {adblockSummary.conflictRules > 0 ? `（${adblockSummary.conflictRules} 条需核对）` : adblockSummary.unconfiguredRules > 0 ? `（${adblockSummary.unconfiguredRules} 条未配置）` : ""}
+                </span>
+                {adblockConflicts.length > 0 && (
+                  <>
+                    <span className="ops-collapse-sep" aria-hidden="true">·</span>
+                    <span className="ops-collapse-stat is-alert">
+                      回滚冲突 <strong>{adblockConflicts.length}</strong>
                     </span>
-                    <span className="ops-opt-cell mono" role="cell" data-label="目标值">
-                      {formatAdblockJsonValue(row.expected, true)}
-                    </span>
-                    <span className="ops-opt-cell" role="cell" data-label="状态">
-                      <span className={`ops-state-chip ${row.match ? "is-succeeded" : row.present ? "is-degraded" : "is-failed"}`}>
-                        <span className={`sq ${row.match ? "green" : row.present ? "yellow" : "red"}`} aria-hidden="true" />
-                        <span>{row.match ? "匹配" : row.present ? "不匹配" : "缺失"}</span>
-                      </span>
-                    </span>
-                  </div>
-                ))
-              )}
-            </div>
-
-            {/* Firewall Rules Read-only Table */}
-            <div className="ops-opt-subblock">
-              <div className="ops-opt-subhead">
-                <h4>持久化防火墙规则（只读检测）</h4>
-                {adblock.boundary_note && (
-                  <span className="ops-opt-boundary">{adblock.boundary_note}</span>
+                  </>
                 )}
               </div>
+              <button
+                className="ops-collapse-toggle-btn"
+                type="button"
+                aria-expanded={adblockExpanded}
+                onClick={() => {
+                  adblockUserToggledCoreRef.current = selectedCoreId;
+                  setAdblockExpanded((open) => !open);
+                }}
+              >
+                {adblockExpanded ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+                <span>{adblockExpanded ? "收起明细" : "展开明细"}</span>
+              </button>
+            </div>
 
-              <div className="ops-opt-table" role="table" aria-label="持久化防火墙只读检测表">
-                <div className="ops-opt-head is-fw" role="row">
-                  <span role="columnheader">规则名</span>
-                  <span role="columnheader">程序路径匹配</span>
-                  <span role="columnheader">启用</span>
-                  <span role="columnheader">方向 / 动作</span>
-                  <span role="columnheader">状态</span>
-                </div>
-                {normalizedRules.length === 0 ? (
-                  <div className="ops-group-empty">暂无防火墙检测项。</div>
-                ) : (
-                  normalizedRules.map((rule) => (
-                    <div className="ops-opt-row is-fw" key={rule.name} role="row">
-                      <span className="ops-opt-cell mono ops-opt-key" role="cell" data-label="规则名">{rule.name}</span>
-                      <span
-                        className="ops-opt-cell mono ops-opt-path"
-                        role="cell"
-                        data-label="路径"
-                        title={rule.program.join(", ") || rule.expectedProgram}
-                      >
-                        {rule.exists
-                          ? (rule.programMatched ? "匹配" : "路径不符")
-                          : "未创建"}
-                      </span>
-                      <span className="ops-opt-cell" role="cell" data-label="启用">
-                        {rule.exists ? (rule.enabled ? "已启用" : "已禁用") : "—"}
-                      </span>
-                      <span className="ops-opt-cell mono" role="cell" data-label="方向/动作">
-                        {rule.exists ? `${rule.direction || "—"} / ${rule.action || "—"}` : "—"}
-                      </span>
-                      <span className="ops-opt-cell" role="cell" data-label="状态">
-                        <span className={`ops-state-chip ${rule.match ? "is-succeeded" : rule.exists ? "is-degraded" : "is-stopped"}`}>
-                          <span className={`sq ${rule.match ? "green" : rule.exists ? "yellow" : "gray"}`} aria-hidden="true" />
-                          <span>{rule.match ? "已生效" : rule.exists ? "需核对" : "未配置"}</span>
+            {adblockExpanded && (
+              <>
+                {/* 8-Key Audit Table */}
+                <div className="ops-opt-table" role="table" aria-label="8 键去广告配置审计明细">
+                  <div className="ops-opt-head is-keys" role="row">
+                    <span role="columnheader">键名</span>
+                    <span role="columnheader">当前值</span>
+                    <span role="columnheader">目标值</span>
+                    <span role="columnheader">匹配状态</span>
+                  </div>
+                  {normalizedKeys.length === 0 ? (
+                    <div className="ops-group-empty">未返回配置键明细。</div>
+                  ) : (
+                    normalizedKeys.map((row) => (
+                      <div className="ops-opt-row is-keys" key={row.key} role="row">
+                        <span className="ops-opt-cell mono ops-opt-key" role="cell" data-label="键名">{row.key}</span>
+                        <span className="ops-opt-cell mono" role="cell" data-label="当前值">
+                          {formatAdblockJsonValue(row.value, row.present)}
                         </span>
-                      </span>
-                    </div>
-                  ))
-                )}
-              </div>
-
-              {/* UAC Command Copy Strips */}
-              {adblock.firewall?.supported && (
-                <div className="ops-uac-commands">
-                  <div className="ops-uac-row">
-                    <span className="ops-uac-label">UAC 提权应用命令</span>
-                    <code className="ops-uac-code mono">{adblock.firewall.apply_uac_command}</code>
-                    <button
-                      className={`secondary-button ops-compact-btn ops-copy-btn ${copiedSlot === "apply" ? "is-copied" : ""}`.trim()}
-                      type="button"
-                      onClick={() => void handleCopyCommand("apply", adblock.firewall.apply_uac_command)}
-                    >
-                      {copiedSlot === "apply" ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
-                      <span>{copiedSlot === "apply" ? "已复制" : "复制"}</span>
-                    </button>
-                  </div>
-                  <div className="ops-uac-row">
-                    <span className="ops-uac-label">UAC 提权卸载命令</span>
-                    <code className="ops-uac-code mono">{adblock.firewall.remove_uac_command}</code>
-                    <button
-                      className={`secondary-button ops-compact-btn ops-copy-btn ${copiedSlot === "remove" ? "is-copied" : ""}`.trim()}
-                      type="button"
-                      onClick={() => void handleCopyCommand("remove", adblock.firewall.remove_uac_command)}
-                    >
-                      {copiedSlot === "remove" ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
-                      <span>{copiedSlot === "remove" ? "已复制" : "复制"}</span>
-                    </button>
-                  </div>
+                        <span className="ops-opt-cell mono" role="cell" data-label="目标值">
+                          {formatAdblockJsonValue(row.expected, true)}
+                        </span>
+                        <span className="ops-opt-cell" role="cell" data-label="状态">
+                          <span className={`ops-state-chip ${row.match ? "is-succeeded" : row.present ? "is-degraded" : "is-failed"}`}>
+                            <span className={`sq ${row.match ? "green" : row.present ? "yellow" : "red"}`} aria-hidden="true" />
+                            <span>{row.match ? "匹配" : row.present ? "不匹配" : "缺失"}</span>
+                          </span>
+                        </span>
+                      </div>
+                    ))
+                  )}
                 </div>
-              )}
-            </div>
+
+                {/* Firewall Rules Read-only Table */}
+                <div className="ops-opt-subblock">
+                  <div className="ops-opt-subhead">
+                    <h4>持久化防火墙规则（只读检测）</h4>
+                    {adblock.boundary_note && (
+                      <span className="ops-opt-boundary">{adblock.boundary_note}</span>
+                    )}
+                  </div>
+
+                  <div className="ops-opt-table" role="table" aria-label="持久化防火墙只读检测表">
+                    <div className="ops-opt-head is-fw" role="row">
+                      <span role="columnheader">规则名</span>
+                      <span role="columnheader">程序路径匹配</span>
+                      <span role="columnheader">启用</span>
+                      <span role="columnheader">方向 / 动作</span>
+                      <span role="columnheader">状态</span>
+                    </div>
+                    {normalizedRules.length === 0 ? (
+                      <div className="ops-group-empty">暂无防火墙检测项。</div>
+                    ) : (
+                      normalizedRules.map((rule) => (
+                        <div className="ops-opt-row is-fw" key={rule.name} role="row">
+                          <span className="ops-opt-cell mono ops-opt-key" role="cell" data-label="规则名">{rule.name}</span>
+                          <span
+                            className="ops-opt-cell mono ops-opt-path"
+                            role="cell"
+                            data-label="路径"
+                            title={rule.program.join(", ") || rule.expectedProgram}
+                          >
+                            {rule.exists
+                              ? (rule.programMatched ? "匹配" : "路径不符")
+                              : "未创建"}
+                          </span>
+                          <span className="ops-opt-cell" role="cell" data-label="启用">
+                            {rule.exists ? (rule.enabled ? "已启用" : "已禁用") : "—"}
+                          </span>
+                          <span className="ops-opt-cell mono" role="cell" data-label="方向/动作">
+                            {rule.exists ? `${rule.direction || "—"} / ${rule.action || "—"}` : "—"}
+                          </span>
+                          <span className="ops-opt-cell" role="cell" data-label="状态">
+                            <span className={`ops-state-chip ${rule.match ? "is-succeeded" : rule.exists ? "is-degraded" : "is-stopped"}`}>
+                              <span className={`sq ${rule.match ? "green" : rule.exists ? "yellow" : "gray"}`} aria-hidden="true" />
+                              <span>{rule.match ? "已生效" : rule.exists ? "需核对" : "未配置"}</span>
+                            </span>
+                          </span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+
+                  {/* UAC Command Copy Strips */}
+                  {adblock.firewall?.supported && (
+                    <div className="ops-uac-commands">
+                      <div className="ops-uac-row">
+                        <span className="ops-uac-label">UAC 提权应用命令</span>
+                        <code className="ops-uac-code mono">{adblock.firewall.apply_uac_command}</code>
+                        <button
+                          className={`secondary-button ops-compact-btn ops-copy-btn ${copiedSlot === "apply" ? "is-copied" : ""}`.trim()}
+                          type="button"
+                          onClick={() => void handleCopyCommand("apply", adblock.firewall.apply_uac_command)}
+                        >
+                          {copiedSlot === "apply" ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+                          <span>{copiedSlot === "apply" ? "已复制" : "复制"}</span>
+                        </button>
+                      </div>
+                      <div className="ops-uac-row">
+                        <span className="ops-uac-label">UAC 提权卸载命令</span>
+                        <code className="ops-uac-code mono">{adblock.firewall.remove_uac_command}</code>
+                        <button
+                          className={`secondary-button ops-compact-btn ops-copy-btn ${copiedSlot === "remove" ? "is-copied" : ""}`.trim()}
+                          type="button"
+                          onClick={() => void handleCopyCommand("remove", adblock.firewall.remove_uac_command)}
+                        >
+                          {copiedSlot === "remove" ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+                          <span>{copiedSlot === "remove" ? "已复制" : "复制"}</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
           </>
         ) : !adblockError ? (
           <div className="ops-group-empty">点击「刷新审计」读取去广告与防火墙状态。</div>
@@ -871,68 +926,87 @@ export function OptimizerTab({
         ) : coreNodes.length === 0 ? (
           <div className="ops-group-empty">当前 Core 下暂无可用节点（客机裁剪仅支持编号 0–999）。</div>
         ) : (
-          <div className="ops-opt-table" role="table" aria-label="客机裁剪目标节点列表">
-            <div className="ops-opt-head is-nodes" role="row">
-              <span role="columnheader">选择</span>
-              <span role="columnheader">节点</span>
-              <span role="columnheader">运行状态</span>
-              <span role="columnheader">最近裁剪核验</span>
-              <span role="columnheader">任务</span>
-            </div>
-            {coreNodes.map((node) => {
-              const nodeId = node.node_id ?? node.index;
-              const nodeKey = node.node_key ?? `${selectedCoreId}:${nodeId}`;
-              const checked = selectedNodeIds.includes(nodeId);
-              const latest = trimHistory[nodeKey];
-              const latestStateMeta = latest ? resolveOpsStateMeta(latest.state) : null;
+          <>
+            <button
+              className={`ops-collapse-trigger-bar tabular-nums ${trimListExpanded ? "is-expanded" : ""}`.trim()}
+              type="button"
+              aria-expanded={trimListExpanded}
+              onClick={() => setTrimListExpanded((open) => !open)}
+            >
+              <span className="ops-collapse-trigger-lead">
+                {trimListExpanded ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+                <span>节点列表（共 {coreNodes.length} 台 · 已选 {selectedNodeIds.length} 台）</span>
+              </span>
+              <span className="ops-collapse-trigger-action">
+                {trimListExpanded ? "收起列表" : "展开选择节点"}
+              </span>
+            </button>
 
-              return (
-                <label
-                  className={`ops-opt-row is-nodes ops-node-select-row ${checked ? "is-selected" : ""}`.trim()}
-                  key={nodeKey}
-                  role="row"
-                >
-                  <span className="ops-opt-cell ops-node-check-cell" role="cell">
-                    <input
-                      type="checkbox"
-                      aria-label={`选择节点 #${nodeId} ${node.name}`}
-                      checked={checked}
-                      onChange={() => toggleNodeSelection(nodeId)}
-                    />
-                  </span>
-                  <span className="ops-opt-cell ops-opt-node-id" role="cell" data-label="节点">
-                    <strong className="mono">#{nodeId}</strong>
-                    <span>{node.name}</span>
-                  </span>
-                  <span className="ops-opt-cell mono" role="cell" data-label="状态">
-                    {node.state}
-                  </span>
-                  <span className="ops-opt-cell ops-opt-latest" role="cell" data-label="最近核验">
-                    {latest && latestStateMeta ? (
-                      <span className="ops-opt-latest-inline">
-                        <span className={`ops-state-chip ${latestStateMeta.className}`}>
-                          <span className={`sq ${latestStateMeta.squareTone}`} aria-hidden="true" />
-                          <span>{latestStateMeta.label}</span>
-                        </span>
-                        <span>
-                          {resolveGuestTrimActionLabel(latest.action)}
-                          {latest.tier !== null ? ` Tier ${latest.tier}` : ""}
-                        </span>
-                        <span className="mono ops-cursor-hint">
-                          {formatOpsCompactTimestamp(latest.timestamp)}
-                        </span>
+            {trimListExpanded && (
+              <div className="ops-opt-table" role="table" aria-label="客机裁剪目标节点列表">
+                <div className="ops-opt-head is-nodes" role="row">
+                  <span role="columnheader">选择</span>
+                  <span role="columnheader">节点</span>
+                  <span role="columnheader">运行状态</span>
+                  <span role="columnheader">最近裁剪核验</span>
+                  <span role="columnheader">任务</span>
+                </div>
+                {coreNodes.map((node) => {
+                  const nodeId = node.node_id ?? node.index;
+                  const nodeKey = node.node_key ?? `${selectedCoreId}:${nodeId}`;
+                  const checked = selectedNodeIds.includes(nodeId);
+                  const latest = trimHistory[nodeKey];
+                  const latestStateMeta = latest ? resolveOpsStateMeta(latest.state) : null;
+
+                  return (
+                    <label
+                      className={`ops-opt-row is-nodes ops-node-select-row ${checked ? "is-selected" : ""}`.trim()}
+                      key={nodeKey}
+                      role="row"
+                    >
+                      <span className="ops-opt-cell ops-node-check-cell" role="cell">
+                        <input
+                          type="checkbox"
+                          aria-label={`选择节点 #${nodeId} ${node.name}`}
+                          checked={checked}
+                          onChange={() => toggleNodeSelection(nodeId)}
+                        />
                       </span>
-                    ) : (
-                      <span className="ops-readonly-mark">暂无记录</span>
-                    )}
-                  </span>
-                  <span className="ops-opt-cell mono" role="cell" data-label="任务">
-                    {latest ? formatShortJobId(latest.jobId) : "—"}
-                  </span>
-                </label>
-              );
-            })}
-          </div>
+                      <span className="ops-opt-cell ops-opt-node-id" role="cell" data-label="节点">
+                        <strong className="mono">#{nodeId}</strong>
+                        <span>{node.name}</span>
+                      </span>
+                      <span className="ops-opt-cell mono" role="cell" data-label="状态">
+                        {node.state}
+                      </span>
+                      <span className="ops-opt-cell ops-opt-latest" role="cell" data-label="最近核验">
+                        {latest && latestStateMeta ? (
+                          <span className="ops-opt-latest-inline">
+                            <span className={`ops-state-chip ${latestStateMeta.className}`}>
+                              <span className={`sq ${latestStateMeta.squareTone}`} aria-hidden="true" />
+                              <span>{latestStateMeta.label}</span>
+                            </span>
+                            <span>
+                              {resolveGuestTrimActionLabel(latest.action)}
+                              {latest.tier !== null ? ` Tier ${latest.tier}` : ""}
+                            </span>
+                            <span className="mono ops-cursor-hint">
+                              {formatOpsCompactTimestamp(latest.timestamp)}
+                            </span>
+                          </span>
+                        ) : (
+                          <span className="ops-readonly-mark">暂无记录</span>
+                        )}
+                      </span>
+                      <span className="ops-opt-cell mono" role="cell" data-label="任务">
+                        {latest ? formatShortJobId(latest.jobId) : "—"}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            )}
+          </>
         )}
       </section>
 

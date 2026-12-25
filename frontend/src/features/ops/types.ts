@@ -43,6 +43,7 @@ export type CoreHealthSnapshot = {
   unknown_running_vms?: boolean | null;
   performance_mode_enabled?: boolean;
   host_memory?: CoreHostMemorySnapshot | null;
+  host_cpu_percent?: number | null;
 };
 
 export type OpsOverallStatus = "healthy" | "degraded" | "failed";
@@ -891,4 +892,53 @@ export interface CoreMemoryProbeResponse {
   probed_at: string;
   node_count: number;
   items: MemoryProbeNodeRow[];
+}
+
+/* -------------------------------------------------------------------------- */
+/* Host System Resource History (CPU & Memory Trend Monitor)                  */
+/* -------------------------------------------------------------------------- */
+
+export type HostResourcePreset = "1h" | "6h" | "12h" | "today" | "yesterday" | "3d" | "7d";
+
+export interface HostResourcePoint {
+  ts: number;
+  recorded_at: string;
+  cpu_percent: number | null;
+  cpu_max_percent: number | null;
+  mem_percent: number;
+  mem_max_percent: number;
+  phys_used_mib: number;
+  phys_total_mib: number;
+  commit_total_mib: number | null;
+  commit_limit_mib: number | null;
+  core_running_vms: number | null;
+  sample_count: number;
+}
+
+export interface HostResourceSummary {
+  latest: HostResourcePoint | null;
+  cpu_avg_percent: number | null;
+  cpu_max_percent: number | null;
+  mem_avg_percent: number | null;
+  mem_max_percent: number | null;
+  phys_total_mib: number | null;
+  peak_running_vms: number | null;
+}
+
+export interface HostResourceHistoryResponse {
+  core_id: string;
+  preset: string | null;
+  start_at: string;
+  end_at: string;
+  bucket_seconds: number;
+  raw_count: number;
+  summary: HostResourceSummary;
+  points: HostResourcePoint[];
+}
+
+export interface HostResourceHistoryQuery {
+  preset?: HostResourcePreset;
+  start?: string;
+  end?: string;
+  max_points?: number;
 }

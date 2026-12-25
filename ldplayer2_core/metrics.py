@@ -4,6 +4,7 @@ import asyncio
 import sqlite3
 import threading
 import json
+import math
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -95,6 +96,7 @@ class DailyMetricsStore:
         self._detection_event_writes_since_prune = 0
         self._detection_event_prune_nodes: set[str] = set()
         self._last_vm_memory_prune_at = 0.0
+        self._last_host_resource_prune_at = float("-inf")
         self._sqlite = SQLiteAccess(self.db_path, label="daily_metrics")
         self._background_writer = get_sqlite_background_writer()
         self._initialize_schema()
@@ -1046,6 +1048,28 @@ class DailyMetricsStore:
                 """
             )
             conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS host_resource_samples (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    core_id TEXT NOT NULL,
+                    recorded_at TEXT NOT NULL,
+                    recorded_ts INTEGER NOT NULL,
+                    cpu_percent REAL,
+                    phys_total_mib INTEGER NOT NULL,
+                    phys_used_mib INTEGER NOT NULL,
+                    phys_avail_mib INTEGER NOT NULL,
+                    mem_percent REAL NOT NULL,
+                    commit_total_mib INTEGER,
+                    commit_limit_mib INTEGER,
+                    core_running_vms INTEGER
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_host_resource_samples_core_ts "
+                "ON host_resource_samples(core_id, recorded_ts DESC)"
+            )
+            conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_vm_memory_runs_core_recorded "
                 "ON vm_memory_runs(core_id, recorded_at DESC)"
             )
@@ -1122,6 +1146,99 @@ class DailyMetricsStore:
         if should_prune:
             self._last_vm_memory_prune_at = monotonic()
         return inserted
+
+    def record_host_resource_sample(
+        self, core_id: str, *, host_memory: dict, cpu_percent: float | None = None,
+        recorded_at: datetime | None = None,
+    ) -> bool:
+        now = datetime.now(timezone.utc)
+        recorded = (recorded_at or now).astimezone(timezone.utc)
+        total = host_memory["phys_total_mib"]
+        used = host_memory["phys_used_mib"]
+        mem_percent = round(used / total * 100.0, 1) if total > 0 else 0.0
+        did_prune = False
+
+        def _record(conn: sqlite3.Connection) -> bool:
+            nonlocal did_prune
+            cursor = conn.execute(
+                """
+                INSERT INTO host_resource_samples(
+                    core_id, recorded_at, recorded_ts, cpu_percent, phys_total_mib, phys_used_mib,
+                    phys_avail_mib, mem_percent, commit_total_mib, commit_limit_mib, core_running_vms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (core_id, recorded.isoformat(timespec="seconds"), math.floor(recorded.timestamp()), cpu_percent,
+                 total, used, host_memory["phys_avail_mib"], mem_percent, host_memory.get("commit_total_mib"),
+                 host_memory.get("commit_limit_mib"), host_memory.get("core_running_vms")),
+            )
+            did_prune = monotonic() - self._last_host_resource_prune_at >= 3600
+            if did_prune:
+                cutoff = math.floor((now - timedelta(days=14)).timestamp())
+                conn.execute("DELETE FROM host_resource_samples WHERE recorded_ts < ?", (cutoff,))
+            return cursor.rowcount == 1
+
+        inserted = self._write("record host resource sample", _record)
+        if did_prune:
+            self._last_host_resource_prune_at = monotonic()
+        return inserted
+
+    def query_host_resource_history(
+        self, core_id: str, *, start_ts: int, end_ts: int, max_points: int,
+    ) -> dict[str, Any]:
+        rows = self._read("query host resource history", lambda conn: conn.execute(
+            """
+            SELECT recorded_ts, recorded_at, cpu_percent, mem_percent, phys_used_mib, phys_total_mib,
+                   commit_total_mib, commit_limit_mib, core_running_vms
+            FROM host_resource_samples
+            WHERE core_id = ? AND recorded_ts BETWEEN ? AND ?
+            ORDER BY recorded_ts ASC, id ASC
+            """,
+            (core_id, start_ts, end_ts),
+        ).fetchall())
+
+        def values(samples: list[sqlite3.Row], key: str) -> list:
+            return [row[key] for row in samples if row[key] is not None]
+
+        def mean(numbers: list, digits: int | None = 1) -> float | int | None:
+            return round(sum(numbers) / len(numbers), digits) if numbers else None
+
+        def point(samples: list[sqlite3.Row]) -> dict[str, Any]:
+            latest = samples[-1]
+            cpu = values(samples, "cpu_percent")
+            mem = values(samples, "mem_percent")
+            return {
+                "ts": latest["recorded_ts"], "recorded_at": latest["recorded_at"],
+                "cpu_percent": mean(cpu), "cpu_max_percent": max(cpu, default=None),
+                "mem_percent": mean(mem), "mem_max_percent": max(mem),
+                "phys_used_mib": mean(values(samples, "phys_used_mib"), None),
+                "phys_total_mib": latest["phys_total_mib"],
+                "commit_total_mib": mean(values(samples, "commit_total_mib"), None),
+                "commit_limit_mib": latest["commit_limit_mib"],
+                "core_running_vms": max(values(samples, "core_running_vms"), default=None),
+                "sample_count": len(samples),
+            }
+
+        cpu = values(rows, "cpu_percent")
+        mem = values(rows, "mem_percent")
+        latest = point(rows[-1:]) if rows else None
+        summary = {
+            "latest": latest,
+            "cpu_avg_percent": mean(cpu), "cpu_max_percent": max(cpu, default=None),
+            "mem_avg_percent": mean(mem), "mem_max_percent": max(mem, default=None),
+            "phys_total_mib": latest["phys_total_mib"] if latest else None,
+            "peak_running_vms": max(values(rows, "core_running_vms"), default=None),
+        }
+        bucket_seconds = 30
+        if len(rows) <= max_points:
+            points = [point([row]) for row in rows]
+        else:
+            bucket_seconds = max(30, math.ceil((end_ts - start_ts) / max_points))
+            buckets: dict[int, list[sqlite3.Row]] = {}
+            for row in rows:
+                index = min(max_points - 1, (row["recorded_ts"] - start_ts) // bucket_seconds)
+                buckets.setdefault(index, []).append(row)
+            points = [point(bucket) for bucket in buckets.values()]
+        return {"bucket_seconds": bucket_seconds, "raw_count": len(rows), "summary": summary, "points": points}
 
     def get_vm_memory_runs_summary(self, core_id: str, *, days: int = 7) -> dict[str, Any]:
         days = int(days)

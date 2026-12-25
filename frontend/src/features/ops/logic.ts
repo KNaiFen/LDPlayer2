@@ -25,10 +25,14 @@ import type {
   ExecutorSelinuxMode,
   GuestTrimAction,
   GuestTrimTier,
+  HostResourceHistoryQuery,
+  HostResourcePoint,
+  HostResourcePreset,
   JobBreakawayVerified,
   MemoryProbeNodeRow,
   MemoryProbeRating,
   NodeGuestTrimSummary,
+  OpsAdblockAuditResponse,
   OpsAdblockConflictItem,
   OpsAdblockKeyStatus,
   OpsArtifact,
@@ -1474,7 +1478,6 @@ export function formatOpsInspectError(error: unknown, scope: "probe" | "adblock"
   return error instanceof Error && error.message ? `${prefix}失败：${error.message}` : `${prefix}失败，请检查网络连接。`;
 }
 
-/* -------------------------------------------------------------------------- */
 /* Stage 6B — Artifacts, Distribution Payloads, Error Codes & Result Parsing  */
 /* -------------------------------------------------------------------------- */
 
@@ -2954,4 +2957,441 @@ export function formatMemoryInspectError(error: unknown, scope: "runs" | "probe"
     return detail ? `${prefix}失败（HTTP ${error.status}）：${detail}` : `${prefix}失败（HTTP ${error.status}）。`;
   }
   return error instanceof Error && error.message ? `${prefix}失败：${error.message}` : `${prefix}失败，请检查网络连接。`;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Optimizer Collapse Summary Helpers                                         */
+/* -------------------------------------------------------------------------- */
+
+export type ConfigGuardSummaryPill = {
+  id: VmConfigGuardFilter;
+  label: string;
+  count: number;
+  tone: "neutral" | "ok" | "warn" | "alert";
+};
+
+export function buildConfigGuardSummaryPills(counts: VmConfigGuardCounts): ConfigGuardSummaryPill[] {
+  const attention = configGuardAttentionCount(counts);
+  return [
+    { id: "all", label: "总计", count: counts.total, tone: "neutral" },
+    { id: "healthy", label: "已一致", count: counts.healthy, tone: "ok" },
+    { id: "drifted", label: "已漂移", count: counts.drifted, tone: counts.drifted > 0 ? "warn" : "neutral" },
+    { id: "attention", label: "需处理", count: attention, tone: attention > 0 ? "alert" : "neutral" },
+    { id: "unmanaged", label: "未纳管", count: counts.unmanaged, tone: "neutral" },
+  ];
+}
+
+export type AdblockDetailSummary = {
+  totalKeys: number;
+  matchedKeys: number;
+  mismatchedKeys: number;
+  totalRules: number;
+  activeRules: number;
+  conflictRules: number;
+  unconfiguredRules: number;
+  isClean: boolean;
+};
+
+export function summarizeAdblockDetail(
+  adblock: Pick<OpsAdblockAuditResponse, "config_applied" | "keys" | "firewall"> | null | undefined,
+  conflictCount = 0,
+): AdblockDetailSummary {
+  if (!adblock) {
+    return {
+      totalKeys: 0,
+      matchedKeys: 0,
+      mismatchedKeys: 0,
+      totalRules: 0,
+      activeRules: 0,
+      conflictRules: 0,
+      unconfiguredRules: 0,
+      isClean: true,
+    };
+  }
+  const normalizedKeys = (adblock.keys ?? []).map((row) => normalizeAdblockKey(row));
+  const totalKeys = normalizedKeys.length;
+  const matchedKeys = normalizedKeys.filter((row) => row.match).length;
+  const mismatchedKeys = totalKeys - matchedKeys;
+
+  const normalizedRules = (adblock.firewall?.rules ?? []).map((row) => normalizeFirewallRule(row));
+  const totalRules = normalizedRules.length;
+  const activeRules = normalizedRules.filter((rule) => rule.match).length;
+  const conflictRules = normalizedRules.filter((rule) => rule.exists && !rule.match).length;
+  const unconfiguredRules = normalizedRules.filter((rule) => !rule.exists).length;
+  const isClean = Boolean(adblock.config_applied)
+    && mismatchedKeys === 0
+    && conflictCount === 0
+    && conflictRules === 0;
+
+  return {
+    totalKeys,
+    matchedKeys,
+    mismatchedKeys,
+    totalRules,
+    activeRules,
+    conflictRules,
+    unconfiguredRules,
+    isClean,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Host System Resource History (CPU & Memory Trend Monitor) Helpers          */
+/* -------------------------------------------------------------------------- */
+
+export const HOST_RESOURCE_DEFAULT_PRESET: HostResourcePreset = "6h";
+export const HOST_RESOURCE_DEFAULT_MAX_POINTS = 180;
+export const HOST_RESOURCE_REFRESH_MS = 30_000;
+
+export const HOST_RESOURCE_MAIN_PRESETS: ReadonlyArray<{ value: HostResourcePreset; label: string }> = [
+  { value: "1h", label: "1h" },
+  { value: "6h", label: "6h" },
+  { value: "today", label: "今天" },
+  { value: "yesterday", label: "昨天" },
+];
+
+export const HOST_RESOURCE_MORE_PRESETS: ReadonlyArray<{ value: HostResourcePreset; label: string }> = [
+  { value: "12h", label: "12h" },
+  { value: "3d", label: "近三天" },
+  { value: "7d", label: "近七天" },
+];
+
+export type HostResourceRangeSelection =
+  | { kind: "preset"; preset: HostResourcePreset }
+  | { kind: "custom"; startIso: string; endIso: string; startMs: number; endMs: number };
+
+export function shouldAutoRefreshHostResource(range: HostResourceRangeSelection): boolean {
+  return range.kind === "preset" && range.preset !== "yesterday";
+}
+
+export function buildHostResourceSearchParams(query: HostResourceHistoryQuery = {}): URLSearchParams {
+  const params = new URLSearchParams();
+  const hasCustomStart = typeof query.start === "string" && query.start.trim().length > 0;
+  const hasCustomEnd = typeof query.end === "string" && query.end.trim().length > 0;
+  if (hasCustomStart && hasCustomEnd) {
+    params.set("start", query.start!.trim());
+    params.set("end", query.end!.trim());
+  } else {
+    params.set("preset", query.preset ?? HOST_RESOURCE_DEFAULT_PRESET);
+  }
+  const rawMax = query.max_points;
+  const maxPoints = typeof rawMax === "number" && Number.isFinite(rawMax)
+    ? Math.min(1000, Math.max(10, Math.floor(rawMax)))
+    : HOST_RESOURCE_DEFAULT_MAX_POINTS;
+  params.set("max_points", String(maxPoints));
+  return params;
+}
+
+export function formatHostResourcePresetLabel(preset: HostResourcePreset): string {
+  switch (preset) {
+    case "1h": return "近 1 小时";
+    case "6h": return "近 6 小时";
+    case "12h": return "近 12 小时";
+    case "today": return "今天";
+    case "yesterday": return "昨天";
+    case "3d": return "近三天";
+    case "7d": return "近七天";
+    default: return preset;
+  }
+}
+
+export function formatHostResourceRangeLabel(range: HostResourceRangeSelection): string {
+  if (range.kind === "preset") {
+    return formatHostResourcePresetLabel(range.preset);
+  }
+  return `${formatHostResourceTick(range.startMs / 1000, 72 * 3600)} – ${formatHostResourceTick(range.endMs / 1000, 72 * 3600)}`;
+}
+
+export function formatHostResourcePercent(value: number | null | undefined, decimals = 1): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+  const clamped = Math.max(0, Math.min(100, value));
+  return `${clamped.toFixed(decimals)}%`;
+}
+
+export function formatHostResourceBucket(bucketSeconds: number | null | undefined): string {
+  if (typeof bucketSeconds !== "number" || !Number.isFinite(bucketSeconds) || bucketSeconds <= 0) {
+    return "—";
+  }
+  const sec = Math.round(bucketSeconds);
+  if (sec < 60) return `${sec}s/点`;
+  if (sec < 3600) {
+    const mins = sec / 60;
+    return `${Number.isInteger(mins) ? mins : mins.toFixed(1)}m/点`;
+  }
+  const hours = sec / 3600;
+  return `${Number.isInteger(hours) ? hours : hours.toFixed(1)}h/点`;
+}
+
+export function formatHostResourceTick(tsSeconds: number, spanSeconds: number): string {
+  if (!Number.isFinite(tsSeconds)) return "—";
+  const date = new Date(tsSeconds * 1000);
+  if (Number.isNaN(date.getTime())) return "—";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const hm = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  if (spanSeconds > 36 * 3600) {
+    return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${hm}`;
+  }
+  return hm;
+}
+
+export function formatHostResourceFullTime(tsSeconds: number, recordedAt?: string | null): string {
+  const date = Number.isFinite(tsSeconds) ? new Date(tsSeconds * 1000) : (recordedAt ? new Date(recordedAt) : null);
+  if (!date || Number.isNaN(date.getTime())) return recordedAt || "—";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+export function computeHostResourceGapThresholdSeconds(bucketSeconds: number | null | undefined): number {
+  const safeBucket = typeof bucketSeconds === "number" && Number.isFinite(bucketSeconds) && bucketSeconds > 0
+    ? bucketSeconds
+    : 30;
+  return Math.max(safeBucket * 5, 180);
+}
+
+export function sortHostResourcePoints(points: ReadonlyArray<HostResourcePoint>): HostResourcePoint[] {
+  return [...points]
+    .filter((point) => Number.isFinite(point.ts))
+    .sort((a, b) => a.ts - b.ts);
+}
+
+export function splitHostResourceSegments(
+  points: ReadonlyArray<HostResourcePoint>,
+  bucketSeconds: number | null | undefined,
+): HostResourcePoint[][] {
+  const sorted = sortHostResourcePoints(points);
+  if (sorted.length === 0) return [];
+  const gapThreshold = computeHostResourceGapThresholdSeconds(bucketSeconds);
+  const segments: HostResourcePoint[][] = [];
+  let current: HostResourcePoint[] = [sorted[0]];
+  for (let i = 1; i < sorted.length; i += 1) {
+    const prev = sorted[i - 1];
+    const point = sorted[i];
+    if (point.ts - prev.ts > gapThreshold) {
+      segments.push(current);
+      current = [point];
+    } else {
+      current.push(point);
+    }
+  }
+  segments.push(current);
+  return segments;
+}
+
+export type HostResourceSvgPoint = {
+  x: number;
+  y: number;
+  ts: number;
+  value: number;
+  index: number;
+};
+
+export type HostResourceSeriesGeometry = {
+  linePath: string;
+  areaPath: string;
+  singlePoints: HostResourceSvgPoint[];
+  validCount: number;
+};
+
+export type HostResourceSvgGeometry = {
+  width: number;
+  height: number;
+  margin: { top: number; right: number; bottom: number; left: number };
+  plotWidth: number;
+  plotHeight: number;
+  domainStartTs: number;
+  domainEndTs: number;
+  spanSeconds: number;
+  sortedPoints: HostResourcePoint[];
+  yTicks: ReadonlyArray<{ value: number; y: number; label: string }>;
+  xTicks: ReadonlyArray<{ ts: number; x: number; label: string }>;
+  cpu: HostResourceSeriesGeometry;
+  mem: HostResourceSeriesGeometry;
+};
+
+function buildSeriesPaths(
+  segments: ReadonlyArray<ReadonlyArray<HostResourcePoint>>,
+  indexByPoint: ReadonlyMap<HostResourcePoint, number>,
+  getValue: (point: HostResourcePoint) => number | null | undefined,
+  xOf: (ts: number) => number,
+  yOf: (value: number) => number,
+  baselineY: number,
+): HostResourceSeriesGeometry {
+  const lineParts: string[] = [];
+  const areaParts: string[] = [];
+  const singlePoints: HostResourceSvgPoint[] = [];
+  let validCount = 0;
+
+  for (const segment of segments) {
+    // Also split within a contiguous time segment whenever a metric value is null (e.g. missing cpu_percent).
+    let run: HostResourceSvgPoint[] = [];
+    const flushRun = () => {
+      if (run.length === 0) return;
+      if (run.length === 1) {
+        singlePoints.push(run[0]);
+      } else {
+        const line = run.map((pt, idx) => `${idx === 0 ? "M" : "L"}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`).join(" ");
+        lineParts.push(line);
+        const first = run[0];
+        const last = run[run.length - 1];
+        areaParts.push(`${line} L${last.x.toFixed(1)},${baselineY.toFixed(1)} L${first.x.toFixed(1)},${baselineY.toFixed(1)} Z`);
+      }
+      run = [];
+    };
+
+    for (const point of segment) {
+      const value = getValue(point);
+      if (typeof value !== "number" || !Number.isFinite(value)) {
+        flushRun();
+        continue;
+      }
+      validCount += 1;
+      run.push({
+        x: xOf(point.ts),
+        y: yOf(value),
+        ts: point.ts,
+        value: Math.max(0, Math.min(100, value)),
+        index: indexByPoint.get(point) ?? 0,
+      });
+    }
+    flushRun();
+  }
+
+  return {
+    linePath: lineParts.join(" "),
+    areaPath: areaParts.join(" "),
+    singlePoints,
+    validCount,
+  };
+}
+
+export function buildHostResourceSvgGeometry(
+  points: ReadonlyArray<HostResourcePoint>,
+  startAtIso: string | null | undefined,
+  endAtIso: string | null | undefined,
+  bucketSeconds: number | null | undefined,
+  options: { width?: number; height?: number } = {},
+): HostResourceSvgGeometry {
+  const width = Math.max(280, Math.round(options.width ?? 960));
+  const height = Math.max(180, Math.round(options.height ?? 232));
+  const margin = {
+    top: 14,
+    right: width < 440 ? 14 : 18,
+    bottom: 28,
+    left: width < 440 ? 36 : 42,
+  };
+  const plotWidth = Math.max(40, width - margin.left - margin.right);
+  const plotHeight = Math.max(40, height - margin.top - margin.bottom);
+  const sortedPoints = sortHostResourcePoints(points);
+
+  const parsedStart = startAtIso ? Date.parse(startAtIso) / 1000 : NaN;
+  const parsedEnd = endAtIso ? Date.parse(endAtIso) / 1000 : NaN;
+  const pointMinTs = sortedPoints.length > 0 ? sortedPoints[0].ts : NaN;
+  const pointMaxTs = sortedPoints.length > 0 ? sortedPoints[sortedPoints.length - 1].ts : NaN;
+
+  let domainStartTs = Number.isFinite(parsedStart) ? parsedStart : pointMinTs;
+  let domainEndTs = Number.isFinite(parsedEnd) ? parsedEnd : pointMaxTs;
+  if (!Number.isFinite(domainStartTs) || !Number.isFinite(domainEndTs)) {
+    const nowSec = Math.floor(Date.now() / 1000);
+    domainEndTs = nowSec;
+    domainStartTs = nowSec - 6 * 3600;
+  }
+  if (Number.isFinite(pointMinTs) && pointMinTs < domainStartTs) domainStartTs = pointMinTs;
+  if (Number.isFinite(pointMaxTs) && pointMaxTs > domainEndTs) domainEndTs = pointMaxTs;
+  if (domainEndTs <= domainStartTs) {
+    domainEndTs = domainStartTs + 60;
+  }
+  const spanSeconds = domainEndTs - domainStartTs;
+
+  const xOf = (ts: number) => {
+    const ratio = (ts - domainStartTs) / spanSeconds;
+    return margin.left + Math.max(0, Math.min(1, ratio)) * plotWidth;
+  };
+  const yOf = (val: number) => {
+    const ratio = Math.max(0, Math.min(100, val)) / 100;
+    return margin.top + (1 - ratio) * plotHeight;
+  };
+  const baselineY = margin.top + plotHeight;
+
+  const indexByPoint = new Map<HostResourcePoint, number>();
+  sortedPoints.forEach((pt, idx) => indexByPoint.set(pt, idx));
+  const segments = splitHostResourceSegments(sortedPoints, bucketSeconds);
+
+  const yValues = [0, 25, 50, 75, 100];
+  const yTicks = yValues.map((value) => ({
+    value,
+    y: yOf(value),
+    label: `${value}%`,
+  }));
+
+  const xTickCount = width < 440 ? 4 : width < 720 ? 5 : 6;
+  const xTicks: Array<{ ts: number; x: number; label: string }> = [];
+  for (let i = 0; i < xTickCount; i += 1) {
+    const ratio = i / (xTickCount - 1);
+    const ts = domainStartTs + ratio * spanSeconds;
+    xTicks.push({
+      ts,
+      x: margin.left + ratio * plotWidth,
+      label: formatHostResourceTick(ts, spanSeconds),
+    });
+  }
+
+  return {
+    width,
+    height,
+    margin,
+    plotWidth,
+    plotHeight,
+    domainStartTs,
+    domainEndTs,
+    spanSeconds,
+    sortedPoints,
+    yTicks,
+    xTicks,
+    cpu: buildSeriesPaths(segments, indexByPoint, (pt) => pt.cpu_percent, xOf, yOf, baselineY),
+    mem: buildSeriesPaths(segments, indexByPoint, (pt) => pt.mem_percent, xOf, yOf, baselineY),
+  };
+}
+
+export function findNearestHostResourcePointIndex(
+  sortedPoints: ReadonlyArray<HostResourcePoint>,
+  targetTs: number,
+): number | null {
+  if (sortedPoints.length === 0 || !Number.isFinite(targetTs)) return null;
+  if (sortedPoints.length === 1) return 0;
+  let lo = 0;
+  let hi = sortedPoints.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (sortedPoints[mid].ts < targetTs) lo = mid + 1;
+    else hi = mid;
+  }
+  const idx = lo;
+  if (idx === 0) return 0;
+  const prev = sortedPoints[idx - 1];
+  const curr = sortedPoints[idx];
+  return Math.abs(targetTs - prev.ts) <= Math.abs(curr.ts - targetTs) ? idx - 1 : idx;
+}
+
+export function computeHostResourceTooltipAlign(xRatio: number): "left" | "right" {
+  return xRatio > 0.5 ? "right" : "left";
+}
+
+export function formatHostResourceError(error: unknown): string {
+  if (error instanceof DOMException && error.name === "TimeoutError") {
+    return "宿主机性能曲线请求超时，请稍后重试。";
+  }
+  if (error instanceof HttpStatusError) {
+    if (error.status === 401) return "登录会话已失效，请重新登录。";
+    if (error.status === 404) return "性能趋势接口未就绪，请确认后端已升级。";
+    if (error.status === 400 || error.status === 422) {
+      const detail = extractDetailString(error);
+      return detail ? `时间范围参数无效：${detail}` : "时间范围参数无效，请重新选择。";
+    }
+    if (error.status === 503) return "性能采样存储暂不可用，请稍后重试。";
+    const detail = extractDetailString(error);
+    return detail ? `性能曲线加载失败（HTTP ${error.status}）：${detail}` : `性能曲线加载失败（HTTP ${error.status}）。`;
+  }
+  return error instanceof Error && error.message
+    ? `性能曲线加载失败：${error.message}`
+    : "性能曲线加载失败，请检查网络连接。";
 }

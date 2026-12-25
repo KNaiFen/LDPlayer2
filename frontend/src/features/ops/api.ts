@@ -9,6 +9,7 @@ import {
 import {
   ARTIFACT_UPLOAD_TIMEOUT_MS,
   buildArtifactUploadSearchParams,
+  buildHostResourceSearchParams,
   buildOpsJobsSearchParams,
   buildOpsLogsSearchParams,
   computeMemoryProbeTimeoutMs,
@@ -18,6 +19,8 @@ import type {
   CoreDisksResponse,
   CoreMemoryProbeResponse,
   CoreMemoryRunsResponse,
+  HostResourceHistoryQuery,
+  HostResourceHistoryResponse,
   MemoryProbeRequest,
   MemoryRunDays,
   OpsAdblockAuditResponse,
@@ -353,5 +356,25 @@ export function runCoreMemoryProbe(
       signal,
     },
     timeoutMs,
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Host System Resource History (CPU & Memory Trend Monitor) API              */
+/* -------------------------------------------------------------------------- */
+
+const OPS_RESOURCE_HISTORY_TIMEOUT_MS = 15_000;
+
+export function fetchCoreResourceHistory(
+  coreId: string,
+  query: HostResourceHistoryQuery = {},
+  signal?: AbortSignal,
+): Promise<HostResourceHistoryResponse> {
+  const params = buildHostResourceSearchParams(query);
+  const suffix = params.toString();
+  return request<HostResourceHistoryResponse>(
+    `/ops/cores/${encodeURIComponent(coreId)}/resource-history${suffix ? `?${suffix}` : ""}`,
+    { signal },
+    OPS_RESOURCE_HISTORY_TIMEOUT_MS,
   );
 }

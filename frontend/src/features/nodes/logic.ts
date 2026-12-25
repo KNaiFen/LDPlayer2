@@ -2,6 +2,7 @@ import type { UIEvent } from "react";
 import type {
   NodeInfo,
   NodeEventsResponse,
+  NodePreviewHealth,
   NodeProxyInfo,
   NodeTimelineEvent,
   RuntimeMetricsGroup,
@@ -185,6 +186,39 @@ export function nodeSortGroup(node: NodeInfo, mode: NodeSortMode): number {
   }
   if (node.automation_enabled) return 2;
   return 3;
+}
+
+export function isCurrentRunPreviewAvailable(
+  node: Pick<NodeInfo, "state" | "current_run_started_at">,
+  previewHealth: Pick<NodePreviewHealth, "latest_file_mtime" | "current_run_started_at" | "is_current_run_preview"> | null | undefined,
+): boolean {
+  if (!isActiveNode(node)) return true;
+  if (typeof previewHealth?.is_current_run_preview === "boolean") {
+    return previewHealth.is_current_run_preview;
+  }
+  const latestMtime = previewHealth?.latest_file_mtime;
+  const runStartedAt = node.current_run_started_at ?? previewHealth?.current_run_started_at;
+  if (!latestMtime || !runStartedAt) return false;
+  const latestMs = Date.parse(latestMtime);
+  const startedMs = Date.parse(runStartedAt);
+  if (!Number.isFinite(latestMs) || !Number.isFinite(startedMs)) return false;
+  return latestMs >= startedMs;
+}
+
+export function formatAutoRebootBackoff(
+  node: Pick<NodeInfo, "core_auto_reboot_backoff_until" | "core_auto_reboot_fuse_count">,
+  nowMs = Date.now(),
+): string | null {
+  const raw = node.core_auto_reboot_backoff_until;
+  if (!raw) return null;
+  const untilMs = Date.parse(raw);
+  if (!Number.isFinite(untilMs) || untilMs <= nowMs) return null;
+  const formatted = formatDateTime(raw);
+  const count = node.core_auto_reboot_fuse_count;
+  if (typeof count === "number" && Number.isFinite(count) && count > 0) {
+    return `${formatted}（已熔断 ${Math.floor(count)} 次）`;
+  }
+  return formatted;
 }
 
 export function isNodeProxyUnavailableOrOffline(proxy: NodeProxyInfo): boolean {

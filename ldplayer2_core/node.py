@@ -79,6 +79,8 @@ class EmulatorNode:
     core_auto_reboot_run_identity: str | None = None
     core_auto_reboot_last_at: datetime | None = None
     core_auto_reboot_fused: bool = False
+    core_auto_reboot_fuse_count: int = 0
+    core_auto_reboot_backoff_until: datetime | None = None
     relaunch_count: int = 0
     relaunch_backoff_until: datetime | None = None
     initial_death_time: datetime | None = None
@@ -94,6 +96,16 @@ class EmulatorNode:
 
     def label(self) -> str:
         return f"{self.core_id}:{self.index}"
+
+    def current_run_started_at(self) -> datetime | None:
+        if not self.status:
+            return None
+        started = datetime.fromtimestamp(float(self.start_times)) if self.start_times is not None else None
+        return max((value for value in (started, self.last_reboot_time) if value is not None), default=None)
+
+    def reset_core_auto_reboot_backoff(self) -> None:
+        self.core_auto_reboot_fuse_count = 0
+        self.core_auto_reboot_backoff_until = None
 
     async def run(
         self,
@@ -162,6 +174,9 @@ class EmulatorNode:
             self.core_auto_reboot_run_identity = None
             self.core_auto_reboot_last_at = None
             self.core_auto_reboot_fused = False
+            self.core_auto_reboot_backoff_until = None
+            if run_source == "manual":
+                self.reset_core_auto_reboot_backoff()
             self.relaunch_count = 0
             self.relaunch_backoff_until = None
             self.initial_death_time = death_time
@@ -193,7 +208,8 @@ class EmulatorNode:
         if mode == Mode.Quit_Good:
             log.success(f"client {self.label()}[{get_time_interval(self.start_times)}]: done, quit")
         elif mode == Mode.Quit:
-            label = {"policy_stop": "policy stop", "timeout": "timeout"}.get(reason, "manual stop")
+            label = {"policy_stop": "policy stop", "timeout": "timeout",
+                     "auto_reboot_fused": "auto-reboot fused stop"}.get(reason, "manual stop")
             log.info(f"client {self.label()}[{get_time_interval(self.start_times)}]: {label}, quit")
         elif mode == Mode.Quit_Patch:
             log.warning(f"client {self.label()}[{get_time_interval(self.start_times)}]: unexpected running, quit")
@@ -324,6 +340,7 @@ class EmulatorNode:
 
     def init_all(self) -> None:
         self.quitall()
+        self.reset_core_auto_reboot_backoff()
         self.times = 0
         self.last_end_time = datetime(1970, 1, 1)
         self.last_reboot_time = None
@@ -365,6 +382,8 @@ class EmulatorNode:
             "core_auto_reboot_run_identity",
             "core_auto_reboot_last_at",
             "core_auto_reboot_fused",
+            "core_auto_reboot_fuse_count",
+            "core_auto_reboot_backoff_until",
             "relaunch_count",
             "relaunch_backoff_until",
             "initial_death_time",
@@ -401,6 +420,7 @@ class EmulatorNode:
             "death_time", "last_screen_time", "last_end_time", "last_reboot_time",
             "run_action_epoch_started_at", "need_quit_detected_at",
             "relaunch_backoff_until", "initial_death_time", "core_auto_reboot_last_at",
+            "core_auto_reboot_backoff_until",
         ):
             value = data[key]
             if value is not None:

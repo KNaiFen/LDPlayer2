@@ -437,27 +437,45 @@ class TaskCenterOpsHooksTests(unittest.IsolatedAsyncioTestCase):
                 "default", 1, "boot_flow_failed", "duplicate", cooldown_seconds=30,
             )
         )
+        death_time = center.nodes["default:1"].death_time
         self.assertTrue(
             await center.handle_core_node_reboot_request(
                 "default", 1, "script_login_network_error", "horn stuck 15s", cooldown_seconds=0,
             )
         )
+        self.assertEqual(center.nodes["default:1"].death_time, death_time)
         self.assertFalse(
             await center.handle_core_node_reboot_request(
                 "default", 1, "script_login_network_error", "third attempt", cooldown_seconds=0,
             )
         )
-        self.assertEqual(center.nodes["default:1"].health_status, "critical")
         node = center.nodes["default:1"]
         saved = center._serializable_node_state(node)
-        self.assertEqual(saved["core_auto_reboot_count"], 2)
-        self.assertIsNotNone(saved["core_auto_reboot_run_identity"])
-        self.assertIsNotNone(saved["core_auto_reboot_last_at"])
-        self.assertTrue(saved["core_auto_reboot_fused"])
+        self.assertFalse(node.status)
+        self.assertNotIn(("default", 1), commands.running)
+        self.assertEqual(saved["core_auto_reboot_count"], 0)
+        self.assertIsNone(saved["core_auto_reboot_run_identity"])
+        self.assertIsNone(saved["core_auto_reboot_last_at"])
+        self.assertFalse(saved["core_auto_reboot_fused"])
+        self.assertEqual(saved["core_auto_reboot_fuse_count"], 1)
+        until = (self.now + timedelta(minutes=5)).isoformat()
+        self.assertEqual(saved["core_auto_reboot_backoff_until"], until)
         self.assertEqual(center._node_to_dict(node)["health"], "critical")
-        self.assertTrue(any(e.get("action") == "auto_reboot_limit_reached" for e in events))
+        self.assertEqual(center.window_node_next_cycles[windows[0].key][node.key], 1)
+        self.assertIn(node.key, center.window_node_retry_positions[windows[0].key])
+        self.assertEqual((center.metrics.get_node_daily(node.key).success_count,
+                          center.metrics.get_node_daily(node.key).timeout_count), (0, 0))
+        fuse = next(e for e in events if e["action"] == "auto_reboot_limit_reached")
+        self.assertDictEqual(
+            {k: fuse["payload"][k] for k in ("auto_reboot_count", "fuse_count", "backoff_seconds",
+                                               "backoff_until", "action_taken")},
+            {"auto_reboot_count": 2, "fuse_count": 1, "backoff_seconds": 300,
+             "backoff_until": until, "action_taken": "fuse_quit_backoff"},
+        )
+        self.assertTrue(any(e["action"] == "scheduler_fuse_stop" and e["severity"] == "warning" for e in events))
         self.assertEqual(sum(1 for call in commands.calls if call == ("reboot", "default", 1)), 2)
-        self.assertEqual(center.nodes["default:1"].current_reboot_count, 2)
+        self.assertEqual(sum(1 for call in commands.calls if call == ("quit", "default", 1)), 1)
+        self.assertIn("auto-reboot fused stop", center.last_replan_reason)
 
         # RemoteCoreRegistry dispatches core.node.reboot_request asynchronously to listener
         from ldplayer2_core.remote_commands import RemoteCoreRegistry

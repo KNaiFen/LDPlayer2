@@ -3,7 +3,7 @@ import { formatWindows } from "../../utils";
 
 const ACTIVE_STATES = new Set(["starting", "running", "screenshotting", "rebooting", "stopping"]);
 
-export function isActiveNode(node: NodeInfo): boolean {
+export function isActiveNode(node: Pick<NodeInfo, "state">): boolean {
   return ACTIVE_STATES.has(node.state);
 }
 

@@ -60,6 +60,7 @@ import {
   DETAIL_NODE_REFRESH_MS,
   DETECTION_EVENTS_PAGE_SIZE,
   EMPTY_NODE_EVENT_FEED,
+  formatAutoRebootBackoff,
   formatNodeProxyDetailHealth,
   formatPlan,
   nodeRuntimeMetricGroupsForNode,
@@ -210,6 +211,7 @@ export function NodeModal({
       ? "正在提交操作…"
       : undefined;
   const nodeLabel = nodeIdentity(nodeState);
+  const autoRebootBackoffText = formatAutoRebootBackoff(nodeState);
   const nodeRuntimeMetricGroups = nodeRuntimeMetricGroupsForNode(nodeRuntimeMetricsData, nodeState);
   const pendingActionCopy = pendingAction ? NODE_ACTION_CONFIRMATION[pendingAction] : null;
   const subtitleParts = [
@@ -887,6 +889,9 @@ export function NodeModal({
                 <DetailKvRow label="计划结束" value={formatDateTime(nodeState.death_time)} />
                 <DetailKvRow label="冷却结束" value={formatDateTime(nodeState.cooldown_until)} />
                 <DetailKvRow label="本轮重启" value={`${nodeState.current_reboot_count} 次`} />
+                {autoRebootBackoffText && (
+                  <DetailKvRow label="熔断退避至" value={autoRebootBackoffText} isError />
+                )}
               </section>
               <section className="detail-kv-group">
                 <h3>今日统计</h3>

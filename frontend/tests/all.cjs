@@ -19,3 +19,4 @@ require("./modal_stack_scrollbar.test.cjs");
 require("./node_operations.test.cjs");
 require("./batch3b_regressions.test.cjs");
 require("./batch5b_6b_regressions.test.cjs");
+require("./ui_upgrades.test.cjs");

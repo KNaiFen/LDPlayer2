@@ -75,7 +75,7 @@ from ldplayer2_core.safe_command_api import LDPlayerCommandAPI
 from ldplayer2_core.screenshot_paths import resolve_screenshot_path, validate_screenshot_name
 from ldplayer2_core.ops_executor import DONE, OPS_COMMANDS, OpsExecutor
 from ldplayer2_core.ops_kit import OpsKit
-from ldplayer2_core.ld5_runtime import LD5Runtime, host_memory_snapshot
+from ldplayer2_core.ld5_runtime import HostCpuSampler, LD5Runtime, host_memory_snapshot
 from ldplayer2_core.guest_memory import (
     GUEST_MEMORY_SAMPLE_CMD,
     MemoryPressureTracker,
@@ -547,6 +547,8 @@ class CoreAgent:
         self._breakaway_status = "blocked"
         self._unknown_running_vms: bool | None = False if test_mode else None
         self._host_memory_snapshot: dict | None = None
+        self._host_cpu_sampler = HostCpuSampler()
+        self._host_cpu_percent: float | None = None
         self._next_vm_ownership_probe = 0.0
         self._control_supervisor: SubsystemSupervisor | None = None
         self._connection_supervisor: SubsystemSupervisor | None = None
@@ -2050,6 +2052,8 @@ class CoreAgent:
             self._host_memory_snapshot = await asyncio.to_thread(
                 host_memory_snapshot, self.ops.runtime.running_vm_count)
             disk_boot_reports = await self.ops.disks.boot_reports()
+        if not self.test_mode:
+            self._host_cpu_percent = self._host_cpu_sampler.sample()
         subsystems = []
         for supervisor in (self._control_supervisor, self._connection_supervisor):
             if supervisor is not None:
@@ -2077,6 +2081,7 @@ class CoreAgent:
                 "job_breakaway_verified": self._job_breakaway(),
                 "unknown_running_vms": self._unknown_running_vms,
                 "host_memory": None if self.test_mode else self._host_memory_snapshot,
+                "host_cpu_percent": None if self.test_mode else self._host_cpu_percent,
                 "disk_boot_reports": disk_boot_reports,
             },
         })

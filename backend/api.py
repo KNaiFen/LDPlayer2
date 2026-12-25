@@ -79,7 +79,8 @@ from ldplayer2_core.screenshot_paths import resolve_screenshot_path, validate_sc
 from ldplayer2_core.sqlite_helpers import flush_sqlite_background_writes, get_sqlite_background_writer
 from ldplayer2_core.supervision import Progress, SubsystemSupervisor
 from ldplayer2_core.admission import UnifiedAdmission
-from ldplayer2_core.task_center import MaintenanceConflict, TaskCenterStoppingError
+from ldplayer2_core.node import EmulatorNode
+from ldplayer2_core.task_center import MaintenanceConflict, NodeAlreadyRunningError, TaskCenterStoppingError
 from ldplayer2_core.vm_config_guard import CONFIG_GUARD_ACTIONS, CONFIG_GUARD_ALERT_ACTIONS
 from backend import live_stream, timeline_queries
 from backend.live_stream import (
@@ -90,7 +91,9 @@ from backend.live_stream import (
 )
 from backend.notifications import NotificationService
 from backend.artifacts import CORE_DOWNLOAD_PATH
-from backend.ops_api import OpsRuntime, make_artifact_download_router, make_ops_router
+from backend.ops_api import (
+    OpsRuntime, _validated_cpu_percent, _validated_host_memory, make_artifact_download_router, make_ops_router,
+)
 from backend.ops_service import OpsRequest, OpsService
 from ldplayer2_core.android_sdk import ArtifactError
 from backend.ops_store import OpsStore
@@ -167,6 +170,8 @@ card_preview_core_locks: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Lock
 runtime_windows_reconcile_task: asyncio.Task | None = None
 runtime_windows_reconcile_requested = False
 core_connect_tasks: set[asyncio.Task[None]] = set()
+last_host_resource_sample: dict[str, float] = {}
+host_resource_writes: dict[str, asyncio.Task[None]] = {}
 config_guard_alert_tasks: set[asyncio.Task[None]] = set()
 tombstone_reconcile_tasks: set[asyncio.Task[None]] = set()
 proxy_receiver_revocations: dict[str, dict] = {}
@@ -2031,6 +2036,8 @@ async def _startup_backend_runtime() -> None:
 
 async def _shutdown_backend_runtime() -> None:
     await node_manual_operations.close()
+    await asyncio.gather(*host_resource_writes.values())
+    last_host_resource_sample.clear()
     await ops_runtime.supervisor.close()
     await ops_runtime.jobs.close()
     await core_registry.close_connection_cleanup_tasks()
@@ -2158,9 +2165,11 @@ async def core_ws(websocket: WebSocket) -> None:
                 if ops_runtime is not None and message.get("type") == "core.ops.event":
                     await ops_runtime.jobs.receive_event(connection, message.get("payload"))
                     continue
-                if (ops_runtime is not None and message.get("type") == "core.heartbeat"
-                        and isinstance(message.get("payload"), dict)):
-                    ops_runtime.jobs.observe_gate(connection, message["payload"])
+                if message.get("type") == "core.heartbeat" and isinstance(payload := message.get("payload"), dict):
+                    if ops_runtime is not None:
+                        ops_runtime.jobs.observe_gate(connection, payload)
+                    if not (connection.capabilities.get("test_mode") or payload.get("test_mode")):
+                        _schedule_host_resource_sample(connection.core_id, payload)
                 await core_registry.handle_message(connection, message)
     except WebSocketDisconnect:
         pass
@@ -2179,6 +2188,32 @@ async def core_ws(websocket: WebSocket) -> None:
             await asyncio.gather(diagnostic_task, return_exceptions=True)
         if core_id and connection is not None:
             await _handle_core_disconnect(core_id, connection)
+
+
+def _schedule_host_resource_sample(core_id: str, payload: dict[str, Any]) -> None:
+    now = time.monotonic()
+    last_sample = last_host_resource_sample.get(core_id)
+    if core_id in host_resource_writes or (last_sample is not None and now - last_sample < 20):
+        return
+    memory = _validated_host_memory(payload.get("host_memory"))
+    if memory is None:
+        return
+    recorded_at = datetime.now(timezone.utc)
+    cpu = _validated_cpu_percent(payload.get("host_cpu_percent"))
+    metrics = task_center.metrics
+
+    async def record() -> None:
+        try:
+            await asyncio.to_thread(
+                metrics.record_host_resource_sample, core_id, host_memory=memory, cpu_percent=cpu, recorded_at=recorded_at,
+            )
+        except Exception as error:
+            log.bind(core_id=core_id).warning(f"failed to record host resource sample: {error}")
+        finally:
+            host_resource_writes.pop(core_id, None)
+
+    last_host_resource_sample[core_id] = now
+    host_resource_writes[core_id] = asyncio.create_task(record(), name=f"host-resource-sample-{core_id}")
 
 
 async def _after_production_core_connect(connection: CoreConnection) -> None:
@@ -3263,6 +3298,8 @@ async def _run_node_action(
         result = operation()
         if inspect.isawaitable(result):
             result = await result
+    except NodeAlreadyRunningError as error:
+        raise HTTPException(status_code=409, detail={"code": "node_already_running", "message": str(error)}) from error
     except TaskCenterStoppingError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     except KeyError as error:
@@ -5552,7 +5589,7 @@ def _preview_startup_remaining_seconds(node: Any, now: datetime | None = None) -
     return max(1, int(PREVIEW_STARTUP_GRACE_SECONDS - elapsed))
 
 
-def _preview_health_for_node(node: Any, latest_metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+def _preview_health_for_node(node: EmulatorNode, latest_metadata: dict[str, Any] | None = None) -> dict[str, Any]:
     now = datetime.now()
     key = f"{node.core_id}:{node.node_id}"
     status = core_registry.get_preview_status(node.core_id, node.node_id)
@@ -5563,7 +5600,19 @@ def _preview_health_for_node(node: Any, latest_metadata: dict[str, Any] | None =
     last_error_at = _parse_iso_datetime(status.get("last_error_at"))
     last_skipped_at = _parse_iso_datetime(status.get("last_skipped_at"))
     latest_file_mtime = _parse_iso_datetime(latest_metadata.get("mtime"))
-    reference_time = last_success_at or latest_file_mtime
+    run_started_at = node.current_run_started_at()
+    is_current_run_preview = not node.status or (
+        latest_exists and latest_file_mtime is not None
+        and (run_started_at is None or latest_file_mtime >= run_started_at)
+    )
+    if run_started_at is not None:
+        if last_success_at is not None and last_success_at < run_started_at:
+            last_success_at = None
+        if last_error_at is not None and last_error_at < run_started_at:
+            last_error_at = None
+        if last_skipped_at is not None and last_skipped_at < run_started_at:
+            last_skipped_at = None
+    reference_time = (last_success_at or latest_file_mtime) if is_current_run_preview else None
     age_seconds = int((now - reference_time).total_seconds()) if reference_time else None
     stale_after = _preview_stale_after_seconds()
     connected_core_ids = _connected_non_test_core_ids()
@@ -5602,7 +5651,7 @@ def _preview_health_for_node(node: Any, latest_metadata: dict[str, Any] | None =
         state = "not_running_on_core"
         reason = "核心已停止该节点，已跳过预览请求，等待后端状态同步。"
     elif _preview_refresh_is_pending(
-        latest_exists=latest_exists,
+        latest_exists=latest_exists and is_current_run_preview,
         age_seconds=age_seconds,
         stale_after=stale_after,
         last_success_at=last_success_at,
@@ -5614,9 +5663,11 @@ def _preview_health_for_node(node: Any, latest_metadata: dict[str, Any] | None =
     elif last_error_at and (last_success_at is None or last_error_at > last_success_at):
         state = "error"
         reason = str(status.get("last_error") or "预览请求失败")
-    elif not latest_exists and last_success_at is None:
+    elif not is_current_run_preview:
         state = "missing"
-        if last_request_at is None:
+        if run_started_at is not None:
+            reason = "节点已启动，等待本次运行首张预览图。"
+        elif last_request_at is None:
             reason = "后端尚未向核心请求预览。"
         else:
             reason = "后端已请求预览，等待核心上传或返回结果。"
@@ -5643,6 +5694,8 @@ def _preview_health_for_node(node: Any, latest_metadata: dict[str, Any] | None =
         "last_skip_reason": status.get("last_skip_reason"),
         "last_size": status.get("last_size") or latest_metadata.get("size"),
         "latest_file_mtime": latest_file_mtime.isoformat() if latest_file_mtime else None,
+        "current_run_started_at": run_started_at.isoformat() if run_started_at is not None else None,
+        "is_current_run_preview": is_current_run_preview,
         "age_seconds": age_seconds,
         "stale_after_seconds": stale_after,
     }

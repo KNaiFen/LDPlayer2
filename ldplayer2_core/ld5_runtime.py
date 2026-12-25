@@ -18,6 +18,7 @@ from .ld5_headless import build_headless_env, clear_state, load_states, prepare_
 from .logger import log
 from .ops_kit import FLEET, STOCK
 from .utils import CommandExecutionError, async_run_exec
+from .vm_config_guard import VMConfigGuard
 
 
 _PROCESS_QUERY = """
@@ -80,8 +81,9 @@ def host_memory_snapshot(core_running_vms: int) -> dict | None:
 
 class LD5Runtime:
     def __init__(self, paths, ops, kit, *, hidden=lambda: False, breakaway=lambda: True,
-                 global_settings=lambda: None, run=async_run_exec):
+                 global_settings=lambda: None, run=async_run_exec, config_guard: VMConfigGuard | None = None):
         self.paths, self.ops, self.kit = paths, ops, kit
+        self.config_guard = config_guard
         self.global_settings = global_settings
         self.hidden, self.breakaway, self.run = hidden, breakaway, run
         self.launch_lock = asyncio.Lock()
@@ -635,86 +637,120 @@ class LD5Runtime:
         self._record_verified_vulkan(kit, mode, started_status, headless_available=headless_available)
         return True
 
+    async def check_launch_config(self, index, *, after_stop=False):
+        try:
+            rows = await self.list2()
+        except (CommandExecutionError, OSError, ValueError, TimeoutError) as error:
+            raise self.config_guard.report_restore_failure(index, "无法确认实例运行状态，拒绝覆盖配置",
+                                                           after_stop=after_stop) from error
+        running = {node for node, row in rows.items() if is_non_idle(row)}
+        if after_stop and (index not in rows or index in running):
+            raise self.config_guard.report_restore_failure(index, "重启停机后无法确认实例空闲，拒绝启动",
+                                                           after_stop=True)
+        self.config_guard.ensure_ready_for_launch(index, is_node_running=index in running, host_idle=not running,
+                                                  after_stop=after_stop)
+
+    async def reboot(self, index):
+        async with self.launch_lock:
+            ops = self.ops()
+            if ops.vm_config_guard_enabled:
+                self.config_guard.precheck_enrolled(index)
+                await self.shutdown(index)
+                await self.check_launch_config(index, after_stop=True)
+                return await self._launch_locked(index, ops)
+            if (ops.launch_mode in ("hidden", "headless") or await self.is_headless_instance(index)
+                    or self.hidden() or ops.hide_window_enabled or ops.graceful_shutdown_enabled
+                    or ops.performance_mode.enabled):
+                await self.shutdown(index)
+                return await self._launch_locked(index, ops)
+            return await self._launch_locked(index, ops, command="reboot")
+
     async def launch(self, index, *, hidden=False, command="launch", allow_headless=True):
         async with self.launch_lock:
-            kit, ops = self.kit(), self.ops()
-            if allow_headless and ops.launch_mode == "headless":
-                if not ops.performance_mode.enabled:
-                    raise ValueError("纯无头启动必须启用性能模式")
-                if not await self._try_fast_verified_vulkan(kit, ops.performance_mode, require_headless=True):
-                    probe = await kit.probe()
-                    if not probe["features"]["headless_broker"]["available"]:
-                        raise ValueError("纯无头启动需要包含 headless_broker 的工具包")
-                    if not await self._prepare_launch(kit, ops.performance_mode, probe=probe):
-                        raise ValueError("纯无头启动需要成功准备隔离 Vulkan 运行时")
-                spec = prepare_ephemeral_vbox(kit.install, kit.work, int(index))
-                vboxmanage = self._vboxmanage(kit)
+            ops = self.ops()
+            if ops.vm_config_guard_enabled:
+                await self.check_launch_config(index)
+            return await self._launch_locked(index, ops, hidden=hidden, command=command, allow_headless=allow_headless)
+
+    async def _launch_locked(self, index, ops, *, hidden=False, command="launch", allow_headless=True):
+        kit = self.kit()
+        if allow_headless and ops.launch_mode == "headless":
+            if not ops.performance_mode.enabled:
+                raise ValueError("纯无头启动必须启用性能模式")
+            if not await self._try_fast_verified_vulkan(kit, ops.performance_mode, require_headless=True):
+                probe = await kit.probe()
+                if not probe["features"]["headless_broker"]["available"]:
+                    raise ValueError("纯无头启动需要包含 headless_broker 的工具包")
+                if not await self._prepare_launch(kit, ops.performance_mode, probe=probe):
+                    raise ValueError("纯无头启动需要成功准备隔离 Vulkan 运行时")
+            spec = prepare_ephemeral_vbox(kit.install, kit.work, int(index))
+            vboxmanage = self._vboxmanage(kit)
+            try:
+                await self.run([str(vboxmanage), "unregistervm", spec.vm_uuid],
+                               **self._quiet(timeout=10, log_output=False))
+            except CommandExecutionError as error:
+                if not self._vm_not_registered(error):
+                    raise
+            await self.run([str(vboxmanage), "registervm", str(spec.vbox_path)], timeout=15, log_output=False)
+            spec.stop_file.unlink(missing_ok=True)
+            settings = self.global_settings()
+            fps = ops.performance_mode.hidden_active_fps or (getattr(settings, "fps", None) if settings else None)
+            if not isinstance(fps, int) or fps <= 0:
+                fps = 24
+            atomic_write_bytes(spec.broker_config_path, serialize_json({
+                "instances": [{
+                    "tag": f"leidian{index}",
+                    "index": int(index),
+                    "width": spec.width,
+                    "height": spec.height,
+                    "fps": fps,
+                    "framePacer": True,
+                }],
+            }))
+            env_mode = {**asdict(ops.performance_mode), "index": int(index)}
+            env = build_headless_env(kit, env_mode, kit.work)
+            broker = kit.root / "bin" / "ld5_headless_broker.exe"
+            runtime_dir = kit.root / "runtime"
+            broker_pid = broker_ticks = None
+            try:
+                broker_pid, broker_ticks = spawn_detached(
+                    [str(broker), "--serve", "--config", str(spec.broker_config_path), "--stop-file",
+                     str(spec.stop_file), "--duration-ms", "0"], cwd=runtime_dir, env=env,
+                    breakaway_from_job=self.breakaway())
+                headless_pid, headless_ticks = spawn_detached(
+                    [str(runtime_dir / "LdVBoxHeadless.exe"), "--startvm", spec.vm_uuid,
+                     "--comment", f"leidian{index}", "--vrde", "off"], cwd=runtime_dir, env=env,
+                    breakaway_from_job=self.breakaway())
+            except BaseException:
+                spec.stop_file.write_text("stop\n", encoding="ascii")
                 try:
                     await self.run([str(vboxmanage), "unregistervm", spec.vm_uuid],
                                    **self._quiet(timeout=10, log_output=False))
                 except CommandExecutionError as error:
                     if not self._vm_not_registered(error):
                         raise
-                await self.run([str(vboxmanage), "registervm", str(spec.vbox_path)], timeout=15, log_output=False)
-                spec.stop_file.unlink(missing_ok=True)
-                settings = self.global_settings()
-                fps = ops.performance_mode.hidden_active_fps or (getattr(settings, "fps", None) if settings else None)
-                if not isinstance(fps, int) or fps <= 0:
-                    fps = 24
-                atomic_write_bytes(spec.broker_config_path, serialize_json({
-                    "instances": [{
-                        "tag": f"leidian{index}",
-                        "index": int(index),
-                        "width": spec.width,
-                        "height": spec.height,
-                        "fps": fps,
-                        "framePacer": True,
-                    }],
-                }))
-                env_mode = {**asdict(ops.performance_mode), "index": int(index)}
-                env = build_headless_env(kit, env_mode, kit.work)
-                broker = kit.root / "bin" / "ld5_headless_broker.exe"
-                runtime_dir = kit.root / "runtime"
-                broker_pid = broker_ticks = None
-                try:
-                    broker_pid, broker_ticks = spawn_detached(
-                        [str(broker), "--serve", "--config", str(spec.broker_config_path), "--stop-file",
-                         str(spec.stop_file), "--duration-ms", "0"], cwd=runtime_dir, env=env,
-                        breakaway_from_job=self.breakaway())
-                    headless_pid, headless_ticks = spawn_detached(
-                        [str(runtime_dir / "LdVBoxHeadless.exe"), "--startvm", spec.vm_uuid,
-                         "--comment", f"leidian{index}", "--vrde", "off"], cwd=runtime_dir, env=env,
-                        breakaway_from_job=self.breakaway())
-                except BaseException:
-                    spec.stop_file.write_text("stop\n", encoding="ascii")
-                    try:
-                        await self.run([str(vboxmanage), "unregistervm", spec.vm_uuid],
-                                       **self._quiet(timeout=10, log_output=False))
-                    except CommandExecutionError as error:
-                        if not self._vm_not_registered(error):
-                            raise
-                    raise
-                save_state(kit.work, {"index": int(index), "vm_uuid": spec.vm_uuid, "vm_name": spec.vm_name,
-                                      "vbox_path": str(spec.vbox_path), "stop_file": str(spec.stop_file),
-                                      "broker_config_path": str(spec.broker_config_path), "adb_port": spec.adb_port,
-                                      "headless_pid": headless_pid, "headless_start_ticks": headless_ticks,
-                                      "broker_pid": broker_pid, "broker_start_ticks": broker_ticks,
-                                      "install_dir": str(kit.install)})
-                if ops.performance_mode.tune_running:
-                    self._schedule_tune(kit, index)
-                return None
-            vulkan = ops.performance_mode.enabled and (
-                await self._try_fast_verified_vulkan(kit, ops.performance_mode, require_headless=False)
-                or await self._prepare_launch(kit, ops.performance_mode)
-            )
-            argv = self.console(command, "--index", index)
-            if hidden or self.hidden() or ops.hide_window_enabled or ops.launch_mode == "hidden":
-                argv.append("--hide")
-            detach_job = self.breakaway()
-            output = await self.run(argv, breakaway_from_job=detach_job, inherit_job=not detach_job, detach_stdio=True)
-            if vulkan and ops.performance_mode.tune_running:
+                raise
+            save_state(kit.work, {"index": int(index), "vm_uuid": spec.vm_uuid, "vm_name": spec.vm_name,
+                                  "vbox_path": str(spec.vbox_path), "stop_file": str(spec.stop_file),
+                                  "broker_config_path": str(spec.broker_config_path), "adb_port": spec.adb_port,
+                                  "headless_pid": headless_pid, "headless_start_ticks": headless_ticks,
+                                  "broker_pid": broker_pid, "broker_start_ticks": broker_ticks,
+                                  "install_dir": str(kit.install)})
+            if ops.performance_mode.tune_running:
                 self._schedule_tune(kit, index)
-            return output
+            return None
+        vulkan = ops.performance_mode.enabled and (
+            await self._try_fast_verified_vulkan(kit, ops.performance_mode, require_headless=False)
+            or await self._prepare_launch(kit, ops.performance_mode)
+        )
+        argv = self.console(command, "--index", index)
+        if hidden or self.hidden() or ops.hide_window_enabled or ops.launch_mode == "hidden":
+            argv.append("--hide")
+        detach_job = self.breakaway()
+        output = await self.run(argv, breakaway_from_job=detach_job, inherit_job=not detach_job, detach_stdio=True)
+        if vulkan and ops.performance_mode.tune_running:
+            self._schedule_tune(kit, index)
+        return output
 
     async def _tune(self, kit, index):
         try:

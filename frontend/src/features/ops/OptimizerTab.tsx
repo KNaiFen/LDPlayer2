@@ -12,6 +12,7 @@ import {
 import { fetchNodes } from "../../api";
 import type { NodeInfo } from "../../types";
 import { ModalShell } from "../shared/ui";
+import { ConfigGuardSection } from "./ConfigGuardSection";
 import {
   createOpsJobs,
   fetchOpsCoreAdblock,
@@ -125,6 +126,7 @@ export function OptimizerTab({
   const [trimConcurrency, setTrimConcurrency] = useState(4);
 
   const [copiedSlot, setCopiedSlot] = useState<CopySlot>(null);
+  const [guardRefreshNonce, setGuardRefreshNonce] = useState(0);
   const [notice, setNotice] = useState<{ tone: "success" | "info" | "warning"; text: string; jobIds?: string[] } | null>(null);
 
   const [pendingAction, setPendingAction] = useState<PendingAction | null>(null);
@@ -441,6 +443,7 @@ export function OptimizerTab({
 
   function refreshAll() {
     if (!selectedCoreId) return;
+    setGuardRefreshNonce((nonce) => nonce + 1);
     void loadAdblock(selectedCoreId);
     void loadTrimData(selectedCoreId);
   }
@@ -523,6 +526,14 @@ export function OptimizerTab({
           </button>
         </div>
       </div>
+
+      {/* VM Config Guard Section */}
+      <ConfigGuardSection
+        coreId={selectedCoreId}
+        coreOnline={coreOnline}
+        refreshNonce={guardRefreshNonce}
+        onChanged={onOpsChanged}
+      />
 
       {/* Upper Section: Host Adblock & Persistent Firewall */}
       <section className="ops-section ops-opt-section" aria-labelledby="ops-adblock-heading">

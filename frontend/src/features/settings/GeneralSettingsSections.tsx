@@ -52,6 +52,7 @@ import {
   shouldShowAffinityWarning,
   shouldShowHiddenFpsRequiresHideWarning,
   validateHiddenFpsConfig,
+  VM_CONFIG_GUARD_STRICT_HINT,
 } from "./logic";
 
 function HostMemoryConcurrencyWarningNote({
@@ -675,7 +676,22 @@ export function EmulatorSettingsSection({
                       />
                       <span>性能优化模式（Vulkan v3 + 运行中调优）</span>
                     </label>
+                    <label className="sequence-toggle emulator-affinity-toggle">
+                      <input
+                        type="checkbox"
+                        checked={ops.vm_config_guard_enabled}
+                        onChange={(event) => updateCoreOps(index, core, { vm_config_guard_enabled: event.target.checked })}
+                      />
+                      <span>启动前配置守护（严格模式）</span>
+                    </label>
                   </div>
+
+                  {ops.vm_config_guard_enabled && (
+                    <div className="emulator-guard-hint" role="note">
+                      <ShieldCheck size={14} aria-hidden="true" />
+                      <span>{VM_CONFIG_GUARD_STRICT_HINT}</span>
+                    </div>
+                  )}
 
                   {showAffinityWarning && (
                     <div className="emulator-affinity-warning" role="status">

@@ -36,7 +36,7 @@ class LDPlayerCommandAPI(_BaseLDPlayerCommandAPI):
             raise
 
     async def launch(self, index, core_id=None):
-        if self.runtime is not None and os.name == "nt":
+        if self.runtime is not None and (os.name == "nt" or self.runtime.ops().vm_config_guard_enabled):
             return await self.runtime.launch(index)
         return await super().launch(index, core_id)
 
@@ -79,6 +79,8 @@ class LDPlayerCommandAPI(_BaseLDPlayerCommandAPI):
         return await super().quitall(core_id)
 
     async def reboot(self, index, core_id=None):
+        if self.runtime is not None and self.runtime.ops().vm_config_guard_enabled:
+            return await self.runtime.reboot(index)
         if self.runtime is not None and (self.runtime.ops().launch_mode == "headless"
                                          or await self.runtime.is_headless_instance(index)):
             await self.runtime.shutdown(index)

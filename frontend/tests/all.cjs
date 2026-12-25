@@ -12,3 +12,4 @@ require("./ops_queue.test.cjs");
 require("./ops_optimizer_and_settings.test.cjs");
 require("./ops_artifacts_and_distribute.test.cjs");
 require("./ops_disks.test.cjs");
+require("./config_guard.test.cjs");

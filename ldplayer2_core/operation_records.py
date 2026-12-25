@@ -255,8 +255,11 @@ class LaunchGate:
             raise
         try:
             result = await command()
-        except BaseException:
-            self._watch_regular(node_id, previous, failed=True)
+        except BaseException as error:
+            if getattr(error, "release_launch_gate", False):
+                self.release_regular(node_id)
+            else:
+                self._watch_regular(node_id, previous, failed=True)
             raise
         self._watch_regular(node_id, previous, failed=False)
         return result

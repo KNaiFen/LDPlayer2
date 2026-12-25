@@ -734,6 +734,25 @@
   margin-top: 2px;
 }
 
+.emulator-guard-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-secondary);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.emulator-guard-hint > svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  color: var(--foreground);
+}
+
 .emulator-advanced-wrap {
   display: grid;
   gap: 10px;

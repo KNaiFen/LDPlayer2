@@ -3,6 +3,7 @@ import { X } from "lucide-react";
 import type { ConfigBackup, ConfigDiffResponse } from "../../types";
 import { formatDateTime } from "../../utils";
 import { ModalShell } from "../shared/ui";
+import { formatSettingsDiffEntries } from "./logic";
 
 export function ConfigBackupSection({
   backups,
@@ -104,6 +105,7 @@ export function SettingsDiffModal({
   diff: ConfigDiffResponse;
   onClose: () => void;
 }) {
+  const entries = formatSettingsDiffEntries(diff.changes);
   return (
     <ModalShell className="small settings-diff-modal" onClose={onClose}>
       <div className="modal-header">
@@ -119,10 +121,10 @@ export function SettingsDiffModal({
       </div>
       {diff.warnings.length > 0 && <div className="config-impact">{diff.warnings.join("；")}</div>}
       <div className="diff-list">
-        {diff.changes.length > 0 ? diff.changes.slice(0, 80).map((change) => (
-          <div className="diff-row" key={change.path}>
-            <strong>{change.path}</strong>
-            <span>{String(change.before ?? "空")} → {String(change.after ?? "空")}</span>
+        {entries.length > 0 ? entries.slice(0, 80).map((entry) => (
+          <div className="diff-row" key={entry.key}>
+            <strong>{entry.label}</strong>
+            <span>{entry.before} → {entry.after}</span>
           </div>
         )) : <div className="empty-inline">没有配置变化</div>}
       </div>

@@ -12,6 +12,7 @@ from .logger import log
 from .metrics import DailyMetricsStore, ProxyRouteSnapshot
 from .node import EmulatorNode
 from .remote_commands import RemoteCoreError
+from .vm_config_guard import CONFIG_GUARD_PRELAUNCH_ERROR_CODES
 
 
 ScreenshotHandler = Callable[[EmulatorNode, dict[str, Any]], Awaitable[dict[str, Any]]]
@@ -246,7 +247,9 @@ class NodeActor:
                     event.result_future.cancel()
                 raise
             except Exception as error:  # pragma: no cover - actor runtime guard
-                uncertain = reserved and isinstance(error, RemoteCoreError)
+                guard_block = (isinstance(error, RemoteCoreError)
+                               and error.error_code in CONFIG_GUARD_PRELAUNCH_ERROR_CODES and not error.vm_touched)
+                uncertain = reserved and isinstance(error, RemoteCoreError) and not guard_block
                 try:
                     self._record_runtime_outcome(event, "error")
                 except Exception:
@@ -254,7 +257,10 @@ class NodeActor:
                 transient_connection_error = self._is_transient_connection_error(error)
                 self.last_error = str(error)
                 self.last_error_time = datetime.now()
-                if transient_connection_error:
+                if guard_block:
+                    self.state = NodeState.RUNNING if self.node.status else NodeState.IDLE
+                    self._sync_passive_state()
+                elif transient_connection_error:
                     # Connection jitter is recoverable; keep the passive state and only buffer it.
                     self._record_connection_error(self.last_error_time)
                     self.state = NodeState.RUNNING if self.node.status else NodeState.IDLE

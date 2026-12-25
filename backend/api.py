@@ -79,6 +79,7 @@ from ldplayer2_core.sqlite_helpers import flush_sqlite_background_writes, get_sq
 from ldplayer2_core.supervision import Progress, SubsystemSupervisor
 from ldplayer2_core.admission import UnifiedAdmission
 from ldplayer2_core.task_center import MaintenanceConflict, TaskCenterStoppingError
+from ldplayer2_core.vm_config_guard import CONFIG_GUARD_ACTIONS, CONFIG_GUARD_ALERT_ACTIONS
 from backend import live_stream, timeline_queries
 from backend.live_stream import (
     live_input_identity as _live_input_identity,
@@ -165,6 +166,7 @@ card_preview_core_locks: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Lock
 runtime_windows_reconcile_task: asyncio.Task | None = None
 runtime_windows_reconcile_requested = False
 core_connect_tasks: set[asyncio.Task[None]] = set()
+config_guard_alert_tasks: set[asyncio.Task[None]] = set()
 proxy_receiver_revocations: dict[str, dict] = {}
 preview_round_cursors: dict[str, int] = {}
 preview_worker_state: dict[str, Any] = {
@@ -953,6 +955,46 @@ def _record_event(
         _mark_event_store_unhealthy(error)
 
 
+def _handle_config_guard_event(core_id: str, event: dict[str, Any]) -> None:
+    action, node_id, message = event.get("action"), event.get("node_id"), event.get("message")
+    if (not isinstance(action, str) or action not in CONFIG_GUARD_ACTIONS or type(node_id) is not int
+            or node_id < 0 or not isinstance(message, str) or not message.strip()):
+        return
+    detail = event.get("detail")
+    payload = {"source": "core"}
+    if isinstance(detail, dict):
+        if isinstance(detail.get("reason"), str):
+            payload["reason"] = detail["reason"][:80]
+        if isinstance(detail.get("changed_keys"), list):
+            payload["changed_keys"] = [key[:200] for key in detail["changed_keys"][:50] if isinstance(key, str)]
+    critical = action in CONFIG_GUARD_ALERT_ACTIONS
+    message = message[:500]
+    _record_event(category="node", action=action, message=message, severity="critical" if critical else "warning",
+                  core_id=core_id, node_id=node_id, node_key_value=node_key(core_id, node_id), payload=payload)
+    if critical:
+        async def alert():
+            try:
+                await notification_service.notify_config_guard_alert(
+                    core_id=core_id, node_id=node_id, action=action, message=message, detail=payload,
+                )
+            except Exception as error:
+                log.bind(subsystem="notification", core_id=core_id, node_id=node_id).opt(exception=error).error(
+                    "配置守护告警处理失败",
+                )
+
+        task = asyncio.create_task(alert())
+        config_guard_alert_tasks.add(task)
+        task.add_done_callback(config_guard_alert_tasks.discard)
+
+
+def _record_config_guard_action(core_id: str, action: str, succeeded: list[int], failed_count: int) -> None:
+    if succeeded and action in ("enroll", "adopt", "restore", "reset_circuit"):
+        task_center.clear_config_guard_backoff(core_id, succeeded)
+    _record_event(category="ops", action=f"config_guard_{action}", core_id=core_id,
+                  message=f"配置守护 {action}：成功 {len(succeeded)} 项，失败 {failed_count} 项",
+                  payload={"succeeded_node_ids": succeeded, "failed_count": failed_count})
+
+
 def _record_backend_config_load_result(result: ConfigLoadResult[AppConfig]) -> None:
     if result.source == "primary" and not result.warnings:
         return
@@ -1031,6 +1073,7 @@ def _initialize_backend_runtime() -> None:
             _record_event, next_notification_service.request_evaluate,
         )
         next_core_registry.node_reboot_request_listener = next_task_center.handle_core_node_reboot_request
+        next_core_registry.config_guard_event_listener = _handle_config_guard_event
         next_config_backups = ConfigBackupStore(PROJECT_ROOT / "data" / "config_backups")
         binding_state = BindingState(PROJECT_ROOT / "data" / "proxy_bindings_state.json")
         binding_state.retain_nodes(next_config.node_keys)
@@ -1906,7 +1949,7 @@ async def _startup_backend_runtime() -> None:
 async def _shutdown_backend_runtime() -> None:
     await ops_runtime.supervisor.close()
     await ops_runtime.jobs.close()
-    connect_tasks = tuple(core_connect_tasks)
+    connect_tasks = (*core_connect_tasks, *config_guard_alert_tasks)
     for task in connect_tasks:
         task.cancel()
     await asyncio.gather(*connect_tasks, return_exceptions=True)
@@ -1984,14 +2027,15 @@ async def core_ws(websocket: WebSocket) -> None:
         if not core_registry.authenticate(core_id, token):
             await websocket.close(code=1008, reason="invalid core token")
             return
-        connection = CoreConnection(core_id, websocket, capabilities=payload.get("capabilities") or {})
+        capabilities = payload.get("capabilities")
+        connection = CoreConnection(core_id, websocket, capabilities=capabilities if isinstance(capabilities, dict) else {})
         async with connection.send_lock:
             await websocket.send_json({
                 "type": "core.hello.ok",
                 "payload": {
                     "core_id": core_id,
                     "preview_jpeg_quality": config.console.preview_jpeg_quality,
-                    "config": core_registry.core_config_payload(core_id),
+                    "config": core_registry.core_config_payload(core_id, capabilities=connection.capabilities),
                 },
             })
         try:
@@ -3091,7 +3135,10 @@ async def _run_node_action(
             core_id=core_id,
             node_id=node_id,
             node_key_value=node_key(core_id, node_id),
+            payload={"error_code": error.error_code} if error.error_code else None,
         )
+        if action in ("launch", "reboot") and (error.error_code or "").startswith("config_guard_"):
+            raise HTTPException(status_code=409, detail={"code": error.error_code, "message": str(error)}) from error
         raise HTTPException(status_code=503, detail=str(error)) from error
 
     if invalidate_cache:
@@ -4373,6 +4420,10 @@ async def _apply_staged_config_update_locked(
         raise
     if core_registry.proxy_status_listener is not None:
         core_registry.proxy_status_listener.prune(next_config)
+    previously_guarded = {core.id for core in previous_config.cores if core.ops.vm_config_guard_enabled}
+    still_guarded = {core.id for core in next_config.cores if core.ops.vm_config_guard_enabled}
+    for core_id in previously_guarded - still_guarded:
+        task_center.clear_config_guard_backoff(core_id)
     previous_endpoints, next_endpoints = (
         {entry.id: (entry.protocol_version, entry.host, entry.ddns_api_port_wan, entry.api_path)
          for entry in current.proxy.receivers}
@@ -5851,7 +5902,8 @@ def create_app() -> FastAPI:
         return JSONResponse(status_code=error.status, content={"detail": error.detail})
 
     application.include_router(router)
-    application.include_router(make_ops_router(lambda: ops_runtime, lambda: core_registry, _require_auth))
+    application.include_router(make_ops_router(lambda: ops_runtime, lambda: core_registry, _require_auth,
+                                               config_guard_action_recorded=_record_config_guard_action))
     application.include_router(make_artifact_download_router(lambda: ops_runtime, lambda: core_registry))
     application.include_router(make_proxy_router(
         lambda: config, lambda: core_registry, _record_event, revocations=proxy_receiver_revocations,

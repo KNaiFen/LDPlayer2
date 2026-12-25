@@ -214,6 +214,7 @@ class CoreOpsConfig:
     performance_mode: PerformanceModeConfig = field(default_factory=PerformanceModeConfig)
     boot_flow: BootFlowConfig = field(default_factory=BootFlowConfig)
     disk_compact_schedule: DiskCompactScheduleConfig = field(default_factory=DiskCompactScheduleConfig)
+    vm_config_guard_enabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -424,6 +425,7 @@ class NotificationSettings:
     email: NotificationEmailConfig = field(default_factory=NotificationEmailConfig)
     defaults: NotificationDefaults = field(default_factory=NotificationDefaults)
     policies: tuple[NotificationPolicy, ...] = ()
+    enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -1015,13 +1017,15 @@ def parse_boot_flow(raw: Any) -> BootFlowConfig:
     return replace(value, game_ready_hashes=hashes, script_tap_steps=tuple(steps))
 
 
-def core_ops_to_raw(ops: CoreOpsConfig, *, agent: bool = False) -> dict[str, Any]:
+def core_ops_to_raw(ops: CoreOpsConfig, *, agent: bool = False, include_vm_config_guard: bool = True) -> dict[str, Any]:
     result = asdict(ops)
     result["hide_window_enabled"] = ops.launch_mode == "hidden"
     result["boot_flow"]["game_ready_hashes"] = list(ops.boot_flow.game_ready_hashes)
     result["boot_flow"]["script_tap_steps"] = [asdict(step) for step in ops.boot_flow.script_tap_steps]
     if agent:
         result.pop("disk_compact_schedule")
+        if not include_vm_config_guard:
+            result.pop("vm_config_guard_enabled")
     elif ops.disk_compact_schedule.target_node_ids is not None:
         result["disk_compact_schedule"]["target_node_ids"] = list(ops.disk_compact_schedule.target_node_ids)
     return result
@@ -1219,11 +1223,15 @@ def parse_notifications(raw: Any) -> NotificationSettings:
         return NotificationSettings()
     if not isinstance(raw, dict):
         raise ValueError("notifications must be an object")
-    _ensure_known_keys(raw, {"email", "defaults", "policies"}, "notifications")
+    _ensure_known_keys(raw, {"email", "defaults", "policies", "enabled"}, "notifications")
+    enabled = raw.get("enabled", True)
+    if type(enabled) is not bool:
+        raise ValueError("notifications.enabled must be bool")
     return NotificationSettings(
         email=_parse_notification_email(raw.get("email")),
         defaults=_parse_notification_defaults(raw.get("defaults")),
         policies=_parse_notification_policies(raw.get("policies")),
+        enabled=enabled,
     )
 
 
@@ -1250,6 +1258,7 @@ def _validate_notification_scope_references(
 
 def notification_settings_to_raw(settings: NotificationSettings) -> dict[str, Any]:
     return {
+        "enabled": settings.enabled,
         "email": {
             "enabled": settings.email.enabled,
             "host": settings.email.host,

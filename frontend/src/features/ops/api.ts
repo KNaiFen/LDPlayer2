@@ -34,12 +34,16 @@ import type {
   OpsRequest,
   OpsRestartResponse,
   OpsSummaryResponse,
+  VmConfigGuardAction,
+  VmConfigGuardActionResponse,
+  VmConfigGuardInspectResponse,
 } from "./types";
 
 const OPS_HEALTH_TIMEOUT_MS = 10_000;
 const OPS_QUEUE_TIMEOUT_MS = 12_000;
 const OPS_ACTION_TIMEOUT_MS = 20_000;
 const OPS_DISK_SCAN_TIMEOUT_MS = 20_000;
+const OPS_CONFIG_GUARD_TIMEOUT_MS = 30_000;
 const OPS_RECOVER_TIMEOUT_MS = 275_000;
 const OPS_EXPORT_TIMEOUT_MS = 30_000;
 const OPS_INSPECT_TIMEOUT_MS = 85_000;
@@ -268,5 +272,41 @@ export function fetchCoreDisks(coreId: string, signal?: AbortSignal): Promise<Co
     `/ops/cores/${encodeURIComponent(coreId)}/disks`,
     { signal },
     OPS_DISK_SCAN_TIMEOUT_MS,
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* VM Config Guard APIs                                                       */
+/* -------------------------------------------------------------------------- */
+
+export function fetchConfigGuard(
+  coreId: string,
+  nodeId?: number | null,
+  signal?: AbortSignal,
+): Promise<VmConfigGuardInspectResponse> {
+  const query = typeof nodeId === "number" && Number.isInteger(nodeId) && nodeId >= 0
+    ? `?node_id=${nodeId}`
+    : "";
+  return request<VmConfigGuardInspectResponse>(
+    `/ops/cores/${encodeURIComponent(coreId)}/config-guard${query}`,
+    { signal },
+    OPS_CONFIG_GUARD_TIMEOUT_MS,
+  );
+}
+
+export function mutateConfigGuard(
+  coreId: string,
+  payload: { action: VmConfigGuardAction; node_ids: number[] },
+): Promise<VmConfigGuardActionResponse> {
+  return request<VmConfigGuardActionResponse>(
+    `/ops/cores/${encodeURIComponent(coreId)}/config-guard/actions`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        action: payload.action,
+        node_ids: payload.node_ids,
+      }),
+    },
+    OPS_CONFIG_GUARD_TIMEOUT_MS,
   );
 }

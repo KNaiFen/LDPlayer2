@@ -5,7 +5,7 @@ from datetime import datetime
 from hashlib import sha256
 import re
 import sqlite3
-from typing import Any, Callable, Literal
+from typing import Annotated, Any, Callable, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field, ValidationError, field_validator
@@ -17,6 +17,7 @@ from ldplayer2_core.identity import validate_core_id
 from ldplayer2_core.logger import log
 from ldplayer2_core.remote_commands import CoreConnection, RemoteCoreError, RemoteCoreRegistry
 from ldplayer2_core.supervision import FAULT_STATES, SubsystemSupervisor
+from ldplayer2_core.vm_config_guard import CONFIG_GUARD_COUNTS
 from .artifacts import CORE_DOWNLOAD_ROUTE
 from .ops_service import JobStatus, OpsRequest, OpsService, RecoverRequest
 
@@ -212,7 +213,18 @@ def make_artifact_download_router(runtime, registry):
     return router
 
 
-def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable[[], RemoteCoreRegistry], auth: Callable):
+class ConfigGuardActionRequest(BaseModel):
+    action: Literal["enroll", "adopt", "restore", "unenroll", "reset_circuit"]
+    node_ids: list[Annotated[int, Field(strict=True, ge=0)]] = Field(min_length=1, max_length=200)
+
+    @field_validator("node_ids")
+    @classmethod
+    def distinct_ids(cls, ids: list[int]) -> list[int]:
+        return list(dict.fromkeys(ids))
+
+
+def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable[[], RemoteCoreRegistry], auth: Callable,
+                    *, config_guard_action_recorded: Callable[[str, str, list[int], int], None] | None = None):
     router = APIRouter(prefix="/ops", dependencies=[Depends(auth)])
 
     def active() -> OpsRuntime:
@@ -254,6 +266,65 @@ def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable
     @router.get("/cores/{core_id}/adblock")
     async def audit_adblock(core_id: str) -> dict:
         return await jobs().inspect(core_id, "adblock")
+
+    def config_guard_core(core_id: str):
+        current = registry()
+        core = next((item for item in current.config.cores if item.id == core_id), None)
+        if core is None:
+            raise HTTPException(404, "找不到 Core")
+        connection = current.connections.get(core_id)
+        if connection is not None and not current.is_current_connection(connection):
+            connection = None
+        supported = bool(connection and connection.capabilities.get("vm_config_guard") is True
+                         and not connection.capabilities.get("test_mode"))
+        return current, core, connection, supported
+
+    @router.get("/cores/{core_id}/config-guard")
+    async def inspect_config_guard(core_id: str, node_id: int | None = Query(None, ge=0)) -> dict:
+        current, core, connection, supported = config_guard_core(core_id)
+        applied = (connection.capabilities.get("config") or {}).get("vm_config_guard_enabled") if supported else None
+        response = {"core_id": core_id, "online": connection is not None, "supported": supported,
+                    "guard_enabled": core.ops.vm_config_guard_enabled,
+                    "applied_guard_enabled": applied if type(applied) is bool else None,
+                    "items": [], "counts": dict.fromkeys(CONFIG_GUARD_COUNTS, 0), "global_config": None}
+        if supported:
+            configured = {item.node_id: item for item in current.config.nodes if item.core_id == core_id}
+            inspect_payload: dict[str, Any] = {"node_id": node_id}
+            if node_id is None:
+                inspect_payload["known_ids"] = sorted(configured)
+            try:
+                inspection = await current.request(core_id, "config_guard_inspect", inspect_payload,
+                                                   expected_connection=connection)
+            except RemoteCoreError as error:
+                raise HTTPException(503, str(error)) from error
+            for item in inspection["items"]:
+                node = configured.get(item["node_id"])
+                item.update(configured_in_ldp=node is not None,
+                            ldp_name=node.name if node else None,
+                            automation_enabled=node.automation_enabled if node else None)
+            response.update(inspection)
+        return response
+
+    @router.post("/cores/{core_id}/config-guard/actions")
+    async def mutate_config_guard(core_id: str, request: ConfigGuardActionRequest) -> dict:
+        current, _, connection, supported = config_guard_core(core_id)
+        if not supported:
+            code, message = ("core_offline", "Core 未连接") if connection is None else (
+                "config_guard_unsupported", "该 Core 不支持实例配置守护",
+            )
+            raise HTTPException(409, {"code": code, "message": message})
+        try:
+            result = await current.request(core_id, "config_guard_mutate", request.model_dump(),
+                                           expected_connection=connection)
+        except RemoteCoreError as error:
+            raise HTTPException(503, str(error)) from error
+        rows = result["results"]
+        succeeded = [item["node_id"] for item in rows if item["ok"]]
+        failed_count = len(rows) - len(succeeded)
+        if config_guard_action_recorded is not None:
+            config_guard_action_recorded(core_id, request.action, succeeded, failed_count)
+        return {"core_id": core_id, "action": request.action, "ok": failed_count == 0,
+                "succeeded_count": len(succeeded), "failed_count": failed_count, "results": rows}
 
     @router.get("/cores/{core_id}/disks")
     async def core_disks(core_id: str) -> dict:

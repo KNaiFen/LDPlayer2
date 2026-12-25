@@ -10,6 +10,7 @@ from typing import Any, Callable, Iterable, Iterator, TypeVar
 
 from .config import PROJECT_ROOT
 from .sqlite_helpers import SQLiteAccess, get_sqlite_background_writer
+from .vm_config_guard import CONFIG_GUARD_ACTIONS
 
 
 T = TypeVar("T")
@@ -27,6 +28,7 @@ TIMELINE_OPERATIONAL_ACTIONS = (
     "scheduler_unexpected_running_quit",
     "reboot",
     "scheduler_reboot",
+    *sorted(CONFIG_GUARD_ACTIONS),
 )
 
 

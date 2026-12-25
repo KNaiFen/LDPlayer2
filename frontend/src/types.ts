@@ -227,6 +227,7 @@ export type CoreOpsConfig = {
   launch_mode: LaunchMode;
   hide_window_enabled: boolean;
   graceful_shutdown_enabled: boolean;
+  vm_config_guard_enabled: boolean;
   maintenance_concurrency: number;
   performance_mode: PerformanceModeConfig;
   disk_compact_schedule: DiskCompactScheduleConfig;

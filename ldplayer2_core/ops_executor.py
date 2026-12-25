@@ -19,6 +19,7 @@ from .logger import log
 from .operation_records import GateBudget, LaunchGate, OperationRecords, RecordError
 from .ops_kit import ADBLOCK, GUEST, supports_disk_transactions
 from .utils import CommandExecutionError, async_run_exec
+from .vm_config_guard import ConfigGuardError
 
 
 OPS_COMMANDS = frozenset({"ops_inspect", "ops_begin", "ops_snapshot", "ops_cancel", "ops_recover"})
@@ -32,11 +33,13 @@ DONE = frozenset({"succeeded", "failed", "cancelled"})
 
 class OpsExecutor:
     def __init__(self, core_id, data_dir: Path, commands, *, bridge=None, coordinator=None,
-                 budget=GateBudget(), run=async_run_exec, paths=None, runtime=None, artifact_connection=None):
+                 budget=GateBudget(), run=async_run_exec, paths=None, runtime=None, artifact_connection=None,
+                 config_guard=None):
         self.core_id, self.data_dir, self.commands = core_id, data_dir, commands
         self.bridge, self.coordinator, self.budget, self.run = bridge, coordinator, budget, run
         self.paths = paths or (lambda: self.commands.paths)
         self.runtime = runtime
+        self.config_guard = config_guard
         self.toolkit_probe = None
         self._gates = {}
         self._active = set()
@@ -403,6 +406,8 @@ class OpsExecutor:
                 return await self.handlers[entry["kind"]](entry, params, gate)
             async with asyncio.timeout(gate.budget.operation):
                 return await self.handlers[entry["kind"]](entry, params, gate)
+        except ConfigGuardError as error:
+            return {"ok": False, "error_code": error.error_code, "error": error.message}
         except ArtifactError as error:
             return {"ok": False, "error_code": error.code, "error": str(error)}
         except (RecordError, CommandExecutionError, OSError, TimeoutError, ValueError) as error:
@@ -423,8 +428,23 @@ class OpsExecutor:
         paths = next(paths for candidate, paths in self._gates.values() if candidate is gate)
         guest = GuestMaintenance(paths.adb, node, self.run)
         with self.artifact_cache.use(params["sha256"], params["size_bytes"]) as local:
-            root = (await guest.instance_root(gate, node, params["confirm_enable_instance_root"])
-                    if apk and params["check_or_enable_root"] else None)
+            root = None
+            if apk and params["check_or_enable_root"]:
+                confirm = params["confirm_enable_instance_root"]
+                if self.config_guard is not None and self.runtime.ops().vm_config_guard_enabled:
+                    async with self.runtime.launch_lock:
+                        sample = await gate.list2()
+                        if (gate.state != "holding_maintenance" or node not in gate.members or node not in sample
+                                or is_non_idle(sample[node])):
+                            raise ArtifactError("instance_root_not_idle", "只有门禁已确认停机的实例可以检查 ROOT")
+                        self.config_guard.ensure_ready_for_launch(
+                            node, is_node_running=False, host_idle=not any(is_non_idle(row) for row in sample.values()),
+                        )
+                        root, changed = await guest.enable_instance_root_with_change(gate, node, confirm, sample=sample)
+                        if changed:
+                            self.config_guard.update_baseline_key(node, "basicSettings.rootMode", True)
+                else:
+                    root = await guest.instance_root(gate, node, confirm)
             gate.mark_launch(node)
             async with asyncio.timeout(gate.budget.boot):
                 await self.runtime.launch(node, hidden=True)

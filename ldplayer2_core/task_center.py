@@ -34,6 +34,7 @@ from .logger import log
 from .metrics import DailyMetricsStore, NodeDailyMetrics, ProxyRouteSnapshot
 from .node import EmulatorNode
 from .node_stability import HYDRATION_WINDOW, NodeStabilityTracker
+from .remote_commands import RemoteCoreError
 from .runtime_state import RuntimeWindowOccurrence, TaskCenterRuntimeSnapshot, TaskCenterRuntimeStore
 from .safe_command_api import LDPlayerCommandAPI
 from .supervision import Progress
@@ -203,6 +204,7 @@ class TaskCenter:
         self.retry_sequence = 0
         self.current_times = 0
         self.launch_queue: list[str] = []
+        self._config_guard_backoff_until: dict[str, datetime] = {}
         self.last_replan_reason: str | None = None
         self.last_replan_time: datetime | None = None
         self.replan_event = asyncio.Event()
@@ -2534,7 +2536,7 @@ class TaskCenter:
         self.rebuild_launch_queue(active_windows)
         active_by_plan = {window.plan_config.id: window for window in active_windows}
         for key in list(self.launch_queue):
-            if skip and key in skip:
+            if (skip and key in skip) or self._config_guard_in_backoff(key):
                 continue
             node = self.nodes.get(key)
             active_window = active_by_plan.get(self.node_plan_by_index.get(key, ""))
@@ -2909,7 +2911,7 @@ class TaskCenter:
                     action="scheduler_launch_failed",
                     message=f"node {node.key} scheduled launch failed: {error}",
                     severity="warning",
-                    payload={**event_payload, "error": str(error)},
+                    payload={**event_payload, **self._scheduler_launch_error(node, error)},
                 )
             raise
         if result.deferred:
@@ -2930,7 +2932,7 @@ class TaskCenter:
         *,
         expected_state_version: int | None = None,
     ) -> bool:
-        if self.admission.launch_block(node.key):
+        if self._config_guard_in_backoff(node.key) or self.admission.launch_block(node.key):
             return False
         confirmed = await self._running_indexes_by_core()
         if (node.core_id not in confirmed or node.node_id in confirmed[node.core_id]
@@ -2965,6 +2967,7 @@ class TaskCenter:
                 window_is_current is None or window_is_current()
             )
         event_payload = self._node_event_payload(node, source="scheduler", reason="unexpected_stopped", mode=Mode.Run_Patch)
+        requested_severity = self._scheduler_restart_request_severity(node.core_id)
         try:
             result = await self._ask_actor_if_current(
                 node,
@@ -2974,7 +2977,7 @@ class TaskCenter:
                     node,
                     action="scheduler_relaunch",
                     message=f"node {node.key} unexpected stopped, relaunch requested",
-                    severity="warning",
+                    severity=requested_severity,
                     payload=event_payload,
                 ),
                 **payload,
@@ -2985,7 +2988,7 @@ class TaskCenter:
                 action="scheduler_relaunch_failed",
                 message=f"node {node.key} unexpected stopped relaunch failed: {error}",
                 severity="warning",
-                payload={**event_payload, "error": str(error)},
+                payload={**event_payload, **self._scheduler_launch_error(node, error)},
             )
             raise
         if result is None or not result.accepted:
@@ -3164,7 +3167,7 @@ class TaskCenter:
             return False
         decision_lock = self._node_decision_locks.setdefault(key, asyncio.Lock())
         async with decision_lock:
-            if not node.status:
+            if not node.status or self._config_guard_in_backoff(key):
                 return False
             actor = self._actor_for(key)
             if actor.state in {NodeState.STOPPING, NodeState.REBOOTING, NodeState.STARTING}:
@@ -3220,7 +3223,7 @@ class TaskCenter:
                 message=f"node {node.key} auto-reboot triggered ({reason}): {detail}" if detail else (
                     f"node {node.key} auto-reboot triggered ({reason})"
                 ),
-                severity="warning",
+                severity=self._scheduler_restart_request_severity(node.core_id),
                 payload=self._node_event_payload(
                     node,
                     source="core",
@@ -3257,6 +3260,8 @@ class TaskCenter:
         expected_state_version: int | None = None,
         refresh_sample: bool = False,
     ) -> bool | LaunchDeferred:
+        if event_source == "scheduler" and self._config_guard_in_backoff(node.key):
+            return False
         if (refresh_sample or not node.status) and not self.admission.launch_block(node.key):
             await self._running_indexes_by_core()
         event_payload = self._node_event_payload(node, source=event_source, reason=reason, mode=mode)
@@ -3266,7 +3271,7 @@ class TaskCenter:
                 node,
                 action="scheduler_reboot",
                 message=f"node {node.key} scheduled reboot requested",
-                severity="warning",
+                severity=self._scheduler_restart_request_severity(node.core_id),
                 payload=event_payload,
             )
         try:
@@ -3291,7 +3296,7 @@ class TaskCenter:
                     action="scheduler_reboot_failed",
                     message=f"node {node.key} scheduled reboot failed: {error}",
                     severity="warning",
-                    payload={**event_payload, "error": str(error)},
+                    payload={**event_payload, **self._scheduler_launch_error(node, error)},
                 )
             raise
         if result is not None and result.deferred:
@@ -3300,6 +3305,34 @@ class TaskCenter:
             return False
         self._save_runtime_snapshot()
         return True
+
+    def _scheduler_restart_request_severity(self, core_id: str) -> str:
+        # Once the guard may turn a restart into a refusal, its outcome owns the warning.
+        return "info" if any(core.id == core_id and core.ops.vm_config_guard_enabled
+                             for core in self.config.cores) else "warning"
+
+    def _scheduler_launch_error(self, node: EmulatorNode, error: Exception) -> dict[str, Any]:
+        payload = {"error": str(error)}
+        if isinstance(error, RemoteCoreError) and error.error_code:
+            payload["error_code"] = error.error_code
+            if error.error_code.startswith("config_guard_"):
+                self._config_guard_backoff_until[node.key] = datetime.now() + timedelta(seconds=60)
+        return payload
+
+    def _config_guard_in_backoff(self, key: str) -> bool:
+        until = self._config_guard_backoff_until.get(key)
+        if until is None:
+            return False
+        if until > datetime.now():
+            return True
+        del self._config_guard_backoff_until[key]
+        return False
+
+    def clear_config_guard_backoff(self, core_id: str, node_ids: Iterable[int] | None = None) -> None:
+        keys = (tuple(key for key in self._config_guard_backoff_until if key.startswith(f"{core_id}:"))
+                if node_ids is None else (node_key(core_id, node_id) for node_id in node_ids))
+        for key in keys:
+            self._config_guard_backoff_until.pop(key, None)
 
     def _node_event_payload(
         self,

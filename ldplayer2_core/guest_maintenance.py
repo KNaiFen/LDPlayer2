@@ -24,6 +24,7 @@ from .android_sdk import AndroidSDK, ArtifactError, PACKAGE_NAME
 from .config_recovery import atomic_write_bytes, serialize_json
 from .cpu_affinity import is_non_idle
 from .utils import CommandExecutionError, CommandTimeoutError, async_run_exec
+from .vm_config_guard import decode_ld_config_bytes, serialize_ld_config
 
 
 DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -183,19 +184,25 @@ class GuestMaintenance:
 
     @staticmethod
     async def instance_root(gate, node, confirm):
+        enabled, _ = await GuestMaintenance.enable_instance_root_with_change(gate, node, confirm)
+        return enabled
+
+    @staticmethod
+    async def enable_instance_root_with_change(gate, node, confirm, *, sample=None):
         path = gate.records.directory.parent / "config" / f"leidian{node}.config"
-        config = json.loads(path.read_bytes())
+        config = decode_ld_config_bytes(path.read_bytes())
         key = "basicSettings.rootMode"
         if type(config.get(key)) is not bool:
             raise ArtifactError("instance_root_unknown", "实例配置未提供可识别的 rootMode")
         if not config[key] and confirm:
-            sample = await gate.list2()
+            sample = await gate.list2() if sample is None else sample
             if (gate.state != "holding_maintenance" or node not in gate.members or node not in sample
                     or is_non_idle(sample[node]) or path.is_symlink()):
                 raise ArtifactError("instance_root_not_idle", "只有门禁已确认停机的实例可以启用 ROOT")
             config[key] = True
-            atomic_write_bytes(path, serialize_json(config))
-        return config[key]
+            atomic_write_bytes(path, serialize_ld_config(config))
+            return True, True
+        return config[key], False
 
     async def installed(self, package):
         return f"package:{package}" in (await self.shell("pm", "list", "packages", "--user", 0, package)).splitlines()

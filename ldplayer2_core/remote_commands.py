@@ -77,9 +77,10 @@ def _validated_preview_file_size(path: Path) -> int | None:
 
 
 class RemoteCoreError(RuntimeError):
-    def __init__(self, message: str, *, error_code: str | None = None) -> None:
+    def __init__(self, message: str, *, error_code: str | None = None, vm_touched: bool = False) -> None:
         super().__init__(message)
         self.error_code = error_code
+        self.vm_touched = vm_touched
 
 
 class PreviewHistoryStore:
@@ -1238,6 +1239,7 @@ class RemoteCoreRegistry:
         self.proxy_status_listener: ProxyStatusListener | None = None
         self.node_reboot_request_listener: Callable[[str, int, str, str], Any] | None = None
         self._node_reboot_tasks: set[asyncio.Task[Any]] = set()
+        self.config_guard_event_listener: Callable[[str, dict[str, Any]], None] | None = None
         self._published_generations: dict[str, int] = {}
         self.preview_dir = PROJECT_ROOT / "data" / "previews"
         self.preview_dir.mkdir(parents=True, exist_ok=True)
@@ -1310,7 +1312,7 @@ class RemoteCoreRegistry:
         await asyncio.gather(*(close(connection) for connection in connections_to_close))
         return tuple(connection.core_id for connection in connections_to_close)
 
-    def core_config_payload(self, core_id: str) -> dict[str, Any]:
+    def core_config_payload(self, core_id: str, *, capabilities: dict[str, Any] | None = None) -> dict[str, Any]:
         core_id = validate_core_id(core_id)
         core = next((item for item in self.config.cores if item.id == core_id), None)
         if core is None:
@@ -1328,7 +1330,8 @@ class RemoteCoreRegistry:
             "paths": asdict(core.paths),
             "global_settings": asdict(core.global_settings),
             "cpu_affinity_enabled": core.cpu_affinity_enabled,
-            "ops": core_ops_to_raw(core.ops, agent=True),
+            "ops": core_ops_to_raw(core.ops, agent=True,
+                                   include_vm_config_guard=(capabilities or {}).get("vm_config_guard") is True),
             "boot_flow_match_context": match_context,
             "auto_restart": {
                 "enabled": bool(getattr(self.config.console, "core_auto_restart_enabled", False)),
@@ -1345,7 +1348,7 @@ class RemoteCoreRegistry:
                     return
                 await connection.websocket.send_text(json.dumps({
                     "type": "core.config.update",
-                    "payload": self.core_config_payload(connection.core_id),
+                    "payload": self.core_config_payload(connection.core_id, capabilities=connection.capabilities),
                 }, ensure_ascii=False))
         except Exception as error:
             connection.config_status = "error"
@@ -1462,6 +1465,7 @@ class RemoteCoreRegistry:
                 future.set_exception(RemoteCoreError(
                     str(message.get("error") or "remote command failed"),
                     error_code=str(message["error_code"]) if message.get("error_code") else None,
+                    vm_touched=message.get("vm_touched") is True,
                 ))
             return
         if message_type == "core.heartbeat":
@@ -1475,6 +1479,13 @@ class RemoteCoreRegistry:
         if message_type == "core.config.error":
             connection.config_status = "error"
             connection.last_error = str(message.get("error") or "core config apply failed")
+            return
+        if message_type == "core.config_guard.event":
+            payload = message.get("payload")
+            if (self.is_current_connection(connection) and connection.capabilities.get("vm_config_guard") is True
+                    and not connection.capabilities.get("test_mode") and isinstance(payload, dict)
+                    and self.config_guard_event_listener is not None):
+                self.config_guard_event_listener(connection.core_id, payload)
             return
         if message_type == "core.node.reboot_request":
             payload = message.get("payload")

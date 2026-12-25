@@ -66,6 +66,7 @@
         "hide_window_enabled": false,
         "launch_mode": "standard",
         "graceful_shutdown_enabled": false,
+        "vm_config_guard_enabled": false,
         "maintenance_concurrency": 4,
         "boot_flow": {
           "mode": "record",

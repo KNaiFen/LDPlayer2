@@ -18,6 +18,7 @@ from ldplayer2_core.remote_commands import RemoteCoreRegistry
 from ldplayer2_core.sqlite_helpers import SQLiteAccess
 from ldplayer2_core.supervision import Progress
 from ldplayer2_core.task_center import TaskCenter
+from ldplayer2_core.vm_config_guard import CONFIG_GUARD_ACTIONS, CONFIG_GUARD_ALERT_ACTIONS
 from backend.proxy_service import (
     bound_egress_names, gateway_has_error, live_proxy_status, proxy_ddns_state, proxy_egress_statuses,
     resolve_egress_health_state,
@@ -123,6 +124,23 @@ class NotificationStateStore:
             last_delivery_status="failed",
             last_error=error,
         )
+
+    def reserve_config_guard_alert(self, scope_key: str, now: datetime) -> bool:
+        def reserve(conn: sqlite3.Connection) -> bool:
+            return conn.execute(
+                """
+                INSERT INTO notification_state
+                    (policy_id, scope_key, last_sent_at, last_trigger_key, last_delivery_status)
+                VALUES ('__config_guard__', ?, ?, ?, 'sending')
+                ON CONFLICT(policy_id, scope_key) DO UPDATE SET
+                    last_sent_at = excluded.last_sent_at, last_trigger_key = excluded.last_trigger_key,
+                    last_delivery_status = 'sending', last_error = NULL
+                WHERE notification_state.last_sent_at <= ?
+                """,
+                (scope_key, now.isoformat(), now.isoformat(), (now - timedelta(minutes=30)).isoformat()),
+            ).rowcount == 1
+
+        return self._sqlite.run(reserve, action="reserve config guard alert", write=True)
 
     def _upsert(
         self,
@@ -294,6 +312,44 @@ class NotificationService:
         if self._wakeup is not None:
             self._wakeup.set()
 
+    async def notify_config_guard_alert(self, *, core_id: str, node_id: int, action: str, message: str,
+                                        detail: dict[str, Any] | None = None) -> dict[str, Any]:
+        settings = self.config.notifications
+        if not settings.enabled or not settings.email.enabled or action not in CONFIG_GUARD_ALERT_ACTIONS:
+            return {"status": "disabled"}
+        recipients = settings.defaults.recipients or tuple(dict.fromkeys(
+            recipient for policy in settings.policies if policy.enabled and policy.channel == "email"
+            for recipient in policy.recipients
+        ))
+        if not recipients:
+            return {"status": "no_recipients"}
+        now = datetime.now()
+        scope_key = f"{core_id}:{node_id}:{action}"
+        if not self.state_store.reserve_config_guard_alert(scope_key, now):
+            return {"status": "cooldown"}
+        policy_id, trigger_key = "__config_guard__", now.isoformat()
+        title = "实例配置恢复失败" if action == "config_guard_restore_failed" else "实例配置守护熔断"
+        email = self._email_message(
+            email_config=settings.email, recipients=recipients,
+            subject=self._prefixed_subject(settings.defaults.subject_prefix, f"[LDPlayer2][告警] {title}"),
+            body=f"核心：{core_id}\n实例：{node_id}\n{message}\n请在运维中心检查该实例的配置守护状态。",
+        )
+        payload = {"policy_id": policy_id, "scope_key": scope_key, "core_id": core_id, "node_id": node_id,
+                   "guard_action": action, "detail": detail or {}}
+        try:
+            result = await self.adapter_factory("email", settings.email).send(email)
+        except (OSError, smtplib.SMTPException, ValueError) as error:
+            self.state_store.mark_failed(policy_id, scope_key, trigger_key, str(error))
+            self._record_event(action="config_guard_alert_send_failed", message=f"配置守护告警邮件发送失败：{error}",
+                               severity="warning", payload=payload)
+            return {"status": "failed"}
+        refusal = result["error"] if result.get("status") == "partial_failed" else None
+        self.state_store.mark_sent(policy_id, scope_key, trigger_key, now, refusal_error=refusal)
+        status = "partial_failed" if refusal else "sent"
+        self._record_event(action=f"config_guard_alert_{status}", message=f"{core_id}:{node_id} {title}邮件：{status}",
+                           severity="warning" if refusal else "info", payload=payload)
+        return {"status": status}
+
     async def send_test_email(
         self,
         *,
@@ -340,7 +396,7 @@ class NotificationService:
         context_version = self._context_version
         results: list[dict[str, Any]] = []
         for policy in self.config.notifications.policies:
-            if not policy.enabled:
+            if not self.config.notifications.enabled or not policy.enabled:
                 results.append({"policy_id": policy.id, "status": "disabled"})
                 continue
             if policy.channel != "email":
@@ -635,7 +691,7 @@ class NotificationService:
         severity: str,
     ) -> list[dict[str, Any]]:
         filters = _event_scope_filters(scope)
-        return self.operational_events.list(
+        rows = self.operational_events.list(
             category="node",
             severity=severity,
             start_at=start_at,
@@ -645,6 +701,8 @@ class NotificationService:
             limit=5000,
             max_limit=5000,
         )
+        return [row for row in rows if row["action"] not in CONFIG_GUARD_ACTIONS
+                and not str(row["payload"].get("error_code") or "").startswith("config_guard_")]
 
     def _runtime_summary_for_scope(self, runtime_metrics: dict[str, Any], scope: NotificationScope) -> dict[str, int]:
         if scope.type == "global":

@@ -694,3 +694,122 @@ export type DiskFrozenTarget = {
   host_rel_key?: string;
   backup_kind?: string;
 };
+
+/* -------------------------------------------------------------------------- */
+/* VM Config Guard — Baseline Inspection, Diff & Actions                      */
+/* -------------------------------------------------------------------------- */
+
+export type VmConfigGuardSummary = {
+  player_name: string;
+  cpu_count: number;
+  memory_size: number;
+  resolution: string;
+  adb_debug: number;
+  root_mode: boolean;
+  force_landscape: boolean;
+};
+
+export type VmConfigGuardDiffItem = {
+  key: string;
+  baseline: unknown;
+  current: unknown;
+  change: "modified" | "added" | "removed";
+};
+
+export type VmConfigGuardStatus =
+  | "healthy"
+  | "drifted"
+  | "corrupt"
+  | "missing"
+  | "vm_uuid_mismatch"
+  | "circuit_open"
+  | "baseline_invalid"
+  | "unmanaged";
+
+export type VmConfigGuardAction =
+  | "enroll"
+  | "adopt"
+  | "restore"
+  | "unenroll"
+  | "reset_circuit";
+
+export type VmConfigGuardFilter = "all" | "healthy" | "drifted" | "attention" | "unmanaged";
+
+export type VmConfigGuardItem = {
+  node_id: number;
+  status: VmConfigGuardStatus;
+  enrolled: boolean;
+  running: boolean | null;
+  config_exists: boolean;
+  configured_in_ldp: boolean;
+  ldp_name: string | null;
+  automation_enabled: boolean | null;
+  blob_sha256?: string;
+  semantic_hash?: string;
+  vm_uuid?: string | null;
+  enrolled_at?: string | null;
+  updated_at?: string | null;
+  summary?: VmConfigGuardSummary | null;
+  restore_count?: number;
+  consecutive_restores?: number;
+  last_restore_at?: string | null;
+  last_restore_reason?: string | null;
+  circuit_open?: boolean;
+  circuit_opened_at?: string | null;
+  circuit_reason?: string | null;
+  current_vm_uuid: string | null;
+  current_summary: VmConfigGuardSummary | null;
+  warnings: string[];
+  error: string | null;
+  diff_count: number | null;
+  diff: VmConfigGuardDiffItem[] | null;
+};
+
+export type VmConfigGuardGlobalStatus = {
+  status: "healthy" | "corrupt" | "missing";
+  has_backup: boolean;
+  backup_valid: boolean;
+  blob_sha256?: string;
+  updated_at?: string | null;
+};
+
+export type VmConfigGuardCounts = {
+  total: number;
+  enrolled: number;
+  unmanaged: number;
+  healthy: number;
+  drifted: number;
+  corrupt: number;
+  missing: number;
+  vm_uuid_mismatch: number;
+  circuit_open: number;
+  baseline_invalid: number;
+};
+
+export type VmConfigGuardInspectResponse = {
+  core_id: string;
+  online: boolean;
+  supported: boolean;
+  guard_enabled: boolean;
+  applied_guard_enabled: boolean | null;
+  items: VmConfigGuardItem[];
+  counts: VmConfigGuardCounts;
+  global_config: VmConfigGuardGlobalStatus | null;
+};
+
+export type VmConfigGuardActionResultItem = {
+  node_id: number;
+  ok: boolean;
+  warnings?: string[];
+  error_code?: string | null;
+  error?: string | null;
+};
+
+export type VmConfigGuardActionResponse = {
+  core_id: string;
+  action: VmConfigGuardAction;
+  ok: boolean;
+  succeeded_count: number;
+  failed_count: number;
+  results: VmConfigGuardActionResultItem[];
+};

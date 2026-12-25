@@ -822,6 +822,13 @@ class TimelineQueries:
             kind = "active_task_failed"
             label = "主动任务失败"
             severity = "warning"
+        elif action.startswith("config_guard_"):
+            label = {
+                "config_guard_restored": "配置已恢复",
+                "config_guard_blocked_unmanaged": "配置守护拦截",
+                "config_guard_restore_failed": "配置恢复失败",
+                "config_guard_circuit_open": "配置守护熔断",
+            }.get(action, action)
         elif action.endswith("_failed"):
             kind = "error"
             label = "失败"

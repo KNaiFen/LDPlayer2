@@ -1,4 +1,4 @@
-import { HttpStatusError } from "../../api";
+import { formatHttpErrorMessage, HttpStatusError } from "../../api";
 import type { DiskCompactScheduleConfig, PendingRuntimeSwitchItem } from "../../types";
 import type {
   ApkInstallResult,
@@ -51,6 +51,16 @@ import type {
   OpsVerifiedRuntimeMode,
   StartRuntimeSvcStatus,
   SubsystemState,
+  VmConfigGuardAction,
+  VmConfigGuardActionResponse,
+  VmConfigGuardCounts,
+  VmConfigGuardDiffItem,
+  VmConfigGuardFilter,
+  VmConfigGuardGlobalStatus,
+  VmConfigGuardInspectResponse,
+  VmConfigGuardItem,
+  VmConfigGuardStatus,
+  VmConfigGuardSummary,
 } from "./types";
 
 export const OPS_READ_CURSOR_STORAGE_KEY = "ops_logs_read_cursor_id";
@@ -2495,4 +2505,271 @@ export function formatDiskQueryError(error: unknown): string {
     return detail ? `磁盘信息读取失败（HTTP ${error.status}）：${detail}` : `磁盘信息读取失败（HTTP ${error.status}）。`;
   }
   return error instanceof Error && error.message ? error.message : "磁盘信息读取失败，请检查网络连接。";
+}
+
+/* -------------------------------------------------------------------------- */
+/* VM Config Guard Helpers                                                    */
+/* -------------------------------------------------------------------------- */
+
+export const CONFIG_GUARD_STATUS_META: Record<VmConfigGuardStatus, {
+  label: string;
+  squareTone: "green" | "orange" | "red" | "yellow" | "gray";
+  className: string;
+}> = {
+  healthy: { label: "已一致", squareTone: "green", className: "is-healthy" },
+  drifted: { label: "已漂移", squareTone: "yellow", className: "is-degraded" },
+  corrupt: { label: "已损坏", squareTone: "red", className: "is-failed" },
+  missing: { label: "缺失", squareTone: "red", className: "is-failed" },
+  vm_uuid_mismatch: { label: "已重建", squareTone: "yellow", className: "is-degraded" },
+  circuit_open: { label: "已熔断", squareTone: "red", className: "is-failed" },
+  baseline_invalid: { label: "基线无效", squareTone: "red", className: "is-failed" },
+  unmanaged: { label: "未纳管", squareTone: "gray", className: "is-stopped" },
+};
+
+export function resolveConfigGuardStatusMeta(status: VmConfigGuardStatus) {
+  return CONFIG_GUARD_STATUS_META[status] ?? {
+    label: status,
+    squareTone: "gray" as const,
+    className: "is-stopped",
+  };
+}
+
+export const CONFIG_GUARD_ACTION_LABELS: Record<VmConfigGuardAction, string> = {
+  enroll: "纳入监管",
+  adopt: "接纳新基线",
+  restore: "恢复基线",
+  unenroll: "移出监管",
+  reset_circuit: "解除熔断",
+};
+
+export function resolveConfigGuardActionLabel(action: VmConfigGuardAction): string {
+  return CONFIG_GUARD_ACTION_LABELS[action] ?? action;
+}
+
+export const CONFIG_GUARD_REASON_LABELS: Record<string, string> = {
+  manual: "手动恢复",
+  semantic_drift: "配置漂移",
+  global_config_corrupt: "全局配置损坏",
+  unmanaged: "未纳管",
+  vm_uuid_mismatch: "实例已重建",
+  missing: "配置缺失",
+  corrupt: "配置损坏",
+};
+
+export function resolveConfigGuardReasonLabel(reason: string | null | undefined): string {
+  if (!reason) return "";
+  const trimmed = reason.trim();
+  return CONFIG_GUARD_REASON_LABELS[trimmed] ?? trimmed;
+}
+
+export const CONFIG_GUARD_DIFF_CHANGE_META: Record<VmConfigGuardDiffItem["change"], {
+  label: string;
+  className: string;
+}> = {
+  modified: { label: "修改", className: "is-modified" },
+  added: { label: "新增", className: "is-added" },
+  removed: { label: "删除", className: "is-removed" },
+};
+
+export function resolveConfigGuardBannerMeta(
+  inspect: Pick<VmConfigGuardInspectResponse, "online" | "supported" | "guard_enabled" | "applied_guard_enabled">,
+): {
+  label: string;
+  squareTone: "green" | "yellow" | "red" | "gray";
+  className: string;
+} {
+  if (!inspect.online) {
+    return { label: "Core 离线", squareTone: "red", className: "is-failed" };
+  }
+  if (!inspect.supported) {
+    return { label: "旧版 Core 不支持", squareTone: "yellow", className: "is-degraded" };
+  }
+  if (inspect.guard_enabled && inspect.applied_guard_enabled === false) {
+    return { label: "已开启 · 待 Core 同步", squareTone: "yellow", className: "is-degraded" };
+  }
+  if (!inspect.guard_enabled && inspect.applied_guard_enabled === true) {
+    return { label: "已关闭 · 待 Core 同步", squareTone: "yellow", className: "is-degraded" };
+  }
+  if (inspect.guard_enabled) {
+    return { label: "已启用", squareTone: "green", className: "is-healthy" };
+  }
+  return { label: "未开启", squareTone: "gray", className: "is-stopped" };
+}
+
+export function resolveConfigGuardGlobalMeta(
+  globalConfig: VmConfigGuardGlobalStatus | null | undefined,
+): {
+  label: string;
+  squareTone: "green" | "yellow" | "red" | "gray";
+} {
+  if (!globalConfig) {
+    return { label: "未检测", squareTone: "gray" };
+  }
+  const backupSuffix = globalConfig.has_backup
+    ? (globalConfig.backup_valid ? "已备份" : "备份失效")
+    : "未备份";
+  if (globalConfig.status === "healthy") {
+    if (globalConfig.has_backup && globalConfig.backup_valid) {
+      return { label: "正常（已备份）", squareTone: "green" };
+    }
+    return { label: `正常（${backupSuffix}）`, squareTone: "yellow" };
+  }
+  if (globalConfig.status === "missing") {
+    return { label: `缺失（${backupSuffix}）`, squareTone: "red" };
+  }
+  return { label: `异常（${backupSuffix}）`, squareTone: "red" };
+}
+
+export function formatConfigGuardSpec(summary: VmConfigGuardSummary | null | undefined): string {
+  if (!summary) return "—";
+  const resolution = summary.resolution.replace(/x/i, "×");
+  return `${summary.cpu_count}C · ${summary.memory_size}M · ${resolution}`;
+}
+
+export function formatConfigGuardFlags(summary: VmConfigGuardSummary | null | undefined): string[] {
+  if (!summary) return [];
+  const flags: string[] = [];
+  if (summary.adb_debug > 0) flags.push("ADB");
+  if (summary.root_mode) flags.push("Root");
+  if (summary.force_landscape) flags.push("横屏");
+  return flags;
+}
+
+export function formatConfigGuardDiffValue(value: unknown, missing = false): string {
+  if (missing || value === undefined) return "缺失";
+  if (value === null) return "null";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number" || typeof value === "string") return String(value);
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+export function canEnrollConfigGuardItem(item: Pick<VmConfigGuardItem, "status" | "current_summary">): boolean {
+  return (item.status === "unmanaged" || item.status === "vm_uuid_mismatch") && item.current_summary !== null;
+}
+
+export function canAdoptConfigGuardItem(item: Pick<VmConfigGuardItem, "status" | "current_summary">): boolean {
+  return (
+    item.status === "drifted"
+    || item.status === "circuit_open"
+    || item.status === "baseline_invalid"
+  ) && item.current_summary !== null;
+}
+
+export function canRestoreConfigGuardItem(item: Pick<VmConfigGuardItem, "enrolled" | "status">): boolean {
+  return item.enrolled && (
+    item.status === "drifted"
+    || item.status === "corrupt"
+    || item.status === "missing"
+    || item.status === "circuit_open"
+  );
+}
+
+export function canResetCircuitConfigGuardItem(item: Pick<VmConfigGuardItem, "enrolled" | "status">): boolean {
+  return item.enrolled && item.status === "circuit_open";
+}
+
+export function canUnenrollConfigGuardItem(item: Pick<VmConfigGuardItem, "enrolled">): boolean {
+  return item.enrolled;
+}
+
+export function isConfigGuardAttentionStatus(status: VmConfigGuardStatus): boolean {
+  return (
+    status === "corrupt"
+    || status === "missing"
+    || status === "vm_uuid_mismatch"
+    || status === "circuit_open"
+    || status === "baseline_invalid"
+  );
+}
+
+export function matchesConfigGuardFilter(
+  item: Pick<VmConfigGuardItem, "status">,
+  filter: VmConfigGuardFilter,
+): boolean {
+  if (filter === "all") return true;
+  if (filter === "healthy") return item.status === "healthy";
+  if (filter === "drifted") return item.status === "drifted";
+  if (filter === "unmanaged") return item.status === "unmanaged";
+  return isConfigGuardAttentionStatus(item.status);
+}
+
+export function computeConfigGuardCounts(items: ReadonlyArray<Pick<VmConfigGuardItem, "status" | "enrolled">>): VmConfigGuardCounts {
+  const counts: VmConfigGuardCounts = {
+    total: 0,
+    enrolled: 0,
+    unmanaged: 0,
+    healthy: 0,
+    drifted: 0,
+    corrupt: 0,
+    missing: 0,
+    vm_uuid_mismatch: 0,
+    circuit_open: 0,
+    baseline_invalid: 0,
+  };
+  for (const item of items) {
+    counts.total += 1;
+    if (item.enrolled) counts.enrolled += 1;
+    counts[item.status] += 1;
+  }
+  return counts;
+}
+
+export function configGuardAttentionCount(counts: VmConfigGuardCounts): number {
+  return counts.corrupt + counts.missing + counts.vm_uuid_mismatch + counts.circuit_open + counts.baseline_invalid;
+}
+
+export function formatConfigGuardError(error: unknown, mode: "inspect" | "action" = "inspect"): string {
+  const actionText = mode === "inspect" ? "配置守护扫描失败" : "配置守护操作失败";
+  if (error instanceof HttpStatusError) {
+    if (error.status === 401) return "登录会话已失效，请重新登录。";
+    if (error.status === 404) return "目标 Core 未在配置中注册。";
+    if (error.status === 409) {
+      return formatHttpErrorMessage(error, actionText);
+    }
+    if (error.status === 422) {
+      return formatHttpErrorMessage(error, "请求参数不合法，请刷新后重试。");
+    }
+    if (error.status === 503) {
+      return formatHttpErrorMessage(error, `${actionText}，Core 暂不可用。`);
+    }
+    return formatHttpErrorMessage(error, `${actionText}（HTTP ${error.status}）。`);
+  }
+  return formatHttpErrorMessage(error, `${actionText}，请检查网络连接。`);
+}
+
+export function summarizeConfigGuardActionResult(response: VmConfigGuardActionResponse): {
+  tone: "success" | "warning" | "error";
+  text: string;
+  failures: Array<{ node_id: number; reason: string }>;
+} {
+  const label = resolveConfigGuardActionLabel(response.action);
+  const failures = response.results
+    .filter((item) => !item.ok)
+    .map((item) => ({
+      node_id: item.node_id,
+      reason: item.error || item.error_code || "执行失败",
+    }));
+  if (response.failed_count === 0) {
+    return {
+      tone: "success",
+      text: `${label}完成：成功 ${response.succeeded_count} 台。`,
+      failures: [],
+    };
+  }
+  if (response.succeeded_count > 0) {
+    return {
+      tone: "warning",
+      text: `${label}部分完成：成功 ${response.succeeded_count} 台，失败 ${response.failed_count} 台。`,
+      failures,
+    };
+  }
+  return {
+    tone: "error",
+    text: `${label}失败：${response.failed_count} 台未成功。`,
+    failures,
+  };
 }

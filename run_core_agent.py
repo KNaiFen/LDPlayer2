@@ -27,7 +27,7 @@ import cv2
 import httpx
 import numpy as np
 import websockets
-from websockets.exceptions import ConnectionClosedOK, WebSocketException
+from websockets.exceptions import ConnectionClosed, ConnectionClosedOK, WebSocketException
 
 from ldplayer2_core import safe_command_api
 from ldplayer2_core.auto_restart import CORE_RESTART_EXIT_CODE
@@ -35,7 +35,7 @@ from ldplayer2_core.config import (
     CoreOpsConfig, EmulatorPaths, GlobalSettings, core_ops_to_raw, parse_core_ops,
     parse_screenshot_detection,
 )
-from ldplayer2_core.cpu_affinity import CPUAffinityController
+from ldplayer2_core.cpu_affinity import CPUAffinityController, is_non_idle
 from ldplayer2_core.boot_flow import BootFlowRunner, script_signal_remote_path
 from ldplayer2_core.config_recovery import (
     ConfigLoadResult,
@@ -72,15 +72,17 @@ from ldplayer2_core.live_capture import (
 from ldplayer2_core.proxy_bridge import PROXY_COMMANDS, ProxyBridge
 from ldplayer2_core.safe_command_api import LDPlayerCommandAPI
 from ldplayer2_core.screenshot_paths import resolve_screenshot_path, validate_screenshot_name
-from ldplayer2_core.ops_executor import OPS_COMMANDS, OpsExecutor
+from ldplayer2_core.ops_executor import DONE, OPS_COMMANDS, OpsExecutor
 from ldplayer2_core.ops_kit import OpsKit
 from ldplayer2_core.ld5_runtime import LD5Runtime, host_memory_snapshot
 from ldplayer2_core.supervision import Progress, SubsystemSupervisor
 from ldplayer2_core.supervisor_job import probe_job_breakaway
 from ldplayer2_core.utils import CommandExecutionError, async_run_exec
+from ldplayer2_core.vm_config_guard import ConfigGuardError, VMConfigGuard
 
 
 READ_ONLY_TEST_COMMANDS = ("get_running_list",)
+CONFIG_GUARD_COMMANDS = frozenset({"config_guard_inspect", "config_guard_mutate"})
 SKIPPED_TEST_COMMANDS = {
     *PROXY_COMMANDS,
     *OPS_COMMANDS,
@@ -526,7 +528,12 @@ class CoreAgent:
             self.logger.addHandler(logging.NullHandler())
         self.commands = LDPlayerCommandAPI(paths=config.paths, global_settings=config.global_settings)
         self._adb_coordinator = AdbServerCoordinator()
-        ops_dir = self.config_path.parent / "data" / "ops" / config.core_id
+        self.data_dir = self.config_path.parent / "data"
+        ops_dir = self.data_dir / "ops" / config.core_id
+        self.config_guard = None if test_mode else VMConfigGuard(
+            self.data_dir, Path(config.paths.ldconsole.strip('"')).parent, on_event=self._on_config_guard_event,
+        )
+        self._config_guard_event_tasks: set[asyncio.Task] = set()
 
         def toolkit():
             install = Path(self.config.paths.ldconsole.strip('"')).absolute().parent
@@ -536,14 +543,16 @@ class CoreAgent:
         self.runtime = LD5Runtime(lambda: self.config.paths, lambda: self.config.ops, toolkit,
                                   global_settings=lambda: self.config.global_settings,
                                   hidden=lambda: self.ops.maintenance_hidden,
-                                  breakaway=lambda: self._breakaway_status in ("verified", "not_required"))
+                                  breakaway=lambda: self._breakaway_status in ("verified", "not_required"),
+                                  config_guard=self.config_guard)
         if not test_mode:
             self.commands.runtime = self.runtime
         self.ops = OpsExecutor(config.core_id, ops_dir,
                                self.commands, bridge=self.proxy_bridge, coordinator=self._adb_coordinator,
                                paths=lambda: self.config.paths, runtime=self.runtime if not test_mode else None,
                                artifact_connection=lambda: (self.config.backend_http_url, self.config.token,
-                                                            self._ssl_context("http")))
+                                                            self._ssl_context("http")),
+                               config_guard=self.config_guard)
         if not self.test_mode:
             self.ops.gate  # Bind a legacy recovery journal to the startup installation.
         self._raw_live_commands = None
@@ -643,6 +652,8 @@ class CoreAgent:
                 self._status("核心已退出")
 
     def close(self) -> None:
+        for task in self._config_guard_event_tasks:
+            task.cancel()
         self._cancel_boot_flows()
         self._cancel_signal_watches()
         self._cancel_all_cpu_affinity_tasks()
@@ -1579,7 +1590,8 @@ class CoreAgent:
                     request_id,
                     command,
                     duration_ms,
-                    "[maintenance result]" if command in OPS_COMMANDS else _safe_log_value(result),
+                    "[maintenance result]" if command in OPS_COMMANDS or command in CONFIG_GUARD_COMMANDS
+                    else _safe_log_value(result),
                 )
         except Exception as error:
             execution_error = error
@@ -1598,7 +1610,9 @@ class CoreAgent:
                 "ok": False,
                 "error": str(error),
             }
-            if (
+            if isinstance(error, ConfigGuardError):
+                result_message.update(error_code=error.error_code, vm_touched=error.vm_touched)
+            elif (
                 command == "quit"
                 and isinstance(error, CommandExecutionError)
                 and error.signed_return_code == -1001
@@ -1917,6 +1931,7 @@ class CoreAgent:
         return {
             **({"proxy_gateway": True} if self.proxy_bridge is not None else {}),
             **self.ops.capabilities(),
+            "vm_config_guard": True,
             "preview_upload": "http",
             "local_detection": True,
             "live_stream": "ws",
@@ -1945,6 +1960,7 @@ class CoreAgent:
                 "payload": {
                     "core_id": self.config.core_id,
                     "config_updated_at": self.config_updated_at,
+                    **({"vm_config_guard_enabled": self.config.ops.vm_config_guard_enabled} if not self.test_mode else {}),
                 },
             })
             if not self.test_mode and self.config.ops.toolkit_dir and self.ops.toolkit_probe is None:
@@ -2019,6 +2035,8 @@ class CoreAgent:
             if changed_paths:
                 self.ops.toolkit_probe = None
                 self.ops._gates.clear()
+                if self.config_guard is not None:
+                    self.config_guard.set_install_dir(Path(next_config.paths.ldconsole.strip('"')).parent)
             self._redact.add_config(next_config)
             self.commands.paths = next_config.paths
             self.commands.global_settings = next_config.global_settings
@@ -2249,6 +2267,10 @@ class CoreAgent:
         return result
 
     async def _handle_command(self, command: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if command in CONFIG_GUARD_COMMANDS:
+            if self.test_mode:
+                raise ValueError("测试 Core 不允许读写真实雷电实例配置")
+            return await self._handle_config_guard_command(command, payload)
         if self.test_mode:
             return await self._handle_test_command(command, payload)
         if command in OPS_COMMANDS:
@@ -2266,6 +2288,64 @@ class CoreAgent:
             return await self.ops.gate.regular(node_id, lambda: self._handle_vm_command(command, payload, node_id),
                                                reboot=command == "reboot")
         return await self._handle_vm_command(command, payload, node_id)
+
+    async def _handle_config_guard_command(self, command: str, payload: dict[str, Any]) -> dict[str, Any]:
+        guard = self.config_guard
+        if command == "config_guard_inspect":
+            node_id = payload.get("node_id")
+            if node_id is not None and (type(node_id) is not int or node_id < 0):
+                raise ValueError("node_id 必须为非负整数")
+            raw_known = payload.get("known_ids")
+            if raw_known is not None and (
+                not isinstance(raw_known, list) or len(raw_known) > 500
+                or any(type(item) is not int or item < 0 for item in raw_known)
+            ):
+                raise ValueError("known_ids 必须为非负整数列表")
+            async with self.runtime.launch_lock:
+                rows = await self.runtime.list2()
+                known = set(rows) | set(raw_known or ())
+                return guard.inspect(node_id, known_ids=known,
+                                     running_ids={node for node, row in rows.items() if is_non_idle(row)})
+        action, node_ids = payload.get("action"), payload.get("node_ids")
+        if (not isinstance(node_ids, list) or not 1 <= len(node_ids) <= 200
+                or any(type(node) is not int or node < 0 for node in node_ids) or len(set(node_ids)) != len(node_ids)):
+            raise ValueError("node_ids 必须包含 1 到 200 个互不重复的非负整数")
+        async with self.runtime.launch_lock:
+            if action in ("enroll", "adopt"):
+                results = guard.enroll(node_ids, adopt=action == "adopt")
+            elif action == "unenroll":
+                results = guard.unenroll(node_ids)
+            elif action == "reset_circuit":
+                results = guard.reset_circuit(node_ids)
+            elif action == "restore":
+                rows = await self.runtime.list2()
+                gate = self.ops.gate
+                maintenance_nodes = {entry.get("target") for entry in self.ops.entries.values()
+                                     if entry.get("mode") == "node_online"
+                                     and entry["state"] not in DONE and entry.get("installation") == self.ops._installation()}
+                results = []
+                for node in node_ids:
+                    if node in gate._regular or node in gate.members or node in maintenance_nodes or self.ops.host_locked:
+                        error = "实例有在途启动或维护占位，拒绝恢复"
+                    elif node not in rows:
+                        error = "运行列表中找不到实例，拒绝恢复"
+                    elif is_non_idle(rows[node]):
+                        error = "实例尚未停机，拒绝恢复"
+                    elif gate.state == "conflict" or gate.pending:
+                        error = "安装目录有未完成的维护恢复，拒绝恢复"
+                    else:
+                        try:
+                            guard.restore(node)
+                        except ConfigGuardError as exc:
+                            results.append({"node_id": node, "ok": False, "error_code": exc.error_code,
+                                            "error": exc.message})
+                        else:
+                            results.append({"node_id": node, "ok": True})
+                        continue
+                    results.append({"node_id": node, "ok": False, "error": error})
+            else:
+                raise ValueError("不支持的配置守护操作")
+        return {"results": results}
 
     async def _handle_vm_command(self, command: str, payload: dict[str, Any], node_id: int) -> dict[str, Any]:
         payload = self._prepare_screenshot_payload(command, payload, node_id)
@@ -2518,6 +2598,27 @@ class CoreAgent:
     def _cancel_signal_watches(self) -> None:
         for node_id in tuple(self._signal_watch_tasks):
             self._cancel_signal_watch(node_id)
+
+    def _on_config_guard_event(self, action: str, *, node_id: int, severity: str, message: str, detail: dict | None):
+        report = self.logger.error if severity == "critical" else self.logger.warning
+        report("配置守护 %s node_id=%s：%s", action, node_id, message)
+        websocket = self._active_websocket
+        if websocket is None:
+            return
+
+        async def send():
+            if self._active_websocket is websocket:
+                try:
+                    await self._send_json(websocket, {"type": "core.config_guard.event", "payload": {
+                        "action": action, "node_id": node_id, "severity": severity, "message": message,
+                        "detail": detail or {},
+                    }})
+                except (ConnectionClosed, OSError) as error:
+                    self.logger.warning("配置守护事件发送失败 node_id=%s：%s", node_id, error)
+
+        task = asyncio.create_task(send())
+        self._config_guard_event_tasks.add(task)
+        task.add_done_callback(self._config_guard_event_tasks.discard)
 
     async def _send_node_reboot_request(self, node_id: int, *, reason: str, detail: str = "") -> bool:
         if self.test_mode:

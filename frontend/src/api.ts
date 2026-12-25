@@ -78,6 +78,21 @@ export function isHttpStatusError(error: unknown, status: number): boolean {
   return error instanceof HttpStatusError && error.status === status;
 }
 
+export function formatHttpErrorMessage(error: unknown, fallback = "请求失败"): string {
+  if (error instanceof HttpStatusError) {
+    const detail = error.detail;
+    if (typeof detail === "string" && detail.trim()) return detail.trim();
+    if (detail && typeof detail === "object" && "message" in detail) {
+      const message = (detail as { message: unknown }).message;
+      if (typeof message === "string" && message.trim()) return message.trim();
+    }
+    if (error.message && !error.message.trim().startsWith("{")) return error.message.trim();
+    return `${fallback}（HTTP ${error.status}）`;
+  }
+  if (error instanceof Error && error.message.trim()) return error.message.trim();
+  return fallback;
+}
+
 function currentAuthToken(): string {
   return localStorage.getItem(AUTH_KEY) ?? localStorage.getItem(LEGACY_AUTH_KEY) ?? "";
 }

@@ -107,8 +107,9 @@ class OpsConfigTests(unittest.TestCase):
             self.assertEqual(public["ops"], cores_to_raw(cores)[0]["ops"])
             with patch("ldplayer2_core.remote_commands.PROJECT_ROOT", Path(tmp)):
                 registry = RemoteCoreRegistry(config=replace(app, cores=cores))
-            payload = registry.core_config_payload(core.id)
+            payload = registry.core_config_payload(core.id, capabilities={"vm_config_guard": True})
             self.assertNotIn("disk_compact_schedule", payload["ops"])
+            self.assertIs(payload["ops"]["vm_config_guard_enabled"], cores[0].ops.vm_config_guard_enabled)
             cache = Path(tmp) / "core_agent.json"
             cache.write_text(json.dumps(core_agent_config_to_raw(test_config())), encoding="utf-8")
             with patch("run_core_agent.LDPlayerCommandAPI"):

@@ -64,6 +64,15 @@ const OPERATIONAL_EVENT_TEMPLATES: Record<string, string> = {
   proxy_ddns_recovered: "核心 {core} DDNS 同步已恢复",
   proxy_ddns_source_revoked: "已从 Receiver {receiver} 撤销 DDNS 来源 {source}",
   proxy_gateway_restart_requested: "核心 {core} 已请求热重启代理网关",
+  node_config_guard_restored: "节点 {node} 配置已自动恢复",
+  node_config_guard_blocked_unmanaged: "节点 {node} 启动被配置守护拦截",
+  node_config_guard_restore_failed: "节点 {node} 配置恢复失败",
+  node_config_guard_circuit_open: "节点 {node} 配置守护已熔断",
+  ops_config_guard_enroll: "核心 {core} 配置守护已执行纳入监管",
+  ops_config_guard_adopt: "核心 {core} 配置守护已接纳新基线",
+  ops_config_guard_restore: "核心 {core} 配置守护已恢复基线",
+  ops_config_guard_unenroll: "核心 {core} 配置守护已移出监管",
+  ops_config_guard_reset_circuit: "核心 {core} 配置守护已解除熔断",
 };
 
 const KNOWN_ENGLISH_EVENT_MESSAGES: Record<string, string> = {
@@ -95,6 +104,10 @@ const NODE_TIMELINE_EVENT_TEMPLATES: Record<string, string> = {
   detection_detection_warned: "卡死检测警告节点 {node}",
   detection_detection_click: "卡死检测请求点击节点 {node}",
   detection_detection_error: "卡死检测失败",
+  core_config_guard_restored: "配置守护已恢复节点 {node} 配置",
+  core_config_guard_blocked_unmanaged: "配置守护拦截节点 {node} 启动",
+  core_config_guard_restore_failed: "配置守护恢复节点 {node} 失败",
+  core_config_guard_circuit_open: "节点 {node} 配置守护已熔断",
 };
 
 const EVENT_REASON_TEXT: Record<string, string> = {
@@ -107,6 +120,13 @@ const EVENT_REASON_TEXT: Record<string, string> = {
   detection_reboot: "卡死检测请求重启",
   detection_click: "卡死检测请求点击",
   active_task: "主动任务",
+  manual: "手动恢复",
+  semantic_drift: "配置漂移",
+  global_config_corrupt: "全局配置损坏",
+  unmanaged: "未纳管",
+  vm_uuid_mismatch: "实例已重建",
+  missing: "配置缺失",
+  corrupt: "配置损坏",
 };
 
 export function operationalEventDisplayText(
@@ -119,6 +139,22 @@ export function operationalEventDisplayText(
     text = withEventContext(formatEventTemplate("预期超时完成节点 {node}", {
       node: operationalEventNodeText(event),
     }), payload);
+  } else if (event.category === "node" && event.action === "config_guard_restored") {
+    const base = eventPayloadText(payload, "reason") === "manual"
+      ? `节点 ${operationalEventNodeText(event)} 配置已手动恢复`
+      : formatEventTemplate(OPERATIONAL_EVENT_TEMPLATES.node_config_guard_restored, {
+        node: operationalEventNodeText(event),
+      });
+    text = withEventContext(base, payload);
+  } else if (event.category === "node" && event.action === "config_guard_restore_failed") {
+    const base = formatEventTemplate(OPERATIONAL_EVENT_TEMPLATES.node_config_guard_restore_failed, {
+      node: operationalEventNodeText(event),
+    });
+    const detailText = event.message.trim();
+    text = withEventContext(
+      detailText && detailText !== base ? `${base}：${shortEventText(detailText)}` : base,
+      payload,
+    );
   } else {
     const template =
       (event.category === "node" && event.action === "screenshot" ? OPERATIONAL_EVENT_TEMPLATES.node_capture_request : undefined)
@@ -152,6 +188,7 @@ export function nodeEventSourceText(source: string): string {
   if (source === "scheduler") return "调度";
   if (source === "manual") return "手动";
   if (source === "detection") return "检测";
+  if (source === "core") return "核心";
   return source;
 }
 
@@ -170,6 +207,10 @@ export function nodeEventKindText(kind: string): string {
     detection_warned: "警告加分",
     detection_click: "检测点击",
     detection_error: "检测失败",
+    config_guard_restored: "配置已恢复",
+    config_guard_blocked_unmanaged: "配置守护拦截",
+    config_guard_restore_failed: "配置恢复失败",
+    config_guard_circuit_open: "配置守护熔断",
     error: "错误",
   }[kind] ?? kind;
 }
@@ -192,6 +233,20 @@ export function nodeTimelineEventDisplayText(event: NodeTimelineEvent): string {
   }
   if (event.source === "scheduler" && event.kind === "timeout_stop" && isExpectedTimeoutPayload(payload)) {
     return withEventContext(`预期超时完成节点 ${node}`, payload);
+  }
+  if (event.kind === "config_guard_restored") {
+    const base = eventPayloadText(payload, "reason") === "manual"
+      ? `配置守护已手动恢复节点 ${node} 配置`
+      : formatEventTemplate(NODE_TIMELINE_EVENT_TEMPLATES.core_config_guard_restored, { node });
+    return withEventContext(base, payload);
+  }
+  if (event.kind === "config_guard_restore_failed") {
+    const base = formatEventTemplate(NODE_TIMELINE_EVENT_TEMPLATES.core_config_guard_restore_failed, { node });
+    const detailText = event.message.trim();
+    return withEventContext(
+      detailText && detailText !== base ? `${base}：${shortEventText(detailText)}` : base,
+      payload,
+    );
   }
   const template = NODE_TIMELINE_EVENT_TEMPLATES[nodeTimelineEventTemplateKey(event)];
   if (template) {
@@ -335,6 +390,20 @@ function eventContextParts(payload: Record<string, unknown>, options: { includeE
   if (lateBySeconds !== null && lateBySeconds > 0) parts.push(`延迟 ${lateBySeconds} 秒`);
   if (payload.require_success === false) parts.push("不要求成功");
   if (reason) parts.push(`原因 ${EVENT_REASON_TEXT[reason] ?? reason}`);
+  const changedKeys = Array.isArray(payload.changed_keys)
+    ? payload.changed_keys.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+    : [];
+  if (changedKeys.length > 0) {
+    const preview = changedKeys.slice(0, 4).join("、");
+    parts.push(`变动 ${changedKeys.length} 项：${preview}${changedKeys.length > 4 ? "…" : ""}`);
+  }
+  if (Array.isArray(payload.succeeded_node_ids)) {
+    parts.push(`成功 ${payload.succeeded_node_ids.length} 项`);
+  }
+  const failedCount = eventPayloadNumber(payload, "failed_count");
+  if (failedCount !== null && (failedCount > 0 || Array.isArray(payload.succeeded_node_ids))) {
+    parts.push(`失败 ${failedCount} 项`);
+  }
   if (backupId) parts.push(`备份 ${backupId}`);
   if (options.includeError) {
     const error = eventPayloadText(payload, "error");

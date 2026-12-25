@@ -253,6 +253,9 @@ export const BOOT_FLOW_WARNING_MESSAGES: Record<BootFlowWarningCode, string> = {
 export const AFFINITY_MODE_LIVE_SAVE_HINT =
   "仅修改调优开关或亲和模式可免停机保存，对后续新启实例生效。";
 
+export const VM_CONFIG_GUARD_STRICT_HINT =
+  "严格模式下未纳管节点将被阻止启动，请先在「运维 → 模拟器优化」中纳入监管。";
+
 export function defaultPerformanceModeConfig(): PerformanceModeConfig {
   return {
     enabled: false,
@@ -701,6 +704,7 @@ export function defaultCoreOpsConfig(): CoreOpsConfig {
     launch_mode: "standard",
     hide_window_enabled: false,
     graceful_shutdown_enabled: false,
+    vm_config_guard_enabled: false,
     maintenance_concurrency: 4,
     performance_mode: defaultPerformanceModeConfig(),
     disk_compact_schedule: defaultDiskCompactScheduleConfig(),
@@ -743,6 +747,7 @@ export function normalizeCoreOps(raw?: Partial<CoreOpsConfig> | null): CoreOpsCo
     launch_mode: rawLaunchMode,
     hide_window_enabled: rawLaunchMode === "hidden",
     graceful_shutdown_enabled: Boolean(raw?.graceful_shutdown_enabled),
+    vm_config_guard_enabled: Boolean(raw?.vm_config_guard_enabled),
     maintenance_concurrency: typeof raw?.maintenance_concurrency === "number"
       ? raw.maintenance_concurrency
       : 4,
@@ -1626,4 +1631,103 @@ function validateNotificationSettings(errors: string[], config: AppSettingsConfi
 
 function emailAddressOk(value: string): boolean {
   return /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(value.trim());
+}
+
+export type SettingsDiffEntry = {
+  key: string;
+  label: string;
+  before: string;
+  after: string;
+};
+
+function formatDiffBool(value: unknown): string {
+  return value ? "开启" : "关闭";
+}
+
+function formatDiffScalar(value: unknown): string {
+  if (value === null || value === undefined || value === "") return "空";
+  if (typeof value === "boolean") return value ? "开启" : "关闭";
+  if (typeof value === "string" || typeof value === "number") return String(value);
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+export function formatSettingsDiffPathLabel(path: string): string {
+  const dottedCoreGuard = /^cores\.([^.]+)\.ops\.vm_config_guard_enabled$/.exec(path);
+  if (dottedCoreGuard) {
+    return `核心 ${dottedCoreGuard[1]} · 启动前配置守护（严格模式）`;
+  }
+  const indexedCoreGuard = /^cores\[(\d+)\]\.ops\.vm_config_guard_enabled$/.exec(path);
+  if (indexedCoreGuard) {
+    return `核心 #${Number(indexedCoreGuard[1]) + 1} · 启动前配置守护（严格模式）`;
+  }
+  return path;
+}
+
+export function formatSettingsDiffEntries(
+  changes: ReadonlyArray<{ path: string; before: unknown; after: unknown }>,
+): SettingsDiffEntry[] {
+  const entries: SettingsDiffEntry[] = [];
+  for (const change of changes) {
+    if (change.path === "cores" && Array.isArray(change.before) && Array.isArray(change.after)) {
+      const beforeById = new Map<string, Record<string, unknown>>();
+      const afterById = new Map<string, Record<string, unknown>>();
+      for (const item of change.before) {
+        if (isPlainRecord(item) && typeof item.id === "string") beforeById.set(item.id, item);
+      }
+      for (const item of change.after) {
+        if (isPlainRecord(item) && typeof item.id === "string") afterById.set(item.id, item);
+      }
+      let expandedGuardOnly = beforeById.size === afterById.size && beforeById.size > 0;
+      const guardEntries: SettingsDiffEntry[] = [];
+      let hasOtherCoreChange = false;
+      for (const [id, afterCore] of afterById) {
+        const beforeCore = beforeById.get(id);
+        if (!beforeCore) {
+          expandedGuardOnly = false;
+          continue;
+        }
+        const beforeOps = isPlainRecord(beforeCore.ops) ? beforeCore.ops : {};
+        const afterOps = isPlainRecord(afterCore.ops) ? afterCore.ops : {};
+        const beforeGuard = Boolean(beforeOps.vm_config_guard_enabled);
+        const afterGuard = Boolean(afterOps.vm_config_guard_enabled);
+        if (beforeGuard !== afterGuard) {
+          guardEntries.push({
+            key: `cores.${id}.ops.vm_config_guard_enabled`,
+            label: `核心 ${id} · 启动前配置守护（严格模式）`,
+            before: formatDiffBool(beforeGuard),
+            after: formatDiffBool(afterGuard),
+          });
+        }
+        const strippedBefore = { ...beforeCore, ops: { ...beforeOps, vm_config_guard_enabled: false } };
+        const strippedAfter = { ...afterCore, ops: { ...afterOps, vm_config_guard_enabled: false } };
+        if (JSON.stringify(strippedBefore) !== JSON.stringify(strippedAfter)) {
+          hasOtherCoreChange = true;
+        }
+      }
+      if (guardEntries.length > 0) {
+        entries.push(...guardEntries);
+        if (expandedGuardOnly && !hasOtherCoreChange) {
+          continue;
+        }
+        entries.push({
+          key: change.path,
+          label: "cores（其余核心字段变更）",
+          before: `${change.before.length} 个核心`,
+          after: `${change.after.length} 个核心`,
+        });
+        continue;
+      }
+    }
+    entries.push({
+      key: change.path,
+      label: formatSettingsDiffPathLabel(change.path),
+      before: formatDiffScalar(change.before),
+      after: formatDiffScalar(change.after),
+    });
+  }
+  return entries;
 }

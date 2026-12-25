@@ -23,6 +23,7 @@ import {
   fetchProxyCoreDetail,
   fetchProxyOverview,
   fetchRuntimeMetrics,
+  formatHttpErrorMessage,
   launchNode,
   previewProxyBindings,
   quitNode,
@@ -82,7 +83,27 @@ import { NodeRuntimeMetricsSection } from "./NodeRuntimeMetricsSection";
 import { ScreenshotHistoryPanel } from "./ScreenshotHistoryPanel";
 import { LivePreviewLightbox } from "./LivePreviewLightbox";
 import { OpsJobCreatorModal } from "../ops/OpsJobCreatorModal";
-import type { OpsCreatorMode } from "../ops/types";
+import { fetchConfigGuard, mutateConfigGuard } from "../ops/api";
+import {
+  ConfigGuardConfirmModal,
+  ConfigGuardDiffTable,
+  ConfigGuardStatusChip,
+  type ConfigGuardConfirmState,
+} from "../ops/ConfigGuardShared";
+import {
+  canAdoptConfigGuardItem,
+  canEnrollConfigGuardItem,
+  canResetCircuitConfigGuardItem,
+  canRestoreConfigGuardItem,
+  canUnenrollConfigGuardItem,
+  formatConfigGuardError,
+  formatConfigGuardFlags,
+  formatConfigGuardSpec,
+  resolveConfigGuardBannerMeta,
+  resolveConfigGuardReasonLabel,
+  summarizeConfigGuardActionResult,
+} from "../ops/logic";
+import type { OpsCreatorMode, VmConfigGuardAction, VmConfigGuardInspectResponse } from "../ops/types";
 import { nodeIdentity, syncWindowsFromNode } from "./utils";
 
 type NodeDetailTab = "overview" | "runtime" | "logs";
@@ -433,7 +454,7 @@ export function NodeModal({
       await action();
       onChanged();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "操作失败");
+      setError(formatHttpErrorMessage(err, "操作失败"));
     } finally {
       setBusy("");
     }
@@ -648,6 +669,13 @@ export function NodeModal({
               </section>
             ) : null}
 
+            <NodeConfigGuardSection
+              coreId={nodeCoreId}
+              nodeId={targetNodeId}
+              busy={busyFlag}
+              onChanged={onChanged}
+            />
+
             <section className="detail-kv-group detail-kv-group-full" aria-label="快捷维护">
               <div className="detail-kv-group-header">
                 <h3>快捷维护</h3>
@@ -814,6 +842,259 @@ export function NodeModal({
         document.body,
       )}
     </ModalShell>
+  );
+}
+
+function NodeConfigGuardSection({
+  coreId,
+  nodeId,
+  busy,
+  onChanged,
+}: {
+  coreId: string;
+  nodeId: number;
+  busy: boolean;
+  onChanged: () => void;
+}) {
+  const [inspect, setInspect] = useState<VmConfigGuardInspectResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [mutating, setMutating] = useState(false);
+  const [actionNotice, setActionNotice] = useState<{ tone: "success" | "warning" | "error"; text: string } | null>(null);
+  const [diffExpanded, setDiffExpanded] = useState(false);
+  const [confirmState, setConfirmState] = useState<ConfigGuardConfirmState | null>(null);
+  const mountedRef = useRef(true);
+  const requestRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      requestRef.current?.abort();
+    };
+  }, []);
+
+  async function loadSingle() {
+    requestRef.current?.abort();
+    const controller = new AbortController();
+    requestRef.current = controller;
+    setLoading(true);
+    setError("");
+    try {
+      const response = await fetchConfigGuard(coreId, nodeId, controller.signal);
+      if (!mountedRef.current || controller.signal.aborted) return;
+      setInspect(response);
+    } catch (err) {
+      if (!mountedRef.current || controller.signal.aborted) return;
+      setError(formatConfigGuardError(err, "inspect"));
+    } finally {
+      if (mountedRef.current && requestRef.current === controller) {
+        setLoading(false);
+      }
+    }
+  }
+
+  useEffect(() => {
+    setDiffExpanded(false);
+    setActionNotice(null);
+    setConfirmState(null);
+    void loadSingle();
+  }, [coreId, nodeId]);
+
+  async function runGuardAction(action: VmConfigGuardAction) {
+    if (mutating) return;
+    setMutating(true);
+    setActionNotice(null);
+    try {
+      const result = await mutateConfigGuard(coreId, { action, node_ids: [nodeId] });
+      if (!mountedRef.current) return;
+      const summary = summarizeConfigGuardActionResult(result);
+      setActionNotice({
+        tone: summary.tone,
+        text: summary.failures.length > 0
+          ? `${summary.text} ${summary.failures[0].reason}`
+          : summary.text,
+      });
+      setConfirmState(null);
+      setDiffExpanded(false);
+      await loadSingle();
+      onChanged();
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setConfirmState(null);
+      setActionNotice({ tone: "error", text: formatConfigGuardError(err, "action") });
+    } finally {
+      if (mountedRef.current) setMutating(false);
+    }
+  }
+
+  const item = inspect?.items.find((entry) => entry.node_id === nodeId) ?? null;
+  const bannerMeta = inspect ? resolveConfigGuardBannerMeta(inspect) : null;
+  const summary = item?.current_summary ?? item?.summary ?? null;
+  const specFlags = formatConfigGuardFlags(summary);
+  const canOperate = Boolean(inspect?.online && inspect?.supported && !busy && !mutating);
+  const showEnroll = item ? canEnrollConfigGuardItem(item) : false;
+  const showAdopt = item ? canAdoptConfigGuardItem(item) : false;
+  const showRestore = item ? canRestoreConfigGuardItem(item) : false;
+  const showReset = item ? canResetCircuitConfigGuardItem(item) : false;
+  const showUnenroll = item ? canUnenrollConfigGuardItem(item) : false;
+  const hasDiff = Boolean(item && item.diff && item.diff.length > 0);
+  const restoreCount = item?.restore_count ?? 0;
+
+  return (
+    <section className="detail-kv-group detail-kv-group-full tabular-nums" aria-label="配置守护">
+      <div className="detail-kv-group-header">
+        <h3>配置守护</h3>
+        <div className="node-cg-header-right">
+          {bannerMeta && (
+            <span className="node-cg-banner-label">
+              <span className={`sq ${bannerMeta.squareTone}`} aria-hidden="true" />
+              <span>{bannerMeta.label}</span>
+            </span>
+          )}
+          <button
+            className="inline-link-button"
+            type="button"
+            disabled={loading || mutating}
+            onClick={() => void loadSingle()}
+          >
+            {loading ? "扫描中…" : "刷新"}
+          </button>
+        </div>
+      </div>
+
+      {actionNotice && (
+        <div className={`node-cg-notice is-${actionNotice.tone}`} role={actionNotice.tone === "error" ? "alert" : "status"}>
+          {actionNotice.text}
+        </div>
+      )}
+
+      {error ? (
+        <div className="node-cg-inline-note is-error" role="alert">{error}</div>
+      ) : loading && !inspect ? (
+        <div className="node-cg-inline-note">正在检查实例配置基线…</div>
+      ) : inspect && !inspect.online ? (
+        <div className="node-cg-inline-note">Core 当前离线，暂无法校验配置基线。</div>
+      ) : inspect && !inspect.supported ? (
+        <div className="node-cg-inline-note">当前 Core 版本不支持实例配置守护。</div>
+      ) : !item ? (
+        <div className="node-cg-inline-note">未读取到该实例的配置守护状态。</div>
+      ) : (
+        <div className="node-cg-body">
+          <div className="node-cg-summary-row">
+            <ConfigGuardStatusChip status={item.status} />
+            <span className="mono node-cg-spec">
+              {formatConfigGuardSpec(summary)}
+              {specFlags.length > 0 ? ` · ${specFlags.join(" / ")}` : ""}
+            </span>
+            {restoreCount > 0 && (
+              <span className="node-cg-meta">
+                已恢复 {restoreCount} 次
+                {item.last_restore_reason ? ` · ${resolveConfigGuardReasonLabel(item.last_restore_reason)}` : ""}
+              </span>
+            )}
+            {item.status === "drifted" && typeof item.diff_count === "number" && (
+              <span className="node-cg-meta is-warn">{item.diff_count} 项语义差异</span>
+            )}
+          </div>
+
+          {item.error && (
+            <div className="node-cg-inline-note is-error">{item.error}</div>
+          )}
+          {item.warnings.length > 0 && (
+            <div className="node-cg-inline-note">{item.warnings.join("；")}</div>
+          )}
+
+          {(hasDiff || showEnroll || showAdopt || showRestore || showReset || showUnenroll) && (
+            <div className="node-cg-actions">
+              {hasDiff && (
+                <button
+                  className="ghost-button ops-row-btn"
+                  type="button"
+                  aria-expanded={diffExpanded}
+                  onClick={() => setDiffExpanded((open) => !open)}
+                >
+                  {diffExpanded ? "收起差异" : "查看差异"}
+                </button>
+              )}
+              {showEnroll && (
+                <button
+                  className="primary-button ops-row-btn"
+                  type="button"
+                  disabled={!canOperate}
+                  onClick={() => void runGuardAction("enroll")}
+                >
+                  {item.status === "vm_uuid_mismatch" ? "重新纳管" : "纳入监管"}
+                </button>
+              )}
+              {showAdopt && (
+                <button
+                  className="dark-button ops-row-btn"
+                  type="button"
+                  disabled={!canOperate}
+                  onClick={() => void runGuardAction("adopt")}
+                >
+                  接纳为新基线
+                </button>
+              )}
+              {showRestore && (
+                <button
+                  className="secondary-button ops-row-btn"
+                  type="button"
+                  disabled={!canOperate}
+                  onClick={() => setConfirmState({ action: "restore", items: [item] })}
+                >
+                  恢复基线
+                </button>
+              )}
+              {showReset && (
+                <button
+                  className="secondary-button ops-row-btn"
+                  type="button"
+                  disabled={!canOperate}
+                  onClick={() => void runGuardAction("reset_circuit")}
+                >
+                  解除熔断
+                </button>
+              )}
+              {showUnenroll && (
+                <button
+                  className="ghost-button ops-row-btn"
+                  type="button"
+                  disabled={!canOperate}
+                  onClick={() => setConfirmState({ action: "unenroll", items: [item] })}
+                >
+                  移出监管
+                </button>
+              )}
+            </div>
+          )}
+
+          {diffExpanded && (
+            <div className="node-cg-diff-wrap">
+              <ConfigGuardDiffTable
+                diff={item.diff}
+                diffCount={item.diff_count}
+                compact
+              />
+            </div>
+          )}
+        </div>
+      )}
+
+      {confirmState && createPortal(
+        <ConfigGuardConfirmModal
+          state={confirmState}
+          coreId={coreId}
+          busy={mutating}
+          onCancel={() => {
+            if (!mutating) setConfirmState(null);
+          }}
+          onConfirm={() => void runGuardAction(confirmState.action)}
+        />,
+        document.body,
+      )}
+    </section>
   );
 }
 

@@ -106,6 +106,21 @@ class ProxyGateway:
 
         return recover_json(self.data_dir / filename, parse)
 
+    def _read_restart_target_version(self) -> str | None:
+        if (self.data_dir / "code_update_pending.json").is_file():
+            for filename in ("desired_config.json", "desired_config.json.last-good"):
+                path = self.data_dir / filename
+                try:
+                    raw = load_json_object(path)
+                except (FileNotFoundError, OSError, ValueError):
+                    continue
+                version = raw.get("config_version")
+                if raw.get("core_id") == self.core_id and isinstance(version, str) and version:
+                    return version
+            return None
+        desired = self._read_config("desired_config.json")
+        return desired.config_version if desired is not None else None
+
     def _consume_restart_marker(self) -> tuple[dict | None, str | None]:
         path = self.data_dir / "apply_desired_restart.json"
         try:
@@ -307,11 +322,11 @@ class ProxyGateway:
                     raise ValueError("target_config_version must be a non-empty string")
                 if expected != self.instance_id:
                     raise ValueError("expected_instance_id does not match")
-                desired = await self._config_io(self._read_config, "desired_config.json")
-                if desired is None or target != desired.config_version:
+                desired_version = await self._config_io(self._read_restart_target_version)
+                if desired_version is None or target != desired_version:
                     raise ValueError("target_config_version does not match desired config")
                 await self._config_io(atomic_write_json, self.data_dir / "apply_desired_restart.json", {
-                    "target_config_version": desired.config_version, "requested_at": time.time(),
+                    "target_config_version": desired_version, "requested_at": time.time(),
                 })
                 self.exit_code = RESTART_EXIT_CODE
                 return {"ok": True, "accepted": True}

@@ -356,6 +356,15 @@ def proxy_references(proxy: ProxySettings) -> dict:
     return {"egresses": egresses, "receivers": receivers}
 
 
+def _gateway_receiver_payload(entry: ProxyReceiverConfig) -> dict:
+    raw = asdict(entry)
+    # Omit default "http" transport so an older running gateway can still parse desired_config.json
+    # and accept Web UI gateway.restart during a rolling upgrade.
+    if raw.get("transport") == "http":
+        raw.pop("transport", None)
+    return raw
+
+
 def build_core_gateway_payload(app_config: AppConfig, core_id: str, config_version: str) -> dict:
     proxy = app_config.proxy
     core = proxy.cores[core_id]
@@ -367,7 +376,7 @@ def build_core_gateway_payload(app_config: AppConfig, core_id: str, config_versi
     raw["direct_egresses"] = {entry["id"]: entry for entry in raw["direct_egresses"] if entry["id"] in direct}
     raw["socks5_egresses"] = {entry.id: asdict(entry) for entry in proxy.egresses if entry.id in socks}
     receiver_ids = {entry["receiver_id"] for entry in raw["socks5_egresses"].values()}
-    raw["receivers"] = {entry.id: asdict(entry) for entry in proxy.receivers if entry.id in receiver_ids}
+    raw["receivers"] = {entry.id: _gateway_receiver_payload(entry) for entry in proxy.receivers if entry.id in receiver_ids}
     return {**raw, "schema_version": proxy.schema_version, "core_id": core_id, "config_version": config_version}
 
 

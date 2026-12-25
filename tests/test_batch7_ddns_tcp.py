@@ -371,5 +371,81 @@ asyncio.run(run_api_async(config, int(sys.argv[1]), "ERROR"))
             await socks.close()
 
 
+class GatewayUpgradeCompatibilityTests(unittest.IsolatedAsyncioTestCase):
+    def test_gateway_payload_omits_default_http_transport_for_rolling_upgrade(self):
+        from dataclasses import replace
+        from ldplayer2_core.proxy_config import (
+            ProxyEgressConfig, ProxyReceiverConfig, ProxySettings, ProxySlotBindingConfig,
+            CoreProxyConfig, build_core_gateway_payload, gateway_config_version,
+        )
+        from ss2socks5.config import DDNSConfig, MonitorConfig, ProxyDefaults, RequestFilterConfig, ShadowsocksConfig
+        from tests.helpers import make_config
+
+        with tempfile.TemporaryDirectory() as td:
+            base = make_config(str(Path(td) / "metrics.sqlite3"))
+            core_id = base.cores[0].id
+            egress = ProxyEgressConfig(id="eg1", name="E1", host="198.51.100.10", port=1080, receiver_id="rx1")
+            core_proxy = CoreProxyConfig(
+                enabled=True, source_id="src1", allocation_strategy="fixed_slot_with_fallback",
+                shadowsocks=ShadowsocksConfig(
+                    listen_host="127.0.0.1", listen_port_start=8388, listen_port_end=8388,
+                    method="chacha20-ietf-poly1305", password="pw",
+                ),
+                direct_egresses=(),
+                slots=(ProxySlotBindingConfig(slot_id="s1", egress_type="socks5", egress_id="eg1"),),
+                slot_overrides={}, proxy_defaults=ProxyDefaults(), request_filter=RequestFilterConfig(),
+                monitor=MonitorConfig(), ddns=DDNSConfig(), node_ports={},
+            )
+            http_cfg = replace(base, proxy=ProxySettings(
+                egresses=(egress,),
+                receivers=(ProxyReceiverConfig(id="rx1", name="R1", host="198.51.100.10", transport="http"),),
+                cores={core_id: core_proxy},
+            ))
+            tcp_cfg = replace(base, proxy=ProxySettings(
+                egresses=(egress,),
+                receivers=(ProxyReceiverConfig(id="rx1", name="R1", host="198.51.100.10", transport="tcp"),),
+                cores={core_id: core_proxy},
+            ))
+            http_payload = build_core_gateway_payload(http_cfg, core_id, "v-http")
+            tcp_payload = build_core_gateway_payload(tcp_cfg, core_id, "v-tcp")
+            self.assertNotIn("transport", http_payload["receivers"]["rx1"])
+            self.assertEqual(tcp_payload["receivers"]["rx1"]["transport"], "tcp")
+            self.assertEqual(parse_gateway_config(http_payload).receivers["rx1"].transport, "http")
+            self.assertEqual(parse_gateway_config(tcp_payload).receivers["rx1"].transport, "tcp")
+            self.assertNotEqual(gateway_config_version(http_payload), gateway_config_version(tcp_payload))
+
+    async def test_gateway_restart_accepts_newer_schema_desired_config_when_code_update_pending(self):
+        from ss2socks5.gateway import ProxyGateway, RESTART_EXIT_CODE
+
+        with tempfile.TemporaryDirectory() as directory:
+            data_dir = Path(directory)
+            desired_raw = {
+                "schema_version": 1, "core_id": "core", "source_id": "src", "config_version": "v-future",
+                "enabled": False, "shadowsocks": {"listen_port_start": 8388},
+                "receivers": {"rx": {"host": "receiver.example", "future_field": "v2"}},
+            }
+            (data_dir / "desired_config.json").write_text(json.dumps(desired_raw), encoding="utf-8")
+            (data_dir / "desired_config.json.last-good").write_text(json.dumps(desired_raw), encoding="utf-8")
+
+            gateway = ProxyGateway("core", data_dir)
+            try:
+                with self.assertRaises(ValueError):
+                    await gateway._dispatch("gateway.restart", {
+                        "expected_instance_id": gateway.instance_id, "target_config_version": "v-future",
+                    })
+                # Restore desired_config.json after strict rejection and mark code_update_pending.json
+                (data_dir / "desired_config.json").write_text(json.dumps(desired_raw), encoding="utf-8")
+                (data_dir / "code_update_pending.json").write_text('{"changed_at": 1.0}', encoding="utf-8")
+                response = await gateway._dispatch("gateway.restart", {
+                    "expected_instance_id": gateway.instance_id, "target_config_version": "v-future",
+                })
+                self.assertEqual(response, {"ok": True, "accepted": True})
+                self.assertEqual(gateway.exit_code, RESTART_EXIT_CODE)
+                marker = json.loads((data_dir / "apply_desired_restart.json").read_text(encoding="utf-8"))
+                self.assertEqual(marker["target_config_version"], "v-future")
+            finally:
+                await gateway.close()
+
+
 if __name__ == "__main__":
     unittest.main()

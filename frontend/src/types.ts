@@ -142,6 +142,8 @@ export type ConsoleSettingsConfig = {
   script_trace_completed_enabled?: boolean;
   script_trace_completed_retention_days?: number;
   script_trace_completed_max_mb?: number;
+  script_trace_capture_max_kb?: number;
+  script_trace_live_max_kb?: number;
   backend_auto_restart_enabled: boolean;
   core_auto_restart_enabled: boolean;
   auto_restart_debounce_seconds: number;
@@ -289,6 +291,10 @@ export type RuntimeSettingsConfig = {
   random_sleep_base_seconds: number;
   random_sleep_extra_seconds: number;
   min_screenshot_bytes: number;
+  max_auto_reboots_per_run?: number;
+  host_memory_guard_min_avail_mib?: number;
+  host_memory_guard_resume_hysteresis_mib?: number;
+  host_memory_guard_per_vm_reserve_mib?: number;
 };
 
 export type NotificationEmailConfig = {
@@ -1668,6 +1674,17 @@ export type SchedulerPreviewNode = {
   detail?: string;
 };
 
+export type HostMemoryGuardCoreStatus = {
+  paused: boolean;
+  stale: boolean;
+  phys_avail_mib: number | null;
+  pending_reserve_mib: number;
+  effective_avail_mib: number | null;
+  min_avail_mib: number;
+  resume_avail_mib: number;
+  per_vm_reserve_mib: number;
+};
+
 export type SchedulerPreview = {
   ok: boolean;
   generated_at: string;
@@ -1682,6 +1699,7 @@ export type SchedulerPreview = {
   launch_queue: string[];
   eligible_nodes: SchedulerPreviewNode[];
   blocked_nodes: SchedulerPreviewNode[];
+  memory_pressure_cores?: Record<string, HostMemoryGuardCoreStatus>;
   notes: string[];
 };
 

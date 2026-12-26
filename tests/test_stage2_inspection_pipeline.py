@@ -1,0 +1,681 @@
+from __future__ import annotations
+
+import asyncio
+from collections import Counter
+from dataclasses import replace
+from datetime import datetime, timedelta
+from pathlib import Path
+import struct
+import tempfile
+from threading import Event
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
+import numpy as np
+
+from ldplayer2_core.guest_memory import GUEST_MEMORY_SAMPLE_CMD
+from ldplayer2_core.live_capture import AdbRawCaptureError, AdbRawScreencapCapturer
+from ldplayer2_core.remote_commands import RemoteCommandAPI
+from ldplayer2_core.sqlite_helpers import flush_sqlite_background_writes
+from ldplayer2_core.supervision import SubsystemSupervisor
+from ldplayer2_core.task_center import TaskCenter
+from run_core_agent import CoreAgent, _CaptureCommandQueue, async_run_exec
+from tests.helpers import FakeCommands, frozen_datetime, make_config
+from tests.test_core_agent_logging import BlockingWebSocket, FakeConnectContext, FakeWebSocket
+from tests.test_core_agent_test_mode import test_config
+
+
+class TaskCenterInspectionTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        config = make_config(str(folder / "metrics.sqlite"))
+        self.commands = FakeCommands(config)
+        self.commands.paths = config.paths
+        self.commands.registry = SimpleNamespace(connections={"default": object(), "other": object()})
+        nodes = tuple(replace(config.nodes[0], core_id=core_id, node_id=i, id=offset + i)
+                      for core_id, offset in (("default", 0), ("other", 100)) for i in range(1, 15))
+        self.center = TaskCenter(commands=self.commands, config=replace(config, nodes=nodes))
+        self.center._save_runtime_snapshot = Mock()
+        self.center.metrics.record_screenshot = Mock()
+        self.center.metrics.record_detection_event = Mock()
+        self.now = datetime(2026, 5, 21, 12, 0, 56)
+        self.windows = self.center.get_active_windows(self.now)
+        self.center.get_active_windows = Mock(return_value=self.windows)
+        self.node = self.center.nodes["default:1"]
+        self.node.status = True
+        self.node.run_require_success = True
+        self.node.last_screen_time = self.now - timedelta(seconds=59)
+        self.center.admission.regular_slots = Mock(return_value=1)
+
+    async def asyncTearDown(self):
+        await asyncio.gather(*(actor.stop() for actor in self.center.actors.values()))
+        flush_sqlite_background_writes()
+
+    async def test_dynamic_sleep_layers_exclude_offline_and_replan_interrupts(self):
+        compute = self.center._compute_running_loop_sleep_seconds
+        self.assertEqual(compute(self.windows, self.now), 8)
+        self.node.death_time = self.now + timedelta(seconds=1)
+        self.assertEqual(compute(self.windows, self.now), 2)
+        self.node.death_time = None
+        near_end = replace(self.windows[0], window=replace(self.windows[0].window, end="12:01"))
+        self.assertEqual(compute((near_end,), self.now), 4)
+        self.node.status = False
+        self.node.core_auto_reboot_backoff_until = self.now + timedelta(seconds=3)
+        self.assertEqual(compute(self.windows, self.now), 3.5)
+        self.center.admission.regular_slots.return_value = 0
+        self.assertEqual(compute(self.windows, self.now), 60)
+        self.node.status = True
+        self.node.death_time = self.now + timedelta(seconds=1)
+        connection = self.commands.registry.connections.pop("default")
+        self.assertEqual(compute(self.windows, self.now), 60)
+        self.commands.registry.connections["default"] = connection
+        self.center.runtime = replace(self.center.runtime, loop_interval_seconds=1)
+        self.assertEqual(compute(self.windows, self.now), 1)
+        self.node.death_time = None
+        self.assertEqual(compute(self.windows, self.now), 1)
+
+        wait = asyncio.create_task(self.center._sleep(60))
+        await asyncio.sleep(0)
+        self.center.replan_event.set()
+        self.assertTrue(await asyncio.wait_for(wait, 1))
+
+    async def test_rejected_and_raised_inspections_back_off_until_reconnect_or_reset(self):
+        other = self.center.nodes["default:2"]
+        for node in (self.node, other):
+            node.status = True
+            node.last_screen_time = datetime.now() - timedelta(minutes=2)
+        self.center.actors[self.node.key].ask = AsyncMock(side_effect=OSError("remote capture failed"))
+        self.center.actors[other.key].ask = AsyncMock(return_value=SimpleNamespace(accepted=False))
+        started = datetime.now()
+        await self.center._inspect_due_nodes(self.windows, self.center._window_occurrences(self.windows))
+        self.assertEqual(set(self.center._screenshot_retry_after), {self.node.key, other.key})
+        for node in (self.node, other):
+            self.assertFalse(self.center._should_request_status_screenshot(node))
+            self.assertGreaterEqual(self.center._screenshot_retry_after[node.key], started + timedelta(seconds=30))
+        self.assertGreaterEqual(self.center._compute_running_loop_sleep_seconds((), started), 30)
+        self.commands.registry.connections["default"] = object()
+        await self.center.reconcile_node_tombstones()
+        self.assertTrue(self.center._should_request_status_screenshot(self.node))
+        self.assertNotIn(self.node.key, self.center._screenshot_retry_after)
+        self.assertTrue(self.center.replan_event.is_set())
+        self.assertNotIn(other.key, self.center._screenshot_retry_after)
+        self.center._screenshot_retry_after[self.node.key] = started + timedelta(seconds=30)
+        self.center._reset_runtime_tracking()
+        self.assertFalse(self.center._screenshot_retry_after)
+
+    async def test_failed_timeout_quit_waits_for_retry_deadline_and_clears_on_confirmation(self):
+        self.node.last_screen_time = None
+        self.node.death_time = self.now - timedelta(seconds=1)
+        actor = self.center.actors[self.node.key]
+        self.commands.quit = AsyncMock(side_effect=[OSError("quit failed"), None])
+
+        async def sweep():
+            await self.center._evaluate_node_status(
+                self.node, self.windows[0], progress_window=self.windows[0],
+                expected_state_version=actor.state_version, running_by_core=None, sampled_at=self.now,
+            )
+
+        with (patch("ldplayer2_core.task_center.datetime", frozen_datetime(self.now)),
+              patch("ldplayer2_core.node._node_sleep", new_callable=AsyncMock)):
+            with self.assertRaisesRegex(OSError, "quit failed"):
+                await sweep()
+            self.assertTrue(self.node.status)
+            self.assertEqual(self.center._compute_running_loop_sleep_seconds(self.windows, self.now), 30)
+            await sweep()
+            self.commands.quit.assert_awaited_once()
+
+        retry_at = self.now + timedelta(seconds=30)
+        with (patch("ldplayer2_core.task_center.datetime", frozen_datetime(retry_at)),
+              patch("ldplayer2_core.node._node_sleep", new_callable=AsyncMock)):
+            await sweep()
+        self.assertFalse(self.node.status)
+        self.assertEqual(self.commands.quit.await_count, 2)
+        self.assertNotIn(self.node.key, self.center._timeout_quit_retry_after)
+
+    async def test_backoff_wakeup_requires_target_core_slot_and_handles_just_expired_backoff(self):
+        self.node.status = False
+        self.node.core_auto_reboot_backoff_until = self.now + timedelta(seconds=1)
+        del self.center.admission.regular_slots  # Use real Core memory/capacity decisions for this case.
+        admission = self.center.admission
+        version = admission.begin_sample()
+        for core, connection in self.commands.registry.connections.items():
+            admission.record_sample(core, connection, version, [])
+        admission.record_host_memory("default", self.commands.registry.connections["default"], {"phys_avail_mib": 1})
+        self.assertGreater(admission.regular_slots("other"), 0)
+        self.assertEqual(admission.regular_slots("default"), 0)
+        compute = self.center._compute_running_loop_sleep_seconds
+        self.assertEqual(compute(self.windows, self.now), 60)
+        admission.record_host_memory("default", self.commands.registry.connections["default"], {"phys_avail_mib": 16384})
+        self.assertGreater(admission.regular_slots("default"), 0)
+        self.assertEqual(compute(self.windows, self.now), 2)
+        self.assertEqual(compute(self.windows, self.now + timedelta(seconds=2)), 2)
+
+    async def test_cores_overlap_with_three_slots_and_twelve_oldest_per_round(self):
+        started: list[str] = []
+        active = Counter()
+        full = asyncio.Event()
+        release = asyncio.Event()
+        for node in self.center.nodes.values():
+            node.status = True
+            node.last_screen_time = datetime.now() - timedelta(minutes=5, seconds=node.node_id // 2)
+
+            async def ask(_event, *, can_dispatch, defer_snapshot, expected_state_version, inspect, node=node):
+                self.assertTrue(can_dispatch())
+                self.assertTrue(defer_snapshot and inspect)
+                self.assertEqual(expected_state_version, self.center.actors[node.key].state_version)
+                active[node.core_id] += 1
+                self.assertLessEqual(active[node.core_id], 3)
+                started.append(node.key)
+                if len(started) == 6:
+                    full.set()
+                await release.wait()
+                active[node.core_id] -= 1
+                node.last_screen_time = datetime.now()
+                return SimpleNamespace(accepted=True)
+
+            self.center.actors[node.key].ask = ask
+        before = {key: self.center.nodes[key].last_screen_time for key in self.center.indexes}
+        occurrences = self.center._window_occurrences(self.windows)
+        batch = asyncio.create_task(self.center._inspect_due_nodes(self.windows, occurrences))
+        try:
+            await asyncio.wait_for(full.wait(), 2)
+            self.assertEqual(active, {"default": 3, "other": 3})
+        finally:
+            release.set()
+            await asyncio.wait_for(batch, 2)
+        for core_id in ("default", "other"):
+            expected = sorted((key for key in before if key.startswith(core_id + ":")), key=before.get)
+            self.assertEqual([key for key in started if key.startswith(core_id + ":")], expected[:12])
+        self.center._save_runtime_snapshot.assert_called_once()
+
+    async def test_window_change_stops_queued_inspections(self):
+        waiters = []
+        full = asyncio.Event()
+        for node in self.center.nodes.values():
+            node.status = True
+            node.last_screen_time = datetime.now() - timedelta(minutes=5)
+
+            async def ask(_event, *, can_dispatch, **_kwargs):
+                waiters.append(can_dispatch)
+                if len(waiters) == 6:
+                    full.set()
+                await full.wait()
+                self.center.get_active_windows.return_value = ()
+                self.assertFalse(can_dispatch())
+                return SimpleNamespace(accepted=False)
+
+            self.center.actors[node.key].ask = ask
+        await asyncio.wait_for(self.center._inspect_due_nodes(self.windows, self.center._window_occurrences(self.windows)), 2)
+        self.assertEqual(len(waiters), 6)
+
+    async def test_no_match_merges_snapshot_and_match_saves_before_preview(self):
+        self.node.last_screen_time = datetime.now() - timedelta(minutes=2)
+        self.node.screenshot_before = "1_1"
+        self.node.screenshot_warn = 0
+        self.commands.screenshot_result = {"moved": True, "actions": []}
+        await self.center._inspect_due_nodes(self.windows, self.center._window_occurrences(self.windows))
+        self.center._save_runtime_snapshot.assert_called_once()
+
+        self.center._save_runtime_snapshot.reset_mock()
+        self.commands.screenshot_result = {"moved": True, "actions": [{"type": "reboot", "rule_id": "test"}]}
+
+        async def publish(*_args, **_kwargs):
+            self.center._save_runtime_snapshot.assert_called_once()
+            self.assertTrue(self.node.need_reboot)
+
+        self.center._publish_detection_preview = AsyncMock(side_effect=publish)
+        await self.center._capture_and_inspect_screen(self.node, "1_3", defer_snapshot=True)
+        self.center._publish_detection_preview.assert_awaited_once()
+        self.center._save_runtime_snapshot.assert_called_once()
+
+    async def test_sort_window_skips_hidden_and_headless_cores(self):
+        core = self.commands.config.cores[0]
+        cores = tuple(replace(core, id=mode, ops=replace(core.ops, launch_mode=mode))
+                      for mode in ("standard", "hidden", "headless"))
+        registry = SimpleNamespace(
+            config=replace(self.commands.config, cores=cores), connections={},
+            production_connected_cores=lambda: [{"core_id": c.id} for c in cores],
+        )
+        commands = RemoteCommandAPI(registry)
+        commands._request_output = AsyncMock(return_value="sorted")
+        self.assertEqual(await commands.sort_window(), "sorted")
+        self.assertIsNone(await commands.sort_window("headless"))
+        commands._request_output.assert_awaited_once_with("standard", "sort_window")
+
+
+class CoreInspectionTests(unittest.IsolatedAsyncioTestCase):
+    def agent(self, *, test_mode=True, raw=None, patrol=False):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        config = test_config()
+        config = replace(config, paths=replace(config.paths, temp_folder=str(root)), ops=replace(
+            config.ops, memory_pressure_patrol_enabled=patrol,
+            boot_flow=replace(config.ops.boot_flow, executor_package="com.example.executor"),
+        ))
+        agent = CoreAgent(config, config_path=root / "core_agent.json", test_mode=test_mode, raw_live_capturer=raw)
+        self.addCleanup(agent.close)
+        return agent
+
+    @staticmethod
+    async def enqueue(agent, queue, name, node, command="screenshot_inspect"):
+        await agent._enqueue_command(queue, {
+            "request_id": name, "idempotency_key": name, "command": command,
+            "payload": {"node_id": node, "screenshot_name": f"{node}_1"},
+        })
+
+    async def test_direct_and_supervised_workers_overlap_io_but_serialize_encode(self):
+        for supervised in (False, True):
+            with self.subTest(supervised=supervised):
+                at_capture, release_capture, sent = asyncio.Event(), asyncio.Event(), asyncio.Event()
+                release_encode, encoding = Event(), Event()
+                raw_calls, encoded = [], []
+                data = struct.pack("<III", 2, 2, 3) + bytes(12)
+
+                async def capture(node):
+                    raw_calls.append(node)
+                    if len(raw_calls) == 3:
+                        at_capture.set()
+                    await release_capture.wait()
+                    return data
+
+                def encode(view, _format):
+                    encoded.append(view)
+                    encoding.set()
+                    if not release_encode.wait(3):
+                        raise TimeoutError("test did not release the encoder")
+                    return view
+
+                agent = self.agent(raw=SimpleNamespace(capture_raw=capture))
+                agent.host_shm_capturer = Mock()
+                if supervised:
+                    agent._control_supervisor = SubsystemSupervisor(agent._redact)
+                    agent._control_supervisor.register("control_connection")
+                socket = BlockingWebSocket()
+
+                async def reader(_ws, _commands, _proxy, capture_queue, _query):
+                    for node in (1, 2, 3):
+                        await self.enqueue(agent, capture_queue, str(node), node)
+                    await sent.wait()
+
+                async def command(_command, payload):
+                    return await agent._screenshot_inspect(payload["node_id"], payload)
+
+                agent._handle_command = command
+                agent._websocket_reader = reader
+                agent._apply_config_message = AsyncMock()
+                with (patch("run_core_agent.websockets.connect", return_value=FakeConnectContext(socket)),
+                      patch("run_core_agent.raw_view_to_bgr", side_effect=encode)):
+                    running = asyncio.create_task(agent._run_once())
+                    try:
+                        await asyncio.wait_for(at_capture.wait(), 2)
+                        self.assertEqual(raw_calls, [1, 2, 3])
+                        self.assertFalse(agent._encode_lock.locked())
+                        release_capture.set()
+                        self.assertTrue(await asyncio.to_thread(encoding.wait, 2))
+                        await asyncio.sleep(0.04)
+                        self.assertEqual(len(encoded), 1)
+                        release_encode.set()
+                        async with asyncio.timeout(2):
+                            while sum(item["type"] == "command.result" for item in socket.sent) != 3:
+                                await asyncio.sleep(0.001)
+                    finally:
+                        release_capture.set()
+                        release_encode.set()
+                        sent.set()
+                        await asyncio.wait_for(running, 3)
+                self.assertEqual(len(encoded), 3)
+                self.assertFalse(agent._pending_commands)
+                agent.host_shm_capturer.release_all.assert_called_once_with()
+
+    async def test_same_node_serializes_and_live_limits_inspection_with_preview_priority(self):
+        agent, socket = self.agent(), FakeWebSocket()
+        queue = _CaptureCommandQueue(64)
+        agent._live_stream_task = asyncio.create_task(asyncio.Event().wait())
+        self.addAsyncCleanup(self.cancel, agent._live_stream_task)
+        started: asyncio.Queue[tuple[str, int]] = asyncio.Queue()
+        release = {i: asyncio.Event() for i in (1, 2, 3)}
+
+        async def handle(command, payload):
+            node = payload["node_id"]
+            started.put_nowait((command, node))
+            await release[node].wait()
+            return {}
+
+        agent._handle_command = handle
+        await self.enqueue(agent, queue, "card", 3, "capture_preview")
+        await self.enqueue(agent, queue, "live-same-node", 1, "capture_live_preview")
+        await self.enqueue(agent, queue, "inspect-a", 1)
+        await self.enqueue(agent, queue, "inspect-b", 2)
+        await self.enqueue(agent, queue, "live-other", 3, "capture_live_preview")
+        await agent._enqueue_command(queue, None)
+        worker = asyncio.create_task(agent._capture_command_worker(socket, queue))
+        self.addAsyncCleanup(self.cancel, worker)
+        self.assertEqual(await asyncio.wait_for(started.get(), 1), ("screenshot_inspect", 1))
+        self.assertEqual(await asyncio.wait_for(started.get(), 1), ("capture_live_preview", 3))
+        self.assertTrue(started.empty())
+        release[1].set()
+        self.assertEqual(await asyncio.wait_for(started.get(), 1), ("screenshot_inspect", 2))
+        self.assertTrue(started.empty())
+        release[3].set()
+        self.assertEqual(await asyncio.wait_for(started.get(), 1), ("capture_live_preview", 1))
+        self.assertEqual(await asyncio.wait_for(started.get(), 1), ("capture_preview", 3))
+        release[2].set()
+        await asyncio.wait_for(worker, 2)
+        self.assertFalse(agent._pending_commands)
+
+    async def test_jpeg_live_capture_serializes_with_same_node_inspection_only(self):
+        entered: asyncio.Queue[int] = asyncio.Queue()
+        release_live = asyncio.Event()
+        data = struct.pack("<III", 2, 2, 3) + bytes(12)
+
+        async def capture(node_id):
+            entered.put_nowait(node_id)
+            if node_id == 1 and not release_live.is_set():
+                await release_live.wait()
+            return data
+
+        agent = self.agent(raw=SimpleNamespace(capture_raw=capture))
+        live = asyncio.create_task(agent._send_live_frames(AsyncMock(), 1, 32, 75, "core", 0.2, {}))
+        self.addAsyncCleanup(self.cancel, live)
+        self.assertEqual(await asyncio.wait_for(entered.get(), 1), 1)
+        same = asyncio.create_task(agent._screenshot_inspect(1, {"screenshot_name": "1_now"}))
+        self.addAsyncCleanup(self.cancel, same)
+        other = asyncio.create_task(agent._screenshot_inspect(2, {"screenshot_name": "2_now"}))
+        self.addAsyncCleanup(self.cancel, other)
+        self.assertEqual(await asyncio.wait_for(entered.get(), 1), 2)
+        self.assertEqual((await asyncio.wait_for(other, 1))["capture_mode"], "raw")
+        self.assertTrue(entered.empty())
+        self.assertFalse(same.done())
+        release_live.set()
+        self.assertEqual(await asyncio.wait_for(entered.get(), 1), 1)
+        self.assertEqual((await asyncio.wait_for(same, 1))["capture_mode"], "raw")
+
+    async def test_cancelled_fallback_png_move_holds_shared_gate_until_thread_finishes(self):
+        agent = self.agent()
+        agent.raw_live_capturer = None
+        agent.commands.screencap_to_shared_pictures = AsyncMock(return_value="captured")
+        moving, release_move = asyncio.Event(), Event()
+        order = []
+        loop = asyncio.get_running_loop()
+
+        def move_in_thread():
+            loop.call_soon_threadsafe(moving.set)
+            if not release_move.wait(3):
+                raise TimeoutError("test did not release the screenshot move")
+            order.append("move finished")
+            return True
+
+        async def move(_name):
+            return await asyncio.to_thread(move_in_thread)
+
+        async def delete():
+            order.append("delete entered")
+
+        agent.commands.move_shared_screenshot_to_temp = move
+        agent.commands.delete_all_temp_files = AsyncMock(side_effect=delete)
+        inspect = asyncio.create_task(agent._screenshot_inspect(1, {"screenshot_name": "1_now"}))
+        self.addAsyncCleanup(self.cancel, inspect)
+        try:
+            await asyncio.wait_for(moving.wait(), 1)
+            inspect.cancel()
+            deletion = asyncio.create_task(agent._handle_vm_command("delete_all_temp_files", {}, 0))
+            self.addAsyncCleanup(self.cancel, deletion)
+            await asyncio.sleep(0)
+            self.assertFalse(inspect.done())
+            agent.commands.delete_all_temp_files.assert_not_awaited()
+        finally:
+            release_move.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(inspect, 1)
+        await asyncio.wait_for(deletion, 1)
+        self.assertEqual(order, ["move finished", "delete entered"])
+
+    async def test_queue_capacity_deferred_limit_and_supervised_worker_cancellation(self):
+        agent, socket = self.agent(), FakeWebSocket()
+        agent._connection_supervisor = SubsystemSupervisor(agent._redact)
+        progress = agent._connection_supervisor.register("capture_command_worker")
+        queue = _CaptureCommandQueue(64)
+        entered, cancelled = set(), set()
+
+        async def handle(_command, payload):
+            node = payload["node_id"]
+            entered.add(node)
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.add(node)
+
+        agent._handle_command = handle
+        await self.enqueue(agent, queue, "first", 1)
+        for i in range(8):
+            await self.enqueue(agent, queue, f"deferred-{i}", 1)
+        worker = asyncio.create_task(agent._capture_command_worker(socket, queue))
+        self.addAsyncCleanup(self.cancel, worker)
+        async with asyncio.timeout(2):
+            while progress.queue_depth != 8 or entered != {1}:
+                await asyncio.sleep(0.001)
+        for node in (2, 3, 4):
+            await self.enqueue(agent, queue, f"active-{node}", node, "capture_preview" if node == 4 else "screenshot_inspect")
+        async with asyncio.timeout(2):
+            while len(entered) != 4:
+                await asyncio.sleep(0.001)
+        for i in range(64):
+            await self.enqueue(agent, queue, f"queued-{i}", 5)
+        await asyncio.sleep(0)
+        self.assertEqual(queue.qsize(), 64)
+        with self.assertRaises(asyncio.QueueFull):
+            await self.enqueue(agent, queue, "overflow", 5)
+        await self.cancel(worker)
+        self.assertEqual(cancelled, entered)
+        self.assertEqual(len(socket.sent), 12)
+        self.assertTrue(all(message["error"] == "command worker restarted" for message in socket.sent))
+        self.assertEqual(set(agent._pending_commands), {f"idempotency:queued-{i}" for i in range(64)})
+        self.assertEqual(queue.qsize(), 64)
+
+    @staticmethod
+    async def cancel(task):
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    async def test_exclusive_gate_waits_for_reader_and_cancellation_unblocks_readers(self):
+        agent = self.agent()
+        gate = agent._capture_gate
+        writer_entered, reader_entered, release_writer = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def writer():
+            async with gate.exclusive():
+                writer_entered.set()
+                await release_writer.wait()
+
+        async def reader():
+            async with gate.shared():
+                reader_entered.set()
+
+        async with gate.shared():
+            blocked = asyncio.create_task(writer())
+            await asyncio.sleep(0)
+            second_reader = asyncio.create_task(reader())
+            await asyncio.sleep(0)
+            self.assertFalse(writer_entered.is_set() or reader_entered.is_set())
+            await self.cancel(blocked)
+            await asyncio.wait_for(second_reader, 1)
+            self.assertTrue(reader_entered.is_set())
+            blocked = asyncio.create_task(writer())
+            self.addAsyncCleanup(self.cancel, blocked)
+            await asyncio.sleep(0)
+            self.assertFalse(writer_entered.is_set())
+        await asyncio.wait_for(writer_entered.wait(), 1)
+        release_writer.set()
+        await asyncio.wait_for(blocked, 1)
+
+    async def test_node_retirement_discards_detection_and_does_not_refill_frame_cache(self):
+        agent = self.agent()
+        raw = np.zeros((2, 2, 3), dtype=np.uint8)
+        agent._try_capture_raw = AsyncMock(return_value=((raw, 12), "raw"))
+        agent._inspect_frame_cache[1] = ("1_before", raw, 12, "then")
+        detection_entered, release = asyncio.Event(), asyncio.Event()
+        action = {"type": "reboot", "rule_id": "detected"}
+
+        async def encode(*_args):
+            detection_entered.set()
+            await release.wait()
+            return {"status": "matched", "actions": [action], "matches": [action],
+                    "matched_action": "reboot", "matched_rule_id": "detected"}
+
+        agent._encode_capture = encode
+        inspect = asyncio.create_task(agent._screenshot_inspect(
+            1, {"screenshot_name": "1_now", "previous_screenshot_name": "1_before", "detection": {}},
+        ))
+        self.addAsyncCleanup(self.cancel, inspect)
+        await asyncio.wait_for(detection_entered.wait(), 1)
+        agent.commands.delete_number_temp_files = AsyncMock()
+        deletion = asyncio.create_task(agent._handle_vm_command("delete_number_temp_files", {"target_number": "2"}, 0))
+        self.addAsyncCleanup(self.cancel, deletion)
+        await asyncio.sleep(0)
+        agent.commands.delete_number_temp_files.assert_not_awaited()
+        agent.commands.quit = AsyncMock()
+        agent.runtime._collect_vm_memory_log = Mock()
+        await agent._handle_vm_command("quit", {}, 1)
+        release.set()
+        result = await asyncio.wait_for(inspect, 1)
+        await asyncio.wait_for(deletion, 1)
+        agent.commands.delete_number_temp_files.assert_awaited_once_with("2")
+        self.assertFalse(result["actions"])
+        self.assertEqual(result["inspection"]["status"], "skipped")
+        self.assertEqual(result["inspection"]["skipped_reason"], "node_state_changed")
+        self.assertFalse(result["inspection"]["actions"])
+        self.assertNotIn(1, agent._inspect_frame_cache)
+
+    async def test_readonly_capture_uses_adb_tcp_and_keeps_mock_run_compatibility(self):
+        raw = SimpleNamespace(run_exec_output=AsyncMock(side_effect=["memory-output", "", AdbRawCaptureError("offline")]))
+        agent = self.agent(test_mode=False, raw=raw)
+        self.assertIs(agent.runtime.run, async_run_exec)
+        with patch("run_core_agent.parse_guest_memory_sample", return_value="memory") as parse:
+            self.assertEqual(await agent._read_guest_memory_sample(2), "memory")
+            parse.assert_called_once_with("memory-output")
+        raw.run_exec_output.assert_awaited_once_with(2, GUEST_MEMORY_SAMPLE_CMD, timeout=12.0)
+        self.assertFalse(await agent._poll_script_signal_once(2))
+        self.assertIn("ldp_signal.json 2>/dev/null", raw.run_exec_output.await_args.args[1])
+        self.assertFalse(await agent._poll_script_signal_once(2))
+        agent.runtime.run = AsyncMock(return_value="")
+        self.assertFalse(await agent._poll_script_signal_once(2))
+        with patch("run_core_agent.parse_guest_memory_sample"):
+            await agent._read_guest_memory_sample(2)
+        self.assertEqual(raw.run_exec_output.await_count, 3)
+        self.assertEqual(agent.runtime.run.await_count, 3)
+
+    async def test_tcp_reader_bounds_output_and_drops_serial_on_timeout(self):
+        capturer = AdbRawScreencapCapturer()
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"success-and-extra")
+        writer = Mock()
+        capturer._open_device_service = AsyncMock(return_value=(reader, writer))
+        self.assertEqual(await capturer.run_exec_output(3, "cat marker", max_bytes=7), "success")
+        capturer._open_device_service.assert_awaited_once_with(3, "exec:cat marker", retry_on_refused=False)
+        writer.close.assert_called_once()
+        capturer._serial_cache[3] = "stale"
+        capturer._open_device_service.return_value = (asyncio.StreamReader(), writer)
+        with self.assertRaisesRegex(AdbRawCaptureError, "timed out"):
+            await capturer.run_exec_output(3, "cat marker", timeout=0.02)
+        self.assertNotIn(3, capturer._serial_cache)
+        self.assertEqual(writer.close.call_count, 2)
+
+    async def test_readonly_tcp_connection_refused_does_not_start_adb_server(self):
+        capturer = AdbRawScreencapCapturer()
+        with (patch("ldplayer2_core.live_capture.asyncio.open_connection",
+                    side_effect=ConnectionRefusedError("offline")) as connect,
+              patch.object(capturer, "_ensure_adb_server", new_callable=AsyncMock) as start):
+            with self.assertRaisesRegex(AdbRawCaptureError, "offline"):
+                await capturer.run_exec_output(3, "cat marker")
+        connect.assert_awaited_once()
+        start.assert_not_awaited()
+
+    async def test_memory_patrol_returns_immediately_deduplicates_and_stops_at_shutdown(self):
+        agent = self.agent(test_mode=False, patrol=True)
+        sample_started: asyncio.Queue[int] = asyncio.Queue()
+        cancelled = set()
+        async def sample(node):
+            sample_started.put_nowait(node)
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.add(node)
+        agent._sample_memory_pressure = sample
+        agent._screenshot_inspect = AsyncMock(return_value={"actions": []})
+        for node in (1, 1, 2, 3):
+            await asyncio.wait_for(agent._handle_vm_command("screenshot_inspect", {"screenshot_name": f"{node}_1"}, node), 1)
+        self.assertEqual([await asyncio.wait_for(sample_started.get(), 1) for _ in range(2)], [1, 2])
+        self.assertEqual(set(agent._memory_patrol_tasks), {1, 2, 3})
+        self.assertTrue(sample_started.empty())
+        tasks = tuple(agent._memory_patrol_tasks.values())
+        agent.commands.quit = AsyncMock()
+        agent.runtime._collect_vm_memory_log = Mock()
+        await agent._handle_vm_command("quit", {}, 1)
+        self.assertEqual(await asyncio.wait_for(sample_started.get(), 1), 3)
+        self.assertNotIn(1, agent._memory_patrol_tasks)
+        agent.config = replace(agent.config, cpu_affinity_enabled=False)
+
+        async def reboot(_node, *, before_stop):
+            before_stop()
+            self.assertNotIn(2, agent._memory_patrol_tasks)
+
+        agent.commands.reboot = reboot
+        await agent._handle_vm_command("reboot", {}, 2)
+        agent.commands.quitall = AsyncMock()
+        agent.runtime.list2 = AsyncMock(return_value={})
+        await agent._handle_vm_command("quitall", {}, 0)
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self.assertEqual(cancelled, {1, 2, 3})
+        self.assertFalse(agent._memory_patrol_tasks)
+
+    async def test_shared_pid_refresh_discards_retired_nodes_and_memory_sample_epoch(self):
+        agent = self.agent(test_mode=False, patrol=True)
+        requested, resolved = asyncio.Event(), asyncio.Event()
+        record = SimpleNamespace(vbox_pid=42, android_started=True, starting=False, dnplayer_pid=1)
+
+        async def list2():
+            requested.set()
+            await resolved.wait()
+            return {1: record, 2: record}
+
+        agent.runtime.list2 = AsyncMock(side_effect=list2)
+        fetch = asyncio.gather(agent._vbox_pids.get(1), agent._vbox_pids.get(2))
+        await asyncio.wait_for(requested.wait(), 1)
+        agent._vbox_pids.invalidate(1)
+        resolved.set()
+        self.assertEqual(await fetch, [None, 42])
+        agent.runtime.list2.assert_awaited_once()
+        agent._read_guest_memory_sample = AsyncMock(side_effect=lambda _node: agent._vbox_pids.invalidate(2))
+        agent.memory_pressure_tracker.update = Mock()
+        with patch("run_core_agent.read_host_process_memory_cpu", return_value=(0, 0)):
+            await agent._sample_memory_pressure(2)
+        agent.memory_pressure_tracker.update.assert_not_called()
+
+    async def test_memory_patrol_with_no_shared_pid_does_not_list_again(self):
+        agent = self.agent(test_mode=False, patrol=True)
+        agent.runtime.list2 = AsyncMock(return_value={})
+        agent._read_guest_memory_sample = AsyncMock()
+        await agent._sample_memory_pressure(2)
+        agent.runtime.list2.assert_awaited_once()
+        agent._read_guest_memory_sample.assert_not_awaited()
+
+    async def test_reboot_failure_invalidates_pid_and_shm_again_after_vm_stop(self):
+        agent = self.agent(test_mode=False)
+        agent.config = replace(agent.config, cpu_affinity_enabled=False)
+        agent.host_shm_capturer = Mock()
+        agent.runtime.list2 = AsyncMock(return_value={
+            2: SimpleNamespace(vbox_pid=42, android_started=True, starting=False, dnplayer_pid=1),
+        })
+
+        async def reboot(node_id, *, before_stop):
+            before_stop()
+            self.assertEqual(await agent._vbox_pids.get(node_id), 42)
+            raise OSError("start failed")
+
+        agent.commands.reboot = reboot
+        with self.assertRaisesRegex(OSError, "start failed"):
+            await agent._handle_vm_command("reboot", {}, 2)
+        agent.runtime.list2.return_value = {}
+        self.assertIsNone(await agent._vbox_pids.get(2))
+        self.assertEqual(agent.runtime.list2.await_count, 2)
+        self.assertEqual([call.args for call in agent.host_shm_capturer.release_node.call_args_list], [(2,), (2,)])

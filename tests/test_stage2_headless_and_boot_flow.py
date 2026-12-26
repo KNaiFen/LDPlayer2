@@ -312,7 +312,7 @@ class HeadlessRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(second[4].android_started)
             self.assertFalse(second[4].starting)
 
-    async def test_shutdown_stops_and_unregisters_without_deleting_disks(self):
+    async def test_headless_reboot_disconnects_and_settles_before_launch(self):
         state = {"index": 1, "vm_uuid": "uuid", "vm_name": "ld5_headless_1", "vbox_path": "vbox",
                  "stop_file": str(self.work / "headless" / "leidian1" / "stop.flag"),
                  "broker_config_path": "broker", "adb_port": 5557, "headless_pid": 41,
@@ -324,9 +324,20 @@ class HeadlessRuntimeTests(unittest.IsolatedAsyncioTestCase):
                    "path": str(self.kit.root / "runtime" / "LdVBoxHeadless.exe"),
                    "command_line": "--comment leidian1"}
         self.runtime.processes = AsyncMock(side_effect=[[process], [], []])
-        await self.runtime.shutdown(1)
+        self.run.side_effect = ["", CommandExecutionError("adb did not exit cleanly")]
+        timeline = Mock()
+        timeline.attach_mock(self.run, "run")
+        self.runtime._launch_locked = AsyncMock(return_value="launched")
+        timeline.attach_mock(self.runtime._launch_locked, "launch")
+        with patch("ldplayer2_core.ld5_runtime.asyncio.sleep", new_callable=AsyncMock) as settle:
+            timeline.attach_mock(settle, "settle")
+            self.assertEqual(await self.runtime.reboot(1), "launched")
+            settle.assert_awaited_once_with(2.5)
+        self.assertEqual([entry[0] for entry in timeline.mock_calls], ["run", "run", "settle", "launch"])
         args = [call.args[0] for call in self.run.await_args_list]
-        self.assertEqual(args, [[str(self.runtime._vboxmanage(self.kit)), "unregistervm", "uuid"]])
+        self.assertEqual(args, [[str(self.runtime._vboxmanage(self.kit)), "unregistervm", "uuid"],
+                                [test_paths().adb.strip('"'), "disconnect", "127.0.0.1:5557"]])
+        self.assertEqual(self.run.await_args.kwargs, {"timeout": 3, "log_output": False})
         self.assertNotIn("--delete", args[0])
         self.assertFalse(load_states(self.work))
 
@@ -401,7 +412,8 @@ class HeadlessRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(stop_file.is_file() is False)
         self.assertIn([test_paths().adb.strip('"'), "-s", "127.0.0.1:5561", "shell",
                        "sync; setprop sys.powerctl shutdown"], calls)
-        self.assertEqual(calls[-1], [str(self.runtime._vboxmanage(self.kit)), "unregistervm", "uuid3"])
+        self.assertEqual(calls[-2:], [[str(self.runtime._vboxmanage(self.kit)), "unregistervm", "uuid3"],
+                                      [test_paths().adb.strip('"'), "disconnect", "127.0.0.1:5561"]])
         self.assertFalse(any("--delete" in call for call in calls))
 
     async def test_stale_headless_state_cleans_up_and_still_shuts_down_windowed_vm(self):
@@ -417,9 +429,13 @@ class HeadlessRuntimeTests(unittest.IsolatedAsyncioTestCase):
         idle_row = LDPlayerProcessRecord(5, "leidian5", False, None, None)
         self.runtime.processes = AsyncMock(return_value=[])
         self.runtime.list2 = AsyncMock(side_effect=[{5: windowed_row}, {5: idle_row}])
-        await self.runtime.shutdown(5)
+        self.runtime._launch_locked = AsyncMock()
+        with patch("ldplayer2_core.ld5_runtime.asyncio.sleep", new_callable=AsyncMock) as settle:
+            await self.runtime.reboot(5)
+            settle.assert_not_awaited()
         calls = [call.args[0] for call in self.run.await_args_list]
         self.assertIn([str(self.runtime._vboxmanage(self.kit)), "unregistervm", "stale-uuid-5"], calls)
+        self.assertIn([test_paths().adb.strip('"'), "disconnect", "127.0.0.1:5565"], calls)
         self.assertIn([test_paths().ldconsole.strip('"'), "quit", "--index", "5"], calls)
         self.assertNotIn(5, load_states(self.work))
         self.assertFalse(stop_file.exists())
@@ -877,6 +893,7 @@ class BootFlowTests(unittest.IsolatedAsyncioTestCase):
         agent._active_websocket = object()
         agent._send_json = fake_send
         agent.runtime.is_headless_instance = AsyncMock(return_value=True)
+        agent.cpu_affinity.current_vbox_pid = AsyncMock(return_value=None)
 
         # 1. Retryable boot_flow failure emits core.node.reboot_request(boot_flow_failed)
         agent.boot_flow_runner.run_for_node = AsyncMock(return_value={
@@ -918,6 +935,48 @@ class BootFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent[0]["payload"]["reason"], "script_login_network_error")
         self.assertTrue(any("rm" in cmd and "ldp_signal.json" in cmd[-1] for cmd in adb_cmds))
         agent.close()
+
+    async def test_android_boot_timeout_reports_bounded_vbox_tail_without_list2_and_hands_off_gate(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cfg = test_config()
+        cfg = replace(cfg, ops=replace(cfg.ops, boot_flow=parse_boot_flow({"mode": "managed"})))
+        logger = Mock()
+        agent = CoreAgent(cfg, config_path=root / "core_agent.json", logger=logger)
+        self.addCleanup(agent.close)
+        kit = agent.runtime.kit()
+        state = {"index": 4, "headless_pid": 41, "headless_start_ticks": 140,
+                 "broker_pid": 42, "broker_start_ticks": 240}
+        save_state(kit.work, state)
+        path = kit.work / "headless" / "leidian4" / "Logs" / "VBox.log"
+        path.parent.mkdir(parents=True)
+        path.write_text("ignored\n\nboot one\nboot two\n\nboot three\n", encoding="utf-8")
+        agent.runtime.is_headless_instance = AsyncMock(return_value=True)
+        agent.runtime.processes = AsyncMock(return_value=[])
+        agent.runtime.list2 = AsyncMock(side_effect=AssertionError("must not query list2"))
+        timeout_error = "等待 Android 启动完成超时（90 秒）"
+        agent.boot_flow_runner.run_for_node = AsyncMock(return_value={"ok": False, "error": timeout_error})
+        gate = agent.ops.gate
+        watcher = asyncio.create_task(asyncio.Event().wait())
+        async def cleanup():
+            gate.release_regular(4)
+            await asyncio.gather(watcher, return_exceptions=True)
+        self.addAsyncCleanup(cleanup)
+        self.assertTrue(gate.acquire_regular(4))
+        gate._regular_watchers[4] = watcher
+
+        async def send(node_id, *, reason, detail):
+            self.assertIn(node_id, gate._timed_out_regular)
+            self.assertEqual((node_id, reason, detail), (4, "boot_flow_failed", timeout_error))
+
+        agent._send_node_reboot_request = AsyncMock(side_effect=send)
+        agent._schedule_boot_flow(4)
+        await agent._boot_flow_tasks[4]
+        agent._send_node_reboot_request.assert_awaited_once()
+        agent.runtime.list2.assert_not_awaited()
+        summary = logger.warning.call_args.args[3].split("; ", 1)[1]
+        self.assertIn("boot one | boot two | boot three", summary)
+        self.assertNotIn("ignored", summary)
+        self.assertLessEqual(len(summary), 300)
 
     async def test_script_signal_survives_disconnect_and_is_deleted_after_send(self):
         agent = CoreAgent(test_config(), test_mode=False)

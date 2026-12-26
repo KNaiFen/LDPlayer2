@@ -151,11 +151,13 @@ class Batch2HeadlessAndNodeTests(unittest.IsolatedAsyncioTestCase):
         agent.runtime.list2 = AsyncMock(return_value={
             7: SimpleNamespace(android_started=True, starting=False, dnplayer_pid=1, vbox_pid=2),
         })
+        agent.runtime.processes = AsyncMock(return_value=[{"pid": 2}])
         with (patch("run_core_agent.asyncio.get_running_loop", return_value=Clock()),
               patch("run_core_agent.asyncio.sleep", side_effect=fake_sleep)):
             agent._schedule_signal_watch(7, duration_seconds=1, interval_seconds=10)
             await agent._signal_watch_tasks[7]
         self.assertEqual(sleeps, [10, 45])
+        agent.runtime.list2.assert_awaited_once()
 
     async def test_cancelled_temp_cleanup_waits_for_thread_owner_and_invalidates_cache(self):
         agent = CoreAgent(test_config(), test_mode=False)

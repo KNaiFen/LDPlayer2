@@ -616,7 +616,7 @@ export function buildScriptTraceSearchParams(query: ScriptTraceQuery, format: "j
   const trimmedQuery = typeof query.q === "string" ? query.q.trim() : "";
   if (trimmedQuery) params.set("q", trimmedQuery);
   if (typeof query.max_bytes === "number" && Number.isFinite(query.max_bytes)) {
-    params.set("max_bytes", String(Math.min(524288, Math.max(1024, Math.round(query.max_bytes)))));
+    params.set("max_bytes", String(Math.min(4194304, Math.max(1024, Math.round(query.max_bytes)))));
   }
   if (typeof query.refresh === "boolean") params.set("refresh", String(query.refresh));
   if (typeof query.use_cache === "boolean") params.set("use_cache", String(query.use_cache));

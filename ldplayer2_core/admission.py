@@ -5,9 +5,13 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from threading import RLock
+from time import monotonic
 
 from .events import LaunchDeferred
 from .identity import node_key
+
+MEMORY_WARMUP_SECONDS = 60.0
+MEMORY_SAMPLE_STALE_SECONDS = 90.0
 
 
 @dataclass(frozen=True)
@@ -64,13 +68,86 @@ class UnifiedAdmission:
         self._sample_versions: dict[str, int] = {}
         self._uncertain: dict[str, int] = {}
         self._sample_version = 0
+        self._memory_guard_config: Callable[[], tuple[int, int, int]] = lambda: (0, 0, 0)
+        self._on_memory_guard_transition: Callable[[str, bool, dict], None] | None = None
+        self._memory_samples: dict[str, tuple[object, int, float, int | None]] = {}
+        self._memory_paused: set[str] = set()
+        self._memory_reservations: dict[str, tuple[float, int]] = {}
+        self._memory_reserved_by_regular: set[str] = set()
 
     def bind(
         self, capacity: Callable[[], int], sources: Callable[[], Iterable[str]],
-        connections: Callable[[], Mapping[str, object | None]],
+        connections: Callable[[], Mapping[str, object | None]], *,
+        memory_guard_config: Callable[[], tuple[int, int, int]] | None = None,
+        on_memory_guard_transition: Callable[[str, bool, dict], None] | None = None,
     ) -> None:
         with self._lock:
             self._capacity, self._sources, self._connections = capacity, sources, connections
+            if memory_guard_config is not None:
+                self._memory_guard_config = memory_guard_config
+            if on_memory_guard_transition is not None:
+                self._on_memory_guard_transition = on_memory_guard_transition
+
+    def record_host_memory(self, core_id: str, connection: object, memory: dict, *,
+                           sample_seq: int | None = None) -> None:
+        with self._lock:
+            if connection is None or connection is not self._connections().get(core_id):
+                return
+            current = self._memory_samples.get(core_id)
+            if current is not None:
+                if current[0] is not connection:
+                    self._memory_paused.discard(core_id)
+                elif current[3] is not None and (sample_seq is None or sample_seq <= current[3]):
+                    return
+            self._memory_samples[core_id] = (connection, memory["phys_avail_mib"], monotonic(), sample_seq)
+            self._memory_detail(core_id)
+
+    def _memory_detail(self, core_id: str) -> dict | None:
+        sample = self._memory_samples.get(core_id)
+        if sample is None:
+            return None
+        connection, available, sampled_at, _ = sample
+        if connection is not self._connections().get(core_id):
+            self._memory_samples.pop(core_id)
+            self._memory_paused.discard(core_id)
+            return None
+        minimum, hysteresis, budget = self._memory_guard_config()
+        now = monotonic()
+        pending = 0.0
+        for key, (started_at, reserved) in tuple(self._memory_reservations.items()):
+            age = now - started_at
+            if age >= MEMORY_WARMUP_SECONDS:
+                del self._memory_reservations[key]
+            elif budget > 0 and key.startswith(f"{core_id}:"):
+                pending += reserved * (1 - age / MEMORY_WARMUP_SECONDS)
+        effective = max(0, available - int(pending))
+        stale = minimum > 0 and now - sampled_at > MEMORY_SAMPLE_STALE_SECONDS
+        was_paused = core_id in self._memory_paused
+        resume = minimum + hysteresis
+        paused = minimum > 0 and (
+            stale or effective - budget < minimum or (was_paused and effective < resume)
+        )
+        detail = {
+            "paused": paused, "stale": stale, "phys_avail_mib": available,
+            "pending_reserve_mib": int(pending), "effective_avail_mib": effective,
+            "min_avail_mib": minimum, "resume_avail_mib": resume, "per_vm_reserve_mib": budget,
+        }
+        if paused != was_paused:
+            (self._memory_paused.add if paused else self._memory_paused.discard)(core_id)
+            self.changed.set()
+            if self._on_memory_guard_transition is not None:
+                self._on_memory_guard_transition(core_id, paused, detail)
+        return detail
+
+    def memory_block(self, core_id: str) -> LaunchDeferred | None:
+        with self._lock:
+            detail = self._memory_detail(core_id)
+            return LaunchDeferred("host_memory_low") if detail and detail["paused"] else None
+
+    def memory_pressure_cores(self) -> dict[str, dict]:
+        with self._lock:
+            return {core_id: detail for core_id in tuple(self._memory_samples)
+                    if (detail := self._memory_detail(core_id)) is not None}
 
     def begin_sample(self) -> int:
         with self._lock:
@@ -134,7 +211,8 @@ class UnifiedAdmission:
 
     def _has_regular_target(self, core_id: str | None = None) -> bool:
         cores = self._connections().keys() if core_id is None else {core_id}
-        return not self._drain and bool(cores - self._hosts - self._closed_gates - self._core_actions)
+        targets = cores - self._hosts - self._closed_gates - self._core_actions
+        return not self._drain and any(not self.memory_block(core) for core in targets)
 
     def snapshot(self) -> dict[str, object]:
         with self._lock:
@@ -147,6 +225,7 @@ class UnifiedAdmission:
                 "regular_slots": slots.regular if self._has_regular_target() else 0,
                 "maintenance_slots": slots.maintenance, "host_exclusive_cores": sorted(self._hosts),
                 "launch_gate_busy_cores": sorted(self._closed_gates),
+                "memory_pressure_cores": self.memory_pressure_cores(),
             }
 
     def _slots(self, occupancy: Occupancy, ready: int | None = None, concurrency: int | None = None) -> Slots:
@@ -219,10 +298,14 @@ class UnifiedAdmission:
         with self._lock:
             return key in self._intercepts
 
-    def notify_regular_stopped(self, key: str) -> None:
+    def notify_regular_stopped(self, key: str, *, sampled_idle: bool = False) -> None:
         """Retain the slot until list2 confirms that exit has finished."""
         with self._lock:
-            self._uncertain[key] = self._sample_version
+            self._memory_reservations.pop(key, None)
+            if sampled_idle:
+                self._uncertain.pop(key, None)
+            else:
+                self._uncertain[key] = self._sample_version
             self.changed.set()
 
     def confirm_sampled_idle(self, key: str) -> bool:
@@ -360,14 +443,26 @@ class UnifiedAdmission:
                     return LaunchDeferred("node_busy")
                 if not allow_over_capacity and not self._slots(occupancy).regular:
                     return LaunchDeferred("capacity")
+            is_net_new = not reboot and (relaunch or not continuing)
+            if is_net_new:
+                _, _, budget = self._memory_guard_config()
+                if not allow_over_capacity and (blocked := self.memory_block(core_id)):
+                    return blocked
+                if budget > 0:
+                    self._memory_reservations[key] = (monotonic(), budget)
+                    self._memory_reserved_by_regular.add(key)
             self._regular.add(key)
             return None
 
-    def release_regular(self, key: str, *, uncertain: bool = False) -> None:
+    def release_regular(self, key: str, *, uncertain: bool = False, keep_memory_reserve: bool = False) -> None:
         with self._lock:
             self._regular.remove(key)
+            created_here = key in self._memory_reserved_by_regular
+            self._memory_reserved_by_regular.discard(key)
             if uncertain:
                 self._uncertain[key] = self._sample_version
+            elif created_here and not keep_memory_reserve:
+                self._memory_reservations.pop(key, None)
             self.changed.set()
 
     def maintenance_conflicts(self, *, key: str | None = None, core_id: str | None = None) -> bool:

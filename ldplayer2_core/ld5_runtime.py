@@ -31,6 +31,9 @@ _PROCESS_NAMES = frozenset({
 })
 _FILETIME_EPOCH_TICKS = 504911232000000000
 _LIST2_FORCE_FRESH: ContextVar[bool] = ContextVar("_LIST2_FORCE_FRESH", default=False)
+# Report the shutdown path to the calling reboot without changing the quit RPC output.
+_HEADLESS_SHUTDOWN: ContextVar[bool | None] = ContextVar("_HEADLESS_SHUTDOWN", default=None)
+HEADLESS_REBOOT_SETTLE_SECONDS = 2.5
 
 
 def _processes_by_identity(processes):
@@ -146,6 +149,21 @@ class HostCpuSampler:
         return round(min(100.0, max(0.0, (total - idle) / total * 100.0)), 1)
 
 
+_HOST_MEMORY_KEYS = ("phys_total_mib", "phys_avail_mib", "phys_used_mib", "commit_total_mib",
+                     "commit_limit_mib", "core_running_vms", "headroom_additional_vms",
+                     "estimated_safe_max_vms", "per_vm_budget_mib", "host_reserve_mib")
+
+
+def validated_host_memory(value: object) -> dict | None:
+    if not isinstance(value, dict) or any(type(value.get(key)) is not int or value[key] < 0
+                                           for key in _HOST_MEMORY_KEYS):
+        return None
+    total, available, used = (value[key] for key in ("phys_total_mib", "phys_avail_mib", "phys_used_mib"))
+    if available > total or used != total - available or value["per_vm_budget_mib"] <= 0:
+        return None
+    return {key: value[key] for key in _HOST_MEMORY_KEYS}
+
+
 def host_memory_snapshot(core_running_vms: int) -> dict | None:
     if os.name != "nt" or type(core_running_vms) is not int or core_running_vms < 0:
         return None
@@ -193,10 +211,12 @@ def host_memory_snapshot(core_running_vms: int) -> dict | None:
 class LD5Runtime:
     def __init__(self, paths, ops, kit, *, hidden=lambda: False, breakaway=lambda: True,
                  global_settings=lambda: None, run=async_run_exec, config_guard: VMConfigGuard | None = None,
-                 on_vm_memory_log: Callable[[int, VBoxMemoryLogSummary], None] | None = None):
+                 on_vm_memory_log: Callable[[int, VBoxMemoryLogSummary], None] | None = None,
+                 headless_reboot_settle_seconds: float = HEADLESS_REBOOT_SETTLE_SECONDS):
         self.paths, self.ops, self.kit = paths, ops, kit
         self.config_guard = config_guard
         self.on_vm_memory_log = on_vm_memory_log
+        self.headless_reboot_settle_seconds = headless_reboot_settle_seconds
         self.global_settings = global_settings
         self.hidden, self.breakaway, self.run = hidden, breakaway, run
         self.launch_lock = asyncio.Lock()
@@ -461,7 +481,10 @@ class LD5Runtime:
             headless_alive = self._matching_headless_process(int(index), state, processes) is not None
             broker_alive = self._matching_broker_process(state, processes) is not None
             if headless_alive or broker_alive:
-                return await self._shutdown_headless(int(index), state)
+                output = await self._shutdown_headless(int(index), state)
+                if _HEADLESS_SHUTDOWN.get() is not None:
+                    _HEADLESS_SHUTDOWN.set(True)
+                return output
             # Clean up stale headless state after crash/reboot, then fall through to regular shutdown.
             kit = self.kit()
             vboxmanage = self._vboxmanage(kit)
@@ -474,6 +497,7 @@ class LD5Runtime:
                     raise
             Path(state["stop_file"]).unlink(missing_ok=True)
             clear_state(kit.work, int(index))
+            await self._disconnect_headless_adb(int(index), state)
             self._boot_cache.pop((int(index), state.get("headless_pid")), None)
         loop = asyncio.get_running_loop()
         retry_at = loop.time() + 15
@@ -531,6 +555,14 @@ class LD5Runtime:
                     ctypes.windll.kernel32.TerminateProcess(handle, 1)
                 finally:
                     ctypes.windll.kernel32.CloseHandle(handle)
+
+    async def _disconnect_headless_adb(self, index: int, state: dict) -> None:
+        adb = self.paths().adb.strip('"')
+        serial = f"127.0.0.1:{state.get('adb_port', 5555 + 2 * index)}"
+        try:
+            await self.run([adb, "disconnect", serial], **self._quiet(timeout=3, log_output=False))
+        except (CommandExecutionError, OSError, TimeoutError):
+            pass
 
     async def _shutdown_headless(self, index, state):
         kit = self.kit()
@@ -594,6 +626,7 @@ class LD5Runtime:
                 raise
         stop_file.unlink(missing_ok=True)
         clear_state(kit.work, index)
+        await self._disconnect_headless_adb(index, state)
         self._boot_cache.pop((index, headless_pid), None)
         self._last_vm_exit_at = time.monotonic()
         return None
@@ -894,7 +927,14 @@ class LD5Runtime:
             if before_stop is not None:
                 before_stop()
             if stop_first:
-                await self.shutdown(index)
+                token = _HEADLESS_SHUTDOWN.set(False)
+                try:
+                    await self.shutdown(index)
+                    stopped_headless = _HEADLESS_SHUTDOWN.get()
+                finally:
+                    _HEADLESS_SHUTDOWN.reset(token)
+                if stopped_headless and self.headless_reboot_settle_seconds > 0:
+                    await asyncio.sleep(self.headless_reboot_settle_seconds)
                 if ops.vm_config_guard_enabled:
                     await self.check_launch_config(index, after_stop=True)
             output = await self._launch_locked(index, ops, command="launch" if stop_first else "reboot")

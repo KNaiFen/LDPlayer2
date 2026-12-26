@@ -243,6 +243,12 @@ class LaunchGate:
             watcher.cancel()
         self._regular_changed.set()
 
+    def mark_regular_timed_out(self, node_id: int) -> bool:
+        if node_id not in self._regular or node_id not in self._regular_watchers:
+            return False
+        self._timed_out_regular.add(node_id)
+        return True
+
     def notify_regular_stopped(self, node_id: int | None = None) -> None:
         if node_id is None:
             self._stopped_regular.update(self._regular)
@@ -252,7 +258,9 @@ class LaunchGate:
     async def regular(self, node_id: int, command, *, reboot: bool = False):
         takeover = reboot and self.state == "idle" and node_id in self._timed_out_regular
         if takeover:
-            self._regular_watchers.pop(node_id).cancel()
+            watcher = self._regular_watchers.pop(node_id, None)
+            if watcher is not None:
+                watcher.cancel()
             self._timed_out_regular.discard(node_id)
             self._stopped_regular.discard(node_id)
             self._turn_until = 0.0

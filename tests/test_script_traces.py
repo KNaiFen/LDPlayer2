@@ -96,6 +96,8 @@ class ScriptTraceTests(unittest.TestCase):
             "script_trace_completed_enabled": True,
             "script_trace_completed_retention_days": 3,
             "script_trace_completed_max_mb": 100,
+            "script_trace_capture_max_kb": 1024,
+            "script_trace_live_max_kb": 1024,
         }
         for name in names:
             raw["console"].pop(name, None)
@@ -106,7 +108,14 @@ class ScriptTraceTests(unittest.TestCase):
         current = json.loads(fixture.read_text(encoding="utf-8"))["console"]
         current.update(names)
         for name in names:
-            for invalid in ((False, 0, -1, True, 1.5) if name.endswith(("days", "max_mb")) else ("true", 1, None)):
+            invalids = (
+                (False, 0, -1, 63, 4097, True, 1.5)
+                if name.endswith("_max_kb")
+                else (False, 0, -1, True, 1.5)
+                if name.endswith(("days", "max_mb"))
+                else ("true", 1, None)
+            )
+            for invalid in invalids:
                 bad = dict(names)
                 bad[name] = invalid
                 with self.subTest(name=name, value=invalid):
@@ -221,17 +230,22 @@ class ScriptTraceTests(unittest.TestCase):
         self.assertTrue(result["truncated"])
         self.assertEqual([json.loads(line)["seq"] for line in result["lines"]], [1])
 
-    def test_guest_read_uses_512_kib_across_both_slots(self):
-        line = json.dumps({"seq": 1, "payload": "x" * 140000})
+    def test_guest_read_uses_1_mib_default_and_caps_at_4_mib(self):
+        line = json.dumps({"seq": 1, "payload": "x" * 600000})
+        seen_commands: list[str] = []
         async def run(command, **kwargs):
-            self.assertIn("tail -c 524288", command[-1])
-            return ("__DIR__/x\n__SLOT0_SIZE__140020__\n" + line + "\n__END_SLOT__\n"
-                    "__SLOT1_SIZE__140020__\n" + line.replace('"seq": 1', '"seq": 2') + "\n__END_SLOT__")
-        result = asyncio.run(GuestMaintenance("adb", 0, run).read_script_trace(max_bytes=524288))
-        self.assertGreater(result["total_bytes"], 262144)
-        self.assertLessEqual(result["total_bytes"], 524288)
-        self.assertFalse(result["truncated"])
-        self.assertEqual(len(result["lines"]), 2)
+            seen_commands.append(command[-1])
+            return ("__DIR__/x\n__SLOT0_SIZE__600030__\n" + line + "\n__END_SLOT__\n"
+                    "__SLOT1_SIZE__600030__\n" + line.replace('"seq": 1', '"seq": 2') + "\n__END_SLOT__")
+        default_result = asyncio.run(GuestMaintenance("adb", 0, run).read_script_trace())
+        self.assertIn("tail -c 1048576", seen_commands[-1])
+        self.assertTrue(default_result["truncated"])
+        self.assertEqual([json.loads(item)["seq"] for item in default_result["lines"]], [2])
+
+        large_result = asyncio.run(GuestMaintenance("adb", 0, run).read_script_trace(max_bytes=9999999))
+        self.assertIn("tail -c 4194304", seen_commands[-1])
+        self.assertFalse(large_result["truncated"])
+        self.assertEqual([json.loads(item)["seq"] for item in large_result["lines"]], [1, 2])
 
     def test_guest_read_does_not_splice_older_slot_when_newer_slot_is_truncated(self):
         async def run(command, **kwargs):
@@ -296,10 +310,21 @@ class TaskCenterScriptTraceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(completed[0]["reason"], "quit_success")
         self.assertEqual(completed[0]["rule_id"], "stable_battle_finished")
         self.assertEqual(completed[0]["screenshot_name"], "1_101")
+        self.assertEqual(self.commands.read_script_trace.await_args.kwargs["max_bytes"], 1048576)
+
+        # Custom capture limit from console settings takes effect immediately
+        self.center.config = replace(
+            self.center.config,
+            console=replace(self.center.config.console, script_trace_capture_max_kb=2048),
+        )
+        self.center._script_trace_last_captured.clear()
+        await self.center._capture_script_trace(node, category="completed", reason="custom_limit")
+        self.assertEqual(self.commands.read_script_trace.await_args.kwargs["max_bytes"], 2097152)
 
         # 15s debounce suppresses duplicate capture for same (core, node, category)
+        before_count = len(self.store.list_snapshots(core_id="default", node_id=1, category="completed"))
         await self.center._capture_script_trace(node, category="completed", reason="quit_success", screenshot_name="1_102")
-        self.assertEqual(len(self.store.list_snapshots(core_id="default", node_id=1, category="completed")), 1)
+        self.assertEqual(len(self.store.list_snapshots(core_id="default", node_id=1, category="completed")), before_count)
 
         # Abnormal category is independent of completed debounce
         self.commands.screenshot_inspect = AsyncMock(return_value={
@@ -425,12 +450,33 @@ class ScriptTraceApiTests(unittest.TestCase):
                         headers=headers,
                     )
                     self.assertEqual(live_resp.status_code, 200, live_resp.text)
+                    self.assertEqual(registry.request.await_args.args[2]["max_bytes"], 1048576)
                     body = live_resp.json()
                     self.assertEqual(body["source"], "live")
                     self.assertTrue(body["online"])
                     self.assertTrue(body["capability_supported"])
                     self.assertTrue(body["stats"]["truncated"])
                     self.assertEqual([e["k"] for e in body["entries"]], ["guard", "click"])
+                    # Configurable live read limit + 4 MiB ceiling validation
+                    registry.config = replace(
+                        registry.config,
+                        console=replace(registry.config.console, script_trace_live_max_kb=2048),
+                    )
+                    custom_live_resp = client.get(
+                        "/ops/cores/default/nodes/1/script-trace?source=live",
+                        headers=headers,
+                    )
+                    self.assertEqual(custom_live_resp.status_code, 200, custom_live_resp.text)
+                    self.assertEqual(registry.request.await_args.args[2]["max_bytes"], 2097152)
+                    self.assertEqual(
+                        client.get("/ops/cores/default/nodes/1/script-trace?source=live&max_bytes=4194304", headers=headers).status_code,
+                        200,
+                    )
+                    self.assertEqual(
+                        client.get("/ops/cores/default/nodes/1/script-trace?source=live&max_bytes=4194305", headers=headers).status_code,
+                        422,
+                    )
+                    registry.config = config
                     asc_resp = client.get(
                         "/ops/cores/default/nodes/1/script-trace?source=live&task=AoZhan&kind=click,guard&order=asc",
                         headers=headers,

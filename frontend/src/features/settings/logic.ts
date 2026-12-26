@@ -29,18 +29,62 @@ import { isDateInputValue } from "../shared/date";
 import { keepDraftRowKey } from "./draftRowKey";
 import { clearProxyCredentialDraftFields, normalizeProxySettings, validateProxySettings } from "./proxyLogic";
 
-export const RUNTIME_FIELDS: Array<{ key: keyof AppSettingsConfig["runtime"]; label: string; min: number }> = [
+export const RUNTIME_DEFAULTS = {
+  max_auto_reboots_per_run: 2,
+  host_memory_guard_min_avail_mib: 3584,
+  host_memory_guard_resume_hysteresis_mib: 1024,
+  host_memory_guard_per_vm_reserve_mib: 1331,
+} as const;
+
+export type RuntimeFieldMeta = {
+  key: keyof AppSettingsConfig["runtime"];
+  label: string;
+  min: number;
+  max?: number;
+  optional?: boolean;
+};
+
+export const RUNTIME_FIELDS: RuntimeFieldMeta[] = [
   { key: "max_running_nodes", label: "最大并发节点", min: 1 },
   { key: "screenshot_interval_seconds", label: "截图间隔（秒）", min: 1 },
   { key: "loop_interval_seconds", label: "主循环间隔（秒）", min: 1 },
   { key: "idle_reset_sleep_seconds", label: "空闲重置等待（秒）", min: 0 },
   { key: "adb_restart_sleep_seconds", label: "ADB 重启等待（秒）", min: 0 },
-  { key: "patch_death_extra_minutes", label: "补丁额外超时（分钟）", min: 1 },
+  { key: "patch_death_extra_minutes", label: "补丁额外超时（分钟）", min: 0 },
   { key: "cooldown_minutes", label: "成功冷却（分钟）", min: 0 },
+  { key: "max_auto_reboots_per_run", label: "单轮自动重启上限（次）", min: 1, max: 10, optional: true },
+  { key: "host_memory_guard_min_avail_mib", label: "内存护栏触发阈值（MiB，0=关闭）", min: 0, optional: true },
+  { key: "host_memory_guard_resume_hysteresis_mib", label: "内存护栏恢复迟滞（MiB）", min: 0, optional: true },
+  { key: "host_memory_guard_per_vm_reserve_mib", label: "单台启动预留预算（MiB）", min: 0, optional: true },
   { key: "random_sleep_base_seconds", label: "随机等待基础（秒）", min: 0 },
   { key: "random_sleep_extra_seconds", label: "随机等待浮动（秒）", min: 0 },
   { key: "min_screenshot_bytes", label: "最小截图大小（字节）", min: 0 },
 ];
+
+export function normalizeRuntimeSettings(
+  raw?: Partial<AppSettingsConfig["runtime"]> | null,
+): AppSettingsConfig["runtime"] {
+  const src: Record<string, unknown> = isPlainRecord(raw) ? raw : {};
+  return {
+    ...(src as AppSettingsConfig["runtime"]),
+    max_auto_reboots_per_run: finiteNumberOr(
+      src.max_auto_reboots_per_run,
+      RUNTIME_DEFAULTS.max_auto_reboots_per_run,
+    ),
+    host_memory_guard_min_avail_mib: finiteNumberOr(
+      src.host_memory_guard_min_avail_mib,
+      RUNTIME_DEFAULTS.host_memory_guard_min_avail_mib,
+    ),
+    host_memory_guard_resume_hysteresis_mib: finiteNumberOr(
+      src.host_memory_guard_resume_hysteresis_mib,
+      RUNTIME_DEFAULTS.host_memory_guard_resume_hysteresis_mib,
+    ),
+    host_memory_guard_per_vm_reserve_mib: finiteNumberOr(
+      src.host_memory_guard_per_vm_reserve_mib,
+      RUNTIME_DEFAULTS.host_memory_guard_per_vm_reserve_mib,
+    ),
+  };
+}
 
 export const DETECTION_ACTIONS = ["quit_success", "reboot", "click", "warn", "ignore"];
 
@@ -1216,7 +1260,10 @@ export function normalizeSettingsForCompare(config: AppSettingsConfig): AppSetti
   next.console.script_trace_completed_enabled ??= true;
   next.console.script_trace_completed_retention_days ??= 3;
   next.console.script_trace_completed_max_mb ??= 100;
+  next.console.script_trace_capture_max_kb ??= 1024;
+  next.console.script_trace_live_max_kb ??= 1024;
   next.console.task_center_auto_run_on_backend_startup ??= false;
+  next.runtime = normalizeRuntimeSettings(next.runtime);
   delete legacyConsole.preview_small_max_edge;
   delete legacyConsole.preview_small_jpeg_quality;
   delete legacyConsole.preview_timeline_max_edge;
@@ -1314,8 +1361,19 @@ export function validateSettingsDraft(
   errors.push(...validateScriptTraceSettings(config.console));
 
   for (const field of RUNTIME_FIELDS) {
-    if (!Number.isInteger(config.runtime[field.key]) || config.runtime[field.key] < field.min) {
-      errors.push(`${field.label} 必须 >= ${field.min}`);
+    const value = config.runtime[field.key];
+    if (field.optional && value === undefined) continue;
+    if (
+      typeof value !== "number"
+      || !Number.isInteger(value)
+      || value < field.min
+      || (field.max !== undefined && value > field.max)
+    ) {
+      errors.push(
+        field.max !== undefined
+          ? `${field.label} 必须是 ${field.min} 到 ${field.max} 的整数`
+          : `${field.label} 必须 >= ${field.min}`,
+      );
     }
   }
   for (const [key, value] of Object.entries(config.global_settings)) {
@@ -1584,6 +1642,15 @@ export function validateScriptTraceSettings(consoleSettings: AppSettingsConfig["
   for (const [value, label] of intFields) {
     if (value !== undefined && (!Number.isInteger(value) || value < 1)) {
       errors.push(`${label} 必须是 >= 1 的整数`);
+    }
+  }
+  const kbFields: Array<[number | undefined, string]> = [
+    [consoleSettings.script_trace_capture_max_kb, "单份自动留档上限（KB）"],
+    [consoleSettings.script_trace_live_max_kb, "实时抓取上限（KB）"],
+  ];
+  for (const [value, label] of kbFields) {
+    if (value !== undefined && (!Number.isInteger(value) || value < 64 || value > 4096)) {
+      errors.push(`${label} 必须是 64 到 4096 之间的整数`);
     }
   }
   return errors;
@@ -1858,6 +1925,14 @@ const CORE_OPS_DIFF_LABEL_MAP = new Map<string, string>([
   ...CORE_BOOT_FLOW_DIFF_LABELS.map(([key, label]): [string, string] => [`ops.boot_flow.${key}`, `托管开机 · ${label}`]),
 ]);
 
+const RUNTIME_DIFF_LABEL_MAP = new Map<string, string>([
+  ["runtime.patch_death_extra_minutes", "运行参数 · 补丁额外超时（分钟）"],
+  ["runtime.max_auto_reboots_per_run", "运行参数 · 单轮自动重启上限（次）"],
+  ["runtime.host_memory_guard_min_avail_mib", "运行参数 · 内存护栏触发阈值（MiB）"],
+  ["runtime.host_memory_guard_resume_hysteresis_mib", "运行参数 · 内存护栏恢复迟滞（MiB）"],
+  ["runtime.host_memory_guard_per_vm_reserve_mib", "运行参数 · 单台启动预留预算（MiB）"],
+]);
+
 const CONSOLE_DIFF_LABEL_MAP = new Map<string, string>([
   ["console.script_trace_abnormal_enabled", "控制台 · 异常 / 卡死脚本日志留档"],
   ["console.script_trace_abnormal_retention_days", "控制台 · 异常脚本日志保留天数"],
@@ -1865,9 +1940,13 @@ const CONSOLE_DIFF_LABEL_MAP = new Map<string, string>([
   ["console.script_trace_completed_enabled", "控制台 · 正常跑完脚本日志留档"],
   ["console.script_trace_completed_retention_days", "控制台 · 正常脚本日志滚动保留天数"],
   ["console.script_trace_completed_max_mb", "控制台 · 正常脚本日志最大体积（MB）"],
+  ["console.script_trace_capture_max_kb", "控制台 · 单份自动留档上限（KB）"],
+  ["console.script_trace_live_max_kb", "控制台 · 实时抓取上限（KB）"],
 ]);
 
 export function formatSettingsDiffPathLabel(path: string): string {
+  const runtimeLabel = RUNTIME_DIFF_LABEL_MAP.get(path);
+  if (runtimeLabel) return runtimeLabel;
   const consoleLabel = CONSOLE_DIFF_LABEL_MAP.get(path);
   if (consoleLabel) return consoleLabel;
   const dottedCoreOps = /^cores\.([^.]+)\.(ops\..+)$/.exec(path);

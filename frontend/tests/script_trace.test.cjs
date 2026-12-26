@@ -250,17 +250,25 @@ test("settings logic normalizes, validates, and labels dual-category script trac
   assert.equal(normalized.console.script_trace_completed_enabled, true);
   assert.equal(normalized.console.script_trace_completed_retention_days, 3);
   assert.equal(normalized.console.script_trace_completed_max_mb, 100);
+  assert.equal(normalized.console.script_trace_capture_max_kb, 1024);
+  assert.equal(normalized.console.script_trace_live_max_kb, 1024);
 
   assert.equal(mod.isSettingsDraftDirty(normalized, { config: sample }), false);
 
   const invalid = mod.cloneSettingsConfig(normalized);
   invalid.console.script_trace_abnormal_retention_days = 0;
   invalid.console.script_trace_completed_max_mb = -5;
+  invalid.console.script_trace_capture_max_kb = 32;
+  invalid.console.script_trace_live_max_kb = 8192;
   const errors = mod.validateSettingsDraft(invalid, ["normal"]);
   assert.ok(errors.some((msg) => msg.includes("异常 / 卡死留档保留天数")));
   assert.ok(errors.some((msg) => msg.includes("正常跑完留档最大占用")));
+  assert.ok(errors.some((msg) => msg.includes("单份自动留档上限（KB）")));
+  assert.ok(errors.some((msg) => msg.includes("实时抓取上限（KB）")));
 
   assert.equal(mod.formatSettingsDiffPathLabel("console.script_trace_abnormal_retention_days"), "控制台 · 异常脚本日志保留天数");
+  assert.equal(mod.formatSettingsDiffPathLabel("console.script_trace_capture_max_kb"), "控制台 · 单份自动留档上限（KB）");
+  assert.equal(mod.formatSettingsDiffPathLabel("console.script_trace_live_max_kb"), "控制台 · 实时抓取上限（KB）");
 });
 
 test("script trace pagination defaults, query params, and desc merge/dedup", () => {
@@ -284,7 +292,7 @@ test("script trace pagination defaults, query params, and desc merge/dedup", () 
     task: "AoZhan",
     kind: "click,swipe",
     q: "  返回主城  ",
-    max_bytes: 999999,
+    max_bytes: 9999999,
     refresh: true,
     use_cache: false,
   }, "json");
@@ -302,7 +310,7 @@ test("script trace pagination defaults, query params, and desc merge/dedup", () 
   assert.equal(params.get("task"), "AoZhan");
   assert.equal(params.get("kind"), "click,swipe");
   assert.equal(params.get("q"), "返回主城");
-  assert.equal(params.get("max_bytes"), "524288");
+  assert.equal(params.get("max_bytes"), "4194304");
   assert.equal(params.get("refresh"), "true");
   assert.equal(params.get("use_cache"), "false");
   assert.equal(params.get("format"), "json");

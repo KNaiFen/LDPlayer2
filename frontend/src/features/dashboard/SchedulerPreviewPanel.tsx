@@ -1,6 +1,8 @@
 import React from "react";
+import { AlertTriangle } from "lucide-react";
 import type { SchedulerPreview } from "../../types";
 import { priorityText } from "../../utils";
+import { resolveSchedulerMemoryGuardNotice } from "./logic";
 
 export function SchedulerPreviewPanel({
   preview,
@@ -39,8 +41,36 @@ export function SchedulerPreviewPanel({
     </div>
   );
 
+  const memoryGuardNotice = resolveSchedulerMemoryGuardNotice(preview);
+
   return (
     <div className="scheduler-candidate-block">
+      {memoryGuardNotice && (
+        <div className="scheduler-memory-guard-notice tabular-nums" role="status">
+          <AlertTriangle size={14} aria-hidden="true" />
+          <div className="scheduler-memory-guard-copy">
+            <div className="scheduler-memory-guard-head">
+              <strong>{memoryGuardNotice.title}</strong>
+              {memoryGuardNotice.blockedCount > 0 && (
+                <span className="scheduler-memory-guard-count">受阻 {memoryGuardNotice.blockedCount} 节点</span>
+              )}
+            </div>
+            {memoryGuardNotice.cores.length > 0 && (
+              <div className="scheduler-memory-guard-cores">
+                {memoryGuardNotice.cores.map((item) => (
+                  <span className="scheduler-memory-guard-core" key={item.coreId}>
+                    <strong className="mono">{item.coreId}</strong>
+                    <span>{item.summaryText}</span>
+                  </span>
+                ))}
+              </div>
+            )}
+            {memoryGuardNotice.blockedDetail && (
+              <span className="scheduler-memory-guard-detail">{memoryGuardNotice.blockedDetail}</span>
+            )}
+          </div>
+        </div>
+      )}
       <span className="scheduler-candidate-label mono">候选启动节点</span>
       <div className="scheduler-candidate-strip" aria-label="候选启动节点">
         {displayNodes.length > 0 ? displayNodes.map((node) => (

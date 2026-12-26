@@ -276,7 +276,10 @@ class NodeActor:
                     event.result_future.set_exception(error)
             finally:
                 if reserved:
-                    self.admission.release_regular(self.node.key, uncertain=uncertain)
+                    self.admission.release_regular(
+                        self.node.key, uncertain=uncertain,
+                        keep_memory_reserve=completed and attempted and result is not _STALE_EVENT_RESULT,
+                    )
                 if attempted:
                     self._state_version += 1
                     self.last_event = event.type
@@ -481,6 +484,8 @@ class NodeActor:
             context = self.node.runtime_metric_context() or self._runtime_context_from_event(event) or {}
             self._memory_run_context_recorder(self.node, "reboot", context.get("plan_id"))
         def confirmed() -> None:
+            if callback := event.payload.get("on_confirmed"):
+                callback()
             if event.payload.get("event_source") == "manual":
                 self.node.reset_core_auto_reboot_backoff()
                 self.node.core_auto_reboot_count = 0
@@ -492,6 +497,7 @@ class NodeActor:
             proxy = {}
             if event.payload.get("event_source") == "scheduler" and event.payload.get("reason") in {
                 "detection_reboot",
+                "threshold_reboot",
                 "script_login_network_error",
             }:
                 proxy["proxy_route"] = event.payload.get("proxy_route_snapshot") or ProxyRouteSnapshot()

@@ -73,6 +73,10 @@ const OPERATIONAL_EVENT_TEMPLATES: Record<string, string> = {
   ops_config_guard_restore: "核心 {core} 配置守护已恢复基线",
   ops_config_guard_unenroll: "核心 {core} 配置守护已移出监管",
   ops_config_guard_reset_circuit: "核心 {core} 配置守护已解除熔断",
+  host_memory_guard_paused: "核心 {core} 内存护栏已暂停新开",
+  host_memory_guard_resumed: "核心 {core} 内存护栏已恢复放行",
+  core_mass_drop_detected: "核心 {core} 检测到多台实例集中掉线",
+  scheduler_relaunch_limit_reached: "节点 {node} 意外停机补拉已达上限",
 };
 
 const KNOWN_ENGLISH_EVENT_MESSAGES: Record<string, string> = {
@@ -127,6 +131,11 @@ const EVENT_REASON_TEXT: Record<string, string> = {
   vm_uuid_mismatch: "实例已重建",
   missing: "配置缺失",
   corrupt: "配置损坏",
+  host_memory_low: "宿主机可用内存不足",
+  host_memory_guard_paused: "内存护栏暂停新开",
+  host_memory_guard_resumed: "内存护栏恢复放行",
+  core_mass_drop_detected: "检测到多台实例同时掉线",
+  scheduler_relaunch_limit_reached: "意外停机补拉已达上限",
 };
 
 export function operationalEventDisplayText(

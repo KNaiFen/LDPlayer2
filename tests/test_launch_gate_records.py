@@ -78,15 +78,24 @@ class LaunchGateTests(unittest.IsolatedAsyncioTestCase):
         self.gate.release_regular(3)
 
     async def test_regular_permit_waits_for_continuous_boot_observation(self):
+        self.gate.budget = replace(self.budget, drain=0.5)
         self.sample[1] = replace(self.sample[1], android_started=True, dnplayer_pid=42, vbox_pid=43)
-        self.booted.return_value = False
+        allowed, boot_observed = asyncio.Event(), asyncio.Event()
+
+        async def booted(_node_id):
+            if allowed.is_set():
+                boot_observed.set()
+                return True
+            return False
+
+        self.booted.side_effect = booted
         self.assertEqual(await self.gate.regular(1, AsyncMock(return_value="started")), "started")
         self.assertFalse(self.gate.acquire_regular(1))
         task = asyncio.create_task(self.gate.enter("ma", (2,)))
-        await asyncio.sleep(.005)
+        await asyncio.sleep(0)
         self.assertEqual(self.gate.state, "draining_regular")
-        self.booted.return_value = True
-        await asyncio.sleep(.005)
+        allowed.set()
+        await asyncio.wait_for(boot_observed.wait(), 0.5)
         self.assertEqual(self.record.read_bytes(), ORIGINAL)
         await task
         self.assertEqual(self.gate.state, "holding_maintenance")
@@ -95,6 +104,18 @@ class LaunchGateTests(unittest.IsolatedAsyncioTestCase):
     async def test_timed_out_launch_retains_maintenance_exclusion_and_accepts_reboot(self):
         self.sample[1] = replace(self.sample[1], vbox_pid=42)
         self.assertEqual(await self.gate.regular(1, AsyncMock(return_value="started")), "started")
+        await self._assert_reboot_takes_over_timed_out_watch()
+
+    async def test_explicit_timeout_hands_off_only_a_watched_regular_and_keeps_drain_locked(self):
+        self.budget = replace(self.budget, boot=90)
+        self.gate = self.new_gate()
+        self.assertFalse(self.gate.mark_regular_timed_out(1))
+        self.assertTrue(self.gate.acquire_regular(1))
+        self.assertFalse(self.gate.mark_regular_timed_out(1))
+        self.gate.release_regular(1)
+        self.sample[1] = replace(self.sample[1], vbox_pid=42)
+        await self.gate.regular(1, AsyncMock())
+        self.assertTrue(self.gate.mark_regular_timed_out(1))
         await self._assert_reboot_takes_over_timed_out_watch()
 
     async def test_reboot_failure_before_stop_can_be_retried_after_observation_timeout(self):

@@ -251,6 +251,7 @@ class Batch3OpsAndDiagnosticsTests(unittest.TestCase):
 class Batch3ResourceTests(unittest.IsolatedAsyncioTestCase):
     async def test_host_shm_release_keeps_shared_pid_and_reclaims_missing_node(self) -> None:
         capturer = object.__new__(HostShmFrameCapturer)
+        capturer._batch_pids = None
         capturer._sessions_lock = threading.Lock()
         capturer._node_pids = {1: 77, 2: 77}
         capturer._pid_cache_until = {1: 100.0, 2: 100.0}

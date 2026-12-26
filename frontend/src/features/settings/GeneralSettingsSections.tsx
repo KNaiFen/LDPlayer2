@@ -47,8 +47,11 @@ import {
   HIDDEN_FPS_REQUIRES_HIDE_WARNING,
   type HiddenFpsPresetId,
   normalizeCoreOps,
+  normalizeRuntimeSettings,
   resolveHiddenFpsPreset,
+  RUNTIME_DEFAULTS,
   RUNTIME_FIELDS,
+  type RuntimeFieldMeta,
   shouldShowAffinityWarning,
   shouldShowHiddenFpsRequiresHideWarning,
   validateHiddenFpsConfig,
@@ -260,9 +263,10 @@ export function RuntimeSettingsSection({
   opsHealth?: OpsHealthResponse | null;
   onChange: (runtime: AppSettingsConfig["runtime"]) => void;
 }) {
+  const normalizedRuntime = normalizeRuntimeSettings(runtime);
   const fieldByKey = Object.fromEntries(RUNTIME_FIELDS.map((field) => [field.key, field])) as Record<
     keyof AppSettingsConfig["runtime"],
-    { key: keyof AppSettingsConfig["runtime"]; label: string; min: number }
+    RuntimeFieldMeta
   >;
   const loopFields: Array<keyof AppSettingsConfig["runtime"]> = [
     "max_running_nodes",
@@ -275,22 +279,65 @@ export function RuntimeSettingsSection({
     "patch_death_extra_minutes",
     "cooldown_minutes",
   ];
+  const guardFields: Array<keyof AppSettingsConfig["runtime"]> = [
+    "max_auto_reboots_per_run",
+    "host_memory_guard_min_avail_mib",
+    "host_memory_guard_resume_hysteresis_mib",
+    "host_memory_guard_per_vm_reserve_mib",
+  ];
   const randomFields: Array<keyof AppSettingsConfig["runtime"]> = [
     "random_sleep_base_seconds",
     "random_sleep_extra_seconds",
     "min_screenshot_bytes",
   ];
 
+  const minAvailMib = normalizedRuntime.host_memory_guard_min_avail_mib ?? RUNTIME_DEFAULTS.host_memory_guard_min_avail_mib;
+  const resumeHysteresisMib = normalizedRuntime.host_memory_guard_resume_hysteresis_mib
+    ?? RUNTIME_DEFAULTS.host_memory_guard_resume_hysteresis_mib;
+  const perVmReserveMib = normalizedRuntime.host_memory_guard_per_vm_reserve_mib
+    ?? RUNTIME_DEFAULTS.host_memory_guard_per_vm_reserve_mib;
+  const resumeTargetMib = Math.max(0, minAvailMib) + Math.max(0, resumeHysteresisMib);
+  const reserveFloorMib = Math.max(0, minAvailMib) + Math.max(0, perVmReserveMib);
+
+  function renderFieldHint(key: keyof AppSettingsConfig["runtime"]): string | null {
+    if (key === "patch_death_extra_minutes") {
+      return "0 = 重启不延寿；> 0 时单轮总延寿封顶 1×";
+    }
+    if (key === "host_memory_guard_min_avail_mib") {
+      if (minAvailMib <= 0) {
+        return "0 = 关闭内存护栏";
+      }
+      if (reserveFloorMib > resumeTargetMib) {
+        return `0 = 关闭；迟滞恢复 ${resumeTargetMib} MiB · 放行需 ≥ ${reserveFloorMib} MiB（含预扣）`;
+      }
+      return `0 = 关闭；恢复阈值 ${resumeTargetMib} MiB（触发 + 迟滞）`;
+    }
+    if (key === "host_memory_guard_per_vm_reserve_mib") {
+      return `约 ${formatMibToGib(perVmReserveMib)} GiB/台（默认 1331 MiB ≈ 1.3 GiB）`;
+    }
+    return null;
+  }
+
   function renderField(key: keyof AppSettingsConfig["runtime"]) {
     const field = fieldByKey[key];
-    return (
+    const hint = renderFieldHint(key);
+    const value = normalizedRuntime[field.key] ?? field.min;
+    const control = (
       <NumberField
-        key={field.key}
+        key={hint ? undefined : field.key}
         label={field.label}
-        value={runtime[field.key]}
+        value={value}
         min={field.min}
-        onChange={(value) => onChange({ ...runtime, [field.key]: value })}
+        max={field.max}
+        onChange={(nextValue) => onChange({ ...normalizedRuntime, [field.key]: nextValue })}
       />
+    );
+    if (!hint) return control;
+    return (
+      <div className="emulator-field-with-hint" key={field.key}>
+        {control}
+        <span className="emulator-field-hint tabular-nums">{hint}</span>
+      </div>
     );
   }
 
@@ -305,6 +352,11 @@ export function RuntimeSettingsSection({
       <SettingCard title="补丁与冷却">
         <div className="settings-form-grid">
           {patchFields.map(renderField)}
+        </div>
+      </SettingCard>
+      <SettingCard title="重启与内存护栏">
+        <div className="settings-form-grid">
+          {guardFields.map(renderField)}
         </div>
       </SettingCard>
       <SettingCard title="随机等待与截图">
@@ -1002,6 +1054,34 @@ export function ConsoleSettingsSection({
         </div>
       </SettingCard>
       <SettingCard title="脚本执行日志留档">
+        <div className="script-trace-settings-limits">
+          <div className="settings-form-grid two">
+            <div className="emulator-field-with-hint">
+              <NumberField
+                label="单份自动留档上限（KB）"
+                value={consoleSettings.script_trace_capture_max_kb ?? 1024}
+                min={64}
+                max={4096}
+                onChange={(value) => onChange({ ...consoleSettings, script_trace_capture_max_kb: value })}
+              />
+              <span className="emulator-field-hint tabular-nums">
+                默认 1024 KB（1 MB），范围 64–4096 KB；每次异常或完结自动抓尾上限
+              </span>
+            </div>
+            <div className="emulator-field-with-hint">
+              <NumberField
+                label="实时抓取上限（KB）"
+                value={consoleSettings.script_trace_live_max_kb ?? 1024}
+                min={64}
+                max={4096}
+                onChange={(value) => onChange({ ...consoleSettings, script_trace_live_max_kb: value })}
+              />
+              <span className="emulator-field-hint tabular-nums">
+                默认 1024 KB（1 MB），范围 64–4096 KB；节点详情实时查看单次读取上限
+              </span>
+            </div>
+          </div>
+        </div>
         <div className="script-trace-settings-groups">
           <div className={`script-trace-settings-group ${(consoleSettings.script_trace_abnormal_enabled ?? true) ? "" : "is-muted"}`.trim()}>
             <div className="script-trace-settings-head">

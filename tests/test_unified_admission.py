@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
 from ldplayer2_core.admission import Slots, UnifiedAdmission, allocate_slots
 from ldplayer2_core.cpu_affinity import is_non_idle, parse_ldplayer_list2
@@ -18,6 +19,90 @@ class UnifiedAdmissionTests(unittest.TestCase):
         version = self.admission.begin_sample()
         for core, indexes in (("a", a), ("b", b)):
             self.admission.record_sample(core, self.connections[core], version, indexes)
+
+    def test_host_memory_reserves_on_launch_and_blocks_net_new_relaunch_only_on_same_core(self):
+        transitions = []
+        settings = (3584, 1024, 1331)
+        self.admission.bind(lambda: 16, lambda: self.business, lambda: self.connections,
+                            memory_guard_config=lambda: settings,
+                            on_memory_guard_transition=lambda core, paused, detail: transitions.append((core, paused)))
+        self.sample()
+        low = LaunchDeferred("host_memory_low")
+        with patch("ldplayer2_core.admission.monotonic", return_value=0) as clock:
+            self.admission.record_host_memory("a", self.connections["a"], {"phys_avail_mib": 6000}, sample_seq=1)
+            self.assertIsNone(self.admission.reserve_regular("a:1"))
+            self.admission.release_regular("a:1", keep_memory_reserve=True)
+            self.business.add("a:1")
+            self.assertEqual(self.admission.reserve_regular("a:2"), low)
+            self.assertEqual(self.admission.reserve_regular("a:1", continuing=True, relaunch=True), low)
+            self.assertEqual(self.admission.regular_slots("a"), 0)
+            self.assertGreater(self.admission.regular_slots("b"), 0)
+            self.assertGreater(self.admission.regular_slots(), 0)
+            self.assertIsNone(self.admission.reserve_regular("a:1", continuing=True, reboot=True))
+            self.admission.release_regular("a:1")  # LaunchDeferred: this reboot did not create the reservation.
+            self.assertEqual(self.admission.memory_pressure_cores()["a"]["pending_reserve_mib"], 1331)
+            self.assertIsNone(self.admission.reserve_regular("a:3", allow_over_capacity=True))
+            self.admission.release_regular("a:3")
+            self.admission.set_intercept("a:4")
+            self.assertEqual(self.admission.claim_node_group("a"), ("a:4",))
+
+            clock.return_value = 30
+            self.admission.record_host_memory("a", self.connections["a"], {"phys_avail_mib": 5500}, sample_seq=2)
+            self.assertEqual(self.admission.snapshot()["memory_pressure_cores"]["a"], {
+                "paused": True, "stale": False, "phys_avail_mib": 5500, "pending_reserve_mib": 665,
+                "effective_avail_mib": 4835, "min_avail_mib": 3584, "resume_avail_mib": 4608,
+                "per_vm_reserve_mib": 1331,
+            })
+            clock.return_value = 60
+            self.assertIsNone(self.admission.memory_block("a"))
+            self.assertEqual(self.admission.memory_pressure_cores()["a"]["pending_reserve_mib"], 0)
+            self.assertEqual(transitions, [("a", True), ("a", False)])
+            self.assertIsNone(self.admission.reserve_regular("a:1", continuing=True, relaunch=True))
+            self.admission.release_regular("a:1", keep_memory_reserve=True)
+            self.assertEqual(self.admission.memory_pressure_cores()["a"]["pending_reserve_mib"], 1331)
+            settings = (3584, 1024, 0)
+            self.assertEqual(self.admission.memory_pressure_cores()["a"]["pending_reserve_mib"], 0)
+            self.admission.notify_regular_stopped("a:1")
+            settings = (3584, 1024, 1331)
+            self.assertEqual(self.admission.memory_pressure_cores()["a"]["pending_reserve_mib"], 0)
+
+    def test_host_memory_hysteresis_and_duplicate_sequence_expire_per_connection(self):
+        settings = (3584, 1024, 500)
+        transitions = []
+        self.admission.bind(lambda: 16, lambda: self.business, lambda: self.connections,
+                            memory_guard_config=lambda: settings,
+                            on_memory_guard_transition=lambda core, paused, detail: transitions.append((core, paused)))
+        self.sample()
+        conn = self.connections["a"]
+        low = LaunchDeferred("host_memory_low")
+        with patch("ldplayer2_core.admission.monotonic", return_value=0) as clock:
+            self.admission.record_host_memory("a", conn, {"phys_avail_mib": 4000}, sample_seq=1)
+            self.assertEqual(self.admission.memory_block("a"), low)
+            self.admission.record_host_memory("a", conn, {"phys_avail_mib": 4607}, sample_seq=2)
+            self.assertEqual(self.admission.memory_block("a"), low)
+            self.admission.record_host_memory("a", conn, {"phys_avail_mib": 4608}, sample_seq=3)
+            self.assertIsNone(self.admission.memory_block("a"))
+            clock.return_value = 90
+            self.admission.record_host_memory("a", conn, {"phys_avail_mib": 4608}, sample_seq=3)
+            self.assertIsNone(self.admission.memory_block("a"))
+            clock.return_value = 90.1
+            self.assertEqual(self.admission.memory_block("a"), low)
+            self.assertTrue(self.admission.memory_pressure_cores()["a"]["stale"])
+            self.admission.record_host_memory("a", conn, {"phys_avail_mib": 9000}, sample_seq=2)
+            self.assertEqual(self.admission.memory_block("a"), low)
+            self.assertEqual(transitions, [("a", True), ("a", False), ("a", True)])
+            self.connections["a"] = object()
+            self.assertEqual(self.admission.memory_pressure_cores(), {})
+            self.admission.record_host_memory("a", conn, {"phys_avail_mib": 4000}, sample_seq=4)
+            self.assertIsNone(self.admission.memory_block("a"))
+            self.admission.record_host_memory("a", self.connections["a"], {"phys_avail_mib": 4200}, sample_seq=1)
+            self.assertIsNone(self.admission.memory_block("a"))
+            settings = (0, 1024, 500)
+            clock.return_value = 200
+            self.assertIsNone(self.admission.memory_block("a"))
+            detail = self.admission.memory_pressure_cores()["a"]
+            self.assertFalse(detail["paused"])
+            self.assertFalse(detail["stale"])
 
     def test_full_capacity_table(self) -> None:
         for business, maintenance, expected in (

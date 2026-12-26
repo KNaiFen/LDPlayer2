@@ -2930,6 +2930,12 @@
 }
 
 /* Dual-category Script Trace Retention (frameless hairline split) */
+.script-trace-settings-limits {
+  padding-bottom: 16px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--line);
+}
+
 .script-trace-settings-groups {
   display: grid;
   grid-template-columns: minmax(0, 1fr);

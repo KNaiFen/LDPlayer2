@@ -11,7 +11,7 @@ import time
 import unittest
 from ctypes import wintypes
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from ldplayer2_core.live_capture import (
     HOST_SHM_DEFAULT_CAPACITY,
@@ -23,6 +23,7 @@ from ldplayer2_core.live_capture import (
     HOST_SHM_VERSION,
     HostShmCaptureError,
     HostShmFrameCapturer,
+    HostShmTimeoutError,
     decode_raw_screencap_view,
     raw_view_to_bgr,
 )
@@ -186,6 +187,65 @@ class HostShmCaptureTests(unittest.IsolatedAsyncioTestCase):
             values.append(int(view[0, 0, 0]))
         self.assertEqual(values, list(range(1, 7)))
 
+    async def test_batch_pid_refresh_is_shared_and_cannot_revive_released_node(self) -> None:
+        for release_all in (False, True):
+            with self.subTest(release_all=release_all):
+                started, release = asyncio.Event(), asyncio.Event()
+
+                async def resolve():
+                    started.set()
+                    await release.wait()
+                    return {1: self.pid, 2: self.pid}
+
+                batch = AsyncMock(side_effect=resolve)
+                per_node = AsyncMock()
+                capturer = HostShmFrameCapturer(per_node, pids_resolver=batch)
+                try:
+                    captures = asyncio.gather(capturer.capture_raw(1), capturer.capture_raw(2), return_exceptions=True)
+                    await asyncio.wait_for(started.wait(), 1)
+                    if release_all:
+                        capturer.release_all()
+                    else:
+                        capturer.release_node(1)
+                    release.set()
+                    first, second = await asyncio.wait_for(captures, 2)
+                    self.assertIsInstance(first, HostShmCaptureError)
+                    self.assertNotIn(1, capturer._node_pids)
+                    if release_all:
+                        self.assertIsInstance(second, HostShmCaptureError)
+                        self.assertFalse(capturer._node_pids)
+                    else:
+                        self.assertEqual(decode_raw_screencap_view(second)[1:3], (3, 2))
+                    batch.assert_awaited_once()
+                    per_node.assert_not_awaited()
+                finally:
+                    capturer.close()
+
+    async def test_static_timeout_keeps_session_and_cooldown_skips_another_request(self) -> None:
+        await self.capturer.capture_raw(2)
+        self.writer.pause()
+        session = self.capturer._sessions[self.pid]
+        with patch.object(self.capturer, "_capture_session_pixels", wraps=self.capturer._capture_session_pixels) as wait:
+            with self.assertRaisesRegex(HostShmTimeoutError, "timed out"):
+                await self.capturer.capture_raw(2)
+            self.assertIs(self.capturer._sessions[self.pid], session)
+            self.assertFalse(session["view"].closed)
+            self.assertIn(2, self.capturer._pid_cache_until)
+            self.assertAlmostEqual(self.capturer._unavailable_until[self.pid] - time.monotonic(), 0.8, delta=0.15)
+            with self.assertRaisesRegex(HostShmTimeoutError, "cooling down"):
+                await self.capturer.capture_raw(2)
+            wait.assert_called_once()
+
+    async def test_failed_wait_disposes_session_and_is_not_a_static_timeout(self) -> None:
+        await self.capturer.capture_raw(3)
+        session = self.capturer._sessions[self.pid]
+        with patch.object(self.capturer._api["kernel32"], "WaitForMultipleObjects", return_value=0xFFFFFFFF):
+            with self.assertRaisesRegex(HostShmCaptureError, "waiting for the host SHM frame failed") as raised:
+                await self.capturer.capture_raw(3)
+        self.assertNotIsInstance(raised.exception, HostShmTimeoutError)
+        self.assertNotIn(self.pid, self.capturer._sessions)
+        self.assertTrue(session["view"].closed)
+
     async def test_invalid_writer_status_and_magic_fail_closed(self) -> None:
         for mutation in ({"writer_pid": self.pid + 1}, {"status": 2}, {"magic": 0}):
             with self.subTest(mutation=mutation):
@@ -212,6 +272,8 @@ class HostShmCaptureTests(unittest.IsolatedAsyncioTestCase):
 
         from run_core_agent import CoreAgent
         agent = object.__new__(CoreAgent)
+        agent._encode_lock = asyncio.Lock()
+        agent._node_capture_locks = {}
         agent.host_shm_capturer = SimpleNamespace(
             capture_raw=AsyncMock(side_effect=CommandExecutionError("list2 unavailable")),
         )

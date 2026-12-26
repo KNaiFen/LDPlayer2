@@ -1067,3 +1067,364 @@ test("pending_runtime_switch and performance_mode_switch pass sibling target_lau
   assert.equal(settings.hasNonPerformanceSwitchChanges(mixedDraft, savedConfig), true);
   assert.equal(settings.hasNonPerformanceSwitchChanges(pureSwitchDraft, savedConfig), false);
 });
+
+test("runtime restart/memory guard defaults, validation boundaries, and diff labels", () => {
+  const settings = loadTsModule("features/settings/logic.ts");
+
+  // Legacy config omitting all 4 new fields gets safe defaults without dirtying draft.
+  const legacyConfig = makeConfig();
+  const normalized = settings.normalizeSettingsForCompare(legacyConfig);
+  assert.equal(normalized.runtime.max_auto_reboots_per_run, 2);
+  assert.equal(normalized.runtime.host_memory_guard_min_avail_mib, 3584);
+  assert.equal(normalized.runtime.host_memory_guard_resume_hysteresis_mib, 1024);
+  assert.equal(normalized.runtime.host_memory_guard_per_vm_reserve_mib, 1331);
+  assert.equal(settings.isSettingsDraftDirty(normalized, { config: legacyConfig }), false);
+  assert.deepStrictEqual(settings.validateSettingsDraft(legacyConfig, ["quick", "normal"]), []);
+  assert.deepStrictEqual(settings.validateSettingsDraft(normalized, ["quick", "normal"]), []);
+
+  // patch_death_extra_minutes = 0 is valid; negative is rejected.
+  const zeroPatch = settings.cloneSettingsConfig(normalized);
+  zeroPatch.runtime.patch_death_extra_minutes = 0;
+  assert.deepStrictEqual(settings.validateSettingsDraft(zeroPatch, ["quick", "normal"]), []);
+  const negativePatch = settings.cloneSettingsConfig(normalized);
+  negativePatch.runtime.patch_death_extra_minutes = -1;
+  assert.ok(
+    settings.validateSettingsDraft(negativePatch, ["quick", "normal"])
+      .some((msg) => msg.includes("补丁额外超时（分钟）") && msg.includes(">= 0")),
+  );
+
+  // max_auto_reboots_per_run accepts 1..10 integers and rejects 0, 11, float, NaN.
+  for (const okValue of [1, 2, 10]) {
+    const candidate = settings.cloneSettingsConfig(normalized);
+    candidate.runtime.max_auto_reboots_per_run = okValue;
+    assert.deepStrictEqual(settings.validateSettingsDraft(candidate, ["quick", "normal"]), []);
+  }
+  for (const badValue of [0, 11, 2.5, Number.NaN]) {
+    const candidate = settings.cloneSettingsConfig(normalized);
+    candidate.runtime.max_auto_reboots_per_run = badValue;
+    assert.ok(
+      settings.validateSettingsDraft(candidate, ["quick", "normal"])
+        .some((msg) => msg.includes("单轮自动重启上限（次）") && msg.includes("1 到 10")),
+      `expected rejection for max_auto_reboots_per_run=${String(badValue)}`,
+    );
+  }
+
+  // host_memory_guard_* accept 0 and positive integers; reject negative, float, NaN.
+  const guardKeys = [
+    ["host_memory_guard_min_avail_mib", "内存护栏触发阈值（MiB，0=关闭）"],
+    ["host_memory_guard_resume_hysteresis_mib", "内存护栏恢复迟滞（MiB）"],
+    ["host_memory_guard_per_vm_reserve_mib", "单台启动预留预算（MiB）"],
+  ];
+  for (const [key, label] of guardKeys) {
+    const zeroCandidate = settings.cloneSettingsConfig(normalized);
+    zeroCandidate.runtime[key] = 0;
+    assert.deepStrictEqual(settings.validateSettingsDraft(zeroCandidate, ["quick", "normal"]), []);
+    for (const badValue of [-1, 12.5, Number.NaN]) {
+      const badCandidate = settings.cloneSettingsConfig(normalized);
+      badCandidate.runtime[key] = badValue;
+      assert.ok(
+        settings.validateSettingsDraft(badCandidate, ["quick", "normal"])
+          .some((msg) => msg.includes(label) && msg.includes(">= 0")),
+        `expected rejection for ${key}=${String(badValue)}`,
+      );
+    }
+  }
+
+  // stripTransientSettings fills missing or NaN new fields with finite defaults for PUT payload.
+  const partialForSave = makeConfig();
+  partialForSave.runtime.host_memory_guard_min_avail_mib = Number.NaN;
+  const payload = settings.stripTransientSettings(partialForSave);
+  assert.equal(payload.runtime.max_auto_reboots_per_run, 2);
+  assert.equal(payload.runtime.host_memory_guard_min_avail_mib, 3584);
+  assert.equal(payload.runtime.host_memory_guard_resume_hysteresis_mib, 1024);
+  assert.equal(payload.runtime.host_memory_guard_per_vm_reserve_mib, 1331);
+  for (const value of Object.values(payload.runtime)) {
+    assert.ok(typeof value === "number" && Number.isFinite(value));
+  }
+
+  // RuntimeSettingsSection renders relaxed min=0, 1..10 range, defaults, and tabular hints.
+  const React = require("react");
+  const { renderToStaticMarkup } = require("react-dom/server");
+  const { RuntimeSettingsSection } = loadTsModule("features/settings/GeneralSettingsSections.tsx");
+  const html = renderToStaticMarkup(React.createElement(RuntimeSettingsSection, {
+    runtime: legacyConfig.runtime,
+    onChange: () => {},
+  }));
+  assert.match(html, /重启与内存护栏/);
+  assert.match(html, /单轮自动重启上限（次）.*min="1" max="10" value="2"/);
+  assert.match(html, /补丁额外超时（分钟）.*min="0" value="5"/);
+  assert.match(html, /迟滞恢复 4608 MiB · 放行需 ≥ 4915 MiB（含预扣）/);
+  assert.match(html, /约 1\.3 GiB\/台/);
+  assert.match(html, /tabular-nums/);
+
+  const hysteresisHigherHtml = renderToStaticMarkup(React.createElement(RuntimeSettingsSection, {
+    runtime: { ...normalized.runtime, host_memory_guard_resume_hysteresis_mib: 1536 },
+    onChange: () => {},
+  }));
+  assert.match(hysteresisHigherHtml, /恢复阈值 5120 MiB（触发 \+ 迟滞）/);
+
+  const disabledGuardHtml = renderToStaticMarkup(React.createElement(RuntimeSettingsSection, {
+    runtime: { ...normalized.runtime, host_memory_guard_min_avail_mib: 0 },
+    onChange: () => {},
+  }));
+  assert.match(disabledGuardHtml, /0 = 关闭内存护栏/);
+
+  // Diff labels for runtime.* fields.
+  assert.equal(
+    settings.formatSettingsDiffPathLabel("runtime.max_auto_reboots_per_run"),
+    "运行参数 · 单轮自动重启上限（次）",
+  );
+  assert.equal(
+    settings.formatSettingsDiffPathLabel("runtime.host_memory_guard_min_avail_mib"),
+    "运行参数 · 内存护栏触发阈值（MiB）",
+  );
+});
+
+test("scheduler memory guard notice stays hidden when healthy and renders paused, stale, and blocked states", () => {
+  const React = require("react");
+  const { renderToStaticMarkup } = require("react-dom/server");
+  const dashboardLogic = loadTsModule("features/dashboard/logic.ts");
+  const { SchedulerPreviewPanel } = loadTsModule("features/dashboard/SchedulerPreviewPanel.tsx");
+  const formatters = loadTsModule("features/events/formatters.ts");
+
+  const basePreview = {
+    ok: true,
+    generated_at: "2026-12-26T12:00:00Z",
+    scenario: "current",
+    active_windows: [],
+    capacity: { max_running_nodes: 16, running_nodes: 8, available_slots: 8 },
+    running_nodes: [],
+    launch_queue: [],
+    eligible_nodes: [],
+    blocked_nodes: [],
+    notes: [],
+  };
+
+  // No pressure and no host_memory_low blocked nodes -> notice is completely absent.
+  const healthyPreview = {
+    ...basePreview,
+    memory_pressure_cores: {
+      "win-01": {
+        paused: false,
+        stale: false,
+        phys_avail_mib: 12000,
+        pending_reserve_mib: 0,
+        effective_avail_mib: 12000,
+        min_avail_mib: 3584,
+        resume_avail_mib: 4608,
+        per_vm_reserve_mib: 1331,
+      },
+    },
+  };
+  assert.equal(dashboardLogic.resolveSchedulerMemoryGuardNotice(healthyPreview), null);
+  const healthyHtml = renderToStaticMarkup(React.createElement(SchedulerPreviewPanel, {
+    preview: healthyPreview,
+    mode: "candidates",
+  }));
+  assert.doesNotMatch(healthyHtml, /scheduler-memory-guard-notice/);
+
+  // Guard disabled (min_avail_mib <= 0) must not emit stale/paused alerts.
+  const disabledGuardPreview = {
+    ...basePreview,
+    memory_pressure_cores: {
+      "win-01": {
+        paused: false,
+        stale: true,
+        phys_avail_mib: null,
+        pending_reserve_mib: 0,
+        effective_avail_mib: null,
+        min_avail_mib: 0,
+        resume_avail_mib: 0,
+        per_vm_reserve_mib: 1331,
+      },
+    },
+  };
+  assert.equal(dashboardLogic.resolveSchedulerMemoryGuardNotice(disabledGuardPreview), null);
+
+  // Paused core with pending reserve renders core ID, effective avail, trigger and effective release target.
+  const pausedPreview = {
+    ...basePreview,
+    blocked_nodes: [
+      {
+        core_id: "win-01",
+        node_id: 3,
+        node_key: "win-01:3",
+        name: "3号",
+        reason: "host_memory_low",
+        detail: "有效可用 2900 MiB，低于触发阈值 3584 MiB",
+      },
+    ],
+    memory_pressure_cores: {
+      "win-01": {
+        paused: true,
+        stale: false,
+        phys_avail_mib: 4231,
+        pending_reserve_mib: 1331,
+        effective_avail_mib: 2900,
+        min_avail_mib: 3584,
+        resume_avail_mib: 4608,
+        per_vm_reserve_mib: 1331,
+      },
+    },
+  };
+  const pausedHtml = renderToStaticMarkup(React.createElement(SchedulerPreviewPanel, {
+    preview: pausedPreview,
+    mode: "candidates",
+  }));
+  assert.match(pausedHtml, /宿主机内存护栏已暂停新开/);
+  assert.match(pausedHtml, /受阻 1 节点/);
+  assert.match(pausedHtml, /win-01/);
+  assert.match(pausedHtml, /有效可用 2900 MiB（含预留 1331 MiB） \/ 触发 3584 MiB · 恢复需 ≥ 4915 MiB（迟滞 4608 \/ 含单台预扣 4915 MiB）/);
+
+  // Paused core where hysteresis already exceeds min + per_vm_reserve keeps concise resume label.
+  const pausedConciseNotice = dashboardLogic.resolveSchedulerMemoryGuardNotice({
+    ...basePreview,
+    memory_pressure_cores: {
+      "win-01": {
+        paused: true,
+        stale: false,
+        phys_avail_mib: 3000,
+        pending_reserve_mib: 0,
+        effective_avail_mib: 3000,
+        min_avail_mib: 3584,
+        resume_avail_mib: 5120,
+        per_vm_reserve_mib: 1331,
+      },
+    },
+  });
+  assert.ok(pausedConciseNotice);
+  assert.equal(
+    pausedConciseNotice.cores[0].summaryText,
+    "有效可用 3000 MiB / 触发 3584 MiB · 恢复 5120 MiB",
+  );
+
+  // Stale + paused core with enabled guard shows both stale hint and effective release target.
+  const pausedAndStaleNotice = dashboardLogic.resolveSchedulerMemoryGuardNotice({
+    ...basePreview,
+    memory_pressure_cores: {
+      "win-02": {
+        paused: true,
+        stale: true,
+        phys_avail_mib: 3100,
+        pending_reserve_mib: 0,
+        effective_avail_mib: 3100,
+        min_avail_mib: 3584,
+        resume_avail_mib: 4608,
+        per_vm_reserve_mib: 1331,
+      },
+    },
+  });
+  assert.ok(pausedAndStaleNotice);
+  assert.equal(pausedAndStaleNotice.title, "宿主机内存护栏已暂停新开");
+  assert.equal(
+    pausedAndStaleNotice.cores[0].summaryText,
+    "样本过期暂缓新开（有效可用 3100 MiB / 触发 3584 MiB · 恢复需 ≥ 4915 MiB（迟滞 4608 / 含单台预扣 4915 MiB））",
+  );
+
+  // Stale-only core renders explicit stale hint.
+  const stalePreview = {
+    ...basePreview,
+    memory_pressure_cores: {
+      "win-02": {
+        paused: false,
+        stale: true,
+        phys_avail_mib: null,
+        pending_reserve_mib: 0,
+        effective_avail_mib: null,
+        min_avail_mib: 3584,
+        resume_avail_mib: 4608,
+        per_vm_reserve_mib: 1331,
+      },
+    },
+  };
+  const staleHtml = renderToStaticMarkup(React.createElement(SchedulerPreviewPanel, {
+    preview: stalePreview,
+    mode: "candidates",
+  }));
+  assert.match(staleHtml, /宿主机内存样本过期暂缓新开/);
+  assert.match(staleHtml, /win-02/);
+  assert.match(staleHtml, /样本过期暂缓新开/);
+
+  // Legacy blocked_nodes with host_memory_low but no memory_pressure_cores still shows notice.
+  const blockedOnlyPreview = {
+    ...basePreview,
+    blocked_nodes: [
+      {
+        core_id: "win-03",
+        node_id: 5,
+        node_key: "win-03:5",
+        name: "5号",
+        reason: "host_memory_low",
+        detail: "核心内存紧张暂缓启动",
+      },
+    ],
+  };
+  const blockedOnlyNotice = dashboardLogic.resolveSchedulerMemoryGuardNotice(blockedOnlyPreview);
+  assert.ok(blockedOnlyNotice);
+  assert.equal(blockedOnlyNotice.blockedCount, 1);
+  assert.match(blockedOnlyNotice.blockedDetail, /win-03：核心内存紧张暂缓启动/);
+
+  // Reason and operational event label mappings.
+  assert.equal(dashboardLogic.schedulerBlockedReasonText("host_memory_low"), "宿主机可用内存不足");
+  assert.equal(dashboardLogic.schedulerBlockedReasonText("scheduler_relaunch_limit_reached"), "意外停机补拉已达上限");
+  assert.match(
+    formatters.operationalEventDisplayText({
+      id: 1,
+      created_at: "2026-12-26T12:00:00Z",
+      category: "scheduler",
+      severity: "warning",
+      core_id: "win-01",
+      node_id: null,
+      node_key: null,
+      action: "host_memory_guard_paused",
+      message: "paused",
+      payload: {},
+    }),
+    /核心 win-01 内存护栏已暂停新开/,
+  );
+  assert.match(
+    formatters.operationalEventDisplayText({
+      id: 2,
+      created_at: "2026-12-26T12:05:00Z",
+      category: "scheduler",
+      severity: "info",
+      core_id: "win-01",
+      node_id: null,
+      node_key: null,
+      action: "host_memory_guard_resumed",
+      message: "resumed",
+      payload: {},
+    }),
+    /核心 win-01 内存护栏已恢复放行/,
+  );
+  assert.match(
+    formatters.operationalEventDisplayText({
+      id: 3,
+      created_at: "2026-12-26T12:06:00Z",
+      category: "core",
+      severity: "warning",
+      core_id: "win-01",
+      node_id: null,
+      node_key: null,
+      action: "core_mass_drop_detected",
+      message: "mass drop",
+      payload: {},
+    }),
+    /核心 win-01 检测到多台实例集中掉线/,
+  );
+  assert.match(
+    formatters.operationalEventDisplayText({
+      id: 4,
+      created_at: "2026-12-26T12:07:00Z",
+      category: "node",
+      severity: "warning",
+      core_id: "win-01",
+      node_id: 2,
+      node_key: "win-01:2",
+      action: "scheduler_relaunch_limit_reached",
+      message: "limit reached",
+      payload: { reason: "scheduler_relaunch_limit_reached" },
+    }),
+    /节点 win-01:2 意外停机补拉已达上限（原因 意外停机补拉已达上限）/,
+  );
+});

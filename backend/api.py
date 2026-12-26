@@ -39,6 +39,7 @@ from ldplayer2_core.config import (
     PROJECT_ROOT,
     RuntimeSettings,
     RuntimeWindow,
+    _parse_runtime_settings,
     core_ops_to_raw,
     cores_to_public_raw,
     cores_to_raw,
@@ -59,6 +60,7 @@ from ldplayer2_core.config import (
 from ldplayer2_core.config_recovery import ConfigLoadResult, load_json_config
 from ldplayer2_core.diagnostics import DiagnosticStore, Redactor, committed
 from ldplayer2_core.identity import node_key, validate_core_id
+from ldplayer2_core.ld5_runtime import validated_host_memory
 from ldplayer2_core.config_backups import ConfigBackupStore
 from ldplayer2_core.live_capture import LIVE_INPUT_KEYCODES, validate_png_ihdr_dimensions
 from ldplayer2_core.metrics import NodeDailyMetrics
@@ -93,7 +95,7 @@ from backend.live_stream import (
 from backend.notifications import NotificationService
 from backend.artifacts import CORE_DOWNLOAD_PATH
 from backend.ops_api import (
-    OpsRuntime, _validated_cpu_percent, _validated_host_memory, make_artifact_download_router, make_ops_router,
+    OpsRuntime, _validated_cpu_percent, make_artifact_download_router, make_ops_router,
 )
 from backend.ops_service import OpsRequest, OpsService
 from ldplayer2_core.android_sdk import ArtifactError
@@ -2176,6 +2178,12 @@ async def core_ws(websocket: WebSocket) -> None:
                     if ops_runtime is not None:
                         ops_runtime.jobs.observe_gate(connection, payload)
                     if not (connection.capabilities.get("test_mode") or payload.get("test_mode")):
+                        if (memory := validated_host_memory(payload.get("host_memory"))) is not None:
+                            seq = payload.get("host_memory_sample_seq")
+                            task_center.admission.record_host_memory(
+                                connection.core_id, connection, memory,
+                                sample_seq=seq if type(seq) is int and seq >= 0 else None,
+                            )
                         _schedule_host_resource_sample(connection.core_id, payload)
                 await core_registry.handle_message(connection, message)
     except WebSocketDisconnect:
@@ -2202,7 +2210,7 @@ def _schedule_host_resource_sample(core_id: str, payload: dict[str, Any]) -> Non
     last_sample = last_host_resource_sample.get(core_id)
     if core_id in host_resource_writes or (last_sample is not None and now - last_sample < 20):
         return
-    memory = _validated_host_memory(payload.get("host_memory"))
+    memory = validated_host_memory(payload.get("host_memory"))
     if memory is None:
         return
     recorded_at = datetime.now(timezone.utc)
@@ -4998,6 +5006,8 @@ def _settings_config_response(
     console_raw.setdefault("script_trace_completed_enabled", app_config.console.script_trace_completed_enabled)
     console_raw.setdefault("script_trace_completed_retention_days", app_config.console.script_trace_completed_retention_days)
     console_raw.setdefault("script_trace_completed_max_mb", app_config.console.script_trace_completed_max_mb)
+    console_raw.setdefault("script_trace_capture_max_kb", app_config.console.script_trace_capture_max_kb)
+    console_raw.setdefault("script_trace_live_max_kb", app_config.console.script_trace_live_max_kb)
     console_raw.setdefault("preview_compression_mode", app_config.console.preview_compression_mode)
     console_raw.setdefault("preview_large_max_edge", app_config.console.preview_large_max_edge)
     for legacy_key in (
@@ -5021,6 +5031,7 @@ def _settings_config_response(
     editable["console"] = console_raw
     editable["paths"] = asdict(app_config.paths)
     editable["global_settings"] = asdict(app_config.global_settings)
+    editable["runtime"] = asdict(app_config.runtime)
     editable["cores"] = cores_to_public_raw(app_config.cores)
     editable["scheduler"] = scheduler_config_to_raw(app_config.scheduler)
     editable["click_targets"] = {
@@ -5278,6 +5289,8 @@ def _validate_console(value: Any, current: dict[str, Any]) -> dict[str, Any]:
         "script_trace_completed_enabled": _required_boolean(raw.get("script_trace_completed_enabled", True), "console.script_trace_completed_enabled"),
         "script_trace_completed_retention_days": _int_at_least(raw.get("script_trace_completed_retention_days", 3), "console.script_trace_completed_retention_days", 1),
         "script_trace_completed_max_mb": _int_at_least(raw.get("script_trace_completed_max_mb", 100), "console.script_trace_completed_max_mb", 1),
+        "script_trace_capture_max_kb": _int_between(raw.get("script_trace_capture_max_kb", 1024), "console.script_trace_capture_max_kb", 64, 4096),
+        "script_trace_live_max_kb": _int_between(raw.get("script_trace_live_max_kb", 1024), "console.script_trace_live_max_kb", 64, 4096),
         "backend_auto_restart_enabled": _required_boolean(
             raw.get("backend_auto_restart_enabled", False),
             "console.backend_auto_restart_enabled",
@@ -5353,20 +5366,7 @@ def _apply_legacy_top_level_core_values(
 
 
 def _validate_runtime(value: Any, current: dict[str, Any]) -> dict[str, int]:
-    raw = _merge_object(value, current, "runtime")
-    minimums = {
-        "max_running_nodes": 1,
-        "screenshot_interval_seconds": 1,
-        "loop_interval_seconds": 1,
-        "idle_reset_sleep_seconds": 0,
-        "adb_restart_sleep_seconds": 0,
-        "patch_death_extra_minutes": 1,
-        "cooldown_minutes": 0,
-        "random_sleep_base_seconds": 0,
-        "random_sleep_extra_seconds": 0,
-        "min_screenshot_bytes": 0,
-    }
-    return {key: _int_at_least(raw.get(key), f"runtime.{key}", minimum) for key, minimum in minimums.items()}
+    return asdict(_parse_runtime_settings(_merge_object(value, current, "runtime")))
 
 
 def _validate_click_targets(value: Any, current: dict[str, Any]) -> dict[str, list[int]]:

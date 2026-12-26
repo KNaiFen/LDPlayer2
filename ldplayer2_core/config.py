@@ -35,7 +35,7 @@ RUNTIME_MINIMUMS = {
     "loop_interval_seconds": 1,
     "idle_reset_sleep_seconds": 0,
     "adb_restart_sleep_seconds": 0,
-    "patch_death_extra_minutes": 1,
+    "patch_death_extra_minutes": 0,
     "cooldown_minutes": 0,
     "random_sleep_base_seconds": 0,
     "random_sleep_extra_seconds": 0,
@@ -88,6 +88,8 @@ class ConsoleSettings:
     script_trace_completed_enabled: bool = True
     script_trace_completed_retention_days: int = 3
     script_trace_completed_max_mb: int = 100
+    script_trace_capture_max_kb: int = 1024
+    script_trace_live_max_kb: int = 1024
     backend_auto_restart_enabled: bool = False
     core_auto_restart_enabled: bool = False
     auto_restart_debounce_seconds: int = 5
@@ -134,6 +136,10 @@ class ConsoleSettings:
         for field_name in ("script_trace_abnormal_enabled", "script_trace_completed_enabled"):
             if not isinstance(getattr(self, field_name), bool):
                 raise ValueError(f"console.{field_name} must be boolean")
+        for field_name in ("script_trace_capture_max_kb", "script_trace_live_max_kb"):
+            value = getattr(self, field_name)
+            if type(value) is not int or not 64 <= value <= 4096:
+                raise ValueError(f"console.{field_name} must be an integer between 64 and 4096")
 
 
 @dataclass(frozen=True)
@@ -148,6 +154,10 @@ class RuntimeSettings:
     random_sleep_base_seconds: int
     random_sleep_extra_seconds: int
     min_screenshot_bytes: int
+    max_auto_reboots_per_run: int = 2
+    host_memory_guard_min_avail_mib: int = 3584
+    host_memory_guard_resume_hysteresis_mib: int = 1024
+    host_memory_guard_per_vm_reserve_mib: int = 1331
 
 
 @dataclass(frozen=True)
@@ -574,13 +584,14 @@ def migrate_console_preview_settings(raw: Any) -> dict[str, Any]:
     return console_raw
 
 
-def _required_config_object(value: Any, label: str, expected_fields: tuple[str, ...]) -> dict[str, Any]:
+def _required_config_object(value: Any, label: str, expected_fields: tuple[str, ...], *,
+                            optional_fields: tuple[str, ...] = ()) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError(f"{label} must be an object")
     missing = [field for field in expected_fields if field not in value]
     if missing:
         raise ValueError(f"{label} is missing required fields: {', '.join(missing)}")
-    unknown = sorted(set(value) - set(expected_fields))
+    unknown = sorted(set(value) - set(expected_fields) - set(optional_fields))
     if unknown:
         raise ValueError(f"{label} contains unknown fields: {', '.join(unknown)}")
     return value
@@ -642,11 +653,21 @@ def _parse_global_settings(value: Any, label: str) -> GlobalSettings:
 
 
 def _parse_runtime_settings(value: Any) -> RuntimeSettings:
-    raw = _required_config_object(value, "runtime", tuple(RUNTIME_MINIMUMS))
-    return RuntimeSettings(**{
+    memory_fields = ("host_memory_guard_min_avail_mib", "host_memory_guard_resume_hysteresis_mib",
+                     "host_memory_guard_per_vm_reserve_mib")
+    limit_field = "max_auto_reboots_per_run"
+    raw = _required_config_object(value, "runtime", tuple(RUNTIME_MINIMUMS),
+                                  optional_fields=(limit_field, *memory_fields))
+    settings = {
         field: _config_int_at_least(raw[field], f"runtime.{field}", minimum)
         for field, minimum in RUNTIME_MINIMUMS.items()
-    })
+    }
+    for field in memory_fields:
+        if field in raw:
+            settings[field] = _config_int_at_least(raw[field], f"runtime.{field}", 0)
+    if limit_field in raw:
+        settings[limit_field] = _config_int_between(raw[limit_field], f"runtime.{limit_field}", 1, 10)
+    return RuntimeSettings(**settings)
 
 
 def _parse_console_settings(raw: dict[str, Any]) -> ConsoleSettings:
@@ -688,6 +709,9 @@ def _parse_console_settings(raw: dict[str, Any]) -> ConsoleSettings:
     for field in quality_fields:
         if field in raw:
             raw[field] = _config_int_between(raw[field], f"console.{field}", 1, 100)
+    for field in ("script_trace_capture_max_kb", "script_trace_live_max_kb"):
+        if field in raw:
+            raw[field] = _config_int_between(raw[field], f"console.{field}", 64, 4096)
     for field in (
         "backend_auto_restart_enabled",
         "core_auto_restart_enabled",

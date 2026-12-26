@@ -697,6 +697,7 @@ class OptimizerRestartHeartbeatTests(unittest.IsolatedAsyncioTestCase):
                             await agent._send_heartbeat(core_socket)
                             self.assertEqual(probe.await_count, count)
                             self.assertEqual(memory.call_count, count)
+                            self.assertEqual(connection.capabilities["heartbeat"]["host_memory_sample_seq"], count)
                             response = await client.post(path, json={"confirm": True})
                             self.assertEqual(response.status_code, status)
                             if detail is not None:

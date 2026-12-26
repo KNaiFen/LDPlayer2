@@ -16,6 +16,7 @@ from starlette.websockets import WebSocketDisconnect
 from ldplayer2_core.android_sdk import AndroidSDK, ArtifactError
 from ldplayer2_core.diagnostics import BATCH_LIMIT, DiagnosticStore, committed, diagnostic_event, utc_text
 from ldplayer2_core.identity import validate_core_id
+from ldplayer2_core.ld5_runtime import validated_host_memory
 from ldplayer2_core.logger import log
 from ldplayer2_core.remote_commands import CoreConnection, RemoteCoreError, RemoteCoreRegistry
 from ldplayer2_core.script_config import (
@@ -43,25 +44,12 @@ from .ops_service import JobStatus, OpsRequest, OpsService, RecoverRequest
 CORE_PROCESS_RESTART_ENABLED = True
 PROCESS_RESTART_DISABLED = "Core 进程重启尚未开放：实验机 VM 与 Vulkan SVC 脱离监督 Job 的存活验收未通过"
 CoreState = Literal["healthy", "degraded", "restarting", "failed", "stopped"]
-_HOST_MEMORY_KEYS = ("phys_total_mib", "phys_avail_mib", "phys_used_mib", "commit_total_mib",
-                     "commit_limit_mib", "core_running_vms", "headroom_additional_vms",
-                     "estimated_safe_max_vms", "per_vm_budget_mib", "host_reserve_mib")
 
 
 def _validated_cpu_percent(value: Any) -> float | None:
     if type(value) not in (int, float) or not 0.0 <= value <= 100.0 or not math.isfinite(value):
         return None
     return round(float(value), 1)
-
-
-def _validated_host_memory(value: Any) -> dict | None:
-    if not isinstance(value, dict) or any(type(value.get(key)) is not int or value[key] < 0
-                                           for key in _HOST_MEMORY_KEYS):
-        return None
-    total, available, used = (value[key] for key in ("phys_total_mib", "phys_avail_mib", "phys_used_mib"))
-    if available > total or used != total - available or value["per_vm_budget_mib"] <= 0:
-        return None
-    return {key: value[key] for key in _HOST_MEMORY_KEYS}
 
 
 class SubsystemHealth(BaseModel):
@@ -123,7 +111,7 @@ class OpsRuntime:
             online = connection is not None and registry.is_current_connection(connection)
             heartbeat = connection.capabilities.get("heartbeat") if online else None
             heartbeat = heartbeat if isinstance(heartbeat, dict) else {}
-            host_memory = _validated_host_memory(heartbeat.get("host_memory"))
+            host_memory = validated_host_memory(heartbeat.get("host_memory"))
             checks = heartbeat.get("job_breakaway_verified")
             checks = checks if isinstance(checks, dict) else {}
             probe = checks.get("core_vm_launch")
@@ -298,7 +286,7 @@ def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable
             before_seq: int | None = Query(None, ge=0), after_seq: int | None = Query(None, ge=0),
             before_cursor: str | None = Query(None, max_length=64), after_cursor: str | None = Query(None, max_length=64),
             anchor_ts: str | None = Query(None, max_length=64), screenshot_name: str | None = Query(None, max_length=160),
-            max_bytes: int = Query(524288, ge=1024, le=524288), task: str | None = Query(None, max_length=64),
+            max_bytes: int | None = Query(None, ge=1024, le=4194304), task: str | None = Query(None, max_length=64),
             kind: str | None = Query(None, max_length=128), q: str | None = Query(None, max_length=128),
             refresh: bool = False, use_cache: bool = False, format: Literal["json", "text"] = "json"):
         if (before_seq is not None or before_cursor is not None) and (after_seq is not None or after_cursor is not None):
@@ -332,20 +320,25 @@ def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable
                 warnings.append("Core 离线或不支持实时脚本日志" if not online else "Core 不支持实时脚本日志")
                 return "none", [], False
             core = next(item for item in current.config.cores if item.id == core_id)
+            effective_max_bytes = (
+                max_bytes
+                if max_bytes is not None
+                else max(64, min(4096, int(getattr(current.config.console, "script_trace_live_max_kb", 1024)))) * 1024
+            )
             try:
-                cache_key = (id(current), id(connection), core_id, node_id, max_bytes)
+                cache_key = (id(current), id(connection), core_id, node_id, effective_max_bytes)
                 cached = trace_cache.get(cache_key)
                 if not refresh and (use_cache or paged) and cached and asyncio.get_running_loop().time() - cached[0] < 15:
                     result = cached[1]
                 else:
                     result = await current.request(core_id, "script_trace_read", {
                         "node_id": node_id, "executor_package": core.ops.boot_flow.executor_package,
-                        "max_bytes": max_bytes, "timeout_seconds": 12,
-                    }, timeout=12)
+                        "max_bytes": effective_max_bytes, "timeout_seconds": 15,
+                    }, timeout=15)
                     if isinstance(result, dict) and result.get("ok") and result.get("node_running"):
                         trace_cache.pop(cache_key, None)
                         trace_cache[cache_key] = (asyncio.get_running_loop().time(), result)
-                        if len(trace_cache) > 16:
+                        if len(trace_cache) > 8:
                             trace_cache.pop(next(iter(trace_cache)))
                 if isinstance(result, dict):
                     node_running = result.get("node_running")

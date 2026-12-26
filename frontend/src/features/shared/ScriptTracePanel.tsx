@@ -930,7 +930,9 @@ export function ScriptTracePanel({
             <div className="script-trace-warning-line tabular-nums">
               <AlertTriangle size={13} aria-hidden="true" />
               <span>
-                已截断，当前缓冲区已达上限（{displayEntries.length.toLocaleString("en-US")} / {(data.stats.valid_lines ?? data.stats.total_lines).toLocaleString("en-US")} 条 · {formatTraceBytes(data.stats.bytes)}）。
+                {activeSource === "snapshot"
+                  ? `该留档抓取时已达单份上限（${displayEntries.length.toLocaleString("en-US")} / ${(data.stats.valid_lines ?? data.stats.total_lines).toLocaleString("en-US")} 条 · ${formatTraceBytes(data.stats.bytes)}），更早日志未收录；可在「设置 → 控制台与安全 → 脚本执行日志留档」调大上限。`
+                  : `已达实时抓取或客机双槽上限（${displayEntries.length.toLocaleString("en-US")} / ${(data.stats.valid_lines ?? data.stats.total_lines).toLocaleString("en-US")} 条 · ${formatTraceBytes(data.stats.bytes)}），更早日志未收录或已被覆盖。`}
               </span>
             </div>
           )}
@@ -1175,7 +1177,10 @@ export function ScriptTracePanel({
                 </button>
               ) : (
                 <span className="script-trace-footer-done">
-                  已加载全部 {displayEntries.length.toLocaleString("en-US")} 条{truncated ? "（当前缓冲区已达上限）" : ""}
+                  已加载全部 {displayEntries.length.toLocaleString("en-US")} 条
+                  {truncated
+                    ? (activeSource === "snapshot" ? "（该留档已达抓取上限）" : "（已达实时/双槽上限）")
+                    : ""}
                 </span>
               )}
             </div>

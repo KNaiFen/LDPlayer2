@@ -1,4 +1,10 @@
-import type { DashboardBurstAlert, DashboardProxySummary, DashboardStatus } from "../../types";
+import type {
+  DashboardBurstAlert,
+  DashboardProxySummary,
+  DashboardStatus,
+  HostMemoryGuardCoreStatus,
+  SchedulerPreview,
+} from "../../types";
 
 type TaskCenterStatusTone = "running" | "paused" | "stopped" | "busy";
 type WindowProgressItem = DashboardStatus["window_progress"][number];
@@ -133,4 +139,108 @@ export function resolveProxySummarySquareTone(
     return "yellow";
   }
   return proxySummary.running_cores > 0 ? "green" : "gray";
+}
+
+const SCHEDULER_BLOCKED_REASON_LABELS: Record<string, string> = {
+  host_memory_low: "宿主机可用内存不足",
+  scheduler_relaunch_limit_reached: "意外停机补拉已达上限",
+};
+
+export function schedulerBlockedReasonText(reason?: string | null): string {
+  if (!reason) return "已阻塞";
+  return SCHEDULER_BLOCKED_REASON_LABELS[reason] ?? reason;
+}
+
+export type SchedulerMemoryGuardNoticeCore = {
+  coreId: string;
+  paused: boolean;
+  stale: boolean;
+  summaryText: string;
+};
+
+export type SchedulerMemoryGuardNotice = {
+  title: string;
+  cores: SchedulerMemoryGuardNoticeCore[];
+  blockedCount: number;
+  blockedDetail: string | null;
+};
+
+function formatMemoryGuardReleaseText(status: HostMemoryGuardCoreStatus): string {
+  const resumeAvail = status.resume_avail_mib;
+  if (status.paused && status.min_avail_mib > 0) {
+    const reserveFloor = status.min_avail_mib + status.per_vm_reserve_mib;
+    const effectiveReleaseTarget = Math.max(resumeAvail, reserveFloor);
+    if (effectiveReleaseTarget > resumeAvail) {
+      return `恢复需 ≥ ${effectiveReleaseTarget} MiB（迟滞 ${resumeAvail} / 含单台预扣 ${reserveFloor} MiB）`;
+    }
+  }
+  return `恢复 ${resumeAvail} MiB`;
+}
+
+function formatMemoryGuardCoreSummary(status: HostMemoryGuardCoreStatus): string {
+  const availMib = status.effective_avail_mib ?? status.phys_avail_mib;
+  const availText = typeof availMib === "number" && Number.isFinite(availMib) ? `${availMib} MiB` : "未知";
+  const releaseText = formatMemoryGuardReleaseText(status);
+  if (status.stale) {
+    if (status.paused) {
+      return typeof availMib === "number" && Number.isFinite(availMib)
+        ? `样本过期暂缓新开（有效可用 ${availText} / 触发 ${status.min_avail_mib} MiB · ${releaseText}）`
+        : `样本过期暂缓新开（触发 ${status.min_avail_mib} MiB · ${releaseText}）`;
+    }
+    return "样本过期暂缓新开";
+  }
+  const reserveNote = status.pending_reserve_mib > 0 ? `（含预留 ${status.pending_reserve_mib} MiB）` : "";
+  return `有效可用 ${availText}${reserveNote} / 触发 ${status.min_avail_mib} MiB · ${releaseText}`;
+}
+
+export function resolveSchedulerMemoryGuardNotice(
+  preview: Pick<SchedulerPreview, "memory_pressure_cores" | "blocked_nodes"> | null | undefined,
+): SchedulerMemoryGuardNotice | null {
+  if (!preview) return null;
+
+  const cores: SchedulerMemoryGuardNoticeCore[] = [];
+  const coveredCoreIds = new Set<string>();
+  const coreEntries = Object.entries(preview.memory_pressure_cores ?? {}).sort(([left], [right]) => (
+    left.localeCompare(right)
+  ));
+  for (const [coreId, status] of coreEntries) {
+    if (!status || status.min_avail_mib <= 0 || (!status.paused && !status.stale)) continue;
+    coveredCoreIds.add(coreId);
+    cores.push({
+      coreId,
+      paused: Boolean(status.paused),
+      stale: Boolean(status.stale),
+      summaryText: formatMemoryGuardCoreSummary(status),
+    });
+  }
+
+  const memoryBlockedNodes = (preview.blocked_nodes ?? []).filter((node) => node.reason === "host_memory_low");
+  const blockedCount = memoryBlockedNodes.length;
+  if (cores.length === 0 && blockedCount === 0) return null;
+
+  const uncoveredBlocked = memoryBlockedNodes.filter((node) => !coveredCoreIds.has(node.core_id));
+  let blockedDetail: string | null = null;
+  if (uncoveredBlocked.length > 0) {
+    const first = uncoveredBlocked[0];
+    const uncoveredCoreIds = Array.from(new Set(uncoveredBlocked.map((node) => node.core_id))).sort();
+    const detailText = first.detail?.trim() || schedulerBlockedReasonText(first.reason);
+    blockedDetail = uncoveredCoreIds.length > 0
+      ? `${uncoveredCoreIds.join("、")}：${detailText}`
+      : detailText;
+  }
+
+  const hasPaused = cores.some((item) => item.paused) || blockedCount > 0;
+  const hasStaleOnly = cores.some((item) => item.stale && !item.paused);
+  const title = hasPaused && hasStaleOnly
+    ? "宿主机内存护栏受限（含样本过期）"
+    : hasPaused
+      ? "宿主机内存护栏已暂停新开"
+      : "宿主机内存样本过期暂缓新开";
+
+  return {
+    title,
+    cores,
+    blockedCount,
+    blockedDetail,
+  };
 }

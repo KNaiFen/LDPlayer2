@@ -195,7 +195,7 @@ class ConfigRecoveryTests(unittest.TestCase):
             "loop_interval_seconds": 1,
             "idle_reset_sleep_seconds": 0,
             "adb_restart_sleep_seconds": 0,
-            "patch_death_extra_minutes": 1,
+            "patch_death_extra_minutes": 0,
             "cooldown_minutes": 0,
             "random_sleep_base_seconds": 0,
             "random_sleep_extra_seconds": 0,

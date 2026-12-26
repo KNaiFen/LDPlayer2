@@ -28,6 +28,7 @@ from .config import AppConfig, PROJECT_ROOT, core_ops_to_raw, load_config
 from .events import LaunchDeferred
 from .config_recovery import atomic_write_bytes
 from .identity import validate_core_id
+from .ld5_runtime import validated_host_memory
 from .live_capture import validate_png_ihdr_dimensions
 from .logger import log
 from .sqlite_helpers import SQLiteAccess
@@ -2744,6 +2745,7 @@ class RemoteCommandAPI:
         self.config = registry.config
         self.paths = self.config.paths
         self._screenshot_results: dict[tuple[str, str], dict[str, Any]] = {}
+        self._admission_host_memory: dict[str, tuple[CoreConnection, dict, int | None]] = {}
 
     async def run_raw(self, command: str, timeout: int = 10, encoding: str = "utf-8") -> str | None:
         raise RemoteCoreError("raw commands require a core_id in remote mode")
@@ -2780,7 +2782,10 @@ class RemoteCommandAPI:
     async def sort_window(self, core_id: str | None = None) -> str | None:
         targets = [core_id] if core_id is not None else [
             row["core_id"] for row in self.registry.production_connected_cores()]
-        hidden = {core.id for core in self.registry.config.cores if core.ops.hide_window_enabled}
+        hidden = {
+            core.id for core in self.registry.config.cores
+            if core.ops.hide_window_enabled or core.ops.launch_mode in ("hidden", "headless")
+        }
         outputs: list[str] = []
         for target in targets:
             connection = self.registry.connections.get(target)
@@ -2824,8 +2829,8 @@ class RemoteCommandAPI:
             return result.get("running", False)
         return False
 
-    async def read_script_trace(self, index: int, *, executor_package: str, max_bytes: int = 65536,
-                                core_id: str | None = None, timeout_seconds: float = 4.0) -> dict[str, Any] | None:
+    async def read_script_trace(self, index: int, *, executor_package: str, max_bytes: int = 1048576,
+                                core_id: str | None = None, timeout_seconds: float = 5.0) -> dict[str, Any] | None:
         if core_id is None:
             return None
         connection = self.registry.connections.get(core_id)
@@ -2839,10 +2844,19 @@ class RemoteCommandAPI:
         return result if isinstance(result, dict) else None
 
     async def get_admission_sample(self, core_id: str) -> tuple[list[int] | None, list[int] | None]:
+        connection = self.registry.connections.get(core_id)
         result = await self.registry.request(core_id, "get_running_list", {"admission_sample": True}, timeout=10)
+        self._admission_host_memory.pop(core_id, None)
         if isinstance(result, dict):
+            if (connection is not None and self.registry.connections.get(core_id) is connection
+                    and (memory := validated_host_memory(result.get("host_memory"))) is not None):
+                seq = result.get("host_memory_sample_seq")
+                self._admission_host_memory[core_id] = (connection, memory, seq if type(seq) is int and seq >= 0 else None)
             return result.get("running"), result.get("non_idle")
         return None, None
+
+    def consume_admission_host_memory(self, core_id: str) -> tuple[CoreConnection, dict, int | None] | None:
+        return self._admission_host_memory.pop(core_id, None)
 
     async def move_shared_screenshot_to_temp(self, screenshot_name: str, core_id: str | None = None) -> bool:
         safe_core_id = self._required_core_id(core_id, "screenshot")

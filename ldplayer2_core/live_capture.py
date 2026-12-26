@@ -82,6 +82,69 @@ class HostShmCaptureError(RuntimeError):
     pass
 
 
+class HostShmTimeoutError(HostShmCaptureError):
+    pass
+
+
+class VBoxPidSnapshot:
+    """Coalesce observational PID lookups without reintroducing retired instances."""
+
+    def __init__(self, resolver: Callable[[], Awaitable[dict[int, int]]], ttl_seconds: float = 20.0) -> None:
+        self._resolver = resolver
+        self._ttl_seconds = ttl_seconds
+        self._pids: dict[int, int] = {}
+        self._until = 0.0
+        self._global_generation = 0
+        self._node_generations: dict[int, int] = {}
+        self._invalidated_nodes: set[int] = set()
+        self._refresh_task: asyncio.Task[dict[int, int]] | None = None
+
+    def generation(self, node_id: int) -> tuple[int, int]:
+        return self._global_generation, self._node_generations.get(node_id, 0)
+
+    def invalidate(self, node_id: int | None = None) -> None:
+        if node_id is None:
+            self._until = 0.0
+            self._global_generation += 1
+            self._node_generations.clear()
+            self._invalidated_nodes.clear()
+            self._pids.clear()
+        else:
+            self._node_generations[node_id] = self._node_generations.get(node_id, 0) + 1
+            self._invalidated_nodes.add(node_id)
+            self._pids.pop(node_id, None)
+
+    async def _refresh(self, global_generation: int, node_generations: dict[int, int]) -> dict[int, int]:
+        pids = await self._resolver()
+        if global_generation != self._global_generation:
+            return {}
+        self._invalidated_nodes = {
+            node for node, generation in self._node_generations.items()
+            if generation != node_generations.get(node, 0)
+        }
+        self._pids = {node: pid for node, pid in pids.items() if node not in self._invalidated_nodes}
+        self._until = time.monotonic() + self._ttl_seconds
+        return self._pids
+
+    async def get_all(self) -> dict[int, int]:
+        if not self._invalidated_nodes and time.monotonic() < self._until:
+            return self._pids
+        if self._refresh_task is None or self._refresh_task.done():
+            task = self._refresh_task = asyncio.create_task(
+                self._refresh(self._global_generation, self._node_generations.copy()),
+            )
+            # A cancelled caller leaves the shared refresh running for other readers.
+            task.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+        return await asyncio.shield(self._refresh_task)
+
+    async def get(self, node_id: int) -> int | None:
+        if node_id not in self._invalidated_nodes and time.monotonic() < self._until:
+            return self._pids.get(node_id)
+        generation = self.generation(node_id)
+        pids = await self.get_all()
+        return pids.get(node_id) if generation == self.generation(node_id) else None
+
+
 class HostShmFrameCapturer:
     """Read one requested frame from the public LD5 B1 SHM v1 contract."""
 
@@ -90,10 +153,14 @@ class HostShmFrameCapturer:
         pid_resolver: Callable[[int], Awaitable[int | None]],
         *,
         timeout_seconds: float = HOST_SHM_WAIT_TIMEOUT_SECONDS,
+        pids_resolver: Callable[[], Awaitable[dict[int, int]]] | None = None,
+        pid_cache_ttl_seconds: float = 20.0,
     ) -> None:
         if os.name != "nt":
             raise HostShmCaptureError("host shared-memory capture requires Windows")
         self._pid_resolver = pid_resolver
+        self._batch_pids = VBoxPidSnapshot(pids_resolver, pid_cache_ttl_seconds) if pids_resolver else None
+        self._pid_cache_ttl_seconds = pid_cache_ttl_seconds
         self.timeout_seconds = timeout_seconds
         self._api = self._make_win32_api()
         self._node_pids: dict[int, int] = {}
@@ -203,7 +270,9 @@ class HostShmFrameCapturer:
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise HostShmCaptureError("host SHM frame request timed out")
+                if process and kernel32.WaitForSingleObject(process, 0) != api["WAIT_TIMEOUT"]:
+                    raise HostShmCaptureError("target VBox process exited")
+                raise HostShmTimeoutError("host SHM frame request timed out")
             wait_ms = max(1, int(remaining * 1000 + 0.999))
             if wait_handles is None:
                 wait_result = kernel32.WaitForSingleObject(session["ready"], wait_ms)
@@ -211,17 +280,23 @@ class HostShmFrameCapturer:
                 wait_result = kernel32.WaitForMultipleObjects(2, wait_handles, False, wait_ms)
                 if wait_result == api["WAIT_OBJECT_0"] + 1:
                     raise HostShmCaptureError("target VBox process exited")
+            if wait_result == api["WAIT_TIMEOUT"]:
+                if process and kernel32.WaitForSingleObject(process, 0) != api["WAIT_TIMEOUT"]:
+                    raise HostShmCaptureError("target VBox process exited")
+                raise HostShmTimeoutError("host SHM frame request timed out")
             if wait_result != api["WAIT_OBJECT_0"]:
-                raise HostShmCaptureError("host SHM frame request timed out")
+                raise HostShmCaptureError("waiting for the host SHM frame failed")
             fields = HOST_SHM_HEADER.unpack_from(view)
             (magic, version, header_size, capacity, writer_pid, _, frame_seq, width, height,
              stride, pixel_format, flags, _, data_bytes, status) = fields
+            if (magic != HOST_SHM_MAGIC or version != HOST_SHM_VERSION or header_size != HOST_SHM_HEADER_SIZE
+                    or writer_pid != pid or capacity != session["capacity"]
+                    or capacity > len(view) - HOST_SHM_HEADER_SIZE):
+                raise HostShmCaptureError("host SHM frame header failed validation")
             if frame_seq != target:
                 continue
-            if (magic != HOST_SHM_MAGIC or version != HOST_SHM_VERSION or header_size != HOST_SHM_HEADER_SIZE
-                    or writer_pid != pid or status != 0 or width <= 0 or height <= 0
-                    or stride < width * 4 or data_bytes < stride * height or data_bytes > capacity
-                    or capacity != session["capacity"] or capacity > len(view) - HOST_SHM_HEADER_SIZE):
+            if (status != 0 or width <= 0 or height <= 0 or stride < width * 4
+                    or data_bytes < stride * height or data_bytes > capacity):
                 raise HostShmCaptureError("host SHM frame header failed validation")
             if pixel_format not in (HOST_SHM_FMT_RGBA8888, HOST_SHM_FMT_BGRA8888):
                 raise HostShmCaptureError("host SHM pixel format is unsupported")
@@ -245,9 +320,16 @@ class HostShmFrameCapturer:
                         raise HostShmCaptureError("host SHM capture was released")
                     session = self._sessions.get(pid)
                     unavailable_until = self._unavailable_until.get(pid, 0.0)
-                if session is None:
-                    if time.monotonic() < unavailable_until:
+                if time.monotonic() < unavailable_until:
+                    if session is not None:
+                        process = session["process"]
+                        if not process or self._api["kernel32"].WaitForSingleObject(
+                            process, 0,
+                        ) == self._api["WAIT_TIMEOUT"]:
+                            raise HostShmTimeoutError("host SHM frame request is cooling down")
+                    else:
                         raise HostShmCaptureError("host SHM v1 objects are unavailable")
+                if session is None:
                     try:
                         session = self._open_session(pid)
                     except HostShmCaptureError:
@@ -266,6 +348,10 @@ class HostShmFrameCapturer:
                     conversion = cv2.COLOR_RGBA2RGB if pixel_format == HOST_SHM_FMT_RGBA8888 else cv2.COLOR_BGRA2RGB
                     rgb = cv2.cvtColor(frame, conversion)
                     return struct.pack("<III", frame.shape[1], frame.shape[0], 3) + rgb.tobytes()
+                except HostShmTimeoutError:
+                    with self._sessions_lock:
+                        self._unavailable_until[pid] = time.monotonic() + 0.8
+                    raise
                 except BaseException:
                     with self._sessions_lock:
                         self._sessions.pop(pid)
@@ -290,11 +376,13 @@ class HostShmFrameCapturer:
 
     async def _capture(self, node_id: int, *, live_max_edge: int | None = None) -> bytes | np.ndarray:
         token = object()
+        batch = self._batch_pids
+        generation = batch.generation(node_id) if batch is not None else None
         with self._sessions_lock:
             if self._closed:
                 raise HostShmCaptureError("host SHM capturer is closed")
             now = time.monotonic()
-            pid = self._node_pids[node_id] if now < self._pid_cache_until.pop(node_id, 0.0) else None
+            pid = self._node_pids[node_id] if batch is None and now < self._pid_cache_until.get(node_id, 0.0) else None
             if pid is not None:
                 self._pid_cache_until[node_id] = now + 2.0
             else:
@@ -304,14 +392,16 @@ class HostShmFrameCapturer:
                 pending.add(token)
         if pid is None:
             try:
-                pid = await self._pid_resolver(node_id)
+                pid = await (batch.get(node_id) if batch is not None else self._pid_resolver(node_id))
                 with self._sessions_lock:
                     if self._closed or self._resolving.get(node_id) is not pending:
                         raise HostShmCaptureError("host SHM capture was released")
                     if type(pid) is int and pid > 0:
                         old_pid = self._node_pids.get(node_id)
                         self._node_pids[node_id] = pid
-                        self._pid_cache_until[node_id] = time.monotonic() + 2.0
+                        self._pid_cache_until[node_id] = time.monotonic() + (
+                            self._pid_cache_ttl_seconds if batch is not None else 2.0
+                        )
                         retired = self._retire_unreferenced_pid_locked(old_pid) if old_pid not in (None, pid) else None
                     else:
                         retired = self._release_node_locked(node_id)
@@ -325,11 +415,18 @@ class HostShmFrameCapturer:
                     if not pending and self._resolving.get(node_id) is pending:
                         del self._resolving[node_id]
         try:
-            return await asyncio.to_thread(self._capture_sync, node_id, pid, live_max_edge=live_max_edge)
+            frame = await asyncio.to_thread(self._capture_sync, node_id, pid, live_max_edge=live_max_edge)
+            if batch is not None and batch.generation(node_id) != generation:
+                raise HostShmCaptureError("host SHM capture was released")
+            return frame
+        except HostShmTimeoutError:
+            raise
         except (HostShmCaptureError, OSError, ValueError):
             with self._sessions_lock:
-                if self._node_pids.get(node_id) == pid:
+                if self._node_pids.get(node_id) == pid and (batch is None or batch.generation(node_id) == generation):
                     self._pid_cache_until.pop(node_id, None)
+                    if batch is not None:
+                        batch.invalidate(node_id)
             raise
 
     async def capture_raw(self, node_id: int) -> bytes:
@@ -346,6 +443,8 @@ class HostShmFrameCapturer:
         return self._retire_unreferenced_pid_locked(pid) if pid is not None else None
 
     def release_node(self, node_id: int) -> None:
+        if self._batch_pids is not None:
+            self._batch_pids.invalidate(node_id)
         with self._sessions_lock:
             retired = self._release_node_locked(node_id)
         if retired is not None:
@@ -357,6 +456,8 @@ class HostShmFrameCapturer:
         self.release_all()
 
     def release_all(self) -> None:
+        if self._batch_pids is not None:
+            self._batch_pids.invalidate()
         with self._sessions_lock:
             self._node_pids.clear()
             self._pid_cache_until.clear()
@@ -648,6 +749,34 @@ class AdbRawScreencapCapturer:
             if not success:
                 self._serial_cache.pop(node_id, None)
 
+
+    async def run_exec_output(
+        self, node_id: int, shell_command: str, *, timeout: float = 6.0, max_bytes: int = 512 * 1024,
+    ) -> str:
+        success = False
+        try:
+            async with asyncio.timeout(timeout):
+                reader, writer = await self._open_device_service(
+                    node_id, f"exec:{shell_command}", retry_on_refused=False,
+                )
+                try:
+                    output = bytearray()
+                    while len(output) < max_bytes:
+                        chunk = await reader.read(min(65536, max_bytes - len(output)))
+                        if not chunk:
+                            break
+                        output.extend(chunk)
+                finally:
+                    writer.close()
+            success = True
+            return output.decode("utf-8", errors="replace")
+        except TimeoutError as error:
+            raise AdbRawCaptureError("ADB read command timed out") from error
+        except (OSError, EOFError, ValueError) as error:
+            raise AdbRawCaptureError(f"ADB read command failed: {error}") from error
+        finally:
+            if not success:
+                self.clear_serial_cache(node_id)
 
     async def _open_device_service(
         self, node_id: int, service: str, *, retry_on_refused: bool = False,

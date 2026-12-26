@@ -294,6 +294,8 @@ class TaskCenterOpsHooksTests(unittest.IsolatedAsyncioTestCase):
             _trim_inspect_frame_cache=lambda: None,
         )
         core._handle_vm_command = CoreAgent._handle_vm_command.__get__(core)
+        core._refresh_host_memory = CoreAgent._refresh_host_memory.__get__(core)
+        core._host_memory_sample_seq = 0
         async def relay(core_id, command, payload, *, timeout):
             return await CoreAgent._handle_command(core, command, payload)
 
@@ -303,16 +305,98 @@ class TaskCenterOpsHooksTests(unittest.IsolatedAsyncioTestCase):
         )
         commands = RemoteCommandAPI(registry)
         center, _ = self.center(command_type=lambda _: commands)
-        with patch("ldplayer2_core.safe_command_api.async_run_exec", new=AsyncMock(
-            return_value="1,Android,0,0,1,123,456\n2,starting,0,0,2,-1,-1\n99,external,0,0,0,-1,567",
-        )):
+        memory = {"phys_total_mib": 8192, "phys_avail_mib": 3500, "phys_used_mib": 4692,
+                  "commit_total_mib": 1000, "commit_limit_mib": 2000, "core_running_vms": 3,
+                  "headroom_additional_vms": 1, "estimated_safe_max_vms": 4,
+                  "per_vm_budget_mib": 922, "host_reserve_mib": 2048}
+        with (patch("ldplayer2_core.safe_command_api.async_run_exec", new=AsyncMock(
+                  return_value="1,Android,0,0,1,123,456\n2,starting,0,0,2,-1,-1\n99,external,0,0,0,-1,567",
+              )), patch("run_core_agent.host_memory_snapshot", return_value=memory) as memory_probe):
             self.assertEqual(await center._running_indexes_by_core(), {"default": {1}})
+        memory_probe.assert_called_once_with(3)
+        self.assertEqual(core._host_memory_sample_seq, 1)
+        self.assertEqual(center.admission.memory_block("default"), LaunchDeferred("host_memory_low"))
+        blocked = center.preview_scheduler(self.now)
+        self.assertTrue(blocked["memory_pressure_cores"]["default"]["paused"])
+        self.assertIn("host_memory_low", {node["reason"] for node in blocked["blocked_nodes"]})
         self.assertEqual(center.admission.compute_occupancy().regular, {"default:1", "default:2", "default:99"})
         request.side_effect = None
         request.return_value = {"running": [1]}  # older Core omitted non_idle
         self.assertEqual(await center._running_indexes_by_core(), {"default": {1}})
         self.assertFalse(center.admission.compute_occupancy().sample_trusted)
         self.assertEqual(center.admission.regular_slots(), 0)
+
+    async def test_status_and_reconciler_require_trusted_second_sample_before_mass_drop_release(self):
+        for method in ("status_check", "reconcile_emulator_status_once"):
+            with self.subTest(method=method):
+                config = replace(
+                    self.config, nodes=tuple(replace(self.config.nodes[0], id=i, node_id=i) for i in range(1, 8)),
+                    runtime=replace(self.config.runtime, max_running_nodes=7),
+                    console=replace(self.config.console, metrics_db=str(Path(self.config.console.metrics_db).with_name(f"{method}.db"))),
+                )
+                center, commands = self.center(config)
+                window, = center.get_active_windows()
+                center._set_active_windows((window,))
+                events = []
+                center.set_operational_event_recorder(lambda **event: events.append(event))
+                for node in center.nodes.values():
+                    node.status = True
+                    node.start_times = (self.now - timedelta(minutes=3)).timestamp()
+                    node.death_time = self.now + timedelta(minutes=10)
+                    node.run_source, node.run_cycle = "scheduler", 1
+                    node.run_window_key, node.run_occurrence_date = window.key, window.occurrence_date.isoformat()
+
+                async def sweep():
+                    if method == "status_check":
+                        await center.status_check((window,))
+                    else:
+                        await center.reconcile_emulator_status_once()
+
+                full = list(range(1, 8))
+                for non_idle in (None, full):
+                    with self.subTest(non_idle=non_idle):
+                        commands.get_admission_sample = AsyncMock(return_value=([6, 7], non_idle))
+                        await sweep()
+                        self.assertTrue(all(node.status for node in center.nodes.values()))
+                        self.assertEqual(events, [])
+
+                for second, released in ((full, False), ([6, 7], True)):
+                    commands.get_admission_sample = AsyncMock(side_effect=[([6, 7], [6, 7]), (second, second)])
+                    await sweep()
+                    self.assertEqual(commands.get_admission_sample.await_count, 2)
+                    self.assertEqual({key for key, node in center.nodes.items() if node.status},
+                                     {"default:6", "default:7"} if released else set(center.nodes))
+                    self.assertEqual(commands.calls, [])
+                    self.assertEqual([event["action"] for event in events], ["core_mass_drop_detected"] if released else [])
+                self.assertEqual(len(center.window_node_retry_positions[window.key]), 5)
+                self.assertEqual(center.admission.regular_slots(), 5)
+
+    async def test_mass_drop_only_releases_nodes_confirmed_idle_in_both_samples(self):
+        for method in ("status_check", "reconcile_emulator_status_once"):
+            with self.subTest(method=method):
+                config = replace(self.config, nodes=tuple(
+                    replace(self.config.nodes[0], id=i, node_id=i) for i in range(1, 8)
+                ))
+                center, commands = self.center(config)
+                window, = center.get_active_windows()
+                center._set_active_windows((window,))
+                for node in center.nodes.values():
+                    node.status = True
+                    node.start_times = (self.now - timedelta(minutes=3)).timestamp()
+                    node.death_time = self.now + timedelta(minutes=10)
+                    node.run_source, node.run_cycle = "scheduler", 1
+                    node.run_window_key, node.run_occurrence_date = window.key, window.occurrence_date.isoformat()
+                # Node 6 is in the starting/non-idle list at first and confirmed idle only in the second sample.
+                commands.get_admission_sample = AsyncMock(side_effect=[([7], [6, 7]), ([7], [7])])
+                with patch.object(center, "_relaunch_unexpected_stopped_node", new_callable=AsyncMock) as relaunch:
+                    if method == "status_check":
+                        await center.status_check((window,))
+                    else:
+                        await center.reconcile_emulator_status_once()
+                relaunch.assert_awaited_once()
+                self.assertEqual(relaunch.await_args.args[0].key, "default:6")
+                self.assertEqual({key for key, node in center.nodes.items() if node.status}, {"default:6", "default:7"})
+                self.assertEqual(set(center.window_node_retry_positions[window.key]), {f"default:{i}" for i in range(1, 6)})
 
     async def test_80_nodes_1200_concurrent_operations_preserve_capacity_ownership_and_metrics(self) -> None:
         class ConcurrentCommands(FakeCommands):

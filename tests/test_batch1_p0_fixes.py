@@ -23,7 +23,7 @@ from ldplayer2_core.events import LaunchDeferred, NodeEventType
 from ldplayer2_core.ld5_runtime import LD5Runtime
 from ldplayer2_core.operation_records import GateBudget
 from ldplayer2_core.ops_executor import OpsExecutor
-from ldplayer2_core.remote_commands import RemoteCommandAPI, RemoteCoreRegistry
+from ldplayer2_core.remote_commands import RemoteCommandAPI, RemoteCoreError, RemoteCoreRegistry
 from ldplayer2_core.sqlite_helpers import flush_sqlite_background_writes
 from ldplayer2_core.task_center import MaintenanceConflict, NodeTombstone, TaskCenter, TaskCenterStoppingError
 from tests.helpers import FakeCommands, frozen_datetime, make_config, today_at_noon
@@ -58,12 +58,17 @@ class TaskCenterBatch1Tests(unittest.IsolatedAsyncioTestCase):
 
     async def test_core_gate_deferral_retries_once_without_consuming_reboot_quota(self):
         await self._running_scheduler_node()
+        events = []
+        self.center.set_operational_event_recorder(lambda **event: events.append(event["action"]))
         command = AsyncMock(side_effect=[LaunchDeferred(), None, None])
         with (patch.object(self.commands, "reboot", command),
               patch("ldplayer2_core.task_center.CORE_REBOOT_RETRY_SECONDS", 0)):
             self.assertFalse(await self.center.handle_core_node_reboot_request("default", 1, "boot_flow_failed"))
+            self.assertEqual(self.node.core_auto_reboot_count, 0)
+            self.assertEqual(events, [])
             await asyncio.wait_for(self.center._core_auto_reboot_retries[self.node.key], 2)
             self.assertEqual(self.node.current_reboot_count, 1)
+            self.assertEqual(events, ["core_auto_reboot", "scheduler_reboot"])
             self.assertTrue(await self.center.handle_core_node_reboot_request(
                 "default", 1, "boot_flow_failed", cooldown_seconds=0,
             ))
@@ -144,6 +149,219 @@ class TaskCenterBatch1Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.node.death_time, deadline)
         self.assertNotIn(("reboot", "default", 1), self.commands.calls)
 
+    async def test_core_script_reboot_survives_screenshot_completion_during_trace(self):
+        await self._running_scheduler_node()
+        actor = self.center.actors[self.node.key]
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def read_trace(*args, **kwargs):
+            entered.set()
+            await release.wait()
+
+        with patch.object(self.center, "_capture_script_trace", side_effect=read_trace):
+            reboot = asyncio.create_task(self.center.handle_core_node_reboot_request(
+                "default", 1, "script_login_network_error",
+            ))
+            await asyncio.wait_for(entered.wait(), 2)
+            before = actor.state_version
+            actor.screenshot_handler = AsyncMock()
+            await actor.ask(NodeEventType.SCREENSHOT_REQUESTED)
+            self.assertGreater(actor.state_version, before)
+            release.set()
+            self.assertTrue(await asyncio.wait_for(reboot, 2))
+        self.assertIn(("reboot", "default", 1), self.commands.calls)
+
+    async def test_core_script_reboot_survives_screenshot_completion_after_enqueue(self):
+        with self.clock(today_at_noon()):
+            await self._running_scheduler_node()
+            actor = self.center.actors[self.node.key]
+            screenshot_entered, release_screenshot = asyncio.Event(), asyncio.Event()
+            trace_entered, release_trace = asyncio.Event(), asyncio.Event()
+
+            async def hold_screenshot(*_args):
+                screenshot_entered.set()
+                await release_screenshot.wait()
+
+            async def hold_trace(*_args, **_kwargs):
+                trace_entered.set()
+                await release_trace.wait()
+
+            actor.screenshot_handler = hold_screenshot
+            with patch.object(self.center, "_capture_script_trace", side_effect=hold_trace):
+                await actor.ask(NodeEventType.SCREENSHOT_REQUESTED, wait=False)
+                await asyncio.wait_for(screenshot_entered.wait(), 2)
+                before = actor.state_version
+                reboot = asyncio.create_task(self.center.handle_core_node_reboot_request(
+                    "default", 1, "script_login_network_error",
+                ))
+                try:
+                    await asyncio.wait_for(trace_entered.wait(), 2)
+                    release_trace.set()
+                    async with asyncio.timeout(2):
+                        while not actor.has_pending_launch:
+                            await asyncio.sleep(0)
+                    self.assertEqual(actor.state_version, before)
+                    self.assertNotIn(("reboot", "default", 1), self.commands.calls)
+                    release_screenshot.set()
+                    self.assertTrue(await asyncio.wait_for(reboot, 2))
+                finally:
+                    release_trace.set()
+                    release_screenshot.set()
+                    await asyncio.gather(reboot, return_exceptions=True)
+            self.assertEqual(actor.state_version, before + 2)
+            self.assertIn(("reboot", "default", 1), self.commands.calls)
+
+    async def test_core_script_reboot_rechecks_wall_clock_window_after_trace(self):
+        window_end = today_at_noon().replace(hour=23, minute=59)
+        with self.clock(window_end - timedelta(seconds=1)):
+            await self._running_scheduler_node()
+            windows = self.center.get_active_windows()
+            self.assertTrue(windows)
+            self.center._set_active_windows(windows)
+            self.node.death_time = window_end + timedelta(minutes=5)
+            entered, release = asyncio.Event(), asyncio.Event()
+
+            async def hold_trace(*_args, **_kwargs):
+                entered.set()
+                await release.wait()
+
+            with patch.object(self.center, "_capture_script_trace", side_effect=hold_trace):
+                reboot = asyncio.create_task(self.center.handle_core_node_reboot_request(
+                    "default", 1, "script_login_network_error",
+                ))
+                try:
+                    await asyncio.wait_for(entered.wait(), 2)
+                    with self.clock(window_end):
+                        self.assertEqual(self.center.get_active_windows(), ())
+                        release.set()
+                        self.assertFalse(await asyncio.wait_for(reboot, 2))
+                finally:
+                    release.set()
+                    await asyncio.gather(reboot, return_exceptions=True)
+            self.assertEqual(self.node.core_auto_reboot_count, 0)
+            self.assertNotIn(("reboot", "default", 1), self.commands.calls)
+
+    async def test_detection_reboot_execution_errors_consume_budget_but_preflight_rejection_does_not(self):
+        now = today_at_noon()
+        with self.clock(now):
+            await self._running_scheduler_node()
+            window, = self.center.get_active_windows()
+            self.center._set_active_windows((window,))
+            self.node.need_reboot = True
+            actor = self.center.actors[self.node.key]
+            events = []
+            self.center.set_operational_event_recorder(lambda **event: events.append(event["action"]))
+            self.commands.reboot = AsyncMock(side_effect=[
+                RemoteCoreError("preflight refusal", error_code="config_guard_unmanaged", vm_touched=False),
+                RuntimeError("execution failed"),
+                RemoteCoreError("VM touched", error_code="config_guard_restore_failed", vm_touched=True),
+            ])
+
+            async def detect():
+                await self.center._evaluate_node_status(
+                    self.node, window, progress_window=window, expected_state_version=actor.state_version,
+                    running_by_core=None, sampled_at=now, handle_detection_actions=True,
+                )
+
+            for message, count in (("preflight refusal", 0), ("execution failed", 1), ("VM touched", 2)):
+                with self.assertRaisesRegex(RuntimeError, message):
+                    await detect()
+                self.assertEqual(self.node.core_auto_reboot_count, count)
+                self.assertTrue(self.node.status and self.node.need_reboot)
+                self.center.clear_config_guard_backoff("default")
+            await detect()
+            self.assertEqual(self.commands.reboot.await_count, 3)
+            self.assertFalse(self.node.status)
+            await self.center._running_indexes_by_core()
+            self.assertNotIn(self.node.key, self.center.admission.compute_occupancy().regular)
+            self.assertEqual(self.node.core_auto_reboot_backoff_until, now + timedelta(minutes=5))
+            self.assertEqual(events.count("auto_reboot_limit_reached"), 1)
+
+    async def test_detection_and_core_share_limit_and_detection_deferral_keeps_trigger(self):
+        events = []
+        self.center.set_operational_event_recorder(lambda **event: events.append(event))
+        now = today_at_noon()
+        with self.clock(now):
+            await self._running_scheduler_node()
+            window, = self.center.get_active_windows()
+            self.center._set_active_windows((window,))
+            self.center.runtime = replace(self.center.runtime, max_auto_reboots_per_run=1)
+            self.node.need_reboot = True
+            self.node.detection_reboot_trigger = ("threshold_reboot", "stuck")
+            actor = self.center.actors[self.node.key]
+
+            async def detect():
+                await self.center._evaluate_node_status(
+                    self.node, window, progress_window=window, expected_state_version=actor.state_version,
+                    running_by_core=None, sampled_at=now, handle_detection_actions=True,
+                )
+
+            with (patch.object(self.commands, "reboot", new=AsyncMock(side_effect=[LaunchDeferred(), None])),
+                  patch.object(self.center, "_capture_script_trace", new=AsyncMock()) as trace):
+                await detect()
+                self.assertTrue(self.node.need_reboot)
+                self.assertEqual(self.node.core_auto_reboot_count, 0)
+                self.assertEqual(self.center._core_auto_reboot_retries, {})
+                self.assertNotIn("scheduler_reboot", [event["action"] for event in events])
+                await detect()
+                self.assertEqual(self.node.core_auto_reboot_count, 1)
+                self.assertIsNone(self.node.core_auto_reboot_last_at)
+                trace.assert_not_awaited()
+                self.assertFalse(await self.center.handle_core_node_reboot_request("default", 1, "boot_flow_failed"))
+            self.assertFalse(self.node.status)
+            self.assertEqual(self.node.core_auto_reboot_backoff_until, now + timedelta(minutes=5))
+            payload = next(event["payload"] for event in events if event["action"] == "auto_reboot_limit_reached")
+            self.assertEqual((payload["source"], payload["auto_reboot_count"], payload["auto_reboot_limit"]),
+                             ("core", 1, 1))
+
+            await self._running_scheduler_node()
+            self.assertTrue(await self.center.handle_core_node_reboot_request("default", 1, "boot_flow_failed"))
+            self.node.need_reboot = True
+            self.node.screenshot_warn = 5
+            self.node.detection_reboot_trigger = ("threshold_reboot", "stuck")
+            with patch.object(self.center, "_settle_scheduled_quit", new_callable=AsyncMock) as quit_node:
+                await detect()
+                quit_node.assert_awaited_once()
+            self.assertEqual(self.node.core_auto_reboot_last_at, now)
+            self.assertFalse(self.node.need_reboot)
+            self.assertEqual(self.node.screenshot_warn, 0)
+            payload = [event["payload"] for event in events if event["action"] == "auto_reboot_limit_reached"][-1]
+            self.assertEqual((payload["source"], payload["reason"], payload["rule_id"], payload["action_taken"]),
+                             ("detection", "threshold_reboot", "stuck", "fuse_quit_backoff"))
+
+    async def test_manual_actions_bypass_memory_guard_and_reboot_clears_auto_limit(self):
+        await self._running_scheduler_node()
+        self.center.admission.record_host_memory("default", self.commands, {"phys_avail_mib": 3500})
+        self.node.core_auto_reboot_count = self.center.runtime.max_auto_reboots_per_run
+        self.node.core_auto_reboot_fused = True
+        self.node.core_auto_reboot_fuse_count = 1
+        self.node.core_auto_reboot_backoff_until = datetime.now() + timedelta(minutes=5)
+        await self.center.reboot_node(1)
+        self.assertIn(("reboot", "default", 1), self.commands.calls)
+        self.assertEqual((self.node.core_auto_reboot_count, self.node.core_auto_reboot_fuse_count), (0, 0))
+        self.assertIsNone(self.node.core_auto_reboot_backoff_until)
+        self.assertFalse(self.node.core_auto_reboot_fused)
+        await self.center.quit_node(1)
+        self.assertFalse(self.node.status)
+        await self.center.launch_node(2)
+        self.assertTrue(self.center.nodes["default:2"].status)
+
+    async def test_config_window_reset_clears_auto_reboot_backoff(self):
+        now = today_at_noon()
+        with self.clock(now):
+            windows = self.center.get_active_windows()
+            self.center._set_active_windows(windows)
+            self.node.core_auto_reboot_fuse_count = 2
+            self.node.core_auto_reboot_backoff_until = now + timedelta(minutes=10)
+            mode = self.config.scheduler.modes["Run"]
+            mode = replace(mode, sequence=(replace(mode.sequence[0], death_minutes=45),))
+            updated = replace(self.config, scheduler=replace(self.config.scheduler, modes={"Run": mode}))
+            prepared = self.center.prepare_config_update(updated)
+            self.assertIn(windows[0].key, prepared.reset_window_keys)
+            self.center.commit_config_update(prepared)
+            self.assertEqual(self.node.core_auto_reboot_fuse_count, 0)
+            self.assertIsNone(self.node.core_auto_reboot_backoff_until)
+
     async def test_manual_reboot_of_confirmed_idle_starts_manual_run(self):
         await self.center.reboot_node(1)
         self.assertTrue(self.node.status)
@@ -204,14 +422,14 @@ class TaskCenterBatch1Tests(unittest.IsolatedAsyncioTestCase):
             await api._quit_node_action("default", 1, api.ModeRequest(mode=Mode.Quit_Good))
         self.assertEqual(self.center.metrics.get_node_daily(self.node.key).success_count, 1)
 
-    async def test_relaunch_backoff_caps_five_and_quit_settles_all_online_segments(self):
+    async def test_fourth_idle_observation_releases_after_three_relaunches_even_under_memory_pressure(self):
         now = today_at_noon()
         deadline = now + timedelta(hours=1)
         events = []
         self.center.set_operational_event_recorder(lambda **event: events.append(event))
         with self.clock(now):
             self.assertTrue(await self.center._run_node(self.node, deadline))
-        for count, backoff in enumerate((15, 30, 60, 120, 120), start=1):
+        for count, backoff in enumerate((15, 30, 60), start=1):
             self.commands.running.clear()
             now += timedelta(seconds=130)
             with self.clock(now):
@@ -220,27 +438,65 @@ class TaskCenterBatch1Tests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.node.relaunch_backoff_until, now + timedelta(seconds=backoff))
                 self.assertEqual(self.node.accumulated_run_seconds, 130 * count)
             self.commands.running.clear()
-            with self.clock(now + timedelta(seconds=backoff - 1)):
+            if count < 3:
+                with self.clock(now + timedelta(seconds=backoff - 1)):
+                    self.assertFalse(await self.center._relaunch_unexpected_stopped_node(self.node, None, None))
+        self.assertEqual(self.node.death_time, deadline)
+        self.assertEqual(self.node.health_status, "critical")
+        self.assertNotIn("scheduler_relaunch_limit_reached", [event["action"] for event in events])
+        self.center.admission.record_host_memory("default", self.commands, {"phys_avail_mib": 3500})
+        with self.clock(now + timedelta(seconds=1)):
+            self.assertEqual(self.center.admission.memory_block("default"), LaunchDeferred("host_memory_low"))
+            for _ in range(2):
                 self.assertFalse(await self.center._relaunch_unexpected_stopped_node(self.node, None, None))
-        with self.clock(now + timedelta(seconds=150)):
-            self.assertFalse(await self.center._relaunch_unexpected_stopped_node(self.node, None, None))
-            self.assertEqual(self.node.death_time, deadline)
-            self.assertEqual(self.node.health_status, "critical")
-            self.assertEqual([event["action"] for event in events].count("scheduler_relaunch_limit_reached"), 1)
-            await self.center.quit_node(1)
-            self.assertEqual(self.center.metrics.get_node_daily(self.node.key).run_seconds, 800)
+            self.assertFalse(self.node.status)
+            self.assertNotIn(self.node.key, self.center.admission.compute_occupancy().regular)
+            payload, = [event["payload"] for event in events if event["action"] == "scheduler_relaunch_limit_reached"]
+            self.assertEqual(payload["action_taken"], "release_slot")
         self.assertEqual(self.node.accumulated_run_seconds, 0)
         self.assertEqual(self.node.relaunch_count, 0)
         self.assertIsNone(self.node.initial_death_time)
 
-    async def test_reboot_extends_deadline_at_most_three_times(self):
+    async def test_quit_settles_all_online_segments_after_relaunch(self):
+        now = today_at_noon()
+        with self.clock(now):
+            self.assertTrue(await self.center._run_node(self.node, now + timedelta(hours=1)))
+        for count in range(1, 4):
+            self.commands.running.clear()
+            with self.clock(now + timedelta(seconds=130 * count)):
+                self.assertTrue(await self.center._relaunch_unexpected_stopped_node(self.node, None, None))
+        with self.clock(now + timedelta(seconds=540)):
+            await self.center.quit_node(1)
+            self.assertEqual(self.center.metrics.get_node_daily(self.node.key).run_seconds, 540)
+
+    async def test_relaunch_charges_only_execution_failures(self):
+        await self._running_scheduler_node()
+        self.commands.running.clear()
+        for error, count in (
+            (RemoteCoreError("guard", error_code="config_guard_unmanaged"), 0),
+            (RuntimeError("launch failed"), 1),
+        ):
+            self.center.clear_config_guard_backoff("default")
+            with patch.object(self.commands, "launch", new=AsyncMock(side_effect=error)):
+                with self.assertRaises(type(error)):
+                    await self.center._relaunch_unexpected_stopped_node(self.node, None, None)
+            self.assertEqual(self.node.relaunch_count, count)
+        self.assertIsNotNone(self.node.relaunch_backoff_until)
+
+    async def test_reboot_extends_deadline_once_and_zero_never_extends_or_shrinks(self):
         original = datetime.now() + timedelta(minutes=20)
         runtime = replace(self.center.runtime, patch_death_extra_minutes=3)
         await self.node.run(self.commands, original)
-        for count, extra in enumerate((3, 6, 9, 9), start=1):
+        for count in range(1, 5):
             await self.node.reboot(self.commands, runtime=runtime)
             self.assertEqual(self.node.current_reboot_count, count)
-            self.assertEqual(self.node.death_time, original + timedelta(minutes=extra))
+            self.assertEqual(self.node.death_time, original + timedelta(minutes=3))
+        self.node.death_time = original + timedelta(minutes=5)
+        await self.node.reboot(self.commands, runtime=runtime)
+        self.assertEqual(self.node.death_time, original + timedelta(minutes=5))
+        self.node.death_time = original
+        await self.node.reboot(self.commands, runtime=replace(runtime, patch_death_extra_minutes=0))
+        self.assertEqual(self.node.death_time, original)
 
     async def test_runtime_snapshot_restores_relaunch_fields_and_old_snapshot_defaults(self):
         now = today_at_noon()
@@ -307,6 +563,59 @@ class BackendBatch1Tests(unittest.IsolatedAsyncioTestCase):
         self.config = make_config(str(self.root / "data" / "metrics.sqlite"))
         self.enterContext(patch("ldplayer2_core.node._node_sleep", new_callable=AsyncMock))
         self.addAsyncCleanup(asyncio.to_thread, flush_sqlite_background_writes)
+
+    async def test_heartbeat_feeds_guard_and_replans_without_waiting_for_resource_storage(self):
+        registry = RemoteCoreRegistry(self.config)
+        center = TaskCenter(commands=RemoteCommandAPI(registry), config=self.config)
+        events = []
+        center.set_operational_event_recorder(lambda **event: events.append(event["action"]))
+        memory = {"phys_total_mib": 8192, "commit_total_mib": 1000, "commit_limit_mib": 2000,
+                  "core_running_vms": 0, "headroom_additional_vms": 2, "estimated_safe_max_vms": 2,
+                  "per_vm_budget_mib": 922, "host_reserve_mib": 2048}
+        hello = {"type": "core.hello", "payload": {"core_id": "default", "token": self.config.cores[0].token}}
+        heartbeat = [
+            {"type": "core.heartbeat", "payload": {
+                "host_memory": {**memory, "phys_used_mib": 8192 - avail, "phys_avail_mib": avail},
+                "host_memory_sample_seq": seq,
+            }} for avail, seq in ((3300, 1), (6000, 1), (6000, 2))
+        ]
+        ws = SimpleNamespace(accept=AsyncMock(), send_json=AsyncMock(), close=AsyncMock(),
+                             receive_json=AsyncMock(side_effect=[hello, *heartbeat, WebSocketDisconnect()]))
+        with (patch.object(api, "config", self.config), patch.object(api, "task_center", center),
+              patch.object(api, "core_registry", registry), patch.object(api, "ops_runtime", None),
+              patch.object(api, "_after_production_core_connect", new_callable=AsyncMock),
+              patch.object(api, "_record_event"), patch.object(api, "_schedule_host_resource_sample") as store):
+            await api.core_ws(ws)
+        self.assertEqual(store.call_count, 3)
+        self.assertEqual(events, ["host_memory_guard_paused", "host_memory_guard_resumed"])
+        self.assertEqual(center.last_replan_reason, "core default host memory recovered")
+        self.assertEqual(center.admission.memory_pressure_cores(), {})
+
+    async def test_optional_runtime_settings_validate_and_do_not_invalidate_snapshot(self):
+        legacy = asdict(self.config.runtime)
+        defaults = {"max_auto_reboots_per_run": 2, "host_memory_guard_min_avail_mib": 3584,
+                    "host_memory_guard_resume_hysteresis_mib": 1024, "host_memory_guard_per_vm_reserve_mib": 1331}
+        for key in defaults:
+            del legacy[key]
+        self.assertEqual(api._validate_runtime({}, legacy), legacy | defaults)
+        raw = config_to_raw(self.config)
+        raw["runtime"] = legacy
+        settings = api._settings_config_response(
+            raw, self.config, warnings=[], restart_required=False, replan_required=False, changed_fields=[],
+        )
+        self.assertEqual(settings["config"]["runtime"], legacy | defaults)
+        fields = {"patch_death_extra_minutes": 0, "max_auto_reboots_per_run": 10,
+                  "host_memory_guard_per_vm_reserve_mib": 0}
+        self.assertEqual(api._validate_runtime(fields, legacy), legacy | defaults | fields)
+        for field, value in (("max_auto_reboots_per_run", 0), ("max_auto_reboots_per_run", 11),
+                             ("host_memory_guard_min_avail_mib", True), ("host_memory_guard_resume_hysteresis_mib", -1),
+                             ("host_memory_guard_per_vm_reserve_mib", -1), ("unexpected", 1)):
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, field):
+                api._validate_runtime({field: value}, legacy)
+        changed = replace(self.config, runtime=replace(self.config.runtime, **fields))
+        before = TaskCenter(commands=FakeCommands(self.config), config=self.config)
+        after = TaskCenter(commands=FakeCommands(changed), config=changed)
+        self.assertEqual(after.runtime_fingerprint(), before.runtime_fingerprint())
 
     async def test_removing_core_with_nodes_or_pending_tombstone_returns_409_before_write(self):
         first = self.config.cores[0]

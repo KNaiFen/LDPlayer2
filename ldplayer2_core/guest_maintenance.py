@@ -183,11 +183,11 @@ class GuestMaintenance:
     async def shell(self, *args, timeout=10, log_output=False):
         return await self.command("shell", shlex.join(map(str, args)), timeout=timeout, log_output=log_output)
 
-    async def read_script_trace(self, *, executor_package: str = EXECUTOR, max_bytes: int = 65536,
+    async def read_script_trace(self, *, executor_package: str = EXECUTOR, max_bytes: int = 1048576,
                                  timeout_seconds: float = 8.0) -> dict[str, Any]:
         if not re.fullmatch(r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+", executor_package):
             raise ValueError("executor_package 无效")
-        max_bytes = max(1024, min(524288, int(max_bytes)))
+        max_bytes = max(1024, min(4194304, int(max_bytes)))
         public = f"/storage/emulated/0/Android/data/{executor_package}/files/public"
         private = f"/data/user/0/{executor_package}/files/public"
         script = (f"if [ -d {shlex.quote(public)} ]; then d={shlex.quote(public)}; "

@@ -85,6 +85,7 @@ class EmulatorNode:
     relaunch_backoff_until: datetime | None = None
     initial_death_time: datetime | None = None
     accumulated_run_seconds: float = 0.0
+    detection_reboot_trigger: tuple[str, str | None] | None = None
 
     @property
     def node_id(self) -> int:
@@ -250,9 +251,6 @@ class EmulatorNode:
         *,
         extend_deadline: bool = True,
     ) -> LaunchDeferred | None:
-        if mode == Mode.ReBoot:
-            log.warning(f"client {self.label()}[{get_time_interval(self.start_times)}]: suspected stuck, reboot")
-
         try:
             result = await commands.reboot(self.index, core_id=self.core_id)
         except RemoteCoreError as error:
@@ -261,6 +259,8 @@ class EmulatorNode:
             raise
         if isinstance(result, LaunchDeferred):
             return result
+        if mode == Mode.ReBoot:
+            log.warning(f"client {self.label()}[{get_time_interval(self.start_times)}]: suspected stuck, reboot")
         now = datetime.now()
         self.current_reboot_count += 1
         self.last_reboot_time = now
@@ -269,10 +269,10 @@ class EmulatorNode:
         self.last_screen_time = now
         self.run_action_epoch_started_at = now
         self.run_active_task_results = {}
-        if extend_deadline and self.death_time is not None:
-            minutes = runtime.patch_death_extra_minutes if runtime else 10
+        minutes = runtime.patch_death_extra_minutes if runtime else 10
+        if extend_deadline and minutes > 0 and self.death_time is not None:
             self.initial_death_time = self.initial_death_time or self.death_time
-            deadline_cap = self.initial_death_time + timedelta(minutes=3 * minutes if minutes > 0 else 30)
+            deadline_cap = self.initial_death_time + timedelta(minutes=minutes)
             if self.death_time < deadline_cap:
                 self.death_time = min(self.death_time + timedelta(minutes=minutes), deadline_cap)
         self.need_reboot = False
@@ -336,6 +336,7 @@ class EmulatorNode:
         self.screenshot_before = None
         self.screenshot_now = None
         self.screenshot_warn = None
+        self.detection_reboot_trigger = None
         self.need_click = None
 
     def init_all(self) -> None:
@@ -414,6 +415,7 @@ class EmulatorNode:
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
+        data.pop("detection_reboot_trigger")
         data["node_id"] = self.index
         data["node_key"] = self.key
         for key in (

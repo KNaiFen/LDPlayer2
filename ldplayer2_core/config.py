@@ -82,6 +82,12 @@ class ConsoleSettings:
     preview_history_limit: int = 360
     preview_event_retention_days: int = 7
     timeline_event_retention_days: int = 7
+    script_trace_abnormal_enabled: bool = True
+    script_trace_abnormal_retention_days: int = 7
+    script_trace_abnormal_max_mb: int = 200
+    script_trace_completed_enabled: bool = True
+    script_trace_completed_retention_days: int = 3
+    script_trace_completed_max_mb: int = 100
     backend_auto_restart_enabled: bool = False
     core_auto_restart_enabled: bool = False
     auto_restart_debounce_seconds: int = 5
@@ -117,6 +123,17 @@ class ConsoleSettings:
             raise ValueError("console.preview_thumbnail_max_edge must not exceed preview_large_max_edge")
         if int(self.timeline_event_retention_days) < 1:
             raise ValueError("console.timeline_event_retention_days must be at least 1")
+        for field_name in (
+            "script_trace_abnormal_retention_days",
+            "script_trace_abnormal_max_mb",
+            "script_trace_completed_retention_days",
+            "script_trace_completed_max_mb",
+        ):
+            if type(getattr(self, field_name)) is not int or getattr(self, field_name) < 1:
+                raise ValueError(f"console.{field_name} must be an integer at least 1")
+        for field_name in ("script_trace_abnormal_enabled", "script_trace_completed_enabled"):
+            if not isinstance(getattr(self, field_name), bool):
+                raise ValueError(f"console.{field_name} must be boolean")
 
 
 @dataclass(frozen=True)
@@ -654,6 +671,10 @@ def _parse_console_settings(raw: dict[str, Any]) -> ConsoleSettings:
         "preview_history_limit": 1,
         "preview_event_retention_days": 1,
         "timeline_event_retention_days": 1,
+        "script_trace_abnormal_retention_days": 1,
+        "script_trace_abnormal_max_mb": 1,
+        "script_trace_completed_retention_days": 1,
+        "script_trace_completed_max_mb": 1,
         "auto_restart_debounce_seconds": 1,
     }
     quality_fields = (
@@ -671,6 +692,8 @@ def _parse_console_settings(raw: dict[str, Any]) -> ConsoleSettings:
         "backend_auto_restart_enabled",
         "core_auto_restart_enabled",
         "task_center_auto_run_on_backend_startup",
+        "script_trace_abnormal_enabled",
+        "script_trace_completed_enabled",
     ):
         if field in raw and not isinstance(raw[field], bool):
             raise ValueError(f"console.{field} must be boolean")

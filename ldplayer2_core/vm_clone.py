@@ -1,0 +1,315 @@
+"""Controlled template VM cloning with unique device identity refresh and Vulkan-safe rollback."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+import re
+import secrets
+import shutil
+from typing import Any, Callable
+
+from .config_recovery import atomic_write_bytes
+from .cpu_affinity import is_non_idle
+from .disk_maintenance import unlinked, vm_uuid
+from .ld5_runtime import call_fresh_list2
+from .logger import log
+from .ops_kit import FLEET
+from .utils import CommandExecutionError, async_run_exec
+from .vm_config_guard import (
+    VMConfigGuard,
+    decode_ld_config_bytes,
+    serialize_ld_config,
+    validate_vm_config_health,
+)
+
+_INSTANCE_NAME_BAD_RE = re.compile(r'[\x00-\x1f\x7f"\\<>|*?/:]')
+_MIN_FREE_RESERVE_BYTES = 2 * 1024**3
+
+
+def sanitize_instance_name(name: str | None, fallback: str) -> str:
+    cleaned = _INSTANCE_NAME_BAD_RE.sub("_", str(name or "")).strip()
+    if not cleaned:
+        cleaned = fallback
+    return cleaned[:60]
+
+
+def _luhn_check_digit(prefix14: str) -> str:
+    total = 0
+    for idx, ch in enumerate(prefix14):
+        digit = int(ch)
+        if idx % 2 == 1:
+            digit *= 2
+            if digit > 9:
+                digit -= 9
+        total += digit
+    return str((10 - (total % 10)) % 10)
+
+
+def generate_random_imei() -> str:
+    # 86-prefixed 15-digit Luhn-valid IMEI matching standard LDPlayer virtual devices.
+    body = "86" + "".join(str(secrets.randbelow(10)) for _ in range(12))
+    return body + _luhn_check_digit(body)
+
+
+def generate_random_android_id() -> str:
+    return secrets.token_hex(8)
+
+
+def generate_random_mac() -> str:
+    # Locally administered unicast MAC (bit 1 set, bit 0 clear).
+    first = (secrets.randbits(8) | 0x02) & 0xFE
+    rest = [secrets.randbits(8) for _ in range(5)]
+    return ":".join(f"{octet:02x}" for octet in (first, *rest))
+
+
+def _collect_existing_identities(config_dir: Path, *, exclude_node_id: int) -> tuple[set[str], set[str], set[str]]:
+    imeis: set[str] = set()
+    android_ids: set[str] = set()
+    macs: set[str] = set()
+    for path in config_dir.glob("leidian*.config"):
+        match = re.fullmatch(r"leidian(\d+)\.config", path.name)
+        if not match or int(match[1]) == exclude_node_id:
+            continue
+        try:
+            raw = decode_ld_config_bytes(unlinked(path).read_bytes())
+        except (OSError, ValueError):
+            continue
+        if isinstance(v := raw.get("propertySettings.phoneIMEI"), str) and v.strip():
+            imeis.add(v.strip())
+        if isinstance(v := raw.get("propertySettings.phoneAndroidId"), str) and v.strip():
+            android_ids.add(v.strip().lower())
+        if isinstance(v := raw.get("propertySettings.macAddress"), str) and v.strip():
+            macs.add(v.strip().lower())
+    return imeis, android_ids, macs
+
+
+def ensure_cloned_instance_identity_and_name(
+    install_dir: Path,
+    node_id: int,
+    template_node_id: int,
+    player_name: str,
+) -> dict[str, Any]:
+    config_dir = Path(install_dir).resolve() / "vms" / "config"
+    target_path = unlinked(config_dir / f"leidian{node_id}.config")
+    raw = decode_ld_config_bytes(target_path.read_bytes())
+    existing_imeis, existing_android_ids, existing_macs = _collect_existing_identities(
+        config_dir, exclude_node_id=node_id,
+    )
+    # Also ensure template identity is included even if its file name differs.
+    template_path = config_dir / f"leidian{template_node_id}.config"
+    if template_path.is_file():
+        try:
+            tpl_raw = decode_ld_config_bytes(unlinked(template_path).read_bytes())
+            for key, bucket, lower in (
+                ("propertySettings.phoneIMEI", existing_imeis, False),
+                ("propertySettings.phoneAndroidId", existing_android_ids, True),
+                ("propertySettings.macAddress", existing_macs, True),
+            ):
+                val = tpl_raw.get(key)
+                if isinstance(val, str) and val.strip():
+                    bucket.add(val.strip().lower() if lower else val.strip())
+        except (OSError, ValueError):
+            pass
+
+    changed = False
+    refreshed_fields: list[str] = []
+
+    if raw.get("statusSettings.playerName") != player_name:
+        raw["statusSettings.playerName"] = player_name
+        changed = True
+
+    cur_imei = str(raw.get("propertySettings.phoneIMEI") or "").strip()
+    if not cur_imei or cur_imei in existing_imeis:
+        candidate = generate_random_imei()
+        while candidate in existing_imeis:
+            candidate = generate_random_imei()
+        raw["propertySettings.phoneIMEI"] = candidate
+        refreshed_fields.append("imei")
+        changed = True
+
+    cur_aid = str(raw.get("propertySettings.phoneAndroidId") or "").strip()
+    if not cur_aid or cur_aid.lower() in existing_android_ids:
+        candidate = generate_random_android_id()
+        while candidate.lower() in existing_android_ids:
+            candidate = generate_random_android_id()
+        raw["propertySettings.phoneAndroidId"] = candidate
+        refreshed_fields.append("android_id")
+        changed = True
+
+    cur_mac = str(raw.get("propertySettings.macAddress") or "").strip()
+    if not cur_mac or cur_mac.lower() in existing_macs:
+        candidate = generate_random_mac()
+        while candidate.lower() in existing_macs:
+            candidate = generate_random_mac()
+        raw["propertySettings.macAddress"] = candidate
+        refreshed_fields.append("mac")
+        changed = True
+
+    summary, _ = validate_vm_config_health(raw)
+    if changed:
+        atomic_write_bytes(target_path, serialize_ld_config(raw))
+    return {"summary": summary, "refreshed_fields": refreshed_fields}
+
+
+def _estimate_template_disk_bytes(install_dir: Path, template_node_id: int) -> int:
+    vm_dir = Path(install_dir).resolve() / "vms" / f"leidian{template_node_id}"
+    total = 0
+    for name in ("data.vmdk", "sdcard.vmdk"):
+        path = vm_dir / name
+        try:
+            total += unlinked(path).stat().st_size
+        except FileNotFoundError:
+            continue
+    return total
+
+
+async def clone_instances_from_template(
+    runtime: Any,
+    *,
+    template_node_id: int,
+    nodes_spec: list[dict[str, Any]],
+    config_guard: VMConfigGuard | None = None,
+    auto_enroll_config_guard: bool = True,
+    cancelled: Callable[[], bool] = lambda: False,
+    run: Callable[..., Any] = async_run_exec,
+) -> dict[str, Any]:
+    if not nodes_spec:
+        return {"ok": False, "error": "克隆节点列表为空"}
+
+    async with runtime.launch_lock:
+        sample = await call_fresh_list2(runtime)
+        if any(is_non_idle(row) for row in sample.values()) or await runtime.unknown_vms(sample=sample):
+            return {"ok": False, "error": "宿主机仍有运行中或归属不明的实例，请先全部停机后再克隆"}
+        if template_node_id not in sample:
+            return {"ok": False, "error": f"模板机 {template_node_id} 不存在于 ldconsole list2 中"}
+
+        kit = runtime.kit()
+        install_dir = Path(kit.install).resolve()
+        template_vm_dir = install_dir / "vms" / f"leidian{template_node_id}"
+        template_cfg_path = install_dir / "vms" / "config" / f"leidian{template_node_id}.config"
+        if not (template_vm_dir / "leidian.vbox").is_file() or not template_cfg_path.is_file():
+            return {"ok": False, "error": f"模板机 {template_node_id} 缺少 leidian.vbox 或配置文件"}
+        try:
+            validate_vm_config_health(decode_ld_config_bytes(unlinked(template_cfg_path).read_bytes()))
+        except (OSError, ValueError) as error:
+            return {"ok": False, "error": f"模板机 {template_node_id} 配置健康检查未通过：{error}"}
+
+        # Check free disk headroom before cloning.
+        per_clone_bytes = _estimate_template_disk_bytes(install_dir, template_node_id)
+        required_bytes = per_clone_bytes * len(nodes_spec) + _MIN_FREE_RESERVE_BYTES
+        free_bytes = shutil.disk_usage(install_dir).free
+        if free_bytes < required_bytes:
+            need_gib = required_bytes / (1024**3)
+            free_gib = free_bytes / (1024**3)
+            return {
+                "ok": False,
+                "error": f"磁盘剩余空间不足（可用 {free_gib:.1f} GiB，预计至少需要 {need_gib:.1f} GiB）",
+            }
+
+        ops = runtime.ops()
+        rolled_back_vulkan = False
+        vulkan_restored: bool | None = None
+        if ops.performance_mode.enabled and kit.root is not None:
+            status = await kit.status(checked=True)
+            if status.get("verified_runtime_mode") == "vulkan":
+                await runtime.wait_idle_service(kit)
+                rolled = await kit.invoke(FLEET, "StopAndRollback", checked=True)
+                if not rolled.get("ok"):
+                    return {"ok": False, "recovery_required": True, "error": rolled.get("error") or "无法暂退隔离 Vulkan 服务"}
+                rolled_back_vulkan = True
+                runtime._verified_vulkan = None
+
+        created: list[dict[str, Any]] = []
+        failed: list[dict[str, Any]] = []
+        recovery_required = False
+        restore_error: str | None = None
+
+        try:
+            for idx, spec in enumerate(nodes_spec):
+                if cancelled():
+                    break
+                fallback_name = f"LDNode_{idx + 1}"
+                player_name = sanitize_instance_name(spec.get("name"), fallback_name)
+                try:
+                    before = set((await call_fresh_list2(runtime)).keys())
+                    await run(
+                        runtime.console("copy", "--name", player_name, "--from", str(template_node_id)),
+                        timeout=180,
+                        log_output=False,
+                    )
+                    after = set((await call_fresh_list2(runtime)).keys())
+                    diff = sorted(after - before)
+                    if len(diff) != 1:
+                        raise ValueError(f"克隆后无法唯一识别新实例编号（新增集合：{diff}）")
+                    new_node_id = int(diff[0])
+                    try:
+                        await run(
+                            runtime.console(
+                                "modify", "--index", str(new_node_id),
+                                "--imei", "auto", "--androidid", "auto", "--mac", "auto",
+                            ),
+                            timeout=30,
+                            log_output=False,
+                        )
+                    except (CommandExecutionError, TimeoutError, OSError) as mod_error:
+                        log.warning("VM {} ldconsole modify 随机指纹失败，将离线强制刷新：{}", new_node_id, mod_error)
+
+                    identity_info = ensure_cloned_instance_identity_and_name(
+                        install_dir, new_node_id, template_node_id, player_name,
+                    )
+                    new_uuid = None
+                    try:
+                        new_uuid = vm_uuid(install_dir / "vms" / f"leidian{new_node_id}")
+                    except (OSError, ValueError):
+                        pass
+
+                    enrolled = False
+                    if config_guard is not None and auto_enroll_config_guard:
+                        enroll_rows = config_guard.enroll([new_node_id], adopt=True)
+                        enrolled = bool(enroll_rows and enroll_rows[0].get("ok"))
+
+                    created.append({
+                        "node_id": new_node_id,
+                        "name": player_name,
+                        "plan_id": spec.get("plan_id") or None,
+                        "automation_enabled": bool(spec.get("automation_enabled", False)),
+                        "profile_index": spec.get("profile_index", idx),
+                        "vm_uuid": new_uuid,
+                        "config_guard_enrolled": enrolled,
+                        "refreshed_fields": identity_info["refreshed_fields"],
+                    })
+                except Exception as error:
+                    failed.append({
+                        "profile_index": spec.get("profile_index", idx),
+                        "name": player_name,
+                        "error": str(error) or type(error).__name__,
+                    })
+        finally:
+            if rolled_back_vulkan:
+                try:
+                    release_idle_stock = False
+                    if not await runtime.wait_idle_service(kit, stock=True, timeout=6):
+                        if runtime._only_idle_stock_service(await runtime.processes()):
+                            release_idle_stock = True
+                    await runtime._start(kit, ops.performance_mode, release_idle_stock=release_idle_stock)
+                    vulkan_restored = True
+                except Exception as error:
+                    vulkan_restored = False
+                    recovery_required = True
+                    restore_error = f"克隆后恢复隔离 Vulkan 运行时失败：{error}"
+
+        ok = len(failed) == 0 and len(created) == len(nodes_spec) and not recovery_required
+        result: dict[str, Any] = {
+            "ok": ok,
+            "template_node_id": template_node_id,
+            "created": created,
+            "failed": failed,
+            "vulkan_restored": vulkan_restored,
+            "recovery_required": recovery_required,
+        }
+        if restore_error:
+            result["error"] = restore_error
+        elif failed:
+            result["error"] = f"{len(failed)}/{len(nodes_spec)} 台实例克隆失败：{failed[0]['error']}"
+        return result

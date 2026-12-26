@@ -12,6 +12,7 @@ import {
   Radio,
   RotateCw,
   Scissors,
+  SlidersHorizontal,
   X,
 } from "lucide-react";
 import {
@@ -56,6 +57,7 @@ import { mergeDetectionEvents } from "../events/formatters";
 import { previewHealthText } from "../shared/previewHealth";
 import { maskIpsInText } from "../shared/privacy";
 import { ConfirmModal, ModalShell } from "../shared/ui";
+import { ScriptTracePanel } from "../shared/ScriptTracePanel";
 import {
   DETAIL_NODE_REFRESH_MS,
   DETECTION_EVENTS_PAGE_SIZE,
@@ -82,6 +84,7 @@ import { NodeActionImpactBody, DetectionLogPanel, NodeEventsPanel } from "./Node
 import { NodeRuntimeMetricsSection } from "./NodeRuntimeMetricsSection";
 import { ScreenshotHistoryPanel } from "./ScreenshotHistoryPanel";
 import { LivePreviewLightbox } from "./LivePreviewLightbox";
+import { NodeScriptConfigModal } from "./NodeScriptConfigModal";
 import { OpsJobCreatorModal } from "../ops/OpsJobCreatorModal";
 import { fetchConfigGuard, mutateConfigGuard } from "../ops/api";
 import {
@@ -118,7 +121,7 @@ import {
 import type { SubmitNodeOperationPayload, SubmitNodeOperationResult } from "./useNodeOperations";
 
 type NodeDetailTab = "overview" | "runtime" | "logs";
-type NodeLogSubTab = "events" | "detection";
+type NodeLogSubTab = "events" | "detection" | "trace";
 const DETAIL_RUNTIME_METRICS_REFRESH_MS = 30000;
 
 export function NodeModal({
@@ -189,6 +192,7 @@ export function NodeModal({
   const [coreProxyEnabled, setCoreProxyEnabled] = useState(false);
   const [coreAvailableSlots, setCoreAvailableSlots] = useState<ProxySlotBindingConfig[]>([]);
   const [routeSwitchOpen, setRouteSwitchOpen] = useState(false);
+  const [scriptConfigOpen, setScriptConfigOpen] = useState(false);
   const [opsCreatorMode, setOpsCreatorMode] = useState<OpsCreatorMode | null>(null);
   const [proxyNotice, setProxyNotice] = useState("");
   const nodeStateRef = useRef(nodeState);
@@ -966,6 +970,15 @@ export function NodeModal({
                   className="secondary-button node-quick-ops-btn"
                   type="button"
                   disabled={busyFlag}
+                  onClick={() => setScriptConfigOpen(true)}
+                >
+                  <SlidersHorizontal size={14} aria-hidden="true" />
+                  <span>脚本配置</span>
+                </button>
+                <button
+                  className="secondary-button node-quick-ops-btn"
+                  type="button"
+                  disabled={busyFlag}
                   onClick={() => setOpsCreatorMode("apk")}
                 >
                   <PackagePlus size={14} aria-hidden="true" />
@@ -1026,7 +1039,7 @@ export function NodeModal({
                 aria-selected={activeLogTab === "events"}
                 onClick={() => setActiveLogTab("events")}
               >
-                <span>节点事件</span>
+                <span>最近事件</span>
                 <em className="node-tab-badge tabular-nums">{nodeEvents.length}</em>
               </button>
               <button
@@ -1039,6 +1052,15 @@ export function NodeModal({
                 <span>卡死检测日志</span>
                 <em className="node-tab-badge tabular-nums">{detectionEvents.length}</em>
               </button>
+              <button
+                className={activeLogTab === "trace" ? "active" : ""}
+                type="button"
+                role="tab"
+                aria-selected={activeLogTab === "trace"}
+                onClick={() => setActiveLogTab("trace")}
+              >
+                <span>脚本日志</span>
+              </button>
             </div>
             {activeLogTab === "events" ? (
               <NodeEventsPanel
@@ -1050,13 +1072,20 @@ export function NodeModal({
                 privacyMode={privacyMode}
                 onLoadMore={() => void loadOlderNodeEvents()}
               />
-            ) : (
+            ) : activeLogTab === "detection" ? (
               <DetectionLogPanel
                 events={detectionEvents}
                 error={detectionEventsError}
                 hasMore={detectionEventsHasMore}
                 loadingMore={detectionEventsLoadingMore}
                 onLoadMore={() => void loadOlderDetectionEvents()}
+              />
+            ) : (
+              <ScriptTracePanel
+                key={`${nodeCoreId}:${targetNodeId}`}
+                coreId={nodeCoreId}
+                nodeId={targetNodeId}
+                variant="drawer"
               />
             )}
           </div>
@@ -1092,6 +1121,13 @@ export function NodeModal({
           onClose={() => setRouteSwitchOpen(false)}
         />,
         document.body,
+      )}
+      {scriptConfigOpen && (
+        <NodeScriptConfigModal
+          node={nodeState}
+          onClose={() => setScriptConfigOpen(false)}
+          onOpsSubmitted={() => onChanged()}
+        />
       )}
       {opsCreatorMode !== null && createPortal(
         <OpsJobCreatorModal

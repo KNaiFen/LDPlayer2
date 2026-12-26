@@ -1,4 +1,10 @@
-import type { LiveInputCommand, LiveInputKey, LivePreviewStatus } from "../../types";
+import type {
+  LiveInputAppTarget,
+  LiveInputCommand,
+  LiveInputKey,
+  LiveInputScriptCommand,
+  LivePreviewStatus,
+} from "../../types";
 
 let liveSessionQueue = Promise.resolve();
 
@@ -365,13 +371,40 @@ export const LIVE_LONG_PRESS_MS = 450;
 
 export type LiveInputAck = {
   id?: number;
-  action?: "tap" | "swipe" | "key" | string;
+  action?: "tap" | "swipe" | "key" | "switch_app" | "script" | string;
   ok: boolean;
   x?: number;
   y?: number;
   key?: LiveInputKey | string;
+  target?: LiveInputAppTarget | string;
+  command?: LiveInputScriptCommand | string;
   error?: string;
 };
+
+export function formatLiveInputAckFeedback(message: Partial<LiveInputAck>): string | null {
+  if (typeof message.x === "number" && typeof message.y === "number") {
+    return `${message.x}, ${message.y}`;
+  }
+  if (message.action === "key") {
+    if (message.key === "back") return "返回";
+    if (message.key === "home") return "主页";
+    if (message.key === "app_switch") return "多任务";
+    return null;
+  }
+  if (message.action === "switch_app") {
+    if (message.target === "game") return "切至游戏";
+    if (message.target === "executor") return "切至执行器";
+    if (message.target === "proxy") return "切至代理";
+    return null;
+  }
+  if (message.action === "script") {
+    if (message.command === "stop") return "已停脚本";
+    if (message.command === "start") return "已启脚本";
+    if (message.command === "start_ui") return "已开脚本UI";
+    return null;
+  }
+  return null;
+}
 
 export type MappedLiveMediaPoint = {
   x: number;

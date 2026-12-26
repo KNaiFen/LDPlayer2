@@ -94,6 +94,7 @@ from ldplayer2_core.vm_config_guard import ConfigGuardError, VMConfigGuard
 
 READ_ONLY_TEST_COMMANDS = ("get_running_list",)
 CONFIG_GUARD_COMMANDS = frozenset({"config_guard_inspect", "config_guard_mutate"})
+SCRIPT_CONFIG_COMMANDS = frozenset({"script_config_read", "script_config_write"})
 SKIPPED_TEST_COMMANDS = {
     *PROXY_COMMANDS,
     *OPS_COMMANDS,
@@ -865,7 +866,7 @@ class CoreAgent:
                         queue = proxy_queue or command_queue
                     elif command in {"screenshot", "screenshot_inspect", "capture_preview", "capture_live_preview", "publish_screenshot_preview"}:
                         queue = capture_queue or command_queue
-                    elif command in {"get_running_list", "config_guard_inspect", "diagnostic_ping"}:
+                    elif command in {"get_running_list", "config_guard_inspect", "diagnostic_ping", "script_config_read", "script_trace_read"}:
                         queue = query_queue or command_queue
                     else:
                         queue = command_queue
@@ -1120,16 +1121,62 @@ class CoreAgent:
             inputs.put_nowait(item)
         return viewer_gen
 
+    async def _resolve_live_app_target(
+        self, node_id: int, target: str, capturer: Any,
+    ) -> tuple[str, str | None]:
+        from ldplayer2_core.boot_flow import (
+            DEFAULT_EXECUTOR_MAIN_ACTIVITY,
+            DEFAULT_EXECUTOR_PACKAGE,
+            _resolve_game_package,
+        )
+        from ldplayer2_core.config import parse_game_package_patterns
+
+        boot_flow = self.config.ops.boot_flow
+        if target == "executor":
+            pkg = (boot_flow.executor_package or DEFAULT_EXECUTOR_PACKAGE).strip() or DEFAULT_EXECUTOR_PACKAGE
+            return pkg, (DEFAULT_EXECUTOR_MAIN_ACTIVITY if pkg == DEFAULT_EXECUTOR_PACKAGE else None)
+        if target == "proxy":
+            pkg = (boot_flow.proxy_package or "com.github.shadowsocks").strip() or "com.github.shadowsocks"
+            return pkg, None
+        raw_game = (boot_flow.game_package or "com.tanyu.cjhwy").strip() or "com.tanyu.cjhwy"
+        patterns = parse_game_package_patterns(raw_game)
+        if not patterns:
+            raise ValueError("未配置游戏包名")
+        if len(patterns) == 1 and "*" not in patterns[0]:
+            pkg = patterns[0]
+        else:
+            lister = getattr(capturer, "list_third_party_packages", None)
+            if not callable(lister):
+                raise ValueError("当前连接不支持解析多渠道游戏包名")
+            installed = await lister(node_id)
+            excluded = {p for p in (boot_flow.proxy_package, boot_flow.executor_package) if p}
+            pkg, matched = _resolve_game_package(patterns, installed, excluded_for_wildcard=excluded)
+            if len(matched) > 1:
+                raise ValueError(f"匹配到多个游戏包（{', '.join(matched)}），请先卸载多余包")
+            if pkg is None:
+                raise ValueError("未在节点上找到匹配的游戏包")
+        activity = (boot_flow.game_activity or "").strip() or None
+        if activity and "/" in activity and activity.split("/", 1)[0] != pkg:
+            activity = None
+        return pkg, activity
+
     async def _execute_live_input(
         self, node_id: int, payload: dict[str, Any], display_state: dict[str, tuple[int, int] | None],
     ) -> dict[str, Any]:
         action = payload.get("action")
-        if action not in ("tap", "swipe", "key"):
+        if action not in ("tap", "swipe", "key", "switch_app", "script"):
             return self._live_input_ack(payload, ok=False, error="invalid input payload")
         if self.test_mode:
             return self._live_input_ack(payload, ok=False, error="当前连接不支持实时操控")
         capturer = self._active_h264_capturer() or self._active_raw_capturer()
-        method = getattr(capturer, {"tap": "input_tap", "swipe": "input_swipe", "key": "input_keyevent"}[action], None)
+        method_name = {
+            "tap": "input_tap",
+            "swipe": "input_swipe",
+            "key": "input_keyevent",
+            "switch_app": "switch_app",
+            "script": "control_script",
+        }[action]
+        method = getattr(capturer, method_name, None)
         if not callable(method):
             return self._live_input_ack(payload, ok=False, error="当前连接不支持实时操控")
         try:
@@ -1137,6 +1184,16 @@ class CoreAgent:
                 key = payload["key"]
                 await method(node_id, key)
                 return self._live_input_ack(payload, ok=True, key=key)
+            if action == "switch_app":
+                target = payload["target"]
+                package_name, activity = await self._resolve_live_app_target(node_id, target, capturer)
+                await method(node_id, package_name, activity)
+                return self._live_input_ack(payload, ok=True, target=target)
+            if action == "script":
+                command = payload["command"]
+                executor_pkg = (self.config.ops.boot_flow.executor_package or "com.xxexecutor.app").strip() or "com.xxexecutor.app"
+                await method(node_id, executor_pkg, command)
+                return self._live_input_ack(payload, ok=True, command=command)
 
             if display_state["sent_frame"] is None:
                 return self._live_input_ack(payload, ok=False, error="画面切换中，请稍候")
@@ -1661,7 +1718,7 @@ class CoreAgent:
             return "proxy"
         if command in {"screenshot", "screenshot_inspect", "capture_preview", "capture_live_preview", "publish_screenshot_preview"}:
             return "capture"
-        if command in {"get_running_list", "config_guard_inspect", "diagnostic_ping"}:
+        if command in {"get_running_list", "config_guard_inspect", "diagnostic_ping", "script_config_read", "script_trace_read"}:
             return "query"
         return "command"
 
@@ -2106,6 +2163,8 @@ class CoreAgent:
             **self.ops.capabilities(),
             "vm_config_guard": True,
             "guest_memory_monitor": True,
+            "script_config": True,
+            "script_trace": True,
             "preview_upload": "http",
             "local_detection": True,
             "live_stream": "ws",
@@ -2712,6 +2771,14 @@ class CoreAgent:
             if self.test_mode:
                 raise ValueError("测试 Core 不允许读写真实雷电实例配置")
             return await self._handle_config_guard_command(command, payload)
+        if command in SCRIPT_CONFIG_COMMANDS:
+            if self.test_mode:
+                raise ValueError("测试 Core 不允许读写客机脚本配置")
+            return await self._handle_script_config_command(command, payload)
+        if command == "script_trace_read":
+            if self.test_mode:
+                raise ValueError("测试 Core 不允许读取客机脚本日志")
+            return await self._handle_script_trace_command(payload)
         if self.test_mode:
             return await self._handle_test_command(command, payload)
         if command == "memory_probe":
@@ -2730,6 +2797,78 @@ class CoreAgent:
                 node_id, lambda: self._handle_vm_command(command, payload, node_id), reboot=command == "reboot",
             )
         return await self._handle_vm_command(command, payload, node_id)
+
+    async def _handle_script_trace_command(self, payload: dict[str, Any]) -> dict[str, Any]:
+        from ldplayer2_core.guest_maintenance import GuestMaintenance
+        node_id = payload.get("node_id")
+        if type(node_id) is not int or node_id < 0:
+            return {"ok": False, "node_running": False, "error_code": "invalid_node_id", "error": "node_id 必须为非负整数"}
+        running = await self.runtime.list2()
+        if node_id not in running or not is_non_idle(running[node_id]):
+            return {"ok": False, "node_running": False, "error_code": "node_not_running", "error": "节点未运行"}
+        guest = GuestMaintenance(self.config.paths.adb, node_id, async_run_exec)
+        package = str(payload.get("executor_package") or self.config.ops.boot_flow.executor_package or "com.xxexecutor.app")
+        timeout = min(12.0, max(0.1, float(payload.get("timeout_seconds", 8.0))))
+        try:
+            async with asyncio.timeout(timeout):
+                await guest.connect()
+                result = await guest.read_script_trace(executor_package=package,
+                    max_bytes=payload.get("max_bytes", 65536), timeout_seconds=timeout)
+            return {**result, "node_running": True}
+        except TimeoutError:
+            return {"ok": False, "node_running": True, "error_code": "script_trace_timeout", "error": "读取脚本日志超时"}
+        except Exception as error:
+            return {"ok": False, "node_running": True, "error_code": "script_trace_read_failed", "error": str(error)}
+
+    async def _handle_script_config_command(self, command: str, payload: dict[str, Any]) -> dict[str, Any]:
+        from hashlib import sha256
+        from ldplayer2_core.android_sdk import ArtifactError
+        from ldplayer2_core.guest_maintenance import GuestMaintenance
+        from ldplayer2_core.script_config import saved_dat_to_values, serialize_saved_dat
+
+        node_id = payload.get("node_id")
+        if type(node_id) is not int or node_id < 0:
+            raise ValueError("node_id 必须为非负整数")
+        rows = await self.runtime.list2()
+        row = rows.get(node_id)
+        if row is None or not is_non_idle(row):
+            return {"ok": False, "node_running": False, "error_code": "node_not_running", "error": "节点未运行"}
+        guest = GuestMaintenance(self.config.paths.adb, node_id, async_run_exec)
+        config_file = str(payload.get("config_file") or "save_超进化物语.dat")
+        executor_pkg = str(payload.get("executor_package") or self.config.ops.boot_flow.executor_package or "com.xxexecutor.app")
+        try:
+            async with asyncio.timeout(15):
+                await guest.connect()
+                if command == "script_config_read":
+                    result = await guest.read_script_config(config_file, executor_package=executor_pkg)
+                    return {**result, "node_running": True}
+                controls = payload["controls"]
+                mode = payload.get("mode", "replace")
+                merge_ids = payload.get("merge_ids")
+                base_values = None
+                if mode == "merge":
+                    current = await guest.read_script_config(config_file, executor_package=executor_pkg)
+                    if current["exists"]:
+                        base_values, _ = saved_dat_to_values({"controls": controls}, current["raw_text"])
+                dat_bytes, _, updated_count = serialize_saved_dat(
+                    controls,
+                    payload["values"],
+                    base_values=base_values,
+                    merge_ids=merge_ids if mode == "merge" else None,
+                )
+                digest = sha256(dat_bytes).hexdigest()
+                written = await guest.write_script_config(
+                    config_file,
+                    dat_bytes,
+                    expected_sha256=digest,
+                    executor_package=executor_pkg,
+                    restart_script=bool(payload.get("restart_script")),
+                )
+                return {**written, "node_running": True, "mode": mode, "updated_keys": updated_count}
+        except ArtifactError as error:
+            return {"ok": False, "node_running": True, "error_code": error.code, "error": str(error)}
+        except (CommandExecutionError, OSError, TimeoutError, ValueError, KeyError) as error:
+            return {"ok": False, "node_running": True, "error_code": "script_config_failed", "error": str(error) or type(error).__name__}
 
     async def _handle_config_guard_command(self, command: str, payload: dict[str, Any]) -> dict[str, Any]:
         guard = self.config_guard

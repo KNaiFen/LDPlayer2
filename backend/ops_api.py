@@ -9,6 +9,7 @@ import sqlite3
 from typing import Annotated, Any, Callable, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field, ValidationError, field_validator
 from starlette.websockets import WebSocketDisconnect
 
@@ -17,7 +18,15 @@ from ldplayer2_core.diagnostics import BATCH_LIMIT, DiagnosticStore, committed, 
 from ldplayer2_core.identity import validate_core_id
 from ldplayer2_core.logger import log
 from ldplayer2_core.remote_commands import CoreConnection, RemoteCoreError, RemoteCoreRegistry
+from ldplayer2_core.script_config import (
+    ScriptConfigError,
+    render_standalone_configurator_html,
+    resolve_script_ui_schema,
+    saved_dat_to_values,
+    validate_config_filename,
+)
 from ldplayer2_core.supervision import FAULT_STATES, SubsystemSupervisor
+from ldplayer2_core.script_traces import ScriptTraceStore, format_trace_text, parse_trace_lines
 from ldplayer2_core.vm_config_guard import CONFIG_GUARD_COUNTS
 from .artifacts import CORE_DOWNLOAD_ROUTE
 from .ops_service import JobStatus, OpsRequest, OpsService, RecoverRequest
@@ -240,9 +249,19 @@ class ConfigGuardActionRequest(BaseModel):
         return list(dict.fromkeys(ids))
 
 
+class NodeScriptConfigWriteRequest(BaseModel):
+    values: dict[str, str | int] = Field(min_length=1, max_length=500)
+    mode: Literal["replace", "merge"] = "replace"
+    merge_ids: list[str] | None = Field(default=None, max_length=500)
+    artifact_id: str | None = Field(default=None, max_length=128)
+    config_file: str | None = Field(default=None, max_length=160)
+    restart_script: bool = False
+
+
 def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable[[], RemoteCoreRegistry], auth: Callable,
                     *, config_guard_action_recorded: Callable[[str, str, list[int], int], None] | None = None,
-                    metrics: Callable[[], Any] | None = None):
+                    metrics: Callable[[], Any] | None = None,
+                    script_trace_store: Callable[[], ScriptTraceStore | None] | None = None):
     router = APIRouter(prefix="/ops", dependencies=[Depends(auth)])
 
     def active() -> OpsRuntime:
@@ -254,6 +273,99 @@ def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable
         if (service := active().jobs) is None:
             raise HTTPException(503, "maintenance service unavailable")
         return service
+
+    def trace_store() -> ScriptTraceStore:
+        store = script_trace_store() if script_trace_store else None
+        if store is None:
+            raise HTTPException(503, "script trace storage unavailable")
+        return store
+
+    @router.get("/cores/{core_id}/nodes/{node_id}/script-trace")
+    async def read_script_trace(core_id: str, node_id: int,
+            source: Literal["auto", "live", "snapshot"] = "auto",
+            snapshot_id: str | None = Query(None, max_length=128),
+            tail_lines: int = Query(200, ge=1, le=2000), max_bytes: int = Query(65536, ge=1024, le=262144),
+            task: str | None = Query(None, max_length=64), kind: str | None = Query(None, max_length=128),
+            format: Literal["json", "text"] = "json"):
+        current = registry()
+        if not any(item.id == core_id for item in current.config.cores):
+            raise HTTPException(404, "找不到 Core")
+        if node_id < 0:
+            raise HTTPException(422, "node_id 必须为非负整数")
+        store = trace_store()
+        snapshots = store.list_snapshots(core_id=core_id, node_id=node_id, limit=20)
+        connection = current.connections.get(core_id)
+        online = bool(connection and current.is_current_connection(connection))
+        supported = bool(online and connection.capabilities.get("script_trace") is True)
+        node_running = None
+        warnings: list[str] = []
+        chosen_source, snapshot, lines = "none", None, []
+        live_truncated = False
+        if snapshot_id is not None or source == "snapshot":
+            selected = snapshot_id or (snapshots[0]["snapshot_id"] if snapshots else None)
+            try:
+                saved = store.get_snapshot(core_id, node_id, selected) if selected else None
+            except ValueError as error:
+                raise HTTPException(422, str(error)) from error
+            if snapshot_id and saved is None:
+                raise HTTPException(404, "找不到脚本日志快照")
+            if saved:
+                chosen_source, snapshot, lines = "snapshot", saved["meta"], saved["lines"]
+        elif source in {"live", "auto"}:
+            if supported:
+                core = next(item for item in current.config.cores if item.id == core_id)
+                try:
+                    result = await current.request(core_id, "script_trace_read", {
+                        "node_id": node_id, "executor_package": core.ops.boot_flow.executor_package,
+                        "max_bytes": max_bytes, "timeout_seconds": 12,
+                    }, timeout=12)
+                    if isinstance(result, dict):
+                        node_running = result.get("node_running")
+                        if result.get("ok") and node_running:
+                            chosen_source, lines = "live", result.get("lines", [])
+                            live_truncated = bool(result.get("truncated"))
+                            if not lines: warnings.append("客机没有可用脚本日志")
+                        else: warnings.append(str(result.get("error") or "实时日志不可用"))
+                    else: warnings.append("Core 未返回脚本日志")
+                except Exception as error:
+                    warnings.append(f"实时日志读取失败：{type(error).__name__}")
+            else:
+                warnings.append("Core 离线或不支持实时脚本日志" if not online else "Core 不支持实时脚本日志")
+            if source == "auto" and (chosen_source == "none" or not lines) and snapshots:
+                saved = store.get_snapshot(core_id, node_id, snapshots[0]["snapshot_id"])
+                if saved:
+                    chosen_source, snapshot, lines = "snapshot", saved["meta"], saved["lines"]
+                    live_truncated = False
+                    warnings.append("已回退到最近留档")
+        entries = parse_trace_lines(lines, task=task, kind=kind, tail_lines=tail_lines)
+        if format == "text":
+            return PlainTextResponse(format_trace_text({"core_id": core_id, "node_id": node_id, "source": chosen_source,
+                "online": online, "node_running": node_running, "capability_supported": supported,
+                "snapshot_id": snapshot.get("snapshot_id") if snapshot else None,
+                "category": snapshot.get("category") if snapshot else None,
+                "reason": snapshot.get("reason") if snapshot else None}, entries),
+                media_type="text/plain; charset=utf-8")
+        return {"core_id": core_id, "node_id": node_id, "source": chosen_source, "online": online,
+                "node_running": node_running, "capability_supported": supported, "snapshot": snapshot,
+                "entries": entries, "stats": {"total_lines": len(lines), "returned_lines": len(entries),
+                "truncated": bool(snapshot.get("truncated")) if snapshot else live_truncated,
+                "bytes": sum(len(line.encode("utf-8")) for line in lines)},
+                "snapshots": snapshots,
+                "warnings": warnings}
+
+    @router.get("/cores/{core_id}/script-traces/snapshots")
+    async def list_script_trace_snapshots(core_id: str,
+            node_id: int | None = Query(None, ge=0), category: Literal["abnormal", "completed"] | None = None,
+            reason: str | None = Query(None, max_length=64), hours: int = Query(24, ge=1, le=720),
+            limit: int = Query(50, ge=1, le=200)) -> dict:
+        current = registry()
+        if not any(item.id == core_id for item in current.config.cores):
+            raise HTTPException(404, "找不到 Core")
+        store = trace_store()
+        items = store.list_snapshots(core_id=core_id, node_id=node_id, category=category, reason=reason,
+            since=datetime.now().astimezone() - timedelta(hours=hours), limit=limit)
+        return {"core_id": core_id, "items": [{key: value for key, value in item.items() if key != "filename"} for item in items],
+                "storage": store.storage_summary(current.config.console)}
 
     @router.get("/artifacts")
     async def list_artifacts() -> dict:
@@ -423,6 +535,167 @@ def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable
     @router.get("/cores/{core_id}/disks")
     async def core_disks(core_id: str) -> dict:
         return await jobs().disks(core_id)
+
+    @router.get("/script-config/schema")
+    async def get_script_config_schema(artifact_id: str | None = Query(None, max_length=128)) -> dict:
+        service = runtime()
+        artifact_lib = service.jobs.artifacts if service is not None and service.jobs is not None else None
+        try:
+            return await asyncio.to_thread(resolve_script_ui_schema, artifact_lib, artifact_id=artifact_id)
+        except ScriptConfigError as error:
+            raise HTTPException(error.status_code, error.message) from error
+
+    @router.get("/script-config/standalone.html")
+    async def download_standalone_script_configurator(artifact_id: str | None = Query(None, max_length=128)) -> Response:
+        service = runtime()
+        artifact_lib = service.jobs.artifacts if service is not None and service.jobs is not None else None
+        try:
+            schema = await asyncio.to_thread(resolve_script_ui_schema, artifact_lib, artifact_id=artifact_id)
+        except ScriptConfigError as error:
+            raise HTTPException(error.status_code, error.message) from error
+        html = render_standalone_configurator_html(schema)
+        version_slug = re.sub(r"[^0-9A-Za-z._-]+", "_", str(schema.get("version") or "synced")).strip("_") or "synced"
+        filename = f"cjhwy-script-configurator-{version_slug}.html"
+        return Response(
+            html.encode("utf-8"),
+            media_type="text/html; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @router.get("/cores/{core_id}/nodes/{node_id}/script-config")
+    async def read_node_script_config(
+        core_id: str,
+        node_id: int,
+        artifact_id: str | None = Query(None, max_length=128),
+    ) -> dict:
+        service = jobs()
+        current = registry()
+        core = next((item for item in current.config.cores if item.id == core_id), None)
+        if core is None:
+            raise HTTPException(404, "找不到 Core")
+        try:
+            schema = await asyncio.to_thread(resolve_script_ui_schema, service.artifacts, artifact_id=artifact_id)
+        except ScriptConfigError as error:
+            raise HTTPException(error.status_code, error.message) from error
+        connection = current.connections.get(core_id)
+        if connection is not None and not current.is_current_connection(connection):
+            connection = None
+        if connection is None or connection.capabilities.get("test_mode"):
+            return {
+                "core_id": core_id,
+                "node_id": node_id,
+                "online": False,
+                "node_running": False,
+                "exists": False,
+                "values": dict(schema["defaults"]),
+                "warnings": ["Core 未在线，显示默认配置"],
+                "schema": schema,
+            }
+        if connection.capabilities.get("script_config") is not True:
+            raise HTTPException(409, "当前 Core 版本不支持在线读取脚本配置")
+        executor_pkg = (core.ops.boot_flow.executor_package or "com.xxexecutor.app").strip() or "com.xxexecutor.app"
+        try:
+            reply = await current.request(
+                core_id,
+                "script_config_read",
+                {
+                    "node_id": node_id,
+                    "config_file": schema["config_file"],
+                    "executor_package": executor_pkg,
+                },
+                timeout=20,
+                expected_connection=connection,
+            )
+        except RemoteCoreError as error:
+            raise HTTPException(503, str(error)) from error
+        if not reply.get("node_running", True):
+            return {
+                "core_id": core_id,
+                "node_id": node_id,
+                "online": True,
+                "node_running": False,
+                "exists": False,
+                "values": dict(schema["defaults"]),
+                "warnings": ["节点未运行，无法直读客机存档；可直接编辑后提交运维队列写入"],
+                "schema": schema,
+            }
+        if not reply.get("ok"):
+            raise HTTPException(409, reply.get("error") or "读取客机脚本配置失败")
+        values, warnings = saved_dat_to_values(schema, reply.get("raw_text") or "")
+        return {
+            "core_id": core_id,
+            "node_id": node_id,
+            "online": True,
+            "node_running": True,
+            "exists": bool(reply.get("exists")),
+            "selected_script": reply.get("selected_script"),
+            "config_path": reply.get("config_path"),
+            "values": values,
+            "warnings": warnings,
+            "schema": schema,
+        }
+
+    @router.put("/cores/{core_id}/nodes/{node_id}/script-config")
+    async def write_node_script_config(
+        core_id: str,
+        node_id: int,
+        payload: NodeScriptConfigWriteRequest,
+    ) -> dict:
+        service = jobs()
+        current = registry()
+        core = next((item for item in current.config.cores if item.id == core_id), None)
+        if core is None:
+            raise HTTPException(404, "找不到 Core")
+        if payload.mode == "merge" and not payload.merge_ids:
+            raise HTTPException(422, "局部合并模式必须提供 merge_ids")
+        try:
+            schema = await asyncio.to_thread(resolve_script_ui_schema, service.artifacts, artifact_id=payload.artifact_id)
+            config_file = validate_config_filename(payload.config_file or schema["config_file"])
+        except ScriptConfigError as error:
+            raise HTTPException(error.status_code, error.message) from error
+        connection = current.connections.get(core_id)
+        if connection is not None and not current.is_current_connection(connection):
+            connection = None
+        if connection is None or connection.capabilities.get("test_mode"):
+            raise HTTPException(409, "Core 未在线")
+        if connection.capabilities.get("script_config") is not True:
+            raise HTTPException(409, "当前 Core 版本不支持在线写入脚本配置")
+        executor_pkg = (core.ops.boot_flow.executor_package or "com.xxexecutor.app").strip() or "com.xxexecutor.app"
+        minimal_controls = [
+            {
+                "id": item["id"],
+                "type": item["type"],
+                "options": item["options"],
+                "default_value": item["default_value"],
+            }
+            for item in schema["controls"]
+        ]
+        try:
+            reply = await current.request(
+                core_id,
+                "script_config_write",
+                {
+                    "node_id": node_id,
+                    "config_file": config_file,
+                    "executor_package": executor_pkg,
+                    "mode": payload.mode,
+                    "merge_ids": payload.merge_ids if payload.mode == "merge" else None,
+                    "values": {str(k): str(v) for k, v in payload.values.items()},
+                    "controls": minimal_controls,
+                    "restart_script": payload.restart_script,
+                },
+                timeout=35,
+                expected_connection=connection,
+            )
+        except RemoteCoreError as error:
+            raise HTTPException(503, str(error)) from error
+        if not reply.get("ok"):
+            status_code = 409 if reply.get("error_code") in {"node_not_running", "executor_not_installed", "executor_script_missing"} else 400
+            raise HTTPException(status_code, reply.get("error") or "写入客机脚本配置失败")
+        return reply
 
     @router.post("/jobs/preview")
     async def preview(payload: OpsRequest) -> dict:

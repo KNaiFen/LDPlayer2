@@ -19,7 +19,9 @@ from .ld5_runtime import call_fresh_list2
 from .logger import log
 from .operation_records import GateBudget, LaunchGate, OperationRecords, RecordError
 from .ops_kit import ADBLOCK, GUEST, supports_disk_transactions
+from .script_config import saved_dat_to_values, serialize_saved_dat
 from .utils import CommandExecutionError, async_run_exec
+from .vm_clone import clone_instances_from_template
 from .vm_config_guard import ConfigGuardError
 
 
@@ -27,7 +29,9 @@ OPS_COMMANDS = frozenset({"ops_inspect", "ops_begin", "ops_snapshot", "ops_cance
 KIND_MODES = {"proxy_bind": "node_online", "noop": "slotless", "noop_host": "host_exclusive",
               "noop_node": "node_online", "guest_trim": "node_online",
               "performance_mode_switch": "host_exclusive", "host_adblock": "host_exclusive",
+              "vm_clone_batch": "host_exclusive",
               "artifact_prefetch": "slotless", "apk_install": "node_online", "executor_script_push": "node_online",
+              "executor_config_push": "node_online",
               "disk_audit": "host_exclusive", "disk_compact": "host_exclusive", "disk_backup_cleanup": "slotless"}
 DONE = frozenset({"succeeded", "failed", "cancelled"})
 
@@ -53,7 +57,9 @@ class OpsExecutor:
             self.handlers.update(disk_audit=self.disks.execute, disk_compact=self.disks.execute,
                                  disk_backup_cleanup=self.disks.cleanup)
             self.handlers.update(performance_mode_switch=self._performance_switch,
-                                 guest_trim=self._guest_trim, host_adblock=self._host_adblock)
+                                 guest_trim=self._guest_trim, host_adblock=self._host_adblock,
+                                 vm_clone_batch=self._vm_clone_batch,
+                                 executor_config_push=self._executor_config_push)
             if artifact_connection is not None:
                 self.artifact_cache = ArtifactCache(data_dir / "artifact_cache", artifact_connection)
                 self.handlers.update(artifact_prefetch=self._artifact_prefetch, apk_install=self._guest_artifact,
@@ -423,7 +429,7 @@ class OpsExecutor:
             if mode == "node_online":
                 await gate.enter(entries[0]["job_id"], tuple(entry["target"] for entry in entries))
                 entered = True
-            elif mode == "host_exclusive" and self.runtime and kind in {"performance_mode_switch", "host_adblock"}:
+            elif mode == "host_exclusive" and self.runtime and kind in {"performance_mode_switch", "host_adblock", "vm_clone_batch"}:
                 async with asyncio.timeout(gate.budget.drain):
                     while gate._regular:
                         gate._regular_changed.clear()
@@ -478,7 +484,7 @@ class OpsExecutor:
             if entry["mode"] == "node_online":
                 async with asyncio.timeout_at(gate.deadline - gate.budget.quit):
                     return await self.handlers[entry["kind"]](entry, params, gate)
-            if entry["kind"] in DISK_JOBS:
+            if entry["kind"] in DISK_JOBS | {"vm_clone_batch"}:
                 return await self.handlers[entry["kind"]](entry, params, gate)
             async with asyncio.timeout(gate.budget.operation):
                 return await self.handlers[entry["kind"]](entry, params, gate)
@@ -544,6 +550,54 @@ class OpsExecutor:
                                             deadline=min(deadline, gate.deadline - gate.budget.quit - 1))
             return result
 
+    async def _executor_config_push(self, entry, params, gate):
+        node = entry["target"]
+        paths = next(paths for candidate, paths in self._gates.values() if candidate is gate)
+        guest = GuestMaintenance(paths.adb, node, self.run)
+        gate.mark_launch(node)
+        async with asyncio.timeout(gate.budget.boot):
+            await self.runtime.launch(node, hidden=True)
+            sample_list2 = self.runtime.list2 if self.runtime is not None else gate.list2
+            while not (row := (await sample_list2()).get(node)) or not row.android_started:
+                await asyncio.sleep(1)
+            await guest.connect()
+            while await guest.shell("getprop", "sys.boot_completed") != "1":
+                await asyncio.sleep(1)
+            self.disks.record_boot(node)
+        if entry["cancel_requested"]:
+            return {"ok": False}
+        controls = params["controls"]
+        config_file = params["config_file"]
+        mode = params.get("mode", "replace")
+        merge_ids = params.get("merge_ids")
+        executor_package = params.get("executor_package") or "com.xxexecutor.app"
+        deadline = asyncio.get_running_loop().time() + gate.budget.operation
+        async with asyncio.timeout_at(deadline):
+            base_values = None
+            if mode == "merge":
+                current = await guest.read_script_config(config_file, executor_package=executor_package)
+                if current["exists"]:
+                    base_values, _ = saved_dat_to_values({"controls": controls}, current["raw_text"])
+            dat_bytes, _, updated_count = serialize_saved_dat(
+                controls,
+                params["values"],
+                base_values=base_values,
+                merge_ids=merge_ids if mode == "merge" else None,
+            )
+            digest = sha256(dat_bytes).hexdigest()
+            written = await guest.write_script_config(
+                config_file,
+                dat_bytes,
+                expected_sha256=digest,
+                executor_package=executor_package,
+            )
+            return {
+                **written,
+                "config_file": config_file,
+                "mode": mode,
+                "updated_keys": updated_count,
+            }
+
     async def _performance_switch(self, entry, params, gate):
         mode = parse_performance_mode({**params["options"], "enabled": params["target_enabled"]})
         return await self.runtime.switch(mode, allow_drain=params.get("_allow_drain", True))
@@ -567,6 +621,17 @@ class OpsExecutor:
         if any(is_non_idle(row) for row in (await gate.list2()).values()) or await self.runtime.unknown_vms():
             return {"ok": False, "error": "未确认宿主机实例全部停止"}
         return await self.runtime.kit().invoke(ADBLOCK, {"apply": "ApplyConfig", "restore": "RestoreConfig"}[params["action"]])
+
+    async def _vm_clone_batch(self, entry, params, gate):
+        return await clone_instances_from_template(
+            self.runtime,
+            template_node_id=int(params.get("template_node_id", 0)),
+            nodes_spec=list(params["nodes"]),
+            config_guard=self.config_guard,
+            auto_enroll_config_guard=bool(params.get("auto_enroll_config_guard", True)),
+            cancelled=lambda: entry["cancel_requested"],
+            run=self.run,
+        )
 
     async def _guest_trim(self, entry, params, gate):
         node = entry["target"]

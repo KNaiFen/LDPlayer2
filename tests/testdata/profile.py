@@ -201,6 +201,12 @@ def _sanitize_console(raw_console: dict[str, Any]) -> dict[str, Any]:
         "preview_history_limit",
         "preview_event_retention_days",
         "timeline_event_retention_days",
+        "script_trace_abnormal_enabled",
+        "script_trace_abnormal_retention_days",
+        "script_trace_abnormal_max_mb",
+        "script_trace_completed_enabled",
+        "script_trace_completed_retention_days",
+        "script_trace_completed_max_mb",
         "auto_restart_debounce_seconds",
     )
     sanitized = _scalar_fields(raw_console, allowed_keys)

@@ -121,7 +121,7 @@ export type OpsExportRequest = {
   include_logs?: boolean;
 };
 
-export type OpsSubTab = "health" | "jobs" | "disk" | "tuning" | "artifacts";
+export type OpsSubTab = "health" | "jobs" | "disk" | "tuning" | "artifacts" | "script_config";
 
 export type OpsErrorBoundaryState = {
   hasError: boolean;

@@ -1084,6 +1084,70 @@ export function ConsoleSettingsSection({
           <NumberField label="时间线事件保留天数" value={consoleSettings.timeline_event_retention_days ?? 7} min={1} onChange={(value) => onChange({ ...consoleSettings, timeline_event_retention_days: value })} />
         </div>
       </SettingCard>
+      <SettingCard title="脚本执行日志留档">
+        <div className="script-trace-settings-groups">
+          <div className={`script-trace-settings-group ${(consoleSettings.script_trace_abnormal_enabled ?? true) ? "" : "is-muted"}`.trim()}>
+            <div className="script-trace-settings-head">
+              <span className="script-trace-group-title">
+                <span className="sq orange" aria-hidden="true" />
+                <span>异常 / 卡死留档</span>
+              </span>
+              <label className="sequence-toggle">
+                <input
+                  type="checkbox"
+                  checked={consoleSettings.script_trace_abnormal_enabled ?? true}
+                  onChange={(event) => onChange({ ...consoleSettings, script_trace_abnormal_enabled: event.target.checked })}
+                />
+                <span>启用</span>
+              </label>
+            </div>
+            <div className="settings-form-grid two">
+              <NumberField
+                label="保留天数"
+                value={consoleSettings.script_trace_abnormal_retention_days ?? 7}
+                min={1}
+                onChange={(value) => onChange({ ...consoleSettings, script_trace_abnormal_retention_days: value })}
+              />
+              <NumberField
+                label="最大占用体积（MB）"
+                value={consoleSettings.script_trace_abnormal_max_mb ?? 200}
+                min={1}
+                onChange={(value) => onChange({ ...consoleSettings, script_trace_abnormal_max_mb: value })}
+              />
+            </div>
+          </div>
+          <div className={`script-trace-settings-group ${(consoleSettings.script_trace_completed_enabled ?? true) ? "" : "is-muted"}`.trim()}>
+            <div className="script-trace-settings-head">
+              <span className="script-trace-group-title">
+                <span className="sq green" aria-hidden="true" />
+                <span>正常跑完留档</span>
+              </span>
+              <label className="sequence-toggle">
+                <input
+                  type="checkbox"
+                  checked={consoleSettings.script_trace_completed_enabled ?? true}
+                  onChange={(event) => onChange({ ...consoleSettings, script_trace_completed_enabled: event.target.checked })}
+                />
+                <span>启用</span>
+              </label>
+            </div>
+            <div className="settings-form-grid two">
+              <NumberField
+                label="滚动保留天数"
+                value={consoleSettings.script_trace_completed_retention_days ?? 3}
+                min={1}
+                onChange={(value) => onChange({ ...consoleSettings, script_trace_completed_retention_days: value })}
+              />
+              <NumberField
+                label="最大占用体积（MB）"
+                value={consoleSettings.script_trace_completed_max_mb ?? 100}
+                min={1}
+                onChange={(value) => onChange({ ...consoleSettings, script_trace_completed_max_mb: value })}
+              />
+            </div>
+          </div>
+        </div>
+      </SettingCard>
       <SettingCard title="控制台服务">
         <div className="settings-form-grid two">
           <TextField label="metrics_db" value={consoleSettings.metrics_db} onChange={(value) => onChange({ ...consoleSettings, metrics_db: value })} />

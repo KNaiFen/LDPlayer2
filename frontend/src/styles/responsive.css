@@ -19,7 +19,9 @@
   .node-ops-dock-list,
   .node-op-bar,
   .settings-savebar-dot.dirty,
-  .icon-button.is-refreshing svg {
+  .icon-button.is-refreshing svg,
+  .script-trace-action-btn .is-spinning,
+  .script-trace-skeleton-row span {
     animation: none !important;
   }
 
@@ -44,6 +46,8 @@
   .node-card:hover .node-preview img,
   .node-card:hover .node-preview.privacy-obscured img,
   .stuck-preview-tile:not(:disabled):hover,
+  .stuck-preview-trace-btn:active,
+  .script-trace-action-btn:active,
   .proxy-source-revoke-btn:not(:disabled):active,
   .emulator-seg-option:active,
   .boot-flow-hash-pill:active {
@@ -540,12 +544,21 @@
   }
 
   .live-control-bar {
-    gap: 8px;
-    padding: 4px 8px;
+    flex-wrap: wrap;
+    gap: 6px 8px;
+    padding: 6px 8px;
+  }
+
+  .live-control-keys {
+    width: 100%;
+  }
+
+  .live-control-divider {
+    display: none;
   }
 
   .live-control-key {
-    padding: 0 8px;
+    padding: 0 7px;
     font-size: 11px;
   }
 
@@ -567,6 +580,45 @@
   .history-lightbox-actions span {
     grid-column: 1 / -1;
     order: -1;
+  }
+
+  .stuck-preview-lightbox .history-lightbox-header {
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+
+  .history-lightbox-header-actions {
+    margin-left: auto;
+  }
+
+  .script-trace-modal-backdrop {
+    padding: 12px;
+  }
+
+  .modal.script-trace-modal {
+    width: calc(100vw - 24px);
+    height: calc(100dvh - 24px);
+    max-height: calc(100dvh - 24px);
+    padding: 16px 14px 14px;
+  }
+
+  .script-trace-actions {
+    margin-left: 0;
+    width: 100%;
+    justify-content: flex-end;
+  }
+
+  .script-trace-source-group {
+    flex: 1 1 100%;
+  }
+
+  .script-trace-snapshot-select {
+    max-width: none;
+    flex: 1 1 0%;
+  }
+
+  .script-trace-search-row select {
+    flex: 1 1 100%;
   }
 
   /* Dashboard modals mobile */

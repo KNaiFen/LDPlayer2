@@ -18,7 +18,11 @@ import numpy as np
 from ldplayer2_core.h264_fmp4 import AccessUnit, AnnexBStreamParser
 
 
-LIVE_INPUT_KEYCODES = {"back": 4, "home": 3}
+LIVE_INPUT_KEYCODES = {"back": 4, "home": 3, "app_switch": 187}
+LIVE_INPUT_APP_TARGETS = frozenset({"game", "executor", "proxy"})
+LIVE_INPUT_SCRIPT_COMMANDS = frozenset({"stop", "start", "start_ui"})
+_LIVE_PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+$")
+_LIVE_COMPONENT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+/[A-Za-z0-9_.$]+$")
 
 
 def resolve_live_input_dimensions(
@@ -696,24 +700,58 @@ class AdbRawScreencapCapturer:
             self.clear_serial_cache(node_id)
         return size
 
-    async def _run_input(self, node_id: int, arguments: str, timeout: float) -> None:
+    async def _run_exec_ok(self, node_id: int, shell_command: str, timeout: float, *, label: str = "ADB command") -> None:
         success = False
         try:
             async with asyncio.timeout(timeout):
                 reader, writer = await self._open_device_service(
-                    node_id, f"exec:input {arguments} >/dev/null 2>&1 && printf OK", retry_on_refused=True,
+                    node_id, f"exec:{shell_command} >/dev/null 2>&1 && printf OK", retry_on_refused=True,
                 )
                 try:
                     response = await reader.read()
                 finally:
                     writer.close()
             if response.strip() != b"OK":
-                raise AdbRawCaptureError("ADB input did not report success")
+                raise AdbRawCaptureError(f"{label} did not report success")
             success = True
         except TimeoutError as error:
-            raise AdbRawCaptureError("ADB input timed out") from error
+            raise AdbRawCaptureError(f"{label} timed out") from error
         except (OSError, EOFError, ValueError) as error:
-            raise AdbRawCaptureError(f"ADB input failed: {error}") from error
+            raise AdbRawCaptureError(f"{label} failed: {error}") from error
+        finally:
+            if not success:
+                self.clear_serial_cache(node_id)
+
+    async def _run_input(self, node_id: int, arguments: str, timeout: float) -> None:
+        await self._run_exec_ok(node_id, f"input {arguments}", timeout, label="ADB input")
+
+    async def list_third_party_packages(self, node_id: int) -> list[str]:
+        success = False
+        try:
+            async with asyncio.timeout(6.0):
+                reader, writer = await self._open_device_service(
+                    node_id, "exec:pm list packages -3", retry_on_refused=True,
+                )
+                try:
+                    response = await reader.read()
+                finally:
+                    writer.close()
+            packages: list[str] = []
+            seen: set[str] = set()
+            for raw_line in response.decode("utf-8", errors="replace").splitlines():
+                line = raw_line.strip()
+                if not line.startswith("package:"):
+                    continue
+                pkg = line[len("package:"):].strip()
+                if pkg and _LIVE_PACKAGE_RE.fullmatch(pkg) and pkg not in seen:
+                    seen.add(pkg)
+                    packages.append(pkg)
+            success = True
+            return packages
+        except TimeoutError as error:
+            raise AdbRawCaptureError("ADB package list timed out") from error
+        except (OSError, EOFError, ValueError) as error:
+            raise AdbRawCaptureError(f"ADB package list failed: {error}") from error
         finally:
             if not success:
                 self.clear_serial_cache(node_id)
@@ -737,6 +775,42 @@ class AdbRawScreencapCapturer:
         if not isinstance(key, str) or key not in LIVE_INPUT_KEYCODES:
             raise ValueError("unsupported ADB input key")
         await self._run_input(node_id, f"keyevent {LIVE_INPUT_KEYCODES[key]}", 5.0)
+
+    async def switch_app(self, node_id: int, package_name: str, activity: str | None = None) -> None:
+        pkg = str(package_name or "").strip()
+        if not _LIVE_PACKAGE_RE.fullmatch(pkg):
+            raise ValueError("invalid Android package name")
+        component = ""
+        if activity:
+            act = str(activity).strip()
+            candidate = act if "/" in act else f"{pkg}/{act}"
+            if not _LIVE_COMPONENT_RE.fullmatch(candidate) or candidate.split("/", 1)[0] != pkg:
+                raise ValueError("invalid Android component name")
+            component = candidate
+        if component:
+            cmd = f"am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n {component}"
+        else:
+            cmd = (
+                f'comp=$(cmd package resolve-activity --brief {pkg} 2>/dev/null | tail -n 1); '
+                f'case "$comp" in {pkg}/*) am start -n "$comp" ;; '
+                f'*) monkey -p {pkg} -c android.intent.category.LAUNCHER 1 ;; esac'
+            )
+        await self._run_exec_ok(node_id, cmd, 8.0, label="ADB app switch")
+
+    async def control_script(self, node_id: int, executor_package: str, command: str) -> None:
+        pkg = str(executor_package or "").strip()
+        if not _LIVE_PACKAGE_RE.fullmatch(pkg):
+            raise ValueError("invalid executor package name")
+        if command not in LIVE_INPUT_SCRIPT_COMMANDS:
+            raise ValueError("unsupported script control command")
+        service = f"{pkg}/com.xxexecutor.engine.EngineForegroundService"
+        if command == "stop":
+            cmd = f"am startservice -n {service} -a com.xxexecutor.engine.STOP_KEEP_ARMED"
+        elif command == "start":
+            cmd = f"am startservice -n {service} -a com.xxexecutor.engine.RUN_SELECTED --ez auto_confirm_ui true"
+        else:
+            cmd = f"am startservice -n {service} -a com.xxexecutor.engine.RUN_SELECTED --ez auto_confirm_ui false"
+        await self._run_exec_ok(node_id, cmd, 8.0, label="ADB script control")
 
 
 class AdbH264StreamCapturer(AdbRawScreencapCapturer):

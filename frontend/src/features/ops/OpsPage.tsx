@@ -5,6 +5,7 @@ import { HealthLogsTab } from "./HealthLogsTab";
 import { OPS_SUBTABS } from "./logic";
 import { OpsErrorBoundary } from "./OpsErrorBoundary";
 import { OptimizerTab } from "./OptimizerTab";
+import { ScriptConfigTab } from "./ScriptConfigTab";
 import { TaskQueueTab } from "./TaskQueueTab";
 import type { OpsHealthResponse, OpsSubTab } from "./types";
 
@@ -101,8 +102,14 @@ export function OpsPage({
             onOpenQueue={() => openQueue()}
             onOpsChanged={() => void onRefreshHealth()}
           />
-        ) : (
+        ) : activeTab === "artifacts" ? (
           <ArtifactsDistributeTab
+            health={health}
+            onOpenQueue={() => openQueue()}
+            onOpsChanged={() => void onRefreshHealth()}
+          />
+        ) : (
+          <ScriptConfigTab
             health={health}
             onOpenQueue={() => openQueue()}
             onOpsChanged={() => void onRefreshHealth()}

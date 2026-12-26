@@ -78,6 +78,7 @@ from ldplayer2_core.remote_commands import (
 from ldplayer2_core.screenshot_paths import resolve_screenshot_path, validate_screenshot_name
 from ldplayer2_core.sqlite_helpers import flush_sqlite_background_writes, get_sqlite_background_writer
 from ldplayer2_core.supervision import Progress, SubsystemSupervisor
+from ldplayer2_core.script_traces import ScriptTraceStore
 from ldplayer2_core.admission import UnifiedAdmission
 from ldplayer2_core.node import EmulatorNode
 from ldplayer2_core.task_center import MaintenanceConflict, NodeAlreadyRunningError, TaskCenterStoppingError
@@ -158,6 +159,7 @@ login_attempts: dict[str, _LoginAttemptState] = {}
 login_attempts_lock = Lock()
 last_viewer_seen: datetime | None = None
 ops_runtime: OpsRuntime | None = None
+script_trace_store: ScriptTraceStore | None = None
 preview_history_index_task: asyncio.Task | None = None
 preview_wakeup_event: asyncio.Event | None = None
 live_preview_task: asyncio.Task | None = None
@@ -1043,7 +1045,8 @@ def _resolve_proxy_route(core_id: str, node_id: int) -> dict[str, str] | None:
 
 def _new_proxy_binding_service(state: BindingState) -> ProxyBindingService:
     jobs = OpsService(OpsStore(state.path.parent / "ldplayer2_ops.sqlite3"), core_registry, task_center,
-                      _record_event, commit_runtime_mode=_commit_verified_performance_mode)
+                      _record_event, commit_runtime_mode=_commit_verified_performance_mode,
+                      register_cloned_nodes=_register_cloned_nodes)
     jobs.proxy = ProxyBindingService(
         state, lambda: config, lambda: core_registry, lambda: task_center,
         config_apply_lock, _apply_proxy_binding_config, _broadcast_core_config_updates, jobs,
@@ -1055,7 +1058,7 @@ def _initialize_backend_runtime() -> None:
     global _backend_runtime_initialized
     global backend_config_load_result, config, config_backups
     global core_registry, notification_service, operational_events
-    global remote_commands, task_center, proxy_bindings
+    global remote_commands, task_center, proxy_bindings, script_trace_store
 
     if _backend_runtime_initialized:
         return
@@ -1067,10 +1070,12 @@ def _initialize_backend_runtime() -> None:
         next_config = next_load_result.value
         next_core_registry = RemoteCoreRegistry(config=next_config)
         next_remote_commands = RemoteCommandAPI(next_core_registry)
+        next_script_trace_store = ScriptTraceStore(Path(next_config.console.metrics_db).parent)
         next_task_center = TaskCenter(
             commands=next_remote_commands, config=next_config, proxy_route_resolver=_resolve_proxy_route,
             admission=UnifiedAdmission(),
         )
+        next_task_center.script_trace_store = next_script_trace_store
         next_operational_events = OperationalEventStore(
             legacy_db_path=next_config.console.metrics_db,
             timeline_event_retention_days=next_config.console.timeline_event_retention_days,
@@ -1107,6 +1112,7 @@ def _initialize_backend_runtime() -> None:
         proxy_receiver_revocations.clear()
         remote_commands = next_remote_commands
         task_center = next_task_center
+        script_trace_store = next_script_trace_store
         proxy_bindings = _new_proxy_binding_service(binding_state)
         operational_events = next_operational_events
         notification_service = next_notification_service
@@ -1153,6 +1159,7 @@ def _timeline_queries() -> timeline_queries.TimelineQueries:
         timeline_cursor_version=TIMELINE_EVENT_CURSOR_VERSION,
         timeline_page_limit_max=TIMELINE_EVENT_PAGE_LIMIT_MAX,
         query_chunk_size=TIMELINE_EVENT_QUERY_CHUNK_SIZE,
+        script_trace_store=script_trace_store,
     )
 
 
@@ -4482,6 +4489,65 @@ def _performance_mode_changes(next_config):
     return changes
 
 
+async def _register_cloned_nodes(core_id: str, created_nodes: list[dict[str, Any]]) -> list[int]:
+    registered: list[int] = []
+    async with config_apply_lock:
+        current = load_raw_config()
+        raw = deepcopy(current)
+        if not any(core.get("id") == core_id for core in raw.get("cores", [])):
+            raise ValueError(f"登记克隆节点时找不到 Core {core_id}")
+        valid_plan_ids = {
+            str(plan.get("id"))
+            for plan in (raw.get("scheduler") or {}).get("plans", [])
+            if isinstance(plan, dict) and plan.get("id")
+        }
+        existing_keys = {
+            (str(node.get("core_id") or "default"), int(node.get("node_id", node.get("id"))))
+            for node in raw.get("nodes", [])
+            if isinstance(node, dict) and (node.get("node_id") is not None or node.get("id") is not None)
+        }
+        nodes_list = list(raw.get("nodes") or [])
+        for entry in created_nodes:
+            node_id = entry.get("node_id")
+            if type(node_id) is not int or node_id < 1:
+                continue
+            if (core_id, node_id) in existing_keys:
+                continue
+            plan_id = entry.get("plan_id")
+            if not isinstance(plan_id, str) or plan_id not in valid_plan_ids:
+                plan_id = None
+            nodes_list.append({
+                "core_id": core_id,
+                "node_id": node_id,
+                "id": node_id,
+                "name": str(entry.get("name") or f"LDPlayer {node_id}").strip()[:60],
+                "plan_id": plan_id,
+                "automation_enabled": bool(entry.get("automation_enabled", False)),
+                "runtime_windows": None,
+            })
+            existing_keys.add((core_id, node_id))
+            registered.append(node_id)
+        if registered:
+            raw["nodes"] = nodes_list
+            config_backups.create(current, reason="vm_clone_provision", changed_fields=["nodes"])
+            await _apply_staged_config_update_locked(
+                raw, parse_config(raw), request_replan=False, reconcile_tombstones=False,
+            )
+            _invalidate_read_snapshot_cache()
+            notification_service.request_evaluate("settings_updated")
+    if registered:
+        async def _broadcast_later() -> None:
+            try:
+                await _broadcast_core_config_updates()
+            except Exception as error:
+                log.warning(f"broadcast config after vm clone registration failed: {error}")
+
+        task = asyncio.create_task(_broadcast_later())
+        tombstone_reconcile_tasks.add(task)
+        task.add_done_callback(tombstone_reconcile_tasks.discard)
+    return registered
+
+
 async def _commit_verified_performance_mode(core_id, mode, target_launch_mode=None):
     async with config_apply_lock:
         current = load_raw_config()
@@ -4619,7 +4685,14 @@ async def _put_settings_config(payload: SettingsConfigRequest, *, _expected_raw=
                 auth_session_invalidated=_auth_fields_changed(current_raw, normalized_raw),
             )
     if changes:
-        return await _apply_idle_runtime_switches(changes, current_raw, payload)
+        response = await _apply_idle_runtime_switches(changes, current_raw, payload)
+    if (script_trace_store is not None and any("script_trace_" in field for field in changed_fields)):
+        try:
+            await asyncio.to_thread(script_trace_store.prune, config.console)
+        except Exception as error:
+            log.warning(f"failed to prune script trace snapshots after config update: {error}")
+    if changes:
+        return response
     _record_event(
         category="config",
         action="settings_saved",
@@ -4901,6 +4974,12 @@ def _settings_config_response(
     console_raw.setdefault("preview_history_limit", app_config.console.preview_history_limit)
     console_raw.setdefault("preview_event_retention_days", app_config.console.preview_event_retention_days)
     console_raw.setdefault("timeline_event_retention_days", app_config.console.timeline_event_retention_days)
+    console_raw.setdefault("script_trace_abnormal_enabled", app_config.console.script_trace_abnormal_enabled)
+    console_raw.setdefault("script_trace_abnormal_retention_days", app_config.console.script_trace_abnormal_retention_days)
+    console_raw.setdefault("script_trace_abnormal_max_mb", app_config.console.script_trace_abnormal_max_mb)
+    console_raw.setdefault("script_trace_completed_enabled", app_config.console.script_trace_completed_enabled)
+    console_raw.setdefault("script_trace_completed_retention_days", app_config.console.script_trace_completed_retention_days)
+    console_raw.setdefault("script_trace_completed_max_mb", app_config.console.script_trace_completed_max_mb)
     console_raw.setdefault("preview_compression_mode", app_config.console.preview_compression_mode)
     console_raw.setdefault("preview_large_max_edge", app_config.console.preview_large_max_edge)
     for legacy_key in (
@@ -5175,6 +5254,12 @@ def _validate_console(value: Any, current: dict[str, Any]) -> dict[str, Any]:
         "preview_history_limit": _int_at_least(raw.get("preview_history_limit", 360), "console.preview_history_limit", 1),
         "preview_event_retention_days": _int_at_least(raw.get("preview_event_retention_days", 7), "console.preview_event_retention_days", 1),
         "timeline_event_retention_days": _int_at_least(raw.get("timeline_event_retention_days", 7), "console.timeline_event_retention_days", 1),
+        "script_trace_abnormal_enabled": _required_boolean(raw.get("script_trace_abnormal_enabled", True), "console.script_trace_abnormal_enabled"),
+        "script_trace_abnormal_retention_days": _int_at_least(raw.get("script_trace_abnormal_retention_days", 7), "console.script_trace_abnormal_retention_days", 1),
+        "script_trace_abnormal_max_mb": _int_at_least(raw.get("script_trace_abnormal_max_mb", 200), "console.script_trace_abnormal_max_mb", 1),
+        "script_trace_completed_enabled": _required_boolean(raw.get("script_trace_completed_enabled", True), "console.script_trace_completed_enabled"),
+        "script_trace_completed_retention_days": _int_at_least(raw.get("script_trace_completed_retention_days", 3), "console.script_trace_completed_retention_days", 1),
+        "script_trace_completed_max_mb": _int_at_least(raw.get("script_trace_completed_max_mb", 100), "console.script_trace_completed_max_mb", 1),
         "backend_auto_restart_enabled": _required_boolean(
             raw.get("backend_auto_restart_enabled", False),
             "console.backend_auto_restart_enabled",
@@ -5438,7 +5523,7 @@ def _string_list(value: Any, label: str) -> list[str]:
 
 
 def _int_at_least(value: Any, label: str, minimum: int) -> int:
-    if isinstance(value, bool) or value is None:
+    if isinstance(value, (bool, float)) or value is None:
         raise ValueError(f"{label} must be an integer")
     number = int(value)
     if number < minimum:
@@ -5722,6 +5807,11 @@ async def _preview_loop(progress: Progress) -> None:
                 prune_cursor = await core_registry.prune_expired_event_previews(prune_cursor)
             except Exception as error:
                 log.warning(f"failed to prune expired event previews: {error}")
+            if script_trace_store is not None:
+                try:
+                    await asyncio.to_thread(script_trace_store.prune, config.console)
+                except Exception as error:
+                    log.warning(f"failed to prune script trace snapshots: {error}")
         try:
             await _request_preview_round()
         except asyncio.CancelledError:
@@ -6307,7 +6397,8 @@ def create_app() -> FastAPI:
     application.include_router(router)
     application.include_router(make_ops_router(lambda: ops_runtime, lambda: core_registry, _require_auth,
                                                config_guard_action_recorded=_record_config_guard_action,
-                                               metrics=lambda: task_center.metrics))
+                                               metrics=lambda: task_center.metrics,
+                                               script_trace_store=lambda: script_trace_store))
     application.include_router(make_artifact_download_router(lambda: ops_runtime, lambda: core_registry))
     application.include_router(make_proxy_router(
         lambda: config, lambda: core_registry, _record_event, revocations=proxy_receiver_revocations,

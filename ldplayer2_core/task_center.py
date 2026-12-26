@@ -37,6 +37,7 @@ from .node_stability import HYDRATION_WINDOW, NodeStabilityTracker
 from .remote_commands import RemoteCoreError
 from .runtime_state import RuntimeWindowOccurrence, TaskCenterRuntimeSnapshot, TaskCenterRuntimeStore
 from .safe_command_api import LDPlayerCommandAPI
+from .script_traces import ScriptTraceStore
 from .supervision import Progress
 from .utils import random_time
 
@@ -148,12 +149,15 @@ class TaskCenter:
         config: AppConfig | None = None,
         proxy_route_resolver: Callable[[str, int], dict[str, str] | None] | None = None,
         admission: UnifiedAdmission | None = None,
+        script_trace_store: ScriptTraceStore | None = None,
     ) -> None:
         self.config = config or (commands.config if commands else load_config())
         self.commands = commands or LDPlayerCommandAPI(config=self.config)
         self.runtime = self.config.runtime
         self.proxy_route_resolver = proxy_route_resolver
         self.admission = admission if admission is not None else UnifiedAdmission()
+        self.script_trace_store = script_trace_store
+        self._script_trace_last_captured: dict[tuple[str, int, str], float] = {}
         self.admission.bind(lambda: self.runtime.max_running_nodes, self._admission_sources, self._admission_connections)
         self.metrics = DailyMetricsStore(
             self.config.console.metrics_db,
@@ -564,6 +568,36 @@ class TaskCenter:
             "moved_to_host": moved,
             "path": f"{self.commands.paths.temp_folder}/{screenshot_name}.png",
         }
+
+    async def _capture_script_trace(self, node, *, category, reason, rule_id=None, screenshot_name=None,
+                                    captured_at=None, timeout_seconds=2.5) -> str | None:
+        store = self.script_trace_store
+        if store is None or category not in {"abnormal", "completed"}:
+            return None
+        prefix = "script_trace_abnormal" if category == "abnormal" else "script_trace_completed"
+        if not getattr(self.config.console, prefix + "_enabled", False):
+            return None
+        key = (node.core_id, node.node_id, category)
+        now = time.monotonic()
+        if now - self._script_trace_last_captured.get(key, float("-inf")) < 15:
+            return None
+        self._script_trace_last_captured[key] = now
+        try:
+            core = next((item for item in self.config.cores if item.id == node.core_id), None)
+            package = core.ops.boot_flow.executor_package if core else "com.xxexecutor.app"
+            result = await self.commands.read_script_trace(node.index, executor_package=package,
+                max_bytes=65536, core_id=node.core_id, timeout_seconds=timeout_seconds)
+            if not isinstance(result, dict) or result.get("ok") is not True or not result.get("lines"):
+                return None
+            return await asyncio.to_thread(store.save_snapshot, core_id=node.core_id, node_id=node.node_id,
+                category=category, reason=reason, rule_id=rule_id, screenshot_name=screenshot_name,
+                captured_at=datetime.fromisoformat(captured_at) if captured_at else None,
+                lines=result["lines"], truncated=bool(result.get("truncated")),
+                retention_days=getattr(self.config.console, prefix + "_retention_days"),
+                max_mb=getattr(self.config.console, prefix + "_max_mb"))
+        except Exception as error:
+            log.bind(core_id=node.core_id, node_id=node.node_id).opt(exception=error).warning("script trace capture failed")
+            return None
 
     def _transition_lifecycle_state(self, next_state: str, *, generation: int | None = None) -> bool:
         if generation is not None and generation != self._lifecycle_generation:
@@ -1672,11 +1706,14 @@ class TaskCenter:
             node.need_reboot = True
             detection_result = "threshold_reboot"
         if moved and detection_result in {"quit_success", "reboot", "threshold_reboot"}:
-            await self._publish_detection_preview(
-                node,
-                screenshot_name,
-                captured_at=result.get("captured_at") if isinstance(result.get("captured_at"), str) else None,
-                inspection=inspection,
+            captured_at = result.get("captured_at") if isinstance(result.get("captured_at"), str) else None
+            category = "completed" if detection_result == "quit_success" else "abnormal"
+            await asyncio.gather(
+                self._publish_detection_preview(node, screenshot_name, captured_at=captured_at, inspection=inspection),
+                self._capture_script_trace(node, category=category, reason=detection_result,
+                    rule_id=inspection.get("matched_rule_id"), screenshot_name=screenshot_name,
+                    captured_at=captured_at, timeout_seconds=2.5),
+                return_exceptions=True,
             )
         if moved and node.need_reboot is not True:
             node.screenshot_before = node.screenshot_now
@@ -3306,6 +3343,10 @@ class TaskCenter:
                 self._record_node_retry(node.key, target_window, cycle)
 
         eligible = node.key not in self._pending_window_exit_stops and self._run_belongs_to_window(node, target_window)
+        if reason == "timeout":
+            require_success = node.run_require_success is not False
+            await self._capture_script_trace(node, category="abnormal" if require_success else "completed",
+                reason="timeout" if require_success else "scheduled_timeout_completed", timeout_seconds=2.0)
         await self._quit_node(
             node,
             Mode.Quit_Good if successful else Mode.Quit,
@@ -3453,6 +3494,7 @@ class TaskCenter:
                     ),
                 )
                 return False
+            await self._capture_script_trace(node, category="abnormal", reason=f"core_reboot:{reason}", timeout_seconds=2.0)
             now = datetime.now()
             run_clock = node.initial_death_time or node.death_time
             run_identity = run_clock.isoformat() if run_clock is not None else (

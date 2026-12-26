@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from ldplayer2_core import TaskCenter
     from ldplayer2_core.operational_events import OperationalEventStore
     from ldplayer2_core.remote_commands import RemoteCoreRegistry
+    from ldplayer2_core.script_traces import ScriptTraceStore
 
 
 def _stuck_preview_node_key_from_event(event: dict[str, Any]) -> str:
@@ -311,6 +312,7 @@ class TimelineQueries:
     timeline_cursor_version: int
     timeline_page_limit_max: int
     query_chunk_size: int
+    script_trace_store: ScriptTraceStore | None = None
 
     def _node_events_limit(self, limit: int) -> int:
         return max(1, min(self.node_event_limit_max, int(limit)))
@@ -751,6 +753,17 @@ class TimelineQueries:
             )
             if item is not None:
                 items.append(item)
+        if self.script_trace_store is not None:
+            trace_matches = self.script_trace_store.find_snapshots_for_events([
+                {"event_id": str(item["id"]),
+                 "core_id": item.get("core_id"), "node_id": item.get("node_id"),
+                 "screenshot_name": item.get("screenshot_name"), "captured_at": item.get("created_at")}
+                for item in items if item.get("core_id") is not None and item.get("node_id") is not None
+            ])
+            for item in items:
+                trace = trace_matches.get(str(item["id"]))
+                item["trace_snapshot_id"] = trace.get("snapshot_id") if trace else None
+                item["trace_category"] = trace.get("category") if trace else None
         nodes = self._stuck_preview_grouped_nodes(items)
         response = _stuck_preview_range_response_base(
             start_date,

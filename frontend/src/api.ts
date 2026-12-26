@@ -42,6 +42,7 @@ import type {
   ScreenshotHistoryPageResponse,
   SchedulerPreview,
   ScreenshotHistorySummaryResponse,
+  ScriptTraceResponse,
   SettingsConfigResponse,
   SettingsSaveResult,
   StuckPreviewEvent,
@@ -567,6 +568,65 @@ export function fetchDetectionEvents(
   params.set("limit", String(query.limit ?? 20));
   if (query.before) params.set("before", query.before);
   return request<DetectionEventsResponse>(nodePath(node, `/detection-events?${params.toString()}`), { signal });
+}
+
+export type ScriptTraceQuery = {
+  source?: "auto" | "live" | "snapshot";
+  snapshot_id?: string | null;
+  tail_lines?: number;
+  max_bytes?: number;
+  task?: string | null;
+  kind?: string | null;
+};
+
+function buildScriptTraceSearchParams(query: ScriptTraceQuery, format: "json" | "text"): URLSearchParams {
+  const params = new URLSearchParams();
+  if (query.source) params.set("source", query.source);
+  if (query.snapshot_id) params.set("snapshot_id", query.snapshot_id);
+  if (typeof query.tail_lines === "number" && Number.isFinite(query.tail_lines)) {
+    params.set("tail_lines", String(Math.min(2000, Math.max(1, Math.round(query.tail_lines)))));
+  }
+  if (typeof query.max_bytes === "number" && Number.isFinite(query.max_bytes)) {
+    params.set("max_bytes", String(Math.min(262144, Math.max(1024, Math.round(query.max_bytes)))));
+  }
+  if (query.task) params.set("task", query.task);
+  if (query.kind) params.set("kind", query.kind);
+  params.set("format", format);
+  return params;
+}
+
+export function fetchScriptTrace(
+  target: { core_id: string; node_id: number },
+  query: ScriptTraceQuery = {},
+  signal?: AbortSignal,
+): Promise<ScriptTraceResponse> {
+  const params = buildScriptTraceSearchParams(query, "json");
+  const coreId = encodeURIComponent(target.core_id);
+  return request<ScriptTraceResponse>(
+    `/ops/cores/${coreId}/nodes/${target.node_id}/script-trace?${params.toString()}`,
+    { signal },
+    READ_TIMEOUT_MS,
+  );
+}
+
+export function fetchScriptTraceText(
+  target: { core_id: string; node_id: number },
+  query: ScriptTraceQuery = {},
+  signal?: AbortSignal,
+): Promise<string> {
+  const params = buildScriptTraceSearchParams(query, "text");
+  const coreId = encodeURIComponent(target.core_id);
+  return withRequestTimeout(READ_TIMEOUT_MS, signal, async (requestSignal) => {
+    const response = await authedFetch(
+      `/ops/cores/${coreId}/nodes/${target.node_id}/script-trace?${params.toString()}`,
+      { headers: { Accept: "text/plain" }, cache: "no-store", signal: requestSignal },
+    );
+    if (!response.ok) {
+      const text = await response.text();
+      throw new HttpStatusError(response.status, text || `HTTP ${response.status}`);
+    }
+    return response.text();
+  });
 }
 
 export function screenshotNode(node: NodeInfo): Promise<{ path: string; screenshot_name: string }> {

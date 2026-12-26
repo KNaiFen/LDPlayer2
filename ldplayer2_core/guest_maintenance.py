@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import Counter
 from contextlib import contextmanager
-from hashlib import file_digest, sha256
+from hashlib import file_digest, md5, sha256
 import ipaddress
 import json
 import os
@@ -23,6 +23,7 @@ import httpx
 from .android_sdk import AndroidSDK, ArtifactError, PACKAGE_NAME
 from .config_recovery import atomic_write_bytes, serialize_json
 from .cpu_affinity import is_non_idle
+from .script_config import validate_config_filename
 from .utils import CommandExecutionError, CommandTimeoutError, async_run_exec
 from .vm_config_guard import decode_ld_config_bytes, serialize_ld_config
 
@@ -181,6 +182,81 @@ class GuestMaintenance:
 
     async def shell(self, *args, timeout=10, log_output=False):
         return await self.command("shell", shlex.join(map(str, args)), timeout=timeout, log_output=log_output)
+
+    async def read_script_trace(self, *, executor_package: str = EXECUTOR, max_bytes: int = 65536,
+                                 timeout_seconds: float = 8.0) -> dict[str, Any]:
+        if not re.fullmatch(r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+", executor_package):
+            raise ValueError("executor_package 无效")
+        max_bytes = max(1024, min(262144, int(max_bytes)))
+        public = f"/storage/emulated/0/Android/data/{executor_package}/files/public"
+        private = f"/data/user/0/{executor_package}/files/public"
+        script = (f"if [ -d {shlex.quote(public)} ]; then d={shlex.quote(public)}; "
+                  f"elif [ -d {shlex.quote(private)} ]; then d={shlex.quote(private)}; else d=''; fi; "
+                  "printf '__DIR__%s\\n' \"$d\"; "
+                  f"for i in 0 1; do sz=0; "
+                  f"if [ -n \"$d\" ] && [ -f \"$d/script_trace_$i.jsonl\" ]; then "
+                  f"sz=$(wc -c < \"$d/script_trace_$i.jsonl\" 2>/dev/null || echo 0); fi; "
+                  f"printf '__SLOT%s_SIZE__%s__\\n' \"$i\" \"$sz\"; "
+                  f"if [ -n \"$d\" ] && [ -f \"$d/script_trace_$i.jsonl\" ]; then "
+                  f"tail -c {max_bytes} \"$d/script_trace_$i.jsonl\"; fi; printf '\\n__END_SLOT__\\n'; done")
+        output = (await self.command("shell", script, timeout=timeout_seconds, log_output=False)).replace("\r\n", "\n")
+        dir_match = re.search(r"__DIR__(.*?)(?:__SLOT|$)", output, re.S)
+        public_dir = dir_match.group(1).strip() if dir_match else ""
+        slot_records: list[tuple[int, bool, list[tuple[dict[str, Any], str, int]]]] = []
+        total_bytes = 0
+        truncated = False
+        for slot in ("0", "1"):
+            match = re.search(rf"__SLOT{slot}(?:_SIZE__(\d+))?__\n?(.*?)\n?__END_SLOT__", output, re.S)
+            reported_size = int(match.group(1)) if match and match.group(1) else None
+            raw = match.group(2).strip("\n").encode("utf-8") if match else b""
+            total_bytes += len(raw)
+            slot_truncated = (reported_size > max_bytes) if reported_size is not None else (len(raw) >= max_bytes)
+            rows = raw.splitlines()
+            if slot_truncated and rows:
+                rows = rows[1:]
+            slot_parsed: list[tuple[dict[str, Any], str, int]] = []
+            max_seq = -1
+            for ordinal, row in enumerate(rows):
+                try:
+                    decoded = row.decode("utf-8")
+                    item = json.loads(decoded)
+                except (UnicodeDecodeError, ValueError):
+                    continue
+                if isinstance(item, dict):
+                    slot_parsed.append((item, decoded, ordinal))
+                    if type(item.get("seq")) is int and item["seq"] > max_seq:
+                        max_seq = item["seq"]
+            if slot_parsed:
+                slot_records.append((max_seq, slot_truncated, slot_parsed))
+        slot_records.sort(key=lambda entry: entry[0])
+        parsed: list[tuple[dict[str, Any], str, int]] = []
+        if slot_records and slot_records[-1][1]:
+            truncated = True
+            parsed = list(slot_records[-1][2])
+        else:
+            for _, slot_truncated, slot_parsed in slot_records:
+                truncated |= slot_truncated
+                parsed.extend(slot_parsed)
+        parsed.sort(key=lambda row: (0, int(row[0]["seq"]), row[2]) if type(row[0].get("seq")) is int else (1, str(row[0].get("ts", "")), row[2]))
+        unique: list[tuple[dict[str, Any], str, int]] = []
+        seen: set[int] = set()
+        for item in parsed:
+            seq = item[0].get("seq")
+            if type(seq) is int and seq in seen: continue
+            if type(seq) is int: seen.add(seq)
+            unique.append(item)
+        lines: list[str] = []
+        used = 0
+        for _, line, _ in reversed(unique):
+            size = len(line.encode("utf-8")) + (1 if lines else 0)
+            if used + size > max_bytes:
+                truncated = True
+                break
+            lines.append(line)
+            used += size
+        lines.reverse()
+        return {"ok": True, "exists": bool(public_dir), "lines": lines, "total_bytes": total_bytes,
+                "truncated": truncated, "public_dir": public_dir}
 
     @staticmethod
     async def instance_root(gate, node, confirm):
@@ -692,3 +768,134 @@ class GuestMaintenance:
                 "selection_changed": changed, "duplicate_copies_preserved": [p for p in extras if p not in removed],
                 "duplicate_copies_removed": removed, "verification_channel": "run_as" if debug else "adb_root",
                 "uid_gid": owner, "mode": "0600", "selinux_mode": self.selinux_mode, "selinux_context": target_label}
+
+    async def resolve_executor_script_config_target(
+        self, config_filename: str, *, executor_package: str = EXECUTOR,
+    ) -> tuple[str, str, PurePosixPath]:
+        pkg = str(executor_package or EXECUTOR).strip() or EXECUTOR
+        if not PACKAGE_NAME.fullmatch(pkg):
+            raise ArtifactError("executor_package_invalid", "执行器包名无效")
+        safe_name = validate_config_filename(config_filename)
+        if not await self.installed(pkg):
+            raise ArtifactError("executor_not_installed", "客机未安装 XX_Executor")
+        if await self.shell("id", "-u") != "0":
+            raise ArtifactError("executor_adb_root_required", "无法验证客机 ADB 维护通道为 UID 0")
+
+        app_dir = PurePosixPath("/data/user/0") / pkg
+        scripts_dir = app_dir / "files/scripts"
+        prefs_path = app_dir / "shared_prefs/executor.xml"
+        selected_script = ""
+        if await self.exists(prefs_path):
+            try:
+                raw_xml = await self.shell("cat", prefs_path)
+                prefs = ET.fromstring(raw_xml)
+                if prefs.tag == "map":
+                    node = prefs.find("./string[@name='selectedScript']")
+                    candidate = (node.text or "").strip() if node is not None else ""
+                    if candidate and await self.exists(candidate):
+                        selected_script = candidate
+            except (CommandExecutionError, ET.ParseError):
+                pass
+        if not selected_script:
+            if await self.exists(scripts_dir):
+                raw_paths = (await self.shell("find", scripts_dir, "-maxdepth", 2, "-type", "f", "-print0")).strip("\0")
+                candidates = [
+                    p for p in raw_paths.split("\0")
+                    if p and p.lower().endswith((".xsp", ".lua")) and PurePosixPath(p).is_relative_to(scripts_dir)
+                ]
+                candidates.sort(key=lambda item: PurePosixPath(item).name.lower())
+                if candidates:
+                    selected_script = candidates[0]
+        if not selected_script:
+            raise ArtifactError("executor_script_missing", "客机未找到已安装脚本，请先推送 .xsp 或 .lua 脚本")
+
+        script_md5 = md5(selected_script.encode("utf-8")).hexdigest()
+        ext_root = PurePosixPath("/storage/emulated/0")
+        has_ext = await self.command("shell", f"if [ -d {shlex.quote(str(ext_root))} ]; then echo yes; fi") == "yes"
+        base_dir = (ext_root / "Android/data" / pkg / "files") if has_ext else (app_dir / "files")
+        return selected_script, script_md5, base_dir / script_md5 / safe_name
+
+    async def read_script_config(
+        self, config_filename: str, *, executor_package: str = EXECUTOR,
+    ) -> dict:
+        selected_script, script_md5, target = await self.resolve_executor_script_config_target(
+            config_filename, executor_package=executor_package,
+        )
+        if not await self.exists(target):
+            return {
+                "ok": True,
+                "exists": False,
+                "selected_script": selected_script,
+                "script_md5": script_md5,
+                "config_path": str(target),
+                "raw_text": "",
+            }
+        size = int(await self.shell("stat", "-c", "%s", target))
+        if size > 4 * 1024 * 1024:
+            raise ArtifactError("script_config_too_large", "客机脚本配置文件超出读取限额")
+        raw_text = await self.shell("cat", target)
+        return {
+            "ok": True,
+            "exists": True,
+            "selected_script": selected_script,
+            "script_md5": script_md5,
+            "config_path": str(target),
+            "raw_text": raw_text,
+        }
+
+    async def write_script_config(
+        self,
+        config_filename: str,
+        dat_bytes: bytes,
+        *,
+        expected_sha256: str,
+        executor_package: str = EXECUTOR,
+        restart_script: bool = False,
+    ) -> dict:
+        pkg = str(executor_package or EXECUTOR).strip() or EXECUTOR
+        selected_script, script_md5, target = await self.resolve_executor_script_config_target(
+            config_filename, executor_package=pkg,
+        )
+        await self.shell("mkdir", "-p", target.parent)
+        stage = target.parent / f".ldplayer2-cfg-{uuid4().hex}.tmp"
+        with NamedTemporaryFile(suffix=".dat", delete=False) as temp_file:
+            local_path = Path(temp_file.name)
+            temp_file.write(dat_bytes)
+        try:
+            await self.command("push", str(local_path), str(stage), timeout=25)
+            stage_hash = (await self.shell("sha256sum", stage)).split()
+            if not stage_hash or stage_hash[0] != expected_sha256:
+                raise ArtifactError("script_config_verify_failed", "脚本配置暂存文件 SHA-256 校验失败")
+            await self.shell("mv", "-f", stage, target)
+            final_hash = (await self.shell("sha256sum", target)).split()
+            if not final_hash or final_hash[0] != expected_sha256:
+                raise ArtifactError("script_config_verify_failed", "脚本配置落盘 SHA-256 读回复核失败")
+        except CommandExecutionError as error:
+            raise ArtifactError("script_config_write_failed", f"写入客机脚本配置失败：{error}") from error
+        finally:
+            local_path.unlink(missing_ok=True)
+            try:
+                await self.shell("rm", "-f", stage)
+            except (CommandExecutionError, OSError, TimeoutError):
+                pass
+
+        restarted = False
+        if restart_script:
+            service = f"{pkg}/com.xxexecutor.engine.EngineForegroundService"
+            await self.shell("am", "startservice", "-n", service, "-a", "com.xxexecutor.engine.STOP_KEEP_ARMED")
+            await asyncio.sleep(0.6)
+            await self.shell(
+                "am", "startservice", "-n", service,
+                "-a", "com.xxexecutor.engine.RUN_SELECTED", "--ez", "auto_confirm_ui", "true",
+            )
+            restarted = True
+
+        return {
+            "ok": True,
+            "selected_script": selected_script,
+            "script_md5": script_md5,
+            "config_path": str(target),
+            "sha256": expected_sha256,
+            "size_bytes": len(dat_bytes),
+            "restarted_script": restarted,
+        }

@@ -1,11 +1,25 @@
 import React, { useCallback, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, Hand, Home, Radio, RefreshCw, X } from "lucide-react";
+import {
+  ArrowLeft,
+  Gamepad2,
+  Hand,
+  Home,
+  Layers,
+  Play,
+  Radio,
+  RefreshCw,
+  Shield,
+  Square,
+  Terminal,
+  X,
+} from "lucide-react";
 import type { LiveInputCommand, NodeInfo } from "../../types";
 import { formatDateTime } from "../../utils";
 import { useLightboxCloseButton } from "../shared/useLightboxCloseButton";
 import {
   classifyLivePointerGesture,
+  formatLiveInputAckFeedback,
   formatLiveStreamPipelineStats,
   formatLiveStreamTelemetry,
   getLiveQualityPreset,
@@ -121,11 +135,7 @@ export function LivePreviewLightbox({
         window.clearTimeout(inputErrorTimerRef.current);
         inputErrorTimerRef.current = null;
       }
-      const nextCoords = typeof message.x === "number" && typeof message.y === "number"
-        ? `${message.x}, ${message.y}`
-        : message.action === "key"
-          ? (message.key === "back" ? "返回" : message.key === "home" ? "主页" : null)
-          : null;
+      const nextCoords = formatLiveInputAckFeedback(message);
       setInputFeedback((prev) => ({
         coords: nextCoords ?? prev.coords,
         error: "",
@@ -179,7 +189,7 @@ export function LivePreviewLightbox({
     if (!canInteract || !frame || !socket || socket.readyState !== WebSocket.OPEN) {
       return;
     }
-    if (command.action !== "key") {
+    if (command.action === "tap" || command.action === "swipe") {
       if (frame.width < 1 || frame.height < 1 || frame.width > 4096 || frame.height > 4096) return;
       command = { ...command, frame_width: frame.width, frame_height: frame.height };
     }
@@ -453,6 +463,7 @@ export function LivePreviewLightbox({
                 type="button"
                 className="live-control-key"
                 disabled={!canInteract}
+                title="返回上一页"
                 onClick={() => sendLiveInput({ action: "key", key: "back" })}
               >
                 <ArrowLeft size={13} aria-hidden="true" />
@@ -462,10 +473,73 @@ export function LivePreviewLightbox({
                 type="button"
                 className="live-control-key"
                 disabled={!canInteract}
+                title="返回桌面"
                 onClick={() => sendLiveInput({ action: "key", key: "home" })}
               >
                 <Home size={13} aria-hidden="true" />
                 <span>主页</span>
+              </button>
+              <button
+                type="button"
+                className="live-control-key"
+                disabled={!canInteract}
+                title="打开最近任务列表切换后台应用"
+                onClick={() => sendLiveInput({ action: "key", key: "app_switch" })}
+              >
+                <Layers size={13} aria-hidden="true" />
+                <span>多任务</span>
+              </button>
+              <span className="live-control-divider" aria-hidden="true" />
+              <button
+                type="button"
+                className="live-control-key"
+                disabled={!canInteract}
+                title="切换到游戏前台"
+                onClick={() => sendLiveInput({ action: "switch_app", target: "game" })}
+              >
+                <Gamepad2 size={13} aria-hidden="true" />
+                <span>游戏</span>
+              </button>
+              <button
+                type="button"
+                className="live-control-key"
+                disabled={!canInteract}
+                title="切换到脚本执行器"
+                onClick={() => sendLiveInput({ action: "switch_app", target: "executor" })}
+              >
+                <Terminal size={13} aria-hidden="true" />
+                <span>执行器</span>
+              </button>
+              <button
+                type="button"
+                className="live-control-key"
+                disabled={!canInteract}
+                title="切换到代理应用"
+                onClick={() => sendLiveInput({ action: "switch_app", target: "proxy" })}
+              >
+                <Shield size={13} aria-hidden="true" />
+                <span>代理</span>
+              </button>
+              <span className="live-control-divider" aria-hidden="true" />
+              <button
+                type="button"
+                className="live-control-key"
+                disabled={!canInteract}
+                title="暂停停止脚本并保留悬浮球待命"
+                onClick={() => sendLiveInput({ action: "script", command: "stop" })}
+              >
+                <Square size={11} aria-hidden="true" />
+                <span>停脚本</span>
+              </button>
+              <button
+                type="button"
+                className="live-control-key accent-subtle"
+                disabled={!canInteract}
+                title="按已存配置立即重启脚本"
+                onClick={() => sendLiveInput({ action: "script", command: "start" })}
+              >
+                <Play size={12} aria-hidden="true" />
+                <span>启脚本</span>
               </button>
             </div>
           </div>

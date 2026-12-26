@@ -9,6 +9,7 @@ import re
 from typing import Any
 
 from ldplayer2_core.h264_fmp4 import LDMP_INIT, LDMP_KEYFRAME, parse_ldmp_packet
+from ldplayer2_core.live_capture import LIVE_INPUT_APP_TARGETS, LIVE_INPUT_SCRIPT_COMMANDS
 
 
 def build_live_session_status(
@@ -63,7 +64,7 @@ def live_input_identity(payload: dict[str, Any]) -> dict[str, Any]:
     identity = {}
     if type(input_id := payload.get("id")) is int and 1 <= input_id <= 2_147_483_647:
         identity["id"] = input_id
-    if (action := payload.get("action")) in ("tap", "swipe", "key"):
+    if (action := payload.get("action")) in ("tap", "swipe", "key", "switch_app", "script"):
         identity["action"] = action
     return identity
 
@@ -76,6 +77,12 @@ def sanitize_live_input(
     if action == "key":
         key = payload.get("key")
         return {**identity, "key": key} if isinstance(key, str) and key in keycodes else None
+    if action == "switch_app":
+        target = payload.get("target")
+        return {**identity, "target": target} if isinstance(target, str) and target in LIVE_INPUT_APP_TARGETS else None
+    if action == "script":
+        command = payload.get("command")
+        return {**identity, "command": command} if isinstance(command, str) and command in LIVE_INPUT_SCRIPT_COMMANDS else None
 
     fields = ("x", "y") if action == "tap" else ("x1", "y1", "x2", "y2")
     coordinates = {field: payload.get(field) for field in fields}
@@ -104,6 +111,12 @@ def sanitize_live_input_ack(
     if ok and action == "key":
         if isinstance(key := payload.get("key"), str) and key in keycodes:
             ack["key"] = key
+    elif ok and action == "switch_app":
+        if isinstance(target := payload.get("target"), str) and target in LIVE_INPUT_APP_TARGETS:
+            ack["target"] = target
+    elif ok and action == "script":
+        if isinstance(command := payload.get("command"), str) and command in LIVE_INPUT_SCRIPT_COMMANDS:
+            ack["command"] = command
     elif ok:
         for field in ("x", "y"):
             if type(value := payload.get(field)) is int and 0 <= value <= 4096:

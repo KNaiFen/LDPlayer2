@@ -1210,6 +1210,12 @@ export function normalizeSettingsForCompare(config: AppSettingsConfig): AppSetti
   next.console.preview_thumbnail_jpeg_quality ??= Number(legacyConsole.preview_timeline_jpeg_quality ?? 52);
   next.console.preview_live_max_edge ??= 480;
   next.console.preview_live_jpeg_quality ??= 65;
+  next.console.script_trace_abnormal_enabled ??= true;
+  next.console.script_trace_abnormal_retention_days ??= 7;
+  next.console.script_trace_abnormal_max_mb ??= 200;
+  next.console.script_trace_completed_enabled ??= true;
+  next.console.script_trace_completed_retention_days ??= 3;
+  next.console.script_trace_completed_max_mb ??= 100;
   next.console.task_center_auto_run_on_backend_startup ??= false;
   delete legacyConsole.preview_small_max_edge;
   delete legacyConsole.preview_small_jpeg_quality;
@@ -1305,6 +1311,7 @@ export function validateSettingsDraft(
     if (!value.trim()) errors.push(message);
   }
   errors.push(...validatePreviewImageSettings(config.console));
+  errors.push(...validateScriptTraceSettings(config.console));
 
   for (const field of RUNTIME_FIELDS) {
     if (!Number.isInteger(config.runtime[field.key]) || config.runtime[field.key] < field.min) {
@@ -1553,6 +1560,31 @@ export function validatePreviewImageSettings(consoleSettings: AppSettingsConfig[
     && thumbnailMaxEdge > largeMaxEdge
   ) {
     errors.push("缩略图最长边不能大于大图最长边");
+  }
+  return errors;
+}
+
+export function validateScriptTraceSettings(consoleSettings: AppSettingsConfig["console"]): string[] {
+  const errors: string[] = [];
+  const boolFields: Array<[boolean | undefined, string]> = [
+    [consoleSettings.script_trace_abnormal_enabled, "异常 / 卡死留档开关"],
+    [consoleSettings.script_trace_completed_enabled, "正常跑完留档开关"],
+  ];
+  for (const [value, label] of boolFields) {
+    if (value !== undefined && typeof value !== "boolean") {
+      errors.push(`${label} 必须是布尔值`);
+    }
+  }
+  const intFields: Array<[number | undefined, string]> = [
+    [consoleSettings.script_trace_abnormal_retention_days, "异常 / 卡死留档保留天数"],
+    [consoleSettings.script_trace_abnormal_max_mb, "异常 / 卡死留档最大占用（MB）"],
+    [consoleSettings.script_trace_completed_retention_days, "正常跑完留档滚动保留天数"],
+    [consoleSettings.script_trace_completed_max_mb, "正常跑完留档最大占用（MB）"],
+  ];
+  for (const [value, label] of intFields) {
+    if (value !== undefined && (!Number.isInteger(value) || value < 1)) {
+      errors.push(`${label} 必须是 >= 1 的整数`);
+    }
   }
   return errors;
 }
@@ -1826,7 +1858,18 @@ const CORE_OPS_DIFF_LABEL_MAP = new Map<string, string>([
   ...CORE_BOOT_FLOW_DIFF_LABELS.map(([key, label]): [string, string] => [`ops.boot_flow.${key}`, `托管开机 · ${label}`]),
 ]);
 
+const CONSOLE_DIFF_LABEL_MAP = new Map<string, string>([
+  ["console.script_trace_abnormal_enabled", "控制台 · 异常 / 卡死脚本日志留档"],
+  ["console.script_trace_abnormal_retention_days", "控制台 · 异常脚本日志保留天数"],
+  ["console.script_trace_abnormal_max_mb", "控制台 · 异常脚本日志最大体积（MB）"],
+  ["console.script_trace_completed_enabled", "控制台 · 正常跑完脚本日志留档"],
+  ["console.script_trace_completed_retention_days", "控制台 · 正常脚本日志滚动保留天数"],
+  ["console.script_trace_completed_max_mb", "控制台 · 正常脚本日志最大体积（MB）"],
+]);
+
 export function formatSettingsDiffPathLabel(path: string): string {
+  const consoleLabel = CONSOLE_DIFF_LABEL_MAP.get(path);
+  if (consoleLabel) return consoleLabel;
   const dottedCoreOps = /^cores\.([^.]+)\.(ops\..+)$/.exec(path);
   if (dottedCoreOps) {
     const label = CORE_OPS_DIFF_LABEL_MAP.get(dottedCoreOps[2]);

@@ -136,6 +136,12 @@ export type ConsoleSettingsConfig = {
   preview_history_limit: number;
   preview_event_retention_days: number;
   timeline_event_retention_days: number;
+  script_trace_abnormal_enabled?: boolean;
+  script_trace_abnormal_retention_days?: number;
+  script_trace_abnormal_max_mb?: number;
+  script_trace_completed_enabled?: boolean;
+  script_trace_completed_retention_days?: number;
+  script_trace_completed_max_mb?: number;
   backend_auto_restart_enabled: boolean;
   core_auto_restart_enabled: boolean;
   auto_restart_debounce_seconds: number;
@@ -1207,12 +1213,16 @@ export type LiveStreamStats = {
 
 type LiveInputFrameSize = { frame_width?: number; frame_height?: number };
 
-export type LiveInputKey = "back" | "home";
+export type LiveInputKey = "back" | "home" | "app_switch";
+export type LiveInputAppTarget = "game" | "executor" | "proxy";
+export type LiveInputScriptCommand = "stop" | "start" | "start_ui";
 
 export type LiveInputCommand =
   | ({ action: "tap"; x: number; y: number } & LiveInputFrameSize)
   | ({ action: "swipe"; x1: number; y1: number; x2: number; y2: number; duration_ms: number } & LiveInputFrameSize)
-  | { action: "key"; key: LiveInputKey };
+  | { action: "key"; key: LiveInputKey }
+  | { action: "switch_app"; target: LiveInputAppTarget }
+  | { action: "script"; command: LiveInputScriptCommand };
 
 export type LivePreviewStatus = {
   session_id: string;
@@ -1315,7 +1325,72 @@ export type StuckPreviewEvent = {
   cycle: number | null;
   priority: string | null;
   death_minutes: number | null;
+  trace_snapshot_id?: string | null;
+  trace_category?: "abnormal" | "completed" | null;
 };
+
+export interface ScriptTraceSnapshotMeta {
+  snapshot_id: string;
+  core_id: string;
+  node_id: number;
+  category: "abnormal" | "completed";
+  reason: string;
+  rule_id: string | null;
+  screenshot_name: string | null;
+  captured_at: string;
+  line_count: number;
+  size_bytes: number;
+  truncated: boolean;
+}
+
+export interface ScriptTraceEntry {
+  seq?: number;
+  ts?: number | string;
+  t?: string;
+  dt?: number;
+  task?: string;
+  k?: "run" | "task" | "wait_phase" | "hud" | "toast" | "click" | "swipe" | "color" | "wait" | "guard" | string;
+  ev?: string;
+  trigger?: string;
+  status?: string;
+  reason?: string;
+  text?: string;
+  x?: number;
+  y?: number;
+  src?: string;
+  dir?: string;
+  dist?: number;
+  dur?: number;
+  id?: number;
+  name?: string;
+  hit?: boolean;
+  cost?: number;
+  ms?: number;
+  act?: number;
+  n?: number;
+  tag?: string;
+  detail?: string;
+  [key: string]: unknown;
+}
+
+export interface ScriptTraceResponse {
+  core_id: string;
+  node_id: number;
+  source: "live" | "snapshot" | "none";
+  online: boolean;
+  node_running: boolean | null;
+  capability_supported: boolean;
+  snapshot: ScriptTraceSnapshotMeta | null;
+  entries: ScriptTraceEntry[];
+  stats: {
+    total_lines: number;
+    returned_lines: number;
+    truncated: boolean;
+    bytes: number;
+  };
+  snapshots: ScriptTraceSnapshotMeta[];
+  warnings: string[];
+}
 
 export type StuckPreviewNode = {
   core_id: string;

@@ -61,15 +61,16 @@ function makeItem(overrides = {}) {
   };
 }
 
-test("OPS_SUBTABS exposes all 5 Stage 1-8 operational subtabs with zero placeholders", () => {
+test("OPS_SUBTABS exposes all operational subtabs with zero placeholders", () => {
   const logic = loadTsModule("features/ops/logic.ts");
   const byId = Object.fromEntries(logic.OPS_SUBTABS.map((tab) => [tab.id, tab]));
-  assert.equal(logic.OPS_SUBTABS.length, 5);
+  assert.equal(logic.OPS_SUBTABS.length, 6);
   assert.equal(byId.health.available, true);
   assert.equal(byId.jobs.available, true);
   assert.equal(byId.disk.available, true);
   assert.equal(byId.tuning.available, true);
   assert.equal(byId.artifacts.available, true);
+  assert.equal(byId.script_config.available, true);
 });
 
 test("dynamic slot telemetry formats 16+1, 12+4, 11+4, and untrusted sampling accurately", () => {

@@ -410,7 +410,7 @@ class AdbScreencapTests(unittest.IsolatedAsyncioTestCase):
                 elif command == "exec:wm size":
                     writer.write(b"OKAY" + self.display_response)
                     await writer.drain()
-                elif command.startswith("exec:input "):
+                elif command.startswith(("exec:input ", "exec:am ", "exec:comp=")):
                     writer.write(b"OKAY")
                     if self.input_response is None:
                         await writer.drain()
@@ -588,10 +588,19 @@ class AdbScreencapTests(unittest.IsolatedAsyncioTestCase):
         await self.capture.input_swipe(1, 10, 11, 10, 11)
         await self.capture.input_keyevent(1, "back")
         await self.capture.input_keyevent(1, "home")
+        await self.capture.input_keyevent(1, "app_switch")
         self.assertEqual(self.services[2::2], [
             f"exec:input {args} >/dev/null 2>&1 && printf OK" for args in (
-                "tap 0 4096", "swipe 10 11 10 11 200", "keyevent 4", "keyevent 3",
+                "tap 0 4096", "swipe 10 11 10 11 200", "keyevent 4", "keyevent 3", "keyevent 187",
             )
+        ])
+        await self.capture.switch_app(1, "com.xxexecutor.app", "com.xxexecutor.ui.MainActivity")
+        await self.capture.control_script(1, "com.xxexecutor.app", "stop")
+        await self.capture.control_script(1, "com.xxexecutor.app", "start")
+        self.assertEqual(self.services[-5::2], [
+            "exec:am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n com.xxexecutor.app/com.xxexecutor.ui.MainActivity >/dev/null 2>&1 && printf OK",
+            "exec:am startservice -n com.xxexecutor.app/com.xxexecutor.engine.EngineForegroundService -a com.xxexecutor.engine.STOP_KEEP_ARMED >/dev/null 2>&1 && printf OK",
+            "exec:am startservice -n com.xxexecutor.app/com.xxexecutor.engine.EngineForegroundService -a com.xxexecutor.engine.RUN_SELECTED --ez auto_confirm_ui true >/dev/null 2>&1 && printf OK",
         ])
         original = list(self.services)
         for method, args in (
@@ -601,6 +610,9 @@ class AdbScreencapTests(unittest.IsolatedAsyncioTestCase):
             (self.capture.input_swipe, (1, 0, 0, 0, 0, 49)),
             (self.capture.input_swipe, (1, 0, 0, 0, 0, 200.0)),
             (self.capture.input_keyevent, (1, "power")),
+            (self.capture.switch_app, (1, "bad;rm -rf /", None)),
+            (self.capture.switch_app, (1, "com.example.app", "com.other/.Main")),
+            (self.capture.control_script, (1, "com.xxexecutor.app", "kill")),
         ):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 await method(*args)
@@ -1519,6 +1531,7 @@ class BackendLiveRaceTests(unittest.IsolatedAsyncioTestCase):
         adb = SimpleNamespace(
             capture_raw=AsyncMock(return_value=raw_frame()), input_tap=AsyncMock(),
             input_swipe=AsyncMock(), input_keyevent=AsyncMock(),
+            switch_app=AsyncMock(), control_script=AsyncMock(),
         )
         now = 100.0
         app = FastAPI()
@@ -1565,12 +1578,22 @@ class BackendLiveRaceTests(unittest.IsolatedAsyncioTestCase):
                                                  {"type": "input.ack", "id": 2, "action": "swipe", "ok": True, "x": 7, "y": 0})
                                 self.assertEqual(await send_input(action="key", key="home"),
                                                  {"type": "input.ack", "action": "key", "ok": True, "key": "home"})
+                                self.assertEqual(await send_input(action="key", key="app_switch"),
+                                                 {"type": "input.ack", "action": "key", "ok": True, "key": "app_switch"})
+                                self.assertEqual(await send_input(action="switch_app", target="executor"),
+                                                 {"type": "input.ack", "action": "switch_app", "ok": True, "target": "executor"})
+                                self.assertEqual(await send_input(action="script", command="stop"),
+                                                 {"type": "input.ack", "action": "script", "ok": True, "command": "stop"})
                                 for fw, fh in ((40, 80), (60, 40), (40, 40)):
                                     ack = await send_input(action="tap", x=0.5, y=0.5, frame_width=fw, frame_height=fh)
                                     self.assertEqual((ack["ok"], ack["error"]), (False, "画面方向或分辨率已变化，请重试"))
                                 adb.input_tap.assert_awaited_once_with(node.node_id, 4, 3)
                                 adb.input_swipe.assert_awaited_once_with(node.node_id, 0, 3, 7, 0, 200)
-                                adb.input_keyevent.assert_awaited_once_with(node.node_id, "home")
+                                self.assertEqual(adb.input_keyevent.await_count, 2)
+                                adb.switch_app.assert_awaited_once_with(
+                                    node.node_id, "com.xxexecutor.app", "com.xxexecutor.app/com.xxexecutor.ui.MainActivity",
+                                )
+                                adb.control_script.assert_awaited_once_with(node.node_id, "com.xxexecutor.app", "stop")
 
                                 invalid = (
                                     {"action": "tap", "x": 1.01, "y": 0}, {"action": "tap", "x": True, "y": 0},
@@ -1578,6 +1601,8 @@ class BackendLiveRaceTests(unittest.IsolatedAsyncioTestCase):
                                     {"action": "tap", "x": 0, "y": float("inf")}, {"action": "text"},
                                     {"action": "swipe", "x1": 0, "y1": 0, "x2": 1, "y2": 1, "duration_ms": 2001},
                                     {"action": "key", "key": "power"}, {"action": "key", "key": "back", "id": True},
+                                    {"action": "switch_app", "target": "settings"},
+                                    {"action": "script", "command": "kill"},
                                     {"action": "tap", "x": 0, "y": 0, "frame_width": 10},
                                     {"action": "tap", "x": 0, "y": 0, "frame_width": True, "frame_height": 10},
                                     {"action": "swipe", "x1": 0, "y1": 0, "x2": 1, "y2": 1, "frame_width": 10, "frame_height": 4097},
@@ -1586,15 +1611,15 @@ class BackendLiveRaceTests(unittest.IsolatedAsyncioTestCase):
                                     with self.subTest(payload=payload):
                                         ack = await send_input(**payload)
                                         self.assertEqual((ack["ok"], ack["error"]), (False, "invalid input payload"))
-                                for input_id in range(7, 13):
+                                for input_id in range(10, 13):
                                     self.assertTrue((await send_input(id=input_id, action="key", key="back"))["ok"])
                                 self.assertEqual(await send_input(id=13, action="key", key="back"), {
                                     "type": "input.ack", "id": 13, "action": "key", "ok": False, "error": "操作过于频繁",
                                 })
-                                self.assertEqual(adb.input_keyevent.await_count, 7)
+                                self.assertEqual(adb.input_keyevent.await_count, 5)
                                 now += 1.0
                                 self.assertTrue((await send_input(id=14, action="key", key="back"))["ok"])
-                                self.assertEqual(adb.input_keyevent.await_count, 8)
+                                self.assertEqual(adb.input_keyevent.await_count, 6)
                         finally:
                             await agent._stop_live_stream()
                             await api._stop_live_session(status["session_id"], "closed")

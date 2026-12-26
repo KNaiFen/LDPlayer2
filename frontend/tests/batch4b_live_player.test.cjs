@@ -260,3 +260,14 @@ test("core_credentials_changed end reason is surfaced in Chinese", async (t) => 
   sockets[0].onmessage({ data: JSON.stringify({ type: "ended", reason: "core_credentials_changed" }) });
   assert.equal(states[6], "Core 凭据已变更，直播已结束");
 });
+
+test("formatLiveInputAckFeedback formats app_switch, switch_app, and script acknowledgements", () => {
+  const { formatLiveInputAckFeedback } = loadTsModule("features/nodes/livePreviewLogic.ts");
+  assert.equal(formatLiveInputAckFeedback({ action: "key", key: "app_switch", ok: true }), "多任务");
+  assert.equal(formatLiveInputAckFeedback({ action: "switch_app", target: "game", ok: true }), "切至游戏");
+  assert.equal(formatLiveInputAckFeedback({ action: "switch_app", target: "executor", ok: true }), "切至执行器");
+  assert.equal(formatLiveInputAckFeedback({ action: "switch_app", target: "proxy", ok: true }), "切至代理");
+  assert.equal(formatLiveInputAckFeedback({ action: "script", command: "stop", ok: true }), "已停脚本");
+  assert.equal(formatLiveInputAckFeedback({ action: "script", command: "start", ok: true }), "已启脚本");
+  assert.equal(formatLiveInputAckFeedback({ action: "tap", x: 100, y: 200, ok: true }), "100, 200");
+});

@@ -2824,6 +2824,20 @@ class RemoteCommandAPI:
             return result.get("running", False)
         return False
 
+    async def read_script_trace(self, index: int, *, executor_package: str, max_bytes: int = 65536,
+                                core_id: str | None = None, timeout_seconds: float = 4.0) -> dict[str, Any] | None:
+        if core_id is None:
+            return None
+        connection = self.registry.connections.get(core_id)
+        if (connection is None or not self.registry.is_current_connection(connection)
+                or connection.capabilities.get("script_trace") is not True):
+            return None
+        result = await self.registry.request(core_id, "script_trace_read", {
+            "node_id": index, "executor_package": executor_package, "max_bytes": max_bytes,
+            "timeout_seconds": timeout_seconds,
+        }, timeout=timeout_seconds)
+        return result if isinstance(result, dict) else None
+
     async def get_admission_sample(self, core_id: str) -> tuple[list[int] | None, list[int] | None]:
         result = await self.registry.request(core_id, "get_running_list", {"admission_sample": True}, timeout=10)
         if isinstance(result, dict):

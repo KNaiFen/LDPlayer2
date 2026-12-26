@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { X } from "lucide-react";
+import { FileText, X } from "lucide-react";
 import {
   fetchStuckPreviewImageObjectUrl,
   fetchStuckPreviews,
@@ -21,6 +21,8 @@ import {
 } from "../stuckPreviews/utils";
 import { isDateInputValue, toDateInputValue } from "../shared/date";
 import { ModalShell } from "../shared/ui";
+import { ScriptTracePanel } from "../shared/ScriptTracePanel";
+import { formatSnapshotCategoryLabel } from "../shared/scriptTraceLogic";
 import { useLightboxCloseButton } from "../shared/useLightboxCloseButton";
 import { useStuckPreviewThumbnails } from "../stuckPreviews/useStuckPreviewThumbnails";
 import { useDashboardHistoryPages } from "./useDashboardHistoryPages";
@@ -92,6 +94,7 @@ function StuckPreviewModal({ stuckPreviews, onClose }: { stuckPreviews: StuckPre
   const [nodeKey, setNodeKey] = useState("");
   const [eventTypes, setEventTypes] = useState(() => new Set(DEFAULT_STUCK_PREVIEW_EVENT_TYPES));
   const [largeEvent, setLargeEvent] = useState<StuckPreviewEvent | null>(null);
+  const [traceContext, setTraceContext] = useState<{ event: StuckPreviewEvent; nodeName: string } | null>(null);
   const [thumbnailRoot, setThumbnailRoot] = useState<HTMLDivElement | null>(null);
   const observeThumbnail = useStuckPreviewThumbnails(thumbnailRoot);
   const { data, loading, error, canLoadMore, start, loadMore } = useDashboardHistoryPages(mergeStuckPreviewResponses);
@@ -245,6 +248,7 @@ function StuckPreviewModal({ stuckPreviews, onClose }: { stuckPreviews: StuckPre
                       event={event}
                       key={event.id}
                       onOpen={() => event.image_id && setLargeEvent(event)}
+                      onOpenTrace={(target) => setTraceContext({ event: target, nodeName: node.name || node.node_key })}
                       observeThumbnail={observeThumbnail}
                     />
                   ))}
@@ -262,16 +266,39 @@ function StuckPreviewModal({ stuckPreviews, onClose }: { stuckPreviews: StuckPre
           </div>
         </div>
       </ModalShell>
-      {largeEvent && <StuckPreviewLightbox event={largeEvent} onClose={() => setLargeEvent(null)} />}
+      {largeEvent && (
+        <StuckPreviewLightbox
+          event={largeEvent}
+          onClose={() => setLargeEvent(null)}
+          onOpenTrace={(target) => {
+            const matchedNode = data?.nodes.find((node) => node.node_key === target.node_key);
+            setTraceContext({ event: target, nodeName: matchedNode?.name || target.node_key });
+          }}
+        />
+      )}
+      {traceContext && traceContext.event.trace_snapshot_id && (
+        <StuckPreviewTraceModal
+          event={traceContext.event}
+          nodeName={traceContext.nodeName}
+          onClose={() => setTraceContext(null)}
+        />
+      )}
     </>
   );
 }
 
+function traceCategorySquareTone(category?: "abnormal" | "completed" | null): "orange" | "green" | "gray" {
+  if (category === "completed") return "green";
+  if (category === "abnormal") return "orange";
+  return "gray";
+}
+
 function StuckPreviewTile({
-  event, onOpen, observeThumbnail,
+  event, onOpen, onOpenTrace, observeThumbnail,
 }: {
   event: StuckPreviewEvent;
   onOpen: () => void;
+  onOpenTrace: (event: StuckPreviewEvent) => void;
   observeThumbnail: ReturnType<typeof useStuckPreviewThumbnails>;
 }) {
   const tileRef = useRef<HTMLButtonElement>(null);
@@ -285,25 +312,54 @@ function StuckPreviewTile({
   }, [event, observeThumbnail]);
 
   return (
-    <button ref={tileRef} className="stuck-preview-tile" type="button" onClick={onOpen} disabled={!event.image_id}>
-      <div className="stuck-preview-thumb">
-        {thumbnail?.url ? (
-          <img src={thumbnail.url} alt={`${event.node_key} 卡死截图 ${formatDateTime(event.created_at)}`} onError={() => {
-            setThumbnail({ url: null, error: "事件缩略图已损坏" });
-          }} />
-        ) : (
-          <span>{thumbnail?.error ?? (thumbnail ? "加载中" : event.image_id ? "等待加载" : "暂无事件截图")}</span>
-        )}
-      </div>
-      <div className="stuck-preview-caption">
-        <strong className="mono">{event.node_key} · {formatDateTime(event.created_at)}</strong>
-        <span>{stuckPreviewContextText(event)}</span>
-      </div>
-    </button>
+    <article className={`stuck-preview-tile ${!event.image_id ? "is-disabled" : ""}`.trim()}>
+      <button ref={tileRef} className="stuck-preview-tile-open" type="button" onClick={onOpen} disabled={!event.image_id}>
+        <div className="stuck-preview-thumb">
+          {thumbnail?.url ? (
+            <img src={thumbnail.url} alt={`${event.node_key} 卡死截图 ${formatDateTime(event.created_at)}`} onError={() => {
+              setThumbnail({ url: null, error: "事件缩略图已损坏" });
+            }} />
+          ) : (
+            <span>{thumbnail?.error ?? (thumbnail ? "加载中" : event.image_id ? "等待加载" : "暂无事件截图")}</span>
+          )}
+        </div>
+        <div className="stuck-preview-caption">
+          <strong className="mono">{event.node_key} · {formatDateTime(event.created_at)}</strong>
+          <span>{stuckPreviewContextText(event)}</span>
+        </div>
+      </button>
+      {event.trace_snapshot_id && (
+        <div className="stuck-preview-tile-footer">
+          <span className="stuck-preview-trace-tag">
+            <span className={`sq ${traceCategorySquareTone(event.trace_category)}`} aria-hidden="true" />
+            <span>{event.trace_category ? formatSnapshotCategoryLabel(event.trace_category) : "脚本留档"}</span>
+          </span>
+          <button
+            className="ghost-button stuck-preview-trace-btn"
+            type="button"
+            onClick={(clickEvent) => {
+              clickEvent.stopPropagation();
+              onOpenTrace(event);
+            }}
+          >
+            <FileText size={13} aria-hidden="true" />
+            <span>查看日志</span>
+          </button>
+        </div>
+      )}
+    </article>
   );
 }
 
-function StuckPreviewLightbox({ event, onClose }: { event: StuckPreviewEvent; onClose: () => void }) {
+function StuckPreviewLightbox({
+  event,
+  onClose,
+  onOpenTrace,
+}: {
+  event: StuckPreviewEvent;
+  onClose: () => void;
+  onOpenTrace?: (event: StuckPreviewEvent) => void;
+}) {
   const { dialog, closeButton } = useLightboxCloseButton(onClose);
   const [imageUrl, setImageUrl] = useState<string | null>(null);
   const [error, setError] = useState("");
@@ -340,7 +396,19 @@ function StuckPreviewLightbox({ event, onClose }: { event: StuckPreviewEvent; on
             <strong>{event.node_key} 卡死截图</strong>
             <span className="mono">{formatDateTime(event.created_at)} · {stuckPreviewContextText(event)}</span>
           </div>
-          <button ref={closeButton} className="icon-button" type="button" title="关闭大图" aria-label="关闭大图" onClick={onClose}><X size={16} /></button>
+          <div className="history-lightbox-header-actions">
+            {event.trace_snapshot_id && onOpenTrace && (
+              <button
+                className="secondary-button stuck-preview-lightbox-trace-btn"
+                type="button"
+                onClick={() => onOpenTrace(event)}
+              >
+                <FileText size={14} aria-hidden="true" />
+                <span>查看日志</span>
+              </button>
+            )}
+            <button ref={closeButton} className="icon-button" type="button" title="关闭大图" aria-label="关闭大图" onClick={onClose}><X size={16} /></button>
+          </div>
         </div>
         <div className="history-lightbox-stage">
           {imageUrl && !error ? (
@@ -351,6 +419,56 @@ function StuckPreviewLightbox({ event, onClose }: { event: StuckPreviewEvent; on
         </div>
       </section>
     </div>,
+    document.body,
+  );
+}
+
+function StuckPreviewTraceModal({
+  event,
+  nodeName,
+  onClose,
+}: {
+  event: StuckPreviewEvent;
+  nodeName: string;
+  onClose: () => void;
+}) {
+  if (!event.trace_snapshot_id) return null;
+  return createPortal(
+    <ModalShell
+      className="script-trace-modal"
+      backdropClassName="script-trace-modal-backdrop"
+      onClose={onClose}
+    >
+      <div className="modal-header script-trace-modal-header">
+        <div>
+          <h2 data-modal-focus tabIndex={-1}>{nodeName || event.node_key} · 脚本执行日志</h2>
+          <p className="script-trace-modal-meta mono tabular-nums">
+            <span>{formatDateTime(event.created_at)}</span>
+            <span aria-hidden="true">·</span>
+            <span>{event.matched_rule_id || event.label}</span>
+            {event.trace_category && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="script-trace-cat-tag">
+                  <span className={`sq ${traceCategorySquareTone(event.trace_category)}`} aria-hidden="true" />
+                  <span>{formatSnapshotCategoryLabel(event.trace_category)}</span>
+                </span>
+              </>
+            )}
+          </p>
+        </div>
+        <button className="icon-button" type="button" title="关闭" aria-label="关闭" onClick={onClose}>
+          <X size={16} />
+        </button>
+      </div>
+      <ScriptTracePanel
+        coreId={event.core_id}
+        nodeId={event.node_id}
+        lockedSnapshotId={event.trace_snapshot_id}
+        hideLockedMeta
+        variant="modal"
+      />
+    </ModalShell>,
     document.body,
   );
 }

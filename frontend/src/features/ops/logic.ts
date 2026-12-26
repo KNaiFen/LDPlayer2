@@ -128,6 +128,11 @@ export const OPS_SUBTABS: ReadonlyArray<{
     label: "物料与分发",
     available: true,
   },
+  {
+    id: "script_config",
+    label: "脚本配置",
+    available: true,
+  },
 ];
 
 const SUBSYSTEM_DISPLAY_NAMES: Record<string, string> = {
@@ -571,9 +576,11 @@ export const OPS_KNOWN_JOB_KINDS: ReadonlyArray<string> = [
   "performance_mode_switch",
   "guest_trim",
   "host_adblock",
+  "vm_clone_batch",
   "artifact_prefetch",
   "apk_install",
   "executor_script_push",
+  "executor_config_push",
   "disk_audit",
   "disk_compact",
   "disk_backup_cleanup",
@@ -687,9 +694,11 @@ const OPS_KIND_LABELS: Record<string, string> = {
   performance_mode_switch: "性能模式切换",
   guest_trim: "客机裁剪",
   host_adblock: "宿主机去广告",
+  vm_clone_batch: "模板机克隆新建节点",
   artifact_prefetch: "物料预拉缓存",
   apk_install: "APK 安装/更新",
   executor_script_push: "脚本推送（XX_Executor）",
+  executor_config_push: "脚本配置推送",
   disk_audit: "磁盘离线审计",
   disk_compact: "硬盘瘦身",
   disk_backup_cleanup: "备份受控清理",
@@ -1530,6 +1539,7 @@ export const OPS_ERROR_CODE_LABELS: Record<string, string> = {
   recovery_required: "目标 Core 存在待恢复维护任务",
   toolkit_unavailable: "独立工具包不可用或能力受限",
   unknown_target: "目标节点在实机或配置中不存在",
+  unknown_template_node: "指定的模板机编号在宿主机实例列表中不存在",
   maintenance_overlap: "目标节点与未结束的维护任务重叠",
   records_unavailable: "录制启动配置 (.record) 不可用",
   proxy_binding_unavailable: "代理绑定参数不可用",

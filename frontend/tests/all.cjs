@@ -20,3 +20,5 @@ require("./node_operations.test.cjs");
 require("./batch3b_regressions.test.cjs");
 require("./batch5b_6b_regressions.test.cjs");
 require("./ui_upgrades.test.cjs");
+require("./script_config.test.cjs");
+require("./script_trace.test.cjs");

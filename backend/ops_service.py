@@ -6,6 +6,7 @@ import asyncio
 from collections import defaultdict
 from dataclasses import asdict
 from datetime import date, datetime, time, timedelta, timezone
+import json
 import re
 import sqlite3
 from time import monotonic
@@ -25,6 +26,7 @@ from ldplayer2_core.operation_records import GateBudget
 from ldplayer2_core.ops_executor import KIND_MODES
 from ldplayer2_core.ops_kit import supports_disk_transactions
 from ldplayer2_core.remote_commands import RemoteCoreError
+from ldplayer2_core.script_config import ScriptConfigError, resolve_script_ui_schema, validate_config_filename
 from ldplayer2_core.task_center import MaintenanceConflict
 
 from .artifacts import ArtifactLibrary
@@ -46,6 +48,11 @@ _BUSINESS_PARAMS = {"performance_mode_switch": {"target_enabled", "options", "ta
                     "guest_trim": {"action", "tier", "stop_unused_daemons", "disable_audio_hal",
                                    "immersive_status_bar"},
                     "host_adblock": {"action"}, "artifact_prefetch": _ARTIFACT_KEYS,
+                    "vm_clone_batch": {"template_node_id", "nodes", "auto_enroll_config_guard",
+                                       "auto_register_nodes", "auto_push_script_config",
+                                       "config_file", "artifact_id", "ui_sha256", "push_concurrency"},
+                    "executor_config_push": {"config_file", "values", "mode", "merge_ids", "artifact_id",
+                                             "ui_sha256", "concurrency"},
                     **{kind: {"artifact_id", "sha256"} | options for kind, options in _DISTRIBUTION_OPTIONS.items()}}
 _FEATURES = {"guest_trim": "guest_trim", "host_adblock": "host_adblock",
              "performance_mode_switch": "runtime_vulkan"}
@@ -91,7 +98,9 @@ class OpsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     kind: Literal["proxy_bind", "noop", "noop_host", "noop_node",
                   "performance_mode_switch", "guest_trim", "host_adblock",
+                  "vm_clone_batch",
                   "artifact_prefetch", "apk_install", "executor_script_push",
+                  "executor_config_push",
                   "disk_audit", "disk_compact", "disk_backup_cleanup"]
     core_ids: list[str] | None = Field(default=None, min_length=1, max_length=200)
     targets: list[OpsTarget] | None = Field(default=None, min_length=1, max_length=2000)
@@ -159,6 +168,68 @@ class OpsRequest(BaseModel):
                 raise ValueError("客机裁剪仅支持节点编号 0–999")
         elif self.kind == "host_adblock" and params.get("action") not in ("apply", "restore"):
             raise ValueError("去广告动作必须为 apply 或 restore")
+        elif self.kind == "vm_clone_batch":
+            if len(self.core_ids or ()) != 1:
+                raise ValueError("模板机克隆每次请求必须指定一个 Core")
+            template_id = params.get("template_node_id", 0)
+            if type(template_id) is not int or not 0 <= template_id <= 999:
+                raise ValueError("模板机编号必须为 0–999 的整数")
+            nodes_spec = params.get("nodes")
+            if not isinstance(nodes_spec, list) or not 1 <= len(nodes_spec) <= 20:
+                raise ValueError("单批克隆节点数必须在 1–20 之间")
+            for idx, item in enumerate(nodes_spec):
+                if not isinstance(item, dict):
+                    raise ValueError(f"第 {idx + 1} 项节点规格无效")
+                if "password" in item or (isinstance(item.get("account"), dict) and item["account"].get("password")):
+                    raise ValueError("克隆任务参数禁止携带明文账号密码")
+                if item.keys() - {"name", "plan_id", "automation_enabled", "script_ui", "profile_index"}:
+                    raise ValueError(f"第 {idx + 1} 项包含不支持的字段")
+                name = item.get("name")
+                if name is not None and (not isinstance(name, str) or len(name.strip()) > 60):
+                    raise ValueError(f"第 {idx + 1} 项节点名称无效")
+                plan_id = item.get("plan_id")
+                if plan_id is not None and (not isinstance(plan_id, str) or len(plan_id) > 128):
+                    raise ValueError(f"第 {idx + 1} 项 plan_id 无效")
+                if "automation_enabled" in item and type(item["automation_enabled"]) is not bool:
+                    raise ValueError(f"第 {idx + 1} 项 automation_enabled 必须为布尔值")
+                if "script_ui" in item and item["script_ui"] is not None:
+                    sui = item["script_ui"]
+                    if (not isinstance(sui, dict) or len(sui) > 500
+                            or any(not isinstance(k, str) or not k or isinstance(v, (dict, list, bool)) or v is None
+                                   for k, v in sui.items())):
+                        raise ValueError(f"第 {idx + 1} 项 script_ui 格式无效")
+            for bkey in ("auto_enroll_config_guard", "auto_register_nodes", "auto_push_script_config"):
+                if bkey in params and type(params[bkey]) is not bool:
+                    raise ValueError(f"{bkey} 必须为布尔值")
+            push_conc = params.get("push_concurrency", 4)
+            if type(push_conc) is not int or not 1 <= push_conc <= 12:
+                raise ValueError("push_concurrency 必须为 1–12 的整数")
+            if "config_file" in params and params["config_file"] is not None:
+                validate_config_filename(params["config_file"])
+        elif self.kind == "executor_config_push":
+            if "concurrency" in params and "maintenance_concurrency" in params:
+                raise ValueError("并发参数只接受 concurrency 或 maintenance_concurrency 之一")
+            raw_values = params.get("values")
+            if not isinstance(raw_values, dict) or not raw_values or len(raw_values) > 500:
+                raise ValueError("脚本配置 values 必须为非空对象且不超过 500 项")
+            if any(not isinstance(k, str) or not k or isinstance(v, (dict, list, bool)) or v is None
+                   for k, v in raw_values.items()):
+                raise ValueError("脚本配置键值类型无效")
+            mode_val = params.get("mode", "replace")
+            if mode_val not in ("replace", "merge"):
+                raise ValueError("脚本配置写入模式必须为 replace 或 merge")
+            merge_ids = params.get("merge_ids")
+            if mode_val == "merge":
+                if (not isinstance(merge_ids, list) or not merge_ids or len(merge_ids) > 500
+                        or any(not isinstance(item, str) or not item for item in merge_ids)):
+                    raise ValueError("局部合并模式必须指定非空 merge_ids 列表")
+            elif merge_ids is not None:
+                raise ValueError("全量覆盖模式不应传入 merge_ids")
+            if "config_file" in params:
+                validate_config_filename(params["config_file"])
+            if "artifact_id" in params and params["artifact_id"] is not None:
+                if not isinstance(params["artifact_id"], str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", params["artifact_id"]):
+                    raise ValueError("artifact_id 无效")
         elif self.kind == "artifact_prefetch" or self.kind in _DISTRIBUTION_OPTIONS:
             if any(not isinstance(params.get(key), str) or not re.fullmatch(pattern, params[key])
                    for key, pattern in (("artifact_id", r"[A-Za-z0-9_-]{1,128}"), ("sha256", r"[0-9a-f]{64}"))):
@@ -181,11 +252,13 @@ class RecoverRequest(BaseModel):
 
 
 class OpsService:
-    def __init__(self, store: OpsStore, registry, task_center, record_event, *, commit_runtime_mode=None):
+    def __init__(self, store: OpsStore, registry, task_center, record_event, *,
+                 commit_runtime_mode=None, register_cloned_nodes=None):
         self.store, self.registry, self.task_center, self.record_event = store, registry, task_center, record_event
         self.artifacts = ArtifactLibrary(store)
         self.admission = task_center.admission
         self.commit_runtime_mode = commit_runtime_mode
+        self.register_cloned_nodes = register_cloned_nodes
         self.proxy = None
         self._ready = {}
         self._gate_states = {}
@@ -433,6 +506,10 @@ class OpsService:
                 key = node_key(core_id, row["node_id"])
                 if mode == "host_exclusive" or mode == "node_online" and key in keys:
                     affected.append({"core_id": core_id, "node_id": row["node_id"], "node_key": key})
+            if body.kind == "vm_clone_batch":
+                tpl_id = int(body.params.get("template_node_id", 0))
+                if tpl_id not in set(observed["node_ids"]):
+                    conflicts.append({"core_id": core_id, "code": "unknown_template_node", "node_id": tpl_id})
             if body.kind == "proxy_bind":
                 if not observed["records_status"]["ok"]:
                     conflicts.append({"core_id": core_id, "code": "records_unavailable"})
@@ -594,6 +671,55 @@ class OpsService:
                 params = {**params, **{key: artifact[key] for key in ("filename", "size_bytes", "metadata")}}
                 params.pop("_prefetch_job_id", None)
                 params.update({key: params.get(key, False) for key in _DISTRIBUTION_OPTIONS[kind]})
+        elif kind == "vm_clone_batch":
+            params = {
+                **params,
+                "template_node_id": int(params.get("template_node_id", 0)),
+                "auto_enroll_config_guard": bool(params.get("auto_enroll_config_guard", True)),
+                "auto_register_nodes": bool(params.get("auto_register_nodes", True)),
+                "auto_push_script_config": bool(params.get("auto_push_script_config", True)),
+                "push_concurrency": int(params.get("push_concurrency", 4)),
+                "nodes": [
+                    {
+                        "name": str(item.get("name") or f"节点 {idx + 1}").strip()[:60],
+                        "plan_id": item.get("plan_id") or None,
+                        "automation_enabled": bool(item.get("automation_enabled", False)),
+                        "profile_index": idx,
+                        **({"script_ui": {str(k): str(v) for k, v in item["script_ui"].items()}}
+                           if isinstance(item.get("script_ui"), dict) and item["script_ui"] else {}),
+                    }
+                    for idx, item in enumerate(params["nodes"])
+                ],
+            }
+        elif kind == "executor_config_push":
+            try:
+                schema = resolve_script_ui_schema(self.artifacts, artifact_id=params.get("artifact_id"))
+            except ScriptConfigError as error:
+                raise HTTPException(error.status_code, error.message) from error
+            config_file = validate_config_filename(params.get("config_file") or schema["config_file"])
+            minimal_controls = [
+                {
+                    "id": item["id"],
+                    "type": item["type"],
+                    "options": item["options"],
+                    "default_value": item["default_value"],
+                }
+                for item in schema["controls"]
+            ]
+            first_core = next(iter(targets))
+            core_cfg = next((row for row in self.registry.config.cores if row.id == first_core), None)
+            executor_pkg = (
+                (core_cfg.ops.boot_flow.executor_package if core_cfg is not None else "") or "com.xxexecutor.app"
+            ).strip() or "com.xxexecutor.app"
+            params = {
+                **params,
+                "config_file": config_file,
+                "mode": params.get("mode", "replace"),
+                "ui_sha256": schema["ui_sha256"],
+                "controls": minimal_controls,
+                "executor_package": executor_pkg,
+                "values": {str(k): str(v) for k, v in params["values"].items()},
+            }
         if mode != "slotless" or kind == "disk_backup_cleanup":
             for other in self.store.pending():
                 keys = targets.get(other["core_id"])
@@ -775,6 +901,8 @@ class OpsService:
         if (self.proxy is not None and job["kind"] == "proxy_bind" and item["result"] is not None
                 and self.store.latest_binding_result(item["target_key"]) == item["id"]):
             self.proxy.record_result(job, item)
+        if changed and job["kind"] == "vm_clone_batch" and item["state"] == "succeeded":
+            await self._finalize_vm_clone_batch(conn.core_id, job, item)
         if changed or item["id"] in self._claimed and item["state"] in TERMINAL:
             self._after_item(job, item, audit=changed)
         try:
@@ -787,6 +915,75 @@ class OpsService:
         if changed and job["finished_at"]:
             self.store.prune()
         return True
+
+    async def _finalize_vm_clone_batch(self, core_id: str, job: dict, item: dict) -> None:
+        result = item.get("result")
+        if not isinstance(result, dict):
+            return
+        created = result.get("created")
+        if not isinstance(created, list) or not created:
+            return
+        params = job.get("params") or {}
+        registered_ids: list[int] = []
+        if params.get("auto_register_nodes", True) and self.register_cloned_nodes is not None:
+            try:
+                registered_ids = await self.register_cloned_nodes(core_id, created)
+            except Exception as error:
+                log.error("克隆后自动登记 LDP 节点失败（{}）：{}", core_id, error)
+                self.record_event(
+                    category="ops",
+                    action="vm_clone_register_failed",
+                    core_id=core_id,
+                    severity="warning",
+                    message=f"克隆成功但登记节点失败：{error}",
+                    payload={"job_id": job["id"], "created": [row.get("node_id") for row in created]},
+                )
+        queued_push_jobs: list[str] = []
+        if params.get("auto_push_script_config", True):
+            nodes_spec = params.get("nodes") or []
+            grouped: dict[str, tuple[dict[str, str], list[str]]] = {}
+            for row in created:
+                idx = row.get("profile_index")
+                node_id = row.get("node_id")
+                if type(node_id) is not int or type(idx) is not int or not 0 <= idx < len(nodes_spec):
+                    continue
+                sui = nodes_spec[idx].get("script_ui")
+                if not isinstance(sui, dict) or not sui:
+                    continue
+                sig = json.dumps(sui, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+                bucket = grouped.setdefault(sig, (sui, []))
+                bucket[1].append(node_key(core_id, node_id))
+            push_conc = int(params.get("push_concurrency", 4))
+            for sui, target_keys in grouped.values():
+                try:
+                    enqueued = self.enqueue(
+                        "executor_config_push",
+                        {core_id: target_keys},
+                        {
+                            "values": sui,
+                            "mode": "replace",
+                            **({"config_file": params["config_file"]} if params.get("config_file") else {}),
+                            **({"artifact_id": params["artifact_id"]} if params.get("artifact_id") else {}),
+                            "concurrency": min(push_conc, len(target_keys)),
+                        },
+                    )
+                    for pushed in enqueued.get("jobs", []):
+                        if isinstance(pushed, dict) and pushed.get("id"):
+                            queued_push_jobs.append(str(pushed["id"]))
+                except Exception as error:
+                    log.warning("克隆后自动入队脚本配置推送失败（{}）：{}", core_id, error)
+        self.record_event(
+            category="ops",
+            action="vm_clone_provisioned",
+            core_id=core_id,
+            message=f"从模板机克隆 {len(created)} 台实例，自动登记 {len(registered_ids)} 台，自动入队配置推送 {len(queued_push_jobs)} 批",
+            payload={
+                "job_id": job["id"],
+                "created_node_ids": [row.get("node_id") for row in created],
+                "registered_node_ids": registered_ids,
+                "config_push_job_ids": queued_push_jobs,
+            },
+        )
 
     @staticmethod
     def _supports_event(conn):

@@ -16,6 +16,11 @@ import {
   sanitizeOpsRequestPayload,
 } from "./logic";
 import type {
+  NodeScriptConfigReadResponse,
+  NodeScriptConfigWriteResponse,
+  ScriptUiSchema,
+} from "./scriptConfigLogic";
+import type {
   CoreDisksResponse,
   CoreMemoryProbeResponse,
   CoreMemoryRunsResponse,
@@ -376,5 +381,99 @@ export function fetchCoreResourceHistory(
     `/ops/cores/${encodeURIComponent(coreId)}/resource-history${suffix ? `?${suffix}` : ""}`,
     { signal },
     OPS_RESOURCE_HISTORY_TIMEOUT_MS,
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Script UI Config Schema, Standalone Export & Online Node Read/Write APIs   */
+/* -------------------------------------------------------------------------- */
+
+export function fetchScriptConfigSchema(
+  artifactId?: string | null,
+  signal?: AbortSignal,
+): Promise<ScriptUiSchema> {
+  const suffix = artifactId ? `?artifact_id=${encodeURIComponent(artifactId)}` : "";
+  return request<ScriptUiSchema>(`/ops/script-config/schema${suffix}`, { signal }, OPS_QUEUE_TIMEOUT_MS);
+}
+
+export async function downloadStandaloneScriptConfigurator(
+  artifactId?: string | null,
+  downloadHandler?: (blob: Blob, filename: string) => void,
+): Promise<{ filename: string }> {
+  const suffix = artifactId ? `?artifact_id=${encodeURIComponent(artifactId)}` : "";
+  const fallback = "cjhwy-script-configurator.html";
+  return withRequestTimeout(OPS_EXPORT_TIMEOUT_MS, undefined, async (signal) => {
+    const response = await authedFetch(`/ops/script-config/standalone.html${suffix}`, {
+      method: "GET",
+      cache: "no-store",
+      signal,
+    });
+    if (!response.ok) {
+      const text = await response.text();
+      throw new HttpStatusError(response.status, text || `HTTP ${response.status}`);
+    }
+    const filename = parseContentDispositionFilename(response.headers.get("Content-Disposition"), fallback);
+    const blob = await response.blob();
+    if (downloadHandler) {
+      downloadHandler(blob, filename);
+    } else {
+      const objectUrl = URL.createObjectURL(blob);
+      try {
+        const link = document.createElement("a");
+        link.href = objectUrl;
+        link.download = filename;
+        link.rel = "noopener";
+        link.style.display = "none";
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+      } finally {
+        window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+      }
+    }
+    return { filename };
+  });
+}
+
+export function fetchNodeScriptConfig(
+  coreId: string,
+  nodeId: number,
+  artifactId?: string | null,
+  signal?: AbortSignal,
+): Promise<NodeScriptConfigReadResponse> {
+  const suffix = artifactId ? `?artifact_id=${encodeURIComponent(artifactId)}` : "";
+  return request<NodeScriptConfigReadResponse>(
+    `/ops/cores/${encodeURIComponent(coreId)}/nodes/${encodeURIComponent(String(nodeId))}/script-config${suffix}`,
+    { signal },
+    OPS_ACTION_TIMEOUT_MS,
+  );
+}
+
+export function writeNodeScriptConfig(
+  coreId: string,
+  nodeId: number,
+  payload: {
+    values: Record<string, string | number>;
+    mode?: "replace" | "merge";
+    merge_ids?: string[] | null;
+    artifact_id?: string | null;
+    config_file?: string | null;
+    restart_script?: boolean;
+  },
+): Promise<NodeScriptConfigWriteResponse> {
+  return request<NodeScriptConfigWriteResponse>(
+    `/ops/cores/${encodeURIComponent(coreId)}/nodes/${encodeURIComponent(String(nodeId))}/script-config`,
+    {
+      method: "PUT",
+      body: JSON.stringify({
+        values: payload.values,
+        mode: payload.mode ?? "replace",
+        ...(payload.merge_ids ? { merge_ids: payload.merge_ids } : {}),
+        ...(payload.artifact_id ? { artifact_id: payload.artifact_id } : {}),
+        ...(payload.config_file ? { config_file: payload.config_file } : {}),
+        restart_script: Boolean(payload.restart_script),
+      }),
+    },
+    OPS_CONFIG_GUARD_TIMEOUT_MS,
   );
 }

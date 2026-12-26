@@ -26,7 +26,15 @@ from ldplayer2_core.script_config import (
     validate_config_filename,
 )
 from ldplayer2_core.supervision import FAULT_STATES, SubsystemSupervisor
-from ldplayer2_core.script_traces import ScriptTraceStore, format_trace_text, parse_trace_lines
+from ldplayer2_core.script_traces import (
+    ScriptTraceStore,
+    format_trace_text,
+    parse_timestamp_epoch,
+    parse_trace_lines,
+    query_trace_page,
+    summarize_lines_time_range,
+    trace_epoch_iso,
+)
 from ldplayer2_core.vm_config_guard import CONFIG_GUARD_COUNTS
 from .artifacts import CORE_DOWNLOAD_ROUTE
 from .ops_service import JobStatus, OpsRequest, OpsService, RecoverRequest
@@ -280,13 +288,27 @@ def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable
             raise HTTPException(503, "script trace storage unavailable")
         return store
 
+    trace_cache: dict[tuple[int, int, str, int, int], tuple[float, dict[str, Any]]] = {}
+
     @router.get("/cores/{core_id}/nodes/{node_id}/script-trace")
     async def read_script_trace(core_id: str, node_id: int,
             source: Literal["auto", "live", "snapshot"] = "auto",
-            snapshot_id: str | None = Query(None, max_length=128),
-            tail_lines: int = Query(200, ge=1, le=2000), max_bytes: int = Query(65536, ge=1024, le=262144),
-            task: str | None = Query(None, max_length=64), kind: str | None = Query(None, max_length=128),
-            format: Literal["json", "text"] = "json"):
+            snapshot_id: str | None = Query(None, max_length=128), order: Literal["desc", "asc"] = "desc",
+            limit: int | None = Query(None, ge=1, le=2000), tail_lines: int | None = Query(None, ge=1, le=2000),
+            before_seq: int | None = Query(None, ge=0), after_seq: int | None = Query(None, ge=0),
+            before_cursor: str | None = Query(None, max_length=64), after_cursor: str | None = Query(None, max_length=64),
+            anchor_ts: str | None = Query(None, max_length=64), screenshot_name: str | None = Query(None, max_length=160),
+            max_bytes: int = Query(524288, ge=1024, le=524288), task: str | None = Query(None, max_length=64),
+            kind: str | None = Query(None, max_length=128), q: str | None = Query(None, max_length=128),
+            refresh: bool = False, use_cache: bool = False, format: Literal["json", "text"] = "json"):
+        if (before_seq is not None or before_cursor is not None) and (after_seq is not None or after_cursor is not None):
+            raise HTTPException(422, "before 与 after 不能同时使用")
+        target_epoch = parse_timestamp_epoch(anchor_ts) if anchor_ts is not None else None
+        if anchor_ts is not None and target_epoch is None:
+            raise HTTPException(422, "anchor_ts 无法解析")
+        page_limit = limit if limit is not None else (tail_lines if tail_lines is not None else 500)
+        paged = any(item is not None for item in (before_seq, before_cursor, after_seq, after_cursor))
+        anchor_lookup = target_epoch is not None and not paged
         current = registry()
         if not any(item.id == core_id for item in current.config.cores):
             raise HTTPException(404, "找不到 Core")
@@ -301,6 +323,49 @@ def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable
         warnings: list[str] = []
         chosen_source, snapshot, lines = "none", None, []
         live_truncated = False
+        anchor_source_reason: str | None = None
+        anchor_not_covered = False
+
+        async def fetch_live() -> tuple[str, list[str], bool]:
+            nonlocal node_running
+            if not supported:
+                warnings.append("Core 离线或不支持实时脚本日志" if not online else "Core 不支持实时脚本日志")
+                return "none", [], False
+            core = next(item for item in current.config.cores if item.id == core_id)
+            try:
+                cache_key = (id(current), id(connection), core_id, node_id, max_bytes)
+                cached = trace_cache.get(cache_key)
+                if not refresh and (use_cache or paged) and cached and asyncio.get_running_loop().time() - cached[0] < 15:
+                    result = cached[1]
+                else:
+                    result = await current.request(core_id, "script_trace_read", {
+                        "node_id": node_id, "executor_package": core.ops.boot_flow.executor_package,
+                        "max_bytes": max_bytes, "timeout_seconds": 12,
+                    }, timeout=12)
+                    if isinstance(result, dict) and result.get("ok") and result.get("node_running"):
+                        trace_cache.pop(cache_key, None)
+                        trace_cache[cache_key] = (asyncio.get_running_loop().time(), result)
+                        if len(trace_cache) > 16:
+                            trace_cache.pop(next(iter(trace_cache)))
+                if isinstance(result, dict):
+                    node_running = result.get("node_running")
+                    if result.get("ok") and node_running:
+                        live_lines = result.get("lines", [])
+                        if not live_lines:
+                            warnings.append("客机没有可用脚本日志")
+                        return "live", live_lines, bool(result.get("truncated"))
+                    warnings.append(str(result.get("error") or "实时日志不可用"))
+                else:
+                    warnings.append("Core 未返回脚本日志")
+            except Exception as error:
+                warnings.append(f"实时日志读取失败：{type(error).__name__}")
+            return "none", [], False
+
+        def range_distance(span: tuple[float, float], target: float) -> float:
+            if span[0] <= target <= span[1]:
+                return 0.0
+            return min(abs(target - span[0]), abs(target - span[1]))
+
         if snapshot_id is not None or source == "snapshot":
             selected = snapshot_id or (snapshots[0]["snapshot_id"] if snapshots else None)
             try:
@@ -311,33 +376,122 @@ def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable
                 raise HTTPException(404, "找不到脚本日志快照")
             if saved:
                 chosen_source, snapshot, lines = "snapshot", saved["meta"], saved["lines"]
-        elif source in {"live", "auto"}:
-            if supported:
-                core = next(item for item in current.config.cores if item.id == core_id)
-                try:
-                    result = await current.request(core_id, "script_trace_read", {
-                        "node_id": node_id, "executor_package": core.ops.boot_flow.executor_package,
-                        "max_bytes": max_bytes, "timeout_seconds": 12,
-                    }, timeout=12)
-                    if isinstance(result, dict):
-                        node_running = result.get("node_running")
-                        if result.get("ok") and node_running:
-                            chosen_source, lines = "live", result.get("lines", [])
-                            live_truncated = bool(result.get("truncated"))
-                            if not lines: warnings.append("客机没有可用脚本日志")
-                        else: warnings.append(str(result.get("error") or "实时日志不可用"))
-                    else: warnings.append("Core 未返回脚本日志")
-                except Exception as error:
-                    warnings.append(f"实时日志读取失败：{type(error).__name__}")
-            else:
-                warnings.append("Core 离线或不支持实时脚本日志" if not online else "Core 不支持实时脚本日志")
+            if anchor_lookup:
+                anchor_source_reason = "explicit_source"
+        elif source == "live":
+            chosen_source, lines, live_truncated = await fetch_live()
+            if anchor_lookup:
+                anchor_source_reason = "explicit_source"
+        elif anchor_lookup and target_epoch is not None:
+            candidates = store.find_candidate_snapshots_for_anchor(
+                core_id, node_id, target_epoch, screenshot_name=screenshot_name, limit=20
+            )
+            if screenshot_name:
+                for cand in candidates:
+                    if cand.get("screenshot_name") != screenshot_name:
+                        continue
+                    saved = store.get_snapshot(core_id, node_id, cand["snapshot_id"])
+                    if saved:
+                        chosen_source, snapshot, lines = "snapshot", saved["meta"], saved["lines"]
+                        anchor_source_reason = "screenshot_match"
+                        break
+            live_source, live_lines, live_trunc = "none", [], False
+            live_span: tuple[float, float] | None = None
+            if chosen_source == "none":
+                live_source, live_lines, live_trunc = await fetch_live()
+                if live_source == "live" and live_lines:
+                    live_span = summarize_lines_time_range(live_lines)
+                    if live_span is not None and (live_span[0] - 15 <= target_epoch <= live_span[1] + 60):
+                        chosen_source, lines, live_truncated = "live", live_lines, live_trunc
+                        anchor_source_reason = "live_range"
+            if chosen_source == "none":
+                covering: list[tuple[int, float, dict[str, Any]]] = []
+                nearby_snaps: list[tuple[float, dict[str, Any]]] = []
+                for cand in candidates:
+                    saved = store.get_snapshot(core_id, node_id, cand["snapshot_id"])
+                    if not saved:
+                        continue
+                    span = summarize_lines_time_range(saved["lines"])
+                    if span is None:
+                        continue
+                    if span[0] - 15 <= target_epoch <= span[1] + 60:
+                        cap_epoch = parse_timestamp_epoch(saved["meta"].get("captured_at"))
+                        prefer_after = 0 if (cap_epoch is not None and cap_epoch >= target_epoch) else 1
+                        dist = abs((cap_epoch if cap_epoch is not None else target_epoch) - target_epoch)
+                        covering.append((prefer_after, dist, saved))
+                    else:
+                        dist = range_distance(span, target_epoch)
+                        if dist <= 300:
+                            nearby_snaps.append((dist, saved))
+                if covering:
+                    covering.sort(key=lambda item: (item[0], item[1]))
+                    best_saved = covering[0][2]
+                    chosen_source, snapshot, lines = "snapshot", best_saved["meta"], best_saved["lines"]
+                    anchor_source_reason = "snapshot_range"
+                else:
+                    live_dist = range_distance(live_span, target_epoch) if live_span is not None else None
+                    best_nearby = min(nearby_snaps, key=lambda item: item[0], default=None)
+                    if live_dist is not None and live_dist <= 300 and (best_nearby is None or live_dist <= best_nearby[0]):
+                        chosen_source, lines, live_truncated = "live", live_lines, live_trunc
+                        anchor_source_reason = "live_nearby"
+                    elif best_nearby is not None:
+                        chosen_source, snapshot, lines = "snapshot", best_nearby[1]["meta"], best_nearby[1]["lines"]
+                        anchor_source_reason = "snapshot_nearby"
+                    else:
+                        anchor_not_covered = True
+                        if live_source == "live" and live_lines:
+                            chosen_source, lines, live_truncated = "live", live_lines, live_trunc
+                        elif snapshots:
+                            saved = store.get_snapshot(core_id, node_id, snapshots[0]["snapshot_id"])
+                            if saved:
+                                chosen_source, snapshot, lines = "snapshot", saved["meta"], saved["lines"]
+                                live_truncated = False
+                                warnings.append("已回退到最近留档")
+        else:
+            chosen_source, lines, live_truncated = await fetch_live()
             if source == "auto" and (chosen_source == "none" or not lines) and snapshots:
                 saved = store.get_snapshot(core_id, node_id, snapshots[0]["snapshot_id"])
                 if saved:
                     chosen_source, snapshot, lines = "snapshot", saved["meta"], saved["lines"]
                     live_truncated = False
                     warnings.append("已回退到最近留档")
-        entries = parse_trace_lines(lines, task=task, kind=kind, tail_lines=tail_lines)
+
+        if snapshot is not None and all(item["snapshot_id"] != snapshot["snapshot_id"] for item in snapshots):
+            snapshots = [*snapshots, snapshot]
+
+        try:
+            queried = query_trace_page(
+                lines,
+                task=task,
+                kind=kind,
+                q=q,
+                order=order,
+                limit=page_limit,
+                before_seq=before_seq,
+                after_seq=after_seq,
+                before_cursor=before_cursor,
+                after_cursor=after_cursor,
+                anchor_epoch=None if (paged or anchor_not_covered) else target_epoch,
+            )
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+
+        anchor_payload = queried["anchor"]
+        if anchor_not_covered and target_epoch is not None:
+            anchor_payload = {
+                "target_ts": trace_epoch_iso(target_epoch),
+                "matched": False,
+                "match_mode": "not_covered",
+                "matched_seq": None,
+                "matched_index": None,
+                "matched_ts": None,
+                "delta_sec": None,
+                "source_reason": "no_source_covers_target",
+            }
+        elif anchor_payload is not None:
+            anchor_payload = {**anchor_payload, "source_reason": anchor_source_reason or "explicit_source"}
+
+        entries = queried["entries"]
         if format == "text":
             return PlainTextResponse(format_trace_text({"core_id": core_id, "node_id": node_id, "source": chosen_source,
                 "online": online, "node_running": node_running, "capability_supported": supported,
@@ -347,7 +501,8 @@ def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable
                 media_type="text/plain; charset=utf-8")
         return {"core_id": core_id, "node_id": node_id, "source": chosen_source, "online": online,
                 "node_running": node_running, "capability_supported": supported, "snapshot": snapshot,
-                "entries": entries, "stats": {"total_lines": len(lines), "returned_lines": len(entries),
+                "entries": entries, "page": queried["page"], "anchor": anchor_payload, "stats": {"total_lines": len(lines),
+                **queried["stats"],
                 "truncated": bool(snapshot.get("truncated")) if snapshot else live_truncated,
                 "bytes": sum(len(line.encode("utf-8")) for line in lines)},
                 "snapshots": snapshots,

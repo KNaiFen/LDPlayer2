@@ -14,12 +14,13 @@ from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
 
-from backend import api
+from backend import api, timeline_queries
+from ldplayer2_core import remote_commands
 from ldplayer2_core.config import load_raw_config, parse_config
 from ldplayer2_core.metrics import DailyMetricsStore
 from ldplayer2_core.operational_events import OperationalEventStore
 from ldplayer2_core.task_center import TaskCenter
-from tests.helpers import FakeCommands, auth_headers, make_config
+from tests.helpers import FakeCommands, auth_headers, make_config, preview_jpeg, preview_png
 
 
 def _ms(value: datetime) -> int:
@@ -54,6 +55,127 @@ def _record_detection(
 
 
 class TimelineEventsApiTests(unittest.TestCase):
+    def test_preview_history_attaches_events_to_event_images_only(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            config = make_config(str(root / "metrics.sqlite3"))
+            task_center = TaskCenter(commands=FakeCommands(config), config=config)
+            store = OperationalEventStore(root / "operational.sqlite3", retention=100)
+            with patch.object(remote_commands, "PROJECT_ROOT", root):
+                registry = remote_commands.RemoteCoreRegistry(config=config)
+
+            base = datetime.now().replace(microsecond=0) - timedelta(minutes=5)
+            times = [base + timedelta(seconds=30 * index) for index in range(5)]
+            expected_events = {}
+            for index, result, kind, label, action in (
+                (1, "reboot", "reboot", "重启", "reboot"),
+                (3, "quit_success", "stop_success", "停止", "quit_success"),
+            ):
+                # A different time and an explicit offset force timestamp matching against the naive preview time.
+                when = (times[index] + timedelta(seconds=3)).astimezone()
+                screenshot_name = f"1_{result}"
+                _record_detection(task_center.metrics, result=result, when=when, screenshot_name=screenshot_name)
+                expected_events[index] = {
+                    "label": label,
+                    "timeline_kind": kind,
+                    "created_at": when.isoformat(),
+                    "summary": f"卡死检测：{label} · 规则 timeline_rule · 动作 {action}",
+                    "screenshot_name": screenshot_name,
+                    "rule_id": "timeline_rule",
+                }
+
+            async def save_previews():
+                for index, captured_at in enumerate(times):
+                    is_event = index in expected_events
+                    await registry.save_preview(
+                        "default", 1, preview_png(index) if is_event else preview_jpeg(index),
+                        content_type="image/png" if is_event else "image/jpeg",
+                        captured_at=captured_at, event_preview=is_event,
+                    )
+
+            asyncio.run(save_previews())
+            with (
+                patch.object(api, "config", config),
+                patch.object(api, "task_center", task_center),
+                patch.object(api, "core_registry", registry),
+                patch.object(api, "operational_events", store),
+                TestClient(api.app) as client,
+            ):
+                headers = auth_headers(client)
+                url = "/cores/default/nodes/1/preview/history"
+
+                def read_history(suffix="", **params):
+                    response = client.get(url + suffix, headers=headers, params=params)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    return response.json()
+
+                def assert_preview(item, index):
+                    self.assertEqual(item["captured_at"], times[index].isoformat())
+                    self.assertIs(item["event_preview"], index in expected_events)
+                    if index in expected_events:
+                        expected = expected_events[index]
+                        self.assertIn("event", item)
+                        self.assertEqual({key: item["event"][key] for key in expected}, expected)
+                    else:
+                        self.assertNotIn("event", item)
+
+                legacy = read_history()["items"]
+                self.assertEqual(len(legacy), len(times))
+                by_time = {item["captured_at"]: item for item in legacy}
+                ids = []
+                for index, captured_at in enumerate(times):
+                    item = by_time[captured_at.isoformat()]
+                    assert_preview(item, index)
+                    ids.append(item["id"])
+
+                window = {"start_ms": _ms(times[0]), "end_ms": _ms(times[-1])}
+                page = read_history(**window, limit=2)
+                for start, end in ((0, 2), (2, 4), (4, 5)):
+                    self.assertEqual([item["id"] for item in page["items"]], ids[start:end])
+                    for index, item in enumerate(page["items"], start):
+                        assert_preview(item, index)
+                    if end < len(times):
+                        self.assertTrue(page["next_cursor"])
+                        page = read_history(**window, limit=2, cursor=page["next_cursor"])
+                self.assertIsNone(page["next_cursor"])
+
+                summary = read_history("/summary", **window, bucket_count=5)
+                for key, indices in (("regular_item", (0, 2, 4)), ("event_item", (1, 3))):
+                    items = [bucket[key] for bucket in summary["buckets"] if bucket[key] is not None]
+                    self.assertEqual([item["id"] for item in items], [ids[index] for index in indices])
+                    for item, index in zip(items, indices):
+                        assert_preview(item, index)
+
+                for index, image_id in enumerate(ids):
+                    with self.subTest(index=index):
+                        assert_preview(read_history("/nearest", target_ms=_ms(times[index]))["item"], index)
+                        context = read_history(f"/{image_id}/context")
+                        assert_preview(context["item"], index)
+                        if index > 0:
+                            assert_preview(context["previous"], index - 1)
+                        if index < len(times) - 1:
+                            assert_preview(context["next"], index + 1)
+
+                with (
+                    patch.object(timeline_queries.TimelineQueries, "_timeline_events_for_node") as event_query,
+                    patch.object(timeline_queries.TimelineQueries, "_timeline_page_snapshot") as event_snapshot,
+                ):
+                    regular = read_history(**window, event_preview=False)["items"]
+                    self.assertEqual([item["id"] for item in regular], [ids[0], ids[2], ids[4]])
+                    for item, index in zip(regular, (0, 2, 4)):
+                        assert_preview(item, index)
+                    middle_ms = _ms(times[2])
+                    bucket, = read_history("/summary", start_ms=middle_ms - 1, end_ms=middle_ms + 1,
+                                           bucket_count=1)["buckets"]
+                    self.assertIsNone(bucket["event_item"])
+                    assert_preview(bucket["regular_item"], 2)
+                    assert_preview(read_history("/nearest", target_ms=middle_ms, event_preview=False)["item"], 2)
+                    context = read_history(f"/{ids[2]}/context", event_preview=False)
+                    for key, index in (("previous", 0), ("item", 2), ("next", 4)):
+                        assert_preview(context[key], index)
+                    event_query.assert_not_called()
+                    event_snapshot.assert_not_called()
+
     def test_summary_and_cursor_page_merge_only_timeline_events(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             config = make_config(str(Path(temp_dir) / "metrics.sqlite3"))

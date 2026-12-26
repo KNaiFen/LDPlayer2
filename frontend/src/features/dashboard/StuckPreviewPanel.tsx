@@ -432,6 +432,19 @@ function StuckPreviewTraceModal({
   nodeName: string;
   onClose: () => void;
 }) {
+  const anchorNonceRef = useRef<{ eventId: string; nonce: number }>({ eventId: "", nonce: 0 });
+  const anchorRequest = useMemo(() => {
+    if (anchorNonceRef.current.eventId !== event.id) {
+      anchorNonceRef.current = { eventId: event.id, nonce: anchorNonceRef.current.nonce + 1 };
+    }
+    return {
+      targetTs: event.created_at,
+      screenshotName: event.screenshot_name ?? null,
+      label: event.matched_rule_id || event.label,
+      nonce: anchorNonceRef.current.nonce,
+    };
+  }, [event.created_at, event.id, event.label, event.matched_rule_id, event.screenshot_name]);
+
   if (!event.trace_snapshot_id) return null;
   return createPortal(
     <ModalShell
@@ -467,6 +480,7 @@ function StuckPreviewTraceModal({
         lockedSnapshotId={event.trace_snapshot_id}
         hideLockedMeta
         variant="modal"
+        anchorRequest={anchorRequest}
       />
     </ModalShell>,
     document.body,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -38,6 +39,185 @@ def _parse_time(value: Any) -> datetime | None:
     except (TypeError, ValueError):
         return None
     return parsed.astimezone()
+
+
+def parse_timestamp_epoch(value: Any) -> float | None:
+    if type(value) not in (str, int, float):
+        return None
+    if isinstance(value, str):
+        value = value.strip()
+    try:
+        try:
+            epoch = float(value)
+        except ValueError:
+            epoch = datetime.fromisoformat(value).timestamp()
+        else:
+            if not math.isfinite(epoch):
+                return None
+            if abs(epoch) > 1e12:
+                epoch /= 1000.0
+        datetime.fromtimestamp(epoch).astimezone()
+    except (OverflowError, OSError, ValueError):
+        return None
+    return epoch
+
+
+def trace_epoch_iso(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch).astimezone().isoformat()
+
+
+def _trace_entries(lines: Iterable[str]) -> Iterable[tuple[int, dict[str, Any]]]:
+    for idx, raw in enumerate(lines):
+        try:
+            item = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(item, dict):
+            yield idx, item
+
+
+def summarize_lines_time_range(lines: Iterable[str]) -> tuple[float, float] | None:
+    epochs = [ts for _, item in _trace_entries(lines) if (ts := parse_timestamp_epoch(item.get("ts"))) is not None]
+    return (min(epochs), max(epochs)) if epochs else None
+
+
+_TRACE_CATEGORIES = {
+    "input": {"click", "swipe"}, "color": {"color"}, "wait": {"wait"},
+    "guard": {"guard"}, "meta": {"run", "task", "wait_phase", "hud", "toast"},
+}
+_TRACE_LABELS = {"click": "点击", "swipe": "滑动", "color": "识色", "wait": "等待",
+                 "guard": "兜底", "hud": "HUD", "toast": "提示", "run": "运行",
+                 "task": "任务", "wait_phase": "阶段"}
+
+
+def _split_trace_kinds(value: str) -> list[str]:
+    return [part for raw in value.split(",") if (part := raw.strip())]
+
+
+def _trace_search_text(entry: dict[str, Any], kinds: list[str]) -> str:
+    parts = [str(entry[key]) for key in ("t", "seq", "task", "k", "ev", "trigger", "status",
+             "reason", "text", "src", "file", "line", "dir", "id", "name", "tag", "detail")
+             if entry.get(key) is not None]
+    parts.extend(f"#{entry[key]}" for key in ("seq", "id") if entry.get(key) is not None)
+    parts.append("/".join(_TRACE_LABELS.get(kind, kind) for kind in kinds))
+    if "color" in kinds and type(entry.get("hit")) is bool:
+        parts.append("HIT" if entry["hit"] else "MISS")
+    if entry.get("file") is not None and entry.get("line") is not None:
+        parts.append(f"{entry['file']}:{entry['line']}")
+    if entry.get("x") is not None and entry.get("y") is not None:
+        parts.extend((f"({entry['x']},{entry['y']})", f"({entry['x']}, {entry['y']})"))
+    return " ".join(parts).casefold()
+
+
+def parse_trace_cursor(cursor: str | None, seq: int | None = None) -> tuple[str, int] | None:
+    if cursor is None:
+        return ("seq", seq) if seq is not None else None
+    match = re.fullmatch(r"(seq|idx):(-?[0-9]+)", cursor)
+    if not match:
+        raise ValueError("游标格式无效")
+    return match.group(1), int(match.group(2))
+
+
+def query_trace_page(lines: Iterable[str], *, task: str | None = None, kind: str | None = None,
+                     q: str | None = None, order: str = "desc", limit: int = 500,
+                     before_seq: int | None = None, after_seq: int | None = None,
+                     before_cursor: str | None = None, after_cursor: str | None = None,
+                     anchor_epoch: float | None = None) -> dict[str, Any]:
+    before = parse_trace_cursor(before_cursor, before_seq)
+    after = parse_trace_cursor(after_cursor, after_seq)
+    if before is not None and after is not None:
+        raise ValueError("before 与 after 不能同时使用")
+
+    wanted_task = task.strip() if task is not None else None
+    wanted_kinds = _split_trace_kinds(kind) if kind is not None else None
+    needle = (q or "").strip().casefold()
+    counts = {"all": 0, **dict.fromkeys(_TRACE_CATEGORIES, 0)}
+    tasks: dict[str, None] = {}
+    epochs: list[float] = []
+    filtered: list[tuple[int, dict[str, Any], float | None]] = []
+    for idx, item in _trace_entries(lines):
+        value = str(item.get("task") or "").strip()
+        kinds = _split_trace_kinds(str(item.get("k", "")))
+        epoch = parse_timestamp_epoch(item.get("ts"))
+        if epoch is not None:
+            epochs.append(epoch)
+        if value:
+            tasks.pop(value, None)
+            tasks[value] = None
+        counts["all"] += 1
+        for name, allowed in _TRACE_CATEGORIES.items():
+            if not allowed.isdisjoint(kinds):
+                counts[name] += 1
+        if ((wanted_task is None or value == wanted_task)
+                and (wanted_kinds is None or not set(kinds).isdisjoint(wanted_kinds))
+                and (not needle or needle in _trace_search_text(item, kinds))):
+            filtered.append((idx, item, epoch))
+
+    total = len(filtered)
+    start, end = max(0, total - limit), total
+    anchor = None
+    if cursor := before or after:
+        cursor_kind, number = cursor
+        eligible = []
+        for pos, (idx, item, _) in enumerate(filtered):
+            value = idx if cursor_kind == "idx" else item.get("seq")
+            if type(value) is int and (value < number if before else value > number):
+                eligible.append(pos)
+        positions = eligible[-limit:] if before else eligible[:limit]
+        start = positions[0] if positions else (0 if before else total)
+        end = positions[-1] + 1 if positions else start
+        window = [filtered[pos] for pos in positions]
+    else:
+        if anchor_epoch is not None:
+            anchor = {"target_ts": trace_epoch_iso(anchor_epoch), "matched": False, "match_mode": "out_of_range",
+                      "matched_seq": None, "matched_index": None, "matched_ts": None, "delta_sec": None}
+            timed = ((pos, stamp) for pos, (_, _, stamp) in enumerate(filtered) if stamp is not None)
+            nearest = min(timed, key=lambda pair: (not 0 <= anchor_epoch - pair[1] <= 5,
+                                                   abs(pair[1] - anchor_epoch), -pair[0]), default=None)
+            if nearest is not None:
+                pos, stamp = nearest
+                delta = round(stamp - anchor_epoch, 1)
+                if abs(delta) <= 300:
+                    end = min(total, pos + 1 + min(25, limit // 10))
+                    start = max(0, end - limit)
+                    seq = filtered[pos][1].get("seq")
+                    anchor.update(matched=True, match_mode="exact" if abs(delta) <= 15 else "nearby",
+                                  matched_seq=seq if type(seq) is int else None,
+                                  matched_index=end - pos - 1 if order == "desc" else pos - start,
+                                  matched_ts=trace_epoch_iso(stamp), delta_sec=delta)
+                else:
+                    anchor["delta_sec"] = delta
+        window = filtered[start:end]
+
+    seqs = [item.get("seq") for _, item, _ in filtered]
+    # Positional cursors keep mixed and reset sequences traversable without gaps.
+    use_seq = all(type(seq) is int for seq in seqs) and all(a < b for a, b in zip(seqs, seqs[1:]))
+    first_seq = last_seq = first_cursor = last_cursor = None
+    if window:
+        first_idx, first_item, _ = window[0]
+        last_idx, last_item, _ = window[-1]
+        if use_seq:
+            first_seq, last_seq = first_item["seq"], last_item["seq"]
+            first_cursor, last_cursor = f"seq:{first_seq}", f"seq:{last_seq}"
+        else:
+            first_cursor, last_cursor = f"idx:{first_idx}", f"idx:{last_idx}"
+    entries = [item for _, item, _ in window]
+    if order == "desc":
+        entries.reverse()
+    return {
+        "entries": entries,
+        "page": {"order": order, "limit": limit, "has_more": start > 0, "has_newer": end < total,
+                 "newer_count": total - end,
+                 "next_before_seq": first_seq if start > 0 else None,
+                 "next_before_cursor": first_cursor if start > 0 else None,
+                 "next_after_seq": last_seq if end < total else None,
+                 "next_after_cursor": last_cursor if end < total else None},
+        "stats": {"valid_lines": counts["all"], "filtered_total": total, "returned_lines": len(entries),
+                  "first_ts": trace_epoch_iso(min(epochs)) if epochs else None,
+                  "last_ts": trace_epoch_iso(max(epochs)) if epochs else None,
+                  "tasks": list(reversed(tasks)), "category_counts": counts},
+        "anchor": anchor,
+    }
 
 
 def parse_trace_lines(lines: Iterable[str], task: str | None = None, kind: str | None = None,
@@ -312,6 +492,36 @@ class ScriptTraceStore:
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         rows = self._rows(f"{where} ORDER BY captured_at_ts DESC, snapshot_id DESC LIMIT ?", tuple(params) + (max(1, int(limit)),))
         return [public_snapshot_meta(row) for row in rows]
+
+    def find_candidate_snapshots_for_anchor(self, core_id: str, node_id: int, target_ts: float,
+                                            screenshot_name: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
+        core_id, node_id, _ = self._validate_ids(core_id, node_id)
+        cap = max(1, int(limit))
+        results: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        if screenshot_name:
+            exact_rows = self._rows(
+                "WHERE core_id=? AND node_id=? AND screenshot_name=? ORDER BY abs(captured_at_ts-?) ASC LIMIT ?",
+                (core_id, node_id, screenshot_name, float(target_ts), cap),
+            )
+            for row in exact_rows:
+                meta = public_snapshot_meta(row)
+                if meta and meta["snapshot_id"] not in seen:
+                    seen.add(meta["snapshot_id"])
+                    results.append(meta)
+        if len(results) < cap:
+            range_rows = self._rows(
+                "WHERE core_id=? AND node_id=? AND captured_at_ts BETWEEN ? AND ? ORDER BY abs(captured_at_ts-?) ASC LIMIT ?",
+                (core_id, node_id, float(target_ts) - 120, float(target_ts) + 7200, float(target_ts), cap),
+            )
+            for row in range_rows:
+                meta = public_snapshot_meta(row)
+                if meta and meta["snapshot_id"] not in seen:
+                    seen.add(meta["snapshot_id"])
+                    results.append(meta)
+                    if len(results) >= cap:
+                        break
+        return results
 
     def _prune_category(self, category: str, retention_days: int, max_mb: int) -> None:
         cutoff = datetime.now().timestamp() - timedelta(days=max(1, retention_days)).total_seconds()

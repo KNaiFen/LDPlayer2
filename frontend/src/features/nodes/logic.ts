@@ -155,6 +155,7 @@ const PRECISION_TIMELINE_LONG_HALF_WINDOW_MS = 30 * 60 * 1000;
 export const TIMELINE_BUCKET_MIN_COUNT = 64;
 export const TIMELINE_BUCKET_MAX_COUNT = 1024;
 export const TIMELINE_BUCKET_TARGET_WIDTH_PX = 3;
+export const EVENT_SCREENSHOT_MAGNET_RADIUS_PX = 7;
 export const SCREENSHOT_THUMBNAIL_CACHE_LIMIT = 64;
 export const NODE_ACTION_CONFIRMATION: Record<NodeAction, { title: string; body: string; confirmText: string }> = {
   launch: {
@@ -1084,12 +1085,185 @@ export function historyEventClass(kind: string | null): string {
   return "event-other";
 }
 
+export type ResolvedScreenshotEventInfo = {
+  isEventPreview: boolean;
+  label: string;
+  timelineKind: string | null;
+  createdAt: string | null;
+  summary: string;
+  screenshotName: string | null;
+  ruleId: string | null;
+};
+
+function timelineKindLabel(timelineKind: string | null, fallbackLabel: string): string {
+  if (timelineKind === "launch") return "启动";
+  if (timelineKind === "stop_success") return "停止";
+  if (timelineKind === "timeout_stop") return "超时";
+  if (timelineKind === "reboot") return "卡死重启";
+  return fallbackLabel;
+}
+
 export function nodeTimelinePointLabel(event: NodeTimelineEvent): string {
-  if (event.timeline_kind === "launch") return "启动";
-  if (event.timeline_kind === "stop_success") return "停止";
-  if (event.timeline_kind === "timeout_stop") return "超时";
-  if (event.timeline_kind === "reboot") return "卡死重启";
-  return event.label;
+  return timelineKindLabel(event.timeline_kind, event.label);
+}
+
+export function resolveScreenshotEventInfo(
+  item: ScreenshotHistoryItem,
+  fallbackEvents: readonly NodeTimelineEvent[] = [],
+  explicitEvent: NodeTimelineEvent | null = null,
+): ResolvedScreenshotEventInfo {
+  if (explicitEvent) {
+    return {
+      isEventPreview: true,
+      label: nodeTimelinePointLabel(explicitEvent) || explicitEvent.label || "",
+      timelineKind: explicitEvent.timeline_kind ?? null,
+      createdAt: explicitEvent.created_at || null,
+      summary: nodeTimelineEventDisplayText(explicitEvent),
+      screenshotName: payloadString(explicitEvent.payload, "screenshot_name") || null,
+      ruleId: payloadString(explicitEvent.payload, "rule_id") || payloadString(explicitEvent.payload, "matched_rule_id") || null,
+    };
+  }
+  if (item.event) {
+    const label = timelineKindLabel(item.event.timeline_kind ?? null, item.event.label?.trim() || "");
+    return {
+      isEventPreview: true,
+      label,
+      timelineKind: item.event.timeline_kind ?? null,
+      createdAt: item.event.created_at || null,
+      summary: item.event.summary?.trim() || "",
+      screenshotName: item.event.screenshot_name ?? null,
+      ruleId: item.event.rule_id ?? null,
+    };
+  }
+  if (item.event_preview === true) {
+    const matched = matchFallbackTimelineEventForItem(item, fallbackEvents);
+    if (matched) {
+      return {
+        isEventPreview: true,
+        label: nodeTimelinePointLabel(matched) || matched.label || "",
+        timelineKind: matched.timeline_kind ?? null,
+        createdAt: matched.created_at || null,
+        summary: nodeTimelineEventDisplayText(matched),
+        screenshotName: payloadString(matched.payload, "screenshot_name") || null,
+        ruleId: payloadString(matched.payload, "rule_id") || payloadString(matched.payload, "matched_rule_id") || null,
+      };
+    }
+    return {
+      isEventPreview: true,
+      label: "",
+      timelineKind: null,
+      createdAt: null,
+      summary: "",
+      screenshotName: null,
+      ruleId: null,
+    };
+  }
+  return {
+    isEventPreview: false,
+    label: "",
+    timelineKind: null,
+    createdAt: null,
+    summary: "",
+    screenshotName: null,
+    ruleId: null,
+  };
+}
+
+function matchFallbackTimelineEventForItem(
+  item: ScreenshotHistoryItem,
+  events: readonly NodeTimelineEvent[],
+): NodeTimelineEvent | null {
+  if (events.length === 0) return null;
+  const normalizedItemId = item.id.replace(/\.(?:jpg|png)$/i, "");
+  for (const event of events) {
+    if (payloadBoolean(event.payload, "preview_uploaded") === false) continue;
+    const screenshotId = timelineEventScreenshotId(event);
+    if (screenshotId && (screenshotId === item.id || screenshotId === normalizedItemId)) return event;
+    const screenshotName = payloadString(event.payload, "screenshot_name");
+    if (screenshotName) {
+      const normalizedName = screenshotName.replace(/\.(?:jpg|png)$/i, "");
+      if (screenshotName === item.id || normalizedName === normalizedItemId) return event;
+    }
+  }
+  const toleranceMs = 5 * 60 * 1000;
+  let exactMatch: NodeTimelineEvent | null = null;
+  let nearest: NodeTimelineEvent | null = null;
+  let bestDistance = Infinity;
+  for (const event of events) {
+    if (payloadBoolean(event.payload, "preview_uploaded") === false) continue;
+    const capturedAt = payloadString(event.payload, "screenshot_captured_at");
+    if (capturedAt) {
+      const capturedMs = new Date(capturedAt).getTime();
+      if (Number.isFinite(capturedMs) && capturedMs === item.captured_at_ms) {
+        exactMatch = event;
+        break;
+      }
+    }
+    const targetMs = new Date(capturedAt || event.created_at).getTime();
+    if (!Number.isFinite(targetMs)) continue;
+    const distance = Math.abs(targetMs - item.captured_at_ms);
+    if (distance <= toleranceMs && distance < bestDistance) {
+      bestDistance = distance;
+      nearest = event;
+    }
+  }
+  return exactMatch ?? nearest;
+}
+
+export function selectUpperTimelineScreenshot(options: {
+  clientX: number;
+  trackRect: Pick<DOMRect, "left" | "width">;
+  windowStartMs: number;
+  windowEndMs: number;
+  buckets: readonly TimelineScreenshotVisualBucket[];
+  targetIndex: TimelineSelectionIndex;
+  magnetRadiusPx?: number;
+}): ScreenshotHistoryItem | null {
+  const {
+    clientX,
+    trackRect,
+    windowStartMs,
+    windowEndMs,
+    buckets,
+    targetIndex,
+    magnetRadiusPx = EVENT_SCREENSHOT_MAGNET_RADIUS_PX,
+  } = options;
+  if (trackRect.width <= 0 || windowEndMs <= windowStartMs) return null;
+  const targetMs = timelineTimeFromClientX(clientX, trackRect.left, trackRect.width, windowStartMs, windowEndMs);
+  const clampedX = clamp(clientX, trackRect.left, trackRect.left + trackRect.width);
+
+  let bestEventItem: ScreenshotHistoryItem | null = null;
+  let bestPixelDistance = Infinity;
+  let bestTimeDistance = Infinity;
+  for (const bucket of buckets) {
+    if (bucket.eventPreviewCount <= 0 || !bucket.eventItem) continue;
+    const eventItem = bucket.eventItem;
+    const eventRatio = screenshotHistoryPosition(eventItem, windowStartMs, windowEndMs) / 100;
+    const eventX = trackRect.left + eventRatio * trackRect.width;
+    const pixelDistance = Math.abs(eventX - clampedX);
+    if (pixelDistance > magnetRadiusPx) continue;
+    const timeDistance = Math.abs(eventItem.captured_at_ms - targetMs);
+    if (
+      pixelDistance < bestPixelDistance
+      || (pixelDistance === bestPixelDistance && timeDistance < bestTimeDistance)
+      || (
+        pixelDistance === bestPixelDistance
+        && timeDistance === bestTimeDistance
+        && bestEventItem !== null
+        && eventItem.id.localeCompare(bestEventItem.id) < 0
+      )
+    ) {
+      bestPixelDistance = pixelDistance;
+      bestTimeDistance = timeDistance;
+      bestEventItem = eventItem;
+    }
+  }
+  if (bestEventItem) return bestEventItem;
+
+  const target = targetIndex.screenshots.length > 0
+    ? nearestTimelineSelectionTargetFromIndex(targetIndex, targetMs, "screenshot")
+    : null;
+  return target?.kind === "screenshot" ? target.item : null;
 }
 
 export function formatTimelineEventDailyOccurrence(event: NodeTimelineEvent, now = new Date()): string {

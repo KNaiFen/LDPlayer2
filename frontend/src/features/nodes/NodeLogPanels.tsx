@@ -1,4 +1,5 @@
 import React from "react";
+import { Crosshair } from "lucide-react";
 import type { DetectionEvent, NodeActionImpact, NodeTimelineEvent } from "../../types";
 import { formatDateTime } from "../../utils";
 import {
@@ -10,8 +11,15 @@ import {
   nodeEventSourceText,
   nodeTimelineEventDisplayText,
   nodeTimelineKindText,
+  payloadString,
 } from "../events/formatters";
 import { handleNodeLogScroll, impactText } from "./logic";
+
+export type LocateScriptTraceHandler = (target: {
+  targetTs: string;
+  screenshotName?: string | null;
+  label?: string;
+}) => void;
 
 export function NodeEventsPanel({
   events,
@@ -19,6 +27,7 @@ export function NodeEventsPanel({
   hasMore,
   loadingMore,
   onLoadMore,
+  onLocateScriptTrace,
   liveUpdates = false,
   privacyMode = false,
 }: {
@@ -27,6 +36,7 @@ export function NodeEventsPanel({
   hasMore: boolean;
   loadingMore: boolean;
   onLoadMore: () => void;
+  onLocateScriptTrace?: LocateScriptTraceHandler;
   liveUpdates?: boolean;
   privacyMode?: boolean;
 }) {
@@ -44,11 +54,28 @@ export function NodeEventsPanel({
         <div className="node-log-scroll node-events-list" onScroll={(event) => handleNodeLogScroll(event, onLoadMore)}>
           {events.map((event) => {
             const screenshotText = nodeEventScreenshotText(event);
+            const screenshotName = payloadString(event.payload, "screenshot_name");
             return (
               <div className={`node-event-row ${event.severity}`} key={event.id}>
                 <div className="node-event-top">
                   <strong className="mono tabular-nums">{formatDateTime(event.created_at)}</strong>
-                  <span>{nodeEventSourceText(event.source)} · {event.label}</span>
+                  <div className="node-event-top-right">
+                    <span className="node-event-badge">{nodeEventSourceText(event.source)} · {event.label}</span>
+                    {onLocateScriptTrace && (
+                      <button
+                        className="node-log-locate-btn"
+                        type="button"
+                        onClick={() => onLocateScriptTrace({
+                          targetTs: event.created_at,
+                          screenshotName: screenshotName || null,
+                          label: `${nodeEventSourceText(event.source)} · ${event.label}`,
+                        })}
+                      >
+                        <Crosshair size={12} aria-hidden="true" />
+                        <span>定位脚本日志</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <div className="node-event-meta">
                   <span>{nodeEventKindText(event.kind)}</span>
@@ -77,12 +104,14 @@ export function DetectionLogPanel({
   hasMore,
   loadingMore,
   onLoadMore,
+  onLocateScriptTrace,
 }: {
   events: DetectionEvent[];
   error: string;
   hasMore: boolean;
   loadingMore: boolean;
   onLoadMore: () => void;
+  onLocateScriptTrace?: LocateScriptTraceHandler;
 }) {
   return (
     <section className="node-log-panel detection-log-panel">
@@ -98,7 +127,23 @@ export function DetectionLogPanel({
         <div className="node-log-scroll detection-log-list tabular-nums" onScroll={(event) => handleNodeLogScroll(event, onLoadMore)}>
           {events.map((event) => (
             <div className="detection-log-row" key={event.id}>
-              <strong>{formatDateTime(event.created_at)} · {detectionResultText(event.result)}</strong>
+              <div className="detection-log-top">
+                <strong className="mono tabular-nums">{formatDateTime(event.created_at)} · {detectionResultText(event.result)}</strong>
+                {onLocateScriptTrace && (
+                  <button
+                    className="node-log-locate-btn"
+                    type="button"
+                    onClick={() => onLocateScriptTrace({
+                      targetTs: event.created_at,
+                      screenshotName: event.screenshot_name ?? null,
+                      label: event.matched_rule_id || detectionResultText(event.result),
+                    })}
+                  >
+                    <Crosshair size={12} aria-hidden="true" />
+                    <span>定位脚本日志</span>
+                  </button>
+                )}
+              </div>
               <span>截图 {event.screenshot_name ?? "无"} · 上一张 {event.previous_screenshot_name ?? "无"}</span>
               <span>规则 {event.matched_rule_id ?? "未命中"} · 动作 {event.matched_action ? impactActionLabel(event.matched_action) : "无"}</span>
               <span>警告分 {event.warning_before ?? 0} → {event.warning_after ?? 0} · {detectionFlagsText(event)}</span>

@@ -21,6 +21,7 @@
   .settings-savebar-dot.dirty,
   .icon-button.is-refreshing svg,
   .script-trace-action-btn .is-spinning,
+  .script-trace-spinner,
   .script-trace-skeleton-row span {
     animation: none !important;
   }
@@ -48,6 +49,10 @@
   .stuck-preview-tile:not(:disabled):hover,
   .stuck-preview-trace-btn:active,
   .script-trace-action-btn:active,
+  .script-trace-inline-btn:active,
+  .node-log-locate-btn:active,
+  .history-lightbox-trace-btn:active,
+  .history-event-detail-locate-btn:active,
   .proxy-source-revoke-btn:not(:disabled):active,
   .emulator-seg-option:active,
   .boot-flow-hash-pill:active {
@@ -431,7 +436,18 @@
   .node-event-top {
     flex-direction: column;
     align-items: flex-start;
-    gap: 4px;
+    gap: 5px;
+  }
+
+  .node-event-top-right {
+    width: 100%;
+    justify-content: flex-start;
+  }
+
+  .detection-log-top {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 5px;
   }
 
   /* Screenshot History Panel mobile (clean wrap, full-width non-clipped popovers) */
@@ -492,8 +508,14 @@
     min-height: 220px;
   }
 
+  .history-timeline {
+    padding-top: 118px;
+    padding-bottom: 24px;
+  }
+
   .history-expanded-dialog .history-timeline {
-    padding-top: 104px;
+    padding-top: 118px;
+    padding-bottom: 24px;
   }
 
   .history-expanded-dialog .history-event-bubble {
@@ -582,13 +604,63 @@
     order: -1;
   }
 
-  .stuck-preview-lightbox .history-lightbox-header {
+  .stuck-preview-lightbox .history-lightbox-header,
+  .timeline-screenshot-lightbox .history-lightbox-header {
+    min-height: auto;
+    align-items: flex-start;
     flex-wrap: wrap;
     gap: 10px;
   }
 
   .history-lightbox-header-actions {
-    margin-left: auto;
+    width: 100%;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    margin-left: 0;
+    gap: 8px;
+  }
+
+  .history-lightbox-time-meta {
+    margin-right: auto;
+    justify-items: start;
+    text-align: left;
+    padding-right: 0;
+    border-right: 0;
+  }
+
+  .history-event-detail-strip {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .history-event-detail-main {
+    flex: 0 0 auto;
+    width: 100%;
+  }
+
+  .history-event-detail-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+
+  .script-trace-anchor-bar,
+  .script-trace-newer-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 7px;
+  }
+
+  .script-trace-anchor-copy,
+  .script-trace-newer-copy {
+    flex: 0 0 auto;
+    width: 100%;
+  }
+
+  .script-trace-anchor-actions,
+  .script-trace-newer-actions {
+    width: 100%;
+    justify-content: flex-end;
   }
 
   .script-trace-modal-backdrop {

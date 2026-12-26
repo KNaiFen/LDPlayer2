@@ -1247,12 +1247,25 @@ export type LivePreviewStatus = {
   stream_stats?: LiveStreamStats | null;
 };
 
+export interface ScreenshotHistoryEventInfo {
+  id: string;
+  created_at: string;
+  kind: string;
+  timeline_kind: string | null;
+  label: string;
+  summary: string;
+  severity: "info" | "warning" | "error" | string;
+  screenshot_name: string | null;
+  rule_id: string | null;
+}
+
 export type ScreenshotHistoryItem = {
   id: string;
   captured_at: string;
   captured_at_ms: number;
   size: number;
   event_preview?: boolean;
+  event?: ScreenshotHistoryEventInfo | null;
 };
 
 export type ScreenshotHistoryPageResponse = {
@@ -1373,6 +1386,38 @@ export interface ScriptTraceEntry {
   [key: string]: unknown;
 }
 
+export interface ScriptTracePageInfo {
+  order: "desc" | "asc";
+  limit: number;
+  has_more: boolean;
+  next_before_seq: number | null;
+  next_before_cursor: string | null;
+  has_newer: boolean;
+  newer_count: number;
+  next_after_seq: number | null;
+  next_after_cursor: string | null;
+}
+
+export interface ScriptTraceAnchorInfo {
+  target_ts: string;
+  matched: boolean;
+  match_mode: "exact" | "nearby" | "out_of_range" | "not_covered";
+  matched_seq: number | null;
+  matched_index: number | null;
+  matched_ts: string | null;
+  delta_sec: number | null;
+  source_reason: string;
+}
+
+export interface ScriptTraceCategoryCounts {
+  all: number;
+  input: number;
+  color: number;
+  wait: number;
+  guard: number;
+  meta: number;
+}
+
 export interface ScriptTraceResponse {
   core_id: string;
   node_id: number;
@@ -1387,7 +1432,15 @@ export interface ScriptTraceResponse {
     returned_lines: number;
     truncated: boolean;
     bytes: number;
+    valid_lines?: number;
+    filtered_total?: number;
+    first_ts?: string | null;
+    last_ts?: string | null;
+    tasks?: string[];
+    category_counts?: ScriptTraceCategoryCounts;
   };
+  page?: ScriptTracePageInfo;
+  anchor?: ScriptTraceAnchorInfo | null;
   snapshots: ScriptTraceSnapshotMeta[];
   warnings: string[];
 }

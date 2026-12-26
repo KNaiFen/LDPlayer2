@@ -1,4 +1,11 @@
-import type { ScriptTraceEntry, ScriptTraceResponse, ScriptTraceSnapshotMeta } from "../../types";
+import type {
+  ScriptTraceAnchorInfo,
+  ScriptTraceCategoryCounts,
+  ScriptTraceEntry,
+  ScriptTracePageInfo,
+  ScriptTraceResponse,
+  ScriptTraceSnapshotMeta,
+} from "../../types";
 
 export type ScriptTraceCategoryFilter = "all" | "input" | "color" | "wait" | "guard" | "meta";
 
@@ -17,7 +24,9 @@ export const SCRIPT_TRACE_KIND_FILTERS: readonly ScriptTraceKindFilterOption[] =
   { value: "meta", label: "任务与提示", kinds: ["run", "task", "wait_phase", "hud", "toast"] },
 ];
 
-export const SCRIPT_TRACE_DEFAULT_TAIL_LINES = 200;
+export const SCRIPT_TRACE_DEFAULT_PAGE_SIZE = 500;
+export const SCRIPT_TRACE_DEFAULT_TAIL_LINES = SCRIPT_TRACE_DEFAULT_PAGE_SIZE;
+export const SCRIPT_TRACE_SEARCH_DEBOUNCE_MS = 250;
 
 export const SCRIPT_TRACE_SLOW_WAIT_DELTA_MS = 500;
 export const SCRIPT_TRACE_SLOW_WAIT_ABS_MS = 5000;
@@ -416,11 +425,297 @@ export function formatSnapshotOptionLabel(meta: ScriptTraceSnapshotMeta): string
   return `${stamp} · ${cat} · ${reason} · ${meta.line_count} 条`;
 }
 
+export function traceEntryIdentityKey(entry: ScriptTraceEntry): string {
+  if (typeof entry.seq === "number" && Number.isFinite(entry.seq)) {
+    return `seq:${entry.seq}`;
+  }
+  return JSON.stringify([
+    entry.ts ?? "",
+    entry.t ?? "",
+    entry.dt ?? "",
+    entry.k ?? "",
+    entry.task ?? "",
+    entry.ev ?? "",
+    entry.trigger ?? "",
+    entry.status ?? "",
+    entry.reason ?? "",
+    entry.tag ?? "",
+    entry.detail ?? "",
+    entry.text ?? "",
+    entry.id ?? "",
+    entry.name ?? "",
+    entry.x ?? "",
+    entry.y ?? "",
+    entry.dir ?? "",
+    entry.dist ?? "",
+    entry.dur ?? "",
+    entry.cost ?? "",
+    entry.ms ?? "",
+    entry.act ?? "",
+    entry.hit ?? "",
+    entry.n ?? "",
+    entry.src ?? "",
+    entry.file ?? "",
+    entry.line ?? "",
+  ]);
+}
+
+function hasNumericSeq(entry: ScriptTraceEntry): entry is ScriptTraceEntry & { seq: number } {
+  return typeof entry.seq === "number" && Number.isFinite(entry.seq);
+}
+
+export function mergeScriptTraceEntries(
+  current: readonly ScriptTraceEntry[],
+  incoming: readonly ScriptTraceEntry[],
+  position: "append" | "prepend",
+  order: "desc" | "asc" = "desc",
+): { entries: ScriptTraceEntry[]; addedCount: number } {
+  const existingKeys = new Set<string>();
+  for (const entry of current) {
+    existingKeys.add(traceEntryIdentityKey(entry));
+  }
+
+  const dedupedIncoming: ScriptTraceEntry[] = [];
+  for (const entry of incoming) {
+    const key = traceEntryIdentityKey(entry);
+    if (existingKeys.has(key)) continue;
+    existingKeys.add(key);
+    dedupedIncoming.push(entry);
+  }
+
+  if (dedupedIncoming.length > 1 && dedupedIncoming.every(hasNumericSeq)) {
+    dedupedIncoming.sort((left, right) => (order === "desc" ? right.seq - left.seq : left.seq - right.seq));
+  }
+
+  if (dedupedIncoming.length === 0) {
+    return { entries: [...current], addedCount: 0 };
+  }
+
+  return {
+    entries: position === "prepend"
+      ? [...dedupedIncoming, ...current]
+      : [...current, ...dedupedIncoming],
+    addedCount: dedupedIncoming.length,
+  };
+}
+
+export function normalizeScriptTracePage(
+  response: ScriptTraceResponse,
+  fallbackOrder: "desc" | "asc" = "desc",
+): ScriptTracePageInfo {
+  if (response.page) {
+    return {
+      order: response.page.order === "asc" ? "asc" : "desc",
+      limit: Number.isFinite(response.page.limit) && response.page.limit > 0
+        ? Math.round(response.page.limit)
+        : SCRIPT_TRACE_DEFAULT_PAGE_SIZE,
+      has_more: Boolean(response.page.has_more),
+      next_before_seq: typeof response.page.next_before_seq === "number" && Number.isFinite(response.page.next_before_seq)
+        ? response.page.next_before_seq
+        : null,
+      next_before_cursor: response.page.next_before_cursor ?? null,
+      has_newer: Boolean(response.page.has_newer),
+      newer_count: typeof response.page.newer_count === "number" && Number.isFinite(response.page.newer_count)
+        ? Math.max(0, Math.round(response.page.newer_count))
+        : 0,
+      next_after_seq: typeof response.page.next_after_seq === "number" && Number.isFinite(response.page.next_after_seq)
+        ? response.page.next_after_seq
+        : null,
+      next_after_cursor: response.page.next_after_cursor ?? null,
+    };
+  }
+  return {
+    order: fallbackOrder,
+    limit: response.stats.returned_lines || response.entries.length || SCRIPT_TRACE_DEFAULT_PAGE_SIZE,
+    has_more: false,
+    next_before_seq: null,
+    next_before_cursor: null,
+    has_newer: false,
+    newer_count: 0,
+    next_after_seq: null,
+    next_after_cursor: null,
+  };
+}
+
+export function resolveScriptTraceCategoryCounts(
+  response: ScriptTraceResponse | null,
+  entries: readonly ScriptTraceEntry[],
+): ScriptTraceCategoryCounts {
+  const counts = response?.stats.category_counts;
+  if (
+    counts
+    && Number.isFinite(counts.all)
+    && Number.isFinite(counts.input)
+    && Number.isFinite(counts.color)
+    && Number.isFinite(counts.wait)
+    && Number.isFinite(counts.guard)
+    && Number.isFinite(counts.meta)
+  ) {
+    return counts;
+  }
+  return countTraceEntriesByCategory(entries);
+}
+
+export function resolveScriptTraceTasks(
+  response: ScriptTraceResponse | null,
+  entries: readonly ScriptTraceEntry[],
+): string[] {
+  const serverTasks = response?.stats.tasks;
+  if (Array.isArray(serverTasks) && serverTasks.length > 0) {
+    const seen = new Set<string>();
+    const cleaned: string[] = [];
+    for (const raw of serverTasks) {
+      if (typeof raw !== "string") continue;
+      const task = raw.trim();
+      if (!task || seen.has(task)) continue;
+      seen.add(task);
+      cleaned.push(task);
+    }
+    if (cleaned.length > 0) return cleaned;
+  }
+  return extractTraceTasks(entries);
+}
+
+export function isAnchoredTraceEntry(
+  entry: ScriptTraceEntry,
+  index: number,
+  anchor: ScriptTraceAnchorInfo | null | undefined,
+  indexOffset = 0,
+): boolean {
+  if (!anchor || !anchor.matched) return false;
+  if (typeof anchor.matched_seq === "number" && Number.isFinite(anchor.matched_seq)) {
+    return typeof entry.seq === "number" && Number.isFinite(entry.seq) && entry.seq === anchor.matched_seq;
+  }
+  if (typeof anchor.matched_index === "number" && Number.isFinite(anchor.matched_index)) {
+    return index - indexOffset === anchor.matched_index;
+  }
+  return false;
+}
+
+export function findAnchoredEntryIndex(
+  entries: readonly ScriptTraceEntry[],
+  anchor: ScriptTraceAnchorInfo | null | undefined,
+  indexOffset = 0,
+): number {
+  if (!anchor || !anchor.matched) return -1;
+  return entries.findIndex((entry, index) => isAnchoredTraceEntry(entry, index, anchor, indexOffset));
+}
+
+export function formatTraceShortTimestamp(value: string | number | null | undefined): string {
+  if (value === null || value === undefined) return "—";
+  if (typeof value === "number" && Number.isFinite(value)) {
+    const ms = value > 1e12 ? value : value * 1000;
+    const date = new Date(ms);
+    if (!Number.isNaN(date.getTime())) {
+      const hh = String(date.getHours()).padStart(2, "0");
+      const mm = String(date.getMinutes()).padStart(2, "0");
+      const ss = String(date.getSeconds()).padStart(2, "0");
+      return `${hh}:${mm}:${ss}`;
+    }
+  }
+  if (typeof value === "string") {
+    const text = value.trim();
+    if (!text) return "—";
+    const parsed = new Date(text);
+    if (!Number.isNaN(parsed.getTime())) {
+      const hh = String(parsed.getHours()).padStart(2, "0");
+      const mm = String(parsed.getMinutes()).padStart(2, "0");
+      const ss = String(parsed.getSeconds()).padStart(2, "0");
+      return `${hh}:${mm}:${ss}`;
+    }
+    const timeMatch = /T(\d{2}:\d{2}:\d{2})/.exec(text);
+    if (timeMatch) return timeMatch[1];
+    if (/^\d{2}:\d{2}:\d{2}/.test(text)) return text.slice(0, 8);
+    return text;
+  }
+  return "—";
+}
+
+export function formatAnchorDeltaLabel(deltaSec: number | null | undefined): string {
+  if (typeof deltaSec !== "number" || !Number.isFinite(deltaSec)) return "";
+  const abs = Math.abs(deltaSec);
+  if (abs <= 3) return "精确命中";
+  return `相差 ${Math.round(abs)}s`;
+}
+
+export function formatAnchorTimeRange(firstTs?: string | null, lastTs?: string | null): string {
+  const start = firstTs ? formatTraceShortTimestamp(firstTs) : "";
+  const end = lastTs ? formatTraceShortTimestamp(lastTs) : "";
+  if (start && end && start !== "—" && end !== "—") return `${start} ~ ${end}`;
+  if (start && start !== "—") return start;
+  if (end && end !== "—") return end;
+  return "未知范围";
+}
+
+export type ScriptTraceAnchorBanner = {
+  matched: boolean;
+  headline: string;
+  matchMeta: string;
+  deltaLabel: string;
+  unmatchedMessage: string;
+};
+
+export function formatAnchorBanner(
+  anchor: ScriptTraceAnchorInfo,
+  stats?: ScriptTraceResponse["stats"] | null,
+  label?: string,
+): ScriptTraceAnchorBanner {
+  const targetTime = formatTraceShortTimestamp(anchor.target_ts);
+  const displayTarget = label?.trim() || targetTime;
+  if (anchor.matched) {
+    const seqPart = typeof anchor.matched_seq === "number" && Number.isFinite(anchor.matched_seq)
+      ? `#${anchor.matched_seq}`
+      : typeof anchor.matched_index === "number" && Number.isFinite(anchor.matched_index)
+        ? `第 ${anchor.matched_index + 1} 行`
+        : "";
+    const hitTime = anchor.matched_ts ? formatTraceShortTimestamp(anchor.matched_ts) : "";
+    const matchMeta = [seqPart, hitTime && hitTime !== "—" ? hitTime : ""].filter(Boolean).join(" · ");
+    return {
+      matched: true,
+      headline: `已定位至 ${displayTarget}`,
+      matchMeta,
+      deltaLabel: formatAnchorDeltaLabel(anchor.delta_sec),
+      unmatchedMessage: "",
+    };
+  }
+  const rangeText = formatAnchorTimeRange(stats?.first_ts, stats?.last_ts);
+  return {
+    matched: false,
+    headline: `未找到覆盖 ${targetTime} 的脚本日志`,
+    matchMeta: "",
+    deltaLabel: "",
+    unmatchedMessage: `未找到覆盖 ${targetTime} 的脚本日志（当前日志范围 ${rangeText}），已展示最新日志`,
+  };
+}
+
+export function formatTraceStatsSummary(
+  loadedCount: number,
+  response: ScriptTraceResponse | null,
+  hasFilters: boolean,
+): string {
+  if (!response) return "";
+  const totalCandidate = hasFilters
+    ? (response.stats.filtered_total ?? response.stats.valid_lines ?? response.stats.total_lines)
+    : (response.stats.valid_lines ?? response.stats.total_lines);
+  const resolvedTotal = Math.max(loadedCount, Number.isFinite(totalCandidate) ? Math.max(0, Math.round(totalCandidate)) : 0);
+  const loadedText = loadedCount.toLocaleString("en-US");
+  const totalText = resolvedTotal.toLocaleString("en-US");
+  const bytesText = formatTraceBytes(response.stats.bytes);
+  if (hasFilters) {
+    return `匹配 ${loadedText} / ${totalText} 条 · ${bytesText}`;
+  }
+  return `已加载 ${loadedText} / ${totalText} 条 · ${bytesText}`;
+}
+
 export function resolveTraceEmptyState(
   response: ScriptTraceResponse | null,
   filteredCount: number,
+  hasFilters = false,
 ): { title: string; detail: string; canClearFilter: boolean } {
-  if (response && response.entries.length > 0 && filteredCount === 0) {
+  if (
+    (response && response.entries.length > 0 && filteredCount === 0)
+    || (hasFilters && response && response.source !== "none" && filteredCount === 0)
+  ) {
     return {
       title: "当前筛选条件下无匹配条目",
       detail: "调整动作类型、任务或关键字后重试。",

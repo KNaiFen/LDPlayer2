@@ -7,7 +7,9 @@ import {
   aggregateTimelineEvents,
   formatTimelineEventDailyOccurrence,
   formatTimelineTick,
+  historyEventClass,
   nodeTimelinePointLabel,
+  resolveScreenshotEventInfo,
   timelineBucketCountForWidth,
   type TimelineSelectionTarget,
 } from "./logic";
@@ -53,6 +55,12 @@ export function PrecisionTimelineOverlay({
     () => aggregateTimelineEvents(visibleEvents, startMs, endMs, precisionBucketCount),
     [visibleEvents, startMs, endMs, precisionBucketCount],
   );
+  const selectedScreenshotEventInfo = useMemo(
+    () => precisionSelection?.kind === "screenshot"
+      ? resolveScreenshotEventInfo(precisionSelection.item, visibleEvents)
+      : null,
+    [precisionSelection, visibleEvents],
+  );
 
   function positionAtTime(timeMs: number) {
     return Math.min(100, Math.max(0, ((timeMs - startMs) / Math.max(1, endMs - startMs)) * 100));
@@ -93,9 +101,18 @@ export function PrecisionTimelineOverlay({
           )}
           <div className="history-precision-preview-copy">
             <strong>
-              {precisionSelection.kind === "screenshot"
-                ? precisionSelection.item.event_preview ? "事件截图" : "时间线截图"
-                : nodeTimelinePointLabel(precisionSelection.event)}
+              {precisionSelection.kind === "screenshot" ? (
+                selectedScreenshotEventInfo?.isEventPreview ? (
+                  <span className="history-precision-event-heading">
+                    <i className={`history-event-dot ${historyEventClass(selectedScreenshotEventInfo.timelineKind)}`} aria-hidden="true" />
+                    <span>{selectedScreenshotEventInfo.label ? `事件截图 · ${selectedScreenshotEventInfo.label}` : "事件截图"}</span>
+                  </span>
+                ) : (
+                  "时间线截图"
+                )
+              ) : (
+                nodeTimelinePointLabel(precisionSelection.event)
+              )}
             </strong>
             <span>
               {formatDateTime(
@@ -104,6 +121,9 @@ export function PrecisionTimelineOverlay({
                   : precisionSelection.event.created_at,
               )}
             </span>
+            {precisionSelection.kind === "screenshot" && selectedScreenshotEventInfo?.summary && (
+              <span className="history-precision-event-summary">{selectedScreenshotEventInfo.summary}</span>
+            )}
             {precisionSelection.kind === "event" && (
               <>
                 <span>{formatTimelineEventDailyOccurrence(precisionSelection.event)}</span>
@@ -125,6 +145,8 @@ export function PrecisionTimelineOverlay({
           screenshotBuckets={precisionScreenshotBuckets}
           eventBuckets={precisionEventBuckets}
           bucketCount={precisionBucketCount}
+          windowStartMs={startMs}
+          windowEndMs={endMs}
           precision
         />
         {precisionSelection && (

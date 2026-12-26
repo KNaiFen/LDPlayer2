@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   AlertTriangle,
@@ -57,7 +57,7 @@ import { mergeDetectionEvents } from "../events/formatters";
 import { previewHealthText } from "../shared/previewHealth";
 import { maskIpsInText } from "../shared/privacy";
 import { ConfirmModal, ModalShell } from "../shared/ui";
-import { ScriptTracePanel } from "../shared/ScriptTracePanel";
+import { ScriptTracePanel, type ScriptTraceAnchorRequest } from "../shared/ScriptTracePanel";
 import {
   DETAIL_NODE_REFRESH_MS,
   DETECTION_EVENTS_PAGE_SIZE,
@@ -186,6 +186,8 @@ export function NodeModal({
   const [livePreviewOpen, setLivePreviewOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<NodeDetailTab>("overview");
   const [activeLogTab, setActiveLogTab] = useState<NodeLogSubTab>("events");
+  const [traceAnchorRequest, setTraceAnchorRequest] = useState<ScriptTraceAnchorRequest | null>(null);
+  const traceAnchorNonceRef = useRef(0);
   const [pageVisible, setPageVisible] = useState(() => (
     typeof document === "undefined" ? true : document.visibilityState === "visible"
   ));
@@ -227,6 +229,37 @@ export function NodeModal({
   const attentionToneClass = nodeState.attention_level === "critical" ? "critical" : "";
   const nodeEvents = nodeEventFeed.events;
   const totalLogCount = nodeEvents.length + detectionEvents.length;
+
+  const handleLocateScriptTrace = useCallback((target: {
+    targetTs: string;
+    screenshotName?: string | null;
+    label?: string;
+  }) => {
+    const nonce = ++traceAnchorNonceRef.current;
+    setTraceAnchorRequest({
+      targetTs: target.targetTs,
+      screenshotName: target.screenshotName ?? null,
+      label: target.label,
+      nonce,
+    });
+    setActiveTab("logs");
+    setActiveLogTab("trace");
+  }, []);
+
+  const handleClearTraceAnchor = useCallback(() => {
+    setTraceAnchorRequest(null);
+  }, []);
+
+  const handleSelectLogTab = useCallback((nextTab: NodeLogSubTab) => {
+    if (nextTab !== "trace") {
+      setTraceAnchorRequest(null);
+    }
+    setActiveLogTab(nextTab);
+  }, []);
+
+  useEffect(() => {
+    setTraceAnchorRequest(null);
+  }, [nodeState.node_key]);
 
   useEffect(() => {
     setPreviewHealthState(previewHealth);
@@ -885,6 +918,7 @@ export function NodeModal({
               active={activeTab === "overview"}
               refreshNonce={screenshotRefreshNonce}
               privacyMode={privacyMode}
+              onLocateScriptTrace={handleLocateScriptTrace}
             />
             <div className="detail-kv-groups tabular-nums">
               <section className="detail-kv-group">
@@ -1037,7 +1071,7 @@ export function NodeModal({
                 type="button"
                 role="tab"
                 aria-selected={activeLogTab === "events"}
-                onClick={() => setActiveLogTab("events")}
+                onClick={() => handleSelectLogTab("events")}
               >
                 <span>最近事件</span>
                 <em className="node-tab-badge tabular-nums">{nodeEvents.length}</em>
@@ -1047,7 +1081,7 @@ export function NodeModal({
                 type="button"
                 role="tab"
                 aria-selected={activeLogTab === "detection"}
-                onClick={() => setActiveLogTab("detection")}
+                onClick={() => handleSelectLogTab("detection")}
               >
                 <span>卡死检测日志</span>
                 <em className="node-tab-badge tabular-nums">{detectionEvents.length}</em>
@@ -1057,7 +1091,7 @@ export function NodeModal({
                 type="button"
                 role="tab"
                 aria-selected={activeLogTab === "trace"}
-                onClick={() => setActiveLogTab("trace")}
+                onClick={() => handleSelectLogTab("trace")}
               >
                 <span>脚本日志</span>
               </button>
@@ -1071,6 +1105,7 @@ export function NodeModal({
                 liveUpdates
                 privacyMode={privacyMode}
                 onLoadMore={() => void loadOlderNodeEvents()}
+                onLocateScriptTrace={handleLocateScriptTrace}
               />
             ) : activeLogTab === "detection" ? (
               <DetectionLogPanel
@@ -1079,6 +1114,7 @@ export function NodeModal({
                 hasMore={detectionEventsHasMore}
                 loadingMore={detectionEventsLoadingMore}
                 onLoadMore={() => void loadOlderDetectionEvents()}
+                onLocateScriptTrace={handleLocateScriptTrace}
               />
             ) : (
               <ScriptTracePanel
@@ -1086,6 +1122,8 @@ export function NodeModal({
                 coreId={nodeCoreId}
                 nodeId={targetNodeId}
                 variant="drawer"
+                anchorRequest={traceAnchorRequest}
+                onClearAnchor={handleClearTraceAnchor}
               />
             )}
           </div>

@@ -573,24 +573,53 @@ export function fetchDetectionEvents(
 export type ScriptTraceQuery = {
   source?: "auto" | "live" | "snapshot";
   snapshot_id?: string | null;
+  order?: "desc" | "asc";
+  limit?: number;
   tail_lines?: number;
-  max_bytes?: number;
+  before_seq?: number | null;
+  after_seq?: number | null;
+  before_cursor?: string | null;
+  after_cursor?: string | null;
+  anchor_ts?: string | null;
+  screenshot_name?: string | null;
   task?: string | null;
   kind?: string | null;
+  q?: string | null;
+  max_bytes?: number;
+  refresh?: boolean;
+  use_cache?: boolean;
 };
 
-function buildScriptTraceSearchParams(query: ScriptTraceQuery, format: "json" | "text"): URLSearchParams {
+export function buildScriptTraceSearchParams(query: ScriptTraceQuery, format: "json" | "text"): URLSearchParams {
   const params = new URLSearchParams();
   if (query.source) params.set("source", query.source);
   if (query.snapshot_id) params.set("snapshot_id", query.snapshot_id);
+  if (query.order === "desc" || query.order === "asc") params.set("order", query.order);
+  if (typeof query.limit === "number" && Number.isFinite(query.limit)) {
+    params.set("limit", String(Math.min(2000, Math.max(1, Math.round(query.limit)))));
+  }
   if (typeof query.tail_lines === "number" && Number.isFinite(query.tail_lines)) {
     params.set("tail_lines", String(Math.min(2000, Math.max(1, Math.round(query.tail_lines)))));
   }
-  if (typeof query.max_bytes === "number" && Number.isFinite(query.max_bytes)) {
-    params.set("max_bytes", String(Math.min(262144, Math.max(1024, Math.round(query.max_bytes)))));
+  if (typeof query.before_seq === "number" && Number.isFinite(query.before_seq)) {
+    params.set("before_seq", String(Math.round(query.before_seq)));
   }
+  if (typeof query.after_seq === "number" && Number.isFinite(query.after_seq)) {
+    params.set("after_seq", String(Math.round(query.after_seq)));
+  }
+  if (query.before_cursor) params.set("before_cursor", query.before_cursor);
+  if (query.after_cursor) params.set("after_cursor", query.after_cursor);
+  if (query.anchor_ts) params.set("anchor_ts", query.anchor_ts);
+  if (query.screenshot_name) params.set("screenshot_name", query.screenshot_name);
   if (query.task) params.set("task", query.task);
   if (query.kind) params.set("kind", query.kind);
+  const trimmedQuery = typeof query.q === "string" ? query.q.trim() : "";
+  if (trimmedQuery) params.set("q", trimmedQuery);
+  if (typeof query.max_bytes === "number" && Number.isFinite(query.max_bytes)) {
+    params.set("max_bytes", String(Math.min(524288, Math.max(1024, Math.round(query.max_bytes)))));
+  }
+  if (typeof query.refresh === "boolean") params.set("refresh", String(query.refresh));
+  if (typeof query.use_cache === "boolean") params.set("use_cache", String(query.use_cache));
   params.set("format", format);
   return params;
 }

@@ -262,3 +262,170 @@ test("settings logic normalizes, validates, and labels dual-category script trac
 
   assert.equal(mod.formatSettingsDiffPathLabel("console.script_trace_abnormal_retention_days"), "控制台 · 异常脚本日志保留天数");
 });
+
+test("script trace pagination defaults, query params, and desc merge/dedup", () => {
+  const api = loadTsModule("api.ts");
+  const mod = loadTsModule("features/shared/scriptTraceLogic.ts");
+
+  assert.equal(mod.SCRIPT_TRACE_DEFAULT_PAGE_SIZE, 500);
+  assert.equal(mod.SCRIPT_TRACE_DEFAULT_TAIL_LINES, 500);
+
+  const params = api.buildScriptTraceSearchParams({
+    source: "auto",
+    snapshot_id: "snap-1",
+    order: "desc",
+    limit: 500,
+    before_seq: 120,
+    after_seq: 0,
+    before_cursor: "seq:120",
+    after_cursor: "idx:0",
+    anchor_ts: "2026-12-26T16:00:00+08:00",
+    screenshot_name: "shot-1.jpg",
+    task: "AoZhan",
+    kind: "click,swipe",
+    q: "  返回主城  ",
+    max_bytes: 999999,
+    refresh: true,
+    use_cache: false,
+  }, "json");
+
+  assert.equal(params.get("source"), "auto");
+  assert.equal(params.get("snapshot_id"), "snap-1");
+  assert.equal(params.get("order"), "desc");
+  assert.equal(params.get("limit"), "500");
+  assert.equal(params.get("before_seq"), "120");
+  assert.equal(params.get("after_seq"), "0");
+  assert.equal(params.get("before_cursor"), "seq:120");
+  assert.equal(params.get("after_cursor"), "idx:0");
+  assert.equal(params.get("anchor_ts"), "2026-12-26T16:00:00+08:00");
+  assert.equal(params.get("screenshot_name"), "shot-1.jpg");
+  assert.equal(params.get("task"), "AoZhan");
+  assert.equal(params.get("kind"), "click,swipe");
+  assert.equal(params.get("q"), "返回主城");
+  assert.equal(params.get("max_bytes"), "524288");
+  assert.equal(params.get("refresh"), "true");
+  assert.equal(params.get("use_cache"), "false");
+  assert.equal(params.get("format"), "json");
+
+  const page1 = [
+    { seq: 500, t: "16:10:00", k: "click", x: 1, y: 2 },
+    { seq: 499, t: "16:09:59", k: "wait", ms: 1000, act: 1000 },
+  ];
+  const olderPage = [
+    { seq: 499, t: "16:09:59", k: "wait", ms: 1000, act: 1000 },
+    { seq: 497, t: "16:09:57", k: "click", x: 3, y: 4 },
+    { seq: 498, t: "16:09:58", k: "guard", tag: "popup", detail: "关闭" },
+  ];
+  const appended = mod.mergeScriptTraceEntries(page1, olderPage, "append", "desc");
+  assert.equal(appended.addedCount, 2);
+  assert.deepEqual(appended.entries.map((entry) => entry.seq), [500, 499, 498, 497]);
+
+  const newerPage = [
+    { seq: 501, t: "16:10:01", k: "click", x: 5, y: 6 },
+    { seq: 502, t: "16:10:02", k: "toast", text: "完成" },
+    { seq: 500, t: "16:10:00", k: "click", x: 1, y: 2 },
+  ];
+  const prepended = mod.mergeScriptTraceEntries(appended.entries, newerPage, "prepend", "desc");
+  assert.equal(prepended.addedCount, 2);
+  assert.deepEqual(prepended.entries.map((entry) => entry.seq), [502, 501, 500, 499, 498, 497]);
+
+  const noSeqCurrent = [
+    { ts: "2026-12-26T16:10:00+08:00", k: "click", x: 10, y: 20, task: "Daily" },
+  ];
+  const noSeqIncoming = [
+    { ts: "2026-12-26T16:10:00+08:00", k: "click", x: 10, y: 20, task: "Daily" },
+    { ts: "2026-12-26T16:09:59+08:00", k: "click", x: 30, y: 40, task: "Daily" },
+  ];
+  const noSeqMerged = mod.mergeScriptTraceEntries(noSeqCurrent, noSeqIncoming, "append", "desc");
+  assert.equal(noSeqMerged.addedCount, 1);
+  assert.equal(noSeqMerged.entries.length, 2);
+});
+
+test("script trace anchor matching, banner formatting, stats summary, and legacy fallback", () => {
+  const mod = loadTsModule("features/shared/scriptTraceLogic.ts");
+  const entries = [
+    { seq: 502, t: "16:10:02", task: "Daily", k: "click", x: 1, y: 2 },
+    { seq: 501, t: "16:10:01", task: "Daily", k: "guard", tag: "stuck", detail: "重试" },
+    { seq: 500, t: "16:10:00", task: "AoZhan", k: "wait", ms: 1000, act: 1000 },
+  ];
+
+  const exactAnchor = {
+    target_ts: "2026-12-26T16:10:01+08:00",
+    matched: true,
+    match_mode: "exact",
+    matched_seq: 501,
+    matched_index: null,
+    matched_ts: "2026-12-26T16:10:01+08:00",
+    delta_sec: 1.2,
+    source_reason: "live",
+  };
+  assert.equal(mod.isAnchoredTraceEntry(entries[1], 1, exactAnchor), true);
+  assert.equal(mod.isAnchoredTraceEntry(entries[0], 0, exactAnchor), false);
+  assert.equal(mod.findAnchoredEntryIndex(entries, exactAnchor), 1);
+
+  const exactBanner = mod.formatAnchorBanner(exactAnchor, null, "卡死重启 16:10:01");
+  assert.equal(exactBanner.matched, true);
+  assert.equal(exactBanner.headline, "已定位至 卡死重启 16:10:01");
+  assert.equal(exactBanner.matchMeta, "#501 · 16:10:01");
+  assert.equal(exactBanner.deltaLabel, "精确命中");
+
+  const nearbyAnchor = {
+    ...exactAnchor,
+    match_mode: "nearby",
+    matched_seq: null,
+    matched_index: 2,
+    delta_sec: -14.6,
+  };
+  assert.equal(mod.findAnchoredEntryIndex([{ seq: 503 }, ...entries], nearbyAnchor, 1), 3);
+  assert.equal(mod.formatAnchorDeltaLabel(nearbyAnchor.delta_sec), "相差 15s");
+
+  const unmatchedAnchor = {
+    target_ts: "2026-12-26T12:00:00+08:00",
+    matched: false,
+    match_mode: "not_covered",
+    matched_seq: null,
+    matched_index: null,
+    matched_ts: null,
+    delta_sec: null,
+    source_reason: "out_of_range",
+  };
+  const stats = {
+    total_lines: 1420,
+    valid_lines: 1420,
+    filtered_total: 180,
+    returned_lines: 500,
+    truncated: false,
+    bytes: 219750,
+    first_ts: "2026-12-26T15:30:00+08:00",
+    last_ts: "2026-12-26T16:10:02+08:00",
+    tasks: ["Daily", "AoZhan"],
+    category_counts: { all: 1420, input: 600, color: 500, wait: 200, guard: 20, meta: 100 },
+  };
+  const unmatchedBanner = mod.formatAnchorBanner(unmatchedAnchor, stats);
+  assert.equal(unmatchedBanner.matched, false);
+  assert.match(unmatchedBanner.unmatchedMessage, /未找到覆盖 12:00:00 的脚本日志/);
+  assert.match(unmatchedBanner.unmatchedMessage, /15:30:00 ~ 16:10:02/);
+
+  const response = {
+    core_id: "default",
+    node_id: 1,
+    source: "live",
+    online: true,
+    node_running: true,
+    capability_supported: true,
+    snapshot: null,
+    entries,
+    stats,
+    snapshots: [],
+    warnings: [],
+  };
+  assert.deepEqual(mod.resolveScriptTraceCategoryCounts(response, entries), stats.category_counts);
+  assert.deepEqual(mod.resolveScriptTraceTasks(response, entries), ["Daily", "AoZhan"]);
+  assert.equal(mod.normalizeScriptTracePage(response).has_more, false);
+  assert.equal(mod.formatTraceStatsSummary(500, response, false), "已加载 500 / 1,420 条 · 214.6 KB");
+  assert.equal(mod.formatTraceStatsSummary(180, response, true), "匹配 180 / 180 条 · 214.6 KB");
+
+  const filteredEmpty = mod.resolveTraceEmptyState({ ...response, entries: [] }, 0, true);
+  assert.equal(filteredEmpty.canClearFilter, true);
+  assert.match(filteredEmpty.title, /无匹配/);
+});

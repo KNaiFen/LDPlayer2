@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -18,13 +18,72 @@ from ldplayer2_core.config import parse_config
 from ldplayer2_core.guest_maintenance import GuestMaintenance
 from ldplayer2_core.operational_events import OperationalEventStore
 from ldplayer2_core.remote_commands import CoreConnection, RemoteCoreRegistry
-from ldplayer2_core.script_traces import ScriptTraceStore, format_trace_text, parse_trace_lines
+from ldplayer2_core.script_traces import ScriptTraceStore, format_trace_text, parse_trace_lines, query_trace_page
 from ldplayer2_core.sqlite_helpers import flush_sqlite_background_writes
 from ldplayer2_core.task_center import TaskCenter
 from tests.helpers import FakeCommands, auth_headers, make_config
 
 
 class ScriptTraceTests(unittest.TestCase):
+    def test_query_trace_page_desc_and_bidirectional_cursors_cover_all_rows(self):
+        lines = [json.dumps({"seq": seq, "task": "t", "k": "click"}) for seq in range(1, 1603)]
+        first = query_trace_page(lines)
+        second = query_trace_page(lines, before_cursor=first["page"]["next_before_cursor"])
+        third = query_trace_page(lines, before_cursor=second["page"]["next_before_cursor"])
+        self.assertEqual(first["page"]["limit"], 500)
+        self.assertEqual([len(page["entries"]) for page in (first, second, third)], [500, 500, 500])
+        self.assertEqual(first["entries"][0]["seq"], 1602)
+        all_seq = [entry["seq"] for page in (first, second, third) for entry in page["entries"]]
+        self.assertEqual(len(all_seq), len(set(all_seq)))
+        self.assertEqual(set(all_seq), set(range(103, 1603)))
+        newer = query_trace_page(lines, after_cursor="seq:1000")
+        self.assertTrue(newer["page"]["has_newer"])
+        self.assertEqual(newer["page"]["newer_count"], 102)
+        self.assertEqual([entry["seq"] for entry in newer["entries"]], list(range(1500, 1000, -1)))
+
+    def test_query_trace_page_uses_index_cursors_for_missing_or_reset_sequences(self):
+        for lines in (
+            [json.dumps({"k": "click", "task": "t", "t": str(index)}) for index in range(1100)],
+            [json.dumps({"seq": seq, "k": "click", "task": "t", "t": str(index)})
+             for index, seq in enumerate([1, 2, 3, 1, 2, 3] * 200)],
+        ):
+            first = query_trace_page(lines)
+            second = query_trace_page(lines, before_cursor=first["page"]["next_before_cursor"])
+            self.assertTrue(first["page"]["next_before_cursor"].startswith("idx:"))
+            self.assertEqual(len(first["entries"]), 500)
+            self.assertEqual(len(second["entries"]), 500)
+            seen = [entry["t"] for entry in first["entries"] + second["entries"]]
+            self.assertEqual(len(seen), len(set(seen)))
+
+    def test_query_trace_page_filters_full_buffer_and_reports_full_stats(self):
+        lines = [
+            json.dumps({"seq": 1, "task": "颜色", "k": "color", "name": "识色", "hit": True, "x": 12, "y": 34}),
+            json.dumps({"seq": 2, "task": "兜底", "k": "guard", "detail": "兜底"}),
+            json.dumps({"seq": 3, "task": "颜色", "k": "color", "hit": False}),
+            *[json.dumps({"seq": seq, "task": "other", "k": "click"}) for seq in range(4, 604)],
+        ]
+        page = query_trace_page(lines, limit=1, q="识色")
+        self.assertEqual(page["stats"]["valid_lines"], 603)
+        self.assertEqual(page["stats"]["filtered_total"], 2)
+        self.assertEqual(page["stats"]["category_counts"], {"all": 603, "input": 600, "color": 2, "wait": 0, "guard": 1, "meta": 0})
+        self.assertEqual(page["stats"]["tasks"], ["other", "颜色", "兜底"])
+        self.assertEqual(query_trace_page(lines, q="MISS")["entries"][0]["seq"], 3)
+        self.assertEqual(query_trace_page(lines, q="(12,34)")["entries"][0]["seq"], 1)
+        self.assertEqual(query_trace_page(lines, task="兜底", kind="guard")["stats"]["filtered_total"], 1)
+
+    def test_query_trace_page_anchor_and_cursor_validation(self):
+        epoch = 1800000000
+        lines = [json.dumps({"seq": seq, "ts": epoch + seq, "k": "click"}) for seq in range(1, 80)]
+        page = query_trace_page(lines, anchor_epoch=epoch + 40)
+        self.assertTrue(page["anchor"]["matched"])
+        self.assertEqual(page["anchor"]["match_mode"], "exact")
+        self.assertEqual(page["anchor"]["matched_seq"], 40)
+        self.assertEqual(page["anchor"]["matched_index"], 25)
+        with self.assertRaises(ValueError):
+            query_trace_page(lines, before_cursor="oops")
+        with self.assertRaises(ValueError):
+            query_trace_page(lines, before_cursor="seq:2", after_cursor="seq:1")
+
     def test_config_defaults_and_rejects_invalid_script_trace_values(self):
         fixture = Path(__file__).parent / "fixtures" / "config.test.json"
         raw = json.loads(fixture.read_text(encoding="utf-8"))
@@ -161,6 +220,18 @@ class ScriptTraceTests(unittest.TestCase):
         result = asyncio.run(GuestMaintenance("adb", 0, run).read_script_trace(max_bytes=1024))
         self.assertTrue(result["truncated"])
         self.assertEqual([json.loads(line)["seq"] for line in result["lines"]], [1])
+
+    def test_guest_read_uses_512_kib_across_both_slots(self):
+        line = json.dumps({"seq": 1, "payload": "x" * 140000})
+        async def run(command, **kwargs):
+            self.assertIn("tail -c 524288", command[-1])
+            return ("__DIR__/x\n__SLOT0_SIZE__140020__\n" + line + "\n__END_SLOT__\n"
+                    "__SLOT1_SIZE__140020__\n" + line.replace('"seq": 1', '"seq": 2') + "\n__END_SLOT__")
+        result = asyncio.run(GuestMaintenance("adb", 0, run).read_script_trace(max_bytes=524288))
+        self.assertGreater(result["total_bytes"], 262144)
+        self.assertLessEqual(result["total_bytes"], 524288)
+        self.assertFalse(result["truncated"])
+        self.assertEqual(len(result["lines"]), 2)
 
     def test_guest_read_does_not_splice_older_slot_when_newer_slot_is_truncated(self):
         async def run(command, **kwargs):
@@ -359,7 +430,28 @@ class ScriptTraceApiTests(unittest.TestCase):
                     self.assertTrue(body["online"])
                     self.assertTrue(body["capability_supported"])
                     self.assertTrue(body["stats"]["truncated"])
-                    self.assertEqual([e["k"] for e in body["entries"]], ["click", "guard"])
+                    self.assertEqual([e["k"] for e in body["entries"]], ["guard", "click"])
+                    asc_resp = client.get(
+                        "/ops/cores/default/nodes/1/script-trace?source=live&task=AoZhan&kind=click,guard&order=asc",
+                        headers=headers,
+                    )
+                    self.assertEqual(asc_resp.status_code, 200, asc_resp.text)
+                    self.assertEqual([e["k"] for e in asc_resp.json()["entries"]], ["click", "guard"])
+
+                    # Cached live trace is reused across cursor pages, while home and refresh pull fresh data.
+                    registry.request.reset_mock()
+                    cached_first = client.get(
+                        "/ops/cores/default/nodes/1/script-trace?source=live&use_cache=true&max_bytes=523000", headers=headers,
+                    )
+                    cached_next = client.get(
+                        "/ops/cores/default/nodes/1/script-trace?source=live&before_cursor=seq:12&max_bytes=523000", headers=headers,
+                    )
+                    self.assertEqual(cached_first.status_code, 200)
+                    self.assertEqual(cached_next.status_code, 200)
+                    registry.request.assert_awaited_once()
+                    client.get("/ops/cores/default/nodes/1/script-trace?source=live", headers=headers)
+                    client.get("/ops/cores/default/nodes/1/script-trace?source=live&refresh=true", headers=headers)
+                    self.assertEqual(registry.request.await_count, 3)
                     for snap in body["snapshots"]:
                         self.assertNotIn("filename", snap)
                         self.assertNotIn("captured_at_ts", snap)
@@ -410,6 +502,108 @@ class ScriptTraceApiTests(unittest.TestCase):
                     self.assertEqual(len(matched), 1)
                     self.assertEqual(matched[0]["trace_snapshot_id"], sid)
                     self.assertEqual(matched[0]["trace_category"], "abnormal")
+
+    def test_script_trace_http_anchor_selects_sources_and_validates_cursors(self):
+        with TemporaryDirectory() as directory:
+            config = make_config(str(Path(directory) / "metrics.sqlite3"))
+            store = ScriptTraceStore(directory)
+            base = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(days=1)
+            epoch = int(base.timestamp())
+            snapshot_ids = []
+            for index in range(22):
+                captured_at = base + timedelta(minutes=10 * index)
+                captured_epoch = int(captured_at.timestamp())
+                snapshot_ids.append(store.save_snapshot(
+                    core_id="default", node_id=1, category="abnormal", reason="threshold_reboot",
+                    screenshot_name=f"1_{index}", captured_at=captured_at,
+                    lines=[json.dumps({"seq": 1, "ts": captured_epoch - 20}),
+                           json.dumps({"seq": 2, "ts": captured_epoch})],
+                ))
+
+            live_start = epoch + 21 * 600 - 50
+            registry = RemoteCoreRegistry(config=config)
+            registry.connections["default"] = CoreConnection(
+                "default", websocket=None, capabilities={"script_trace": True},
+            )
+            registry.request = AsyncMock(return_value={
+                "ok": True, "node_running": True, "truncated": False,
+                "lines": [json.dumps({"seq": seq, "ts": live_start + seq}) for seq in range(1, 401)],
+            })
+
+            url = "/ops/cores/default/nodes/1/script-trace"
+            with (
+                patch.object(api, "config", config),
+                patch.object(api, "script_trace_store", store),
+                patch.object(api, "core_registry", registry),
+                TestClient(api.app) as client,
+            ):
+                headers = auth_headers(client)
+
+                def read_trace(**params):
+                    response = client.get(url, headers=headers, params=params)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    return response.json()
+
+                shot = read_trace(anchor_ts=live_start + 50, screenshot_name="1_21")
+                self.assertEqual(shot["source"], "snapshot")
+                self.assertEqual(shot["snapshot"]["snapshot_id"], snapshot_ids[-1])
+                self.assertEqual(shot["anchor"]["source_reason"], "screenshot_match")
+                self.assertTrue(shot["anchor"]["matched"])
+                registry.request.assert_not_awaited()
+
+                live = read_trace(anchor_ts=live_start + 150, limit=250)
+                self.assertEqual(live["source"], "live")
+                self.assertEqual(live["anchor"]["source_reason"], "live_range")
+                self.assertTrue(live["anchor"]["matched"])
+                self.assertEqual(live["anchor"]["match_mode"], "exact")
+                self.assertEqual(live["anchor"]["matched_seq"], 150)
+                self.assertEqual(live["anchor"]["matched_index"], 25)
+                self.assertEqual([entry["seq"] for entry in live["entries"][:26]], list(range(175, 149, -1)))
+                self.assertTrue(live["page"]["has_newer"])
+                self.assertEqual(live["page"]["newer_count"], 225)
+                latest_ids = list(reversed(snapshot_ids[-20:]))
+                self.assertEqual([item["snapshot_id"] for item in live["snapshots"]], latest_ids)
+
+                for index in (0, 1):
+                    with self.subTest(old_snapshot=index):
+                        old = read_trace(anchor_ts=epoch + index * 600 - 20)
+                        self.assertEqual(old["source"], "snapshot")
+                        self.assertEqual(old["snapshot"]["snapshot_id"], snapshot_ids[index])
+                        self.assertEqual(old["anchor"]["source_reason"], "snapshot_range")
+                        self.assertTrue(old["anchor"]["matched"])
+                        self.assertEqual(old["anchor"]["matched_seq"], 1)
+                        self.assertEqual([item["snapshot_id"] for item in old["snapshots"]],
+                                         [*latest_ids, snapshot_ids[index]])
+
+                for source, target, delta in (("snapshot", epoch - 320, 300), ("live", live_start + 700, -300)):
+                    with self.subTest(nearby_source=source):
+                        nearby = read_trace(anchor_ts=target)
+                        self.assertEqual(nearby["source"], source)
+                        self.assertEqual(nearby["anchor"]["source_reason"], f"{source}_nearby")
+                        self.assertTrue(nearby["anchor"]["matched"])
+                        self.assertEqual(nearby["anchor"]["match_mode"], "nearby")
+                        self.assertEqual(nearby["anchor"]["delta_sec"], delta)
+
+                uncovered = read_trace(anchor_ts=live_start + 701, limit=3)
+                self.assertEqual(uncovered["source"], "live")
+                self.assertEqual(uncovered["anchor"]["source_reason"], "no_source_covers_target")
+                self.assertFalse(uncovered["anchor"]["matched"])
+                self.assertEqual(uncovered["anchor"]["match_mode"], "not_covered")
+                self.assertFalse(uncovered["page"]["has_newer"])
+                self.assertEqual([entry["seq"] for entry in uncovered["entries"]], [400, 399, 398])
+
+                explicit = read_trace(source="snapshot", snapshot_id=snapshot_ids[0], anchor_ts=epoch - 321)
+                self.assertEqual(explicit["source"], "snapshot")
+                self.assertEqual(explicit["snapshot"]["snapshot_id"], snapshot_ids[0])
+                self.assertEqual(explicit["anchor"]["source_reason"], "explicit_source")
+                self.assertFalse(explicit["anchor"]["matched"])
+                self.assertEqual(explicit["anchor"]["match_mode"], "out_of_range")
+
+                for params in ({"anchor_ts": "invalid"}, {"before_cursor": "invalid"},
+                               {"before_seq": 10, "after_seq": 20}):
+                    with self.subTest(invalid=params):
+                        response = client.get(url, headers=headers, params=params)
+                        self.assertEqual(response.status_code, 422, response.text)
 
 
 if __name__ == "__main__":

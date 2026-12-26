@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Maximize2, X } from "lucide-react";
+import { Crosshair, Maximize2, X } from "lucide-react";
 import {
   fetchNearestScreenshotHistory,
   fetchNodeTimelineEventSummary,
@@ -23,6 +23,7 @@ import { useModalLayer } from "../shared/modalStack";
 import {
   createTimelineSelectionIndex,
   defaultTimelineFilters,
+  EVENT_SCREENSHOT_MAGNET_RADIUS_PX,
   filterScreenshotHistoryItems,
   filterScreenshotHistorySummaryBuckets,
   filterTimelineEvents,
@@ -38,9 +39,11 @@ import {
   precisionSelectionTargets,
   precisionTimelineWindow,
   previewItemForTimelineEvent,
+  resolveScreenshotEventInfo,
   SCREENSHOT_HISTORY_RANGE_OPTIONS,
   SCREENSHOT_HISTORY_REFRESH_MS,
   screenshotHistoryPosition,
+  selectUpperTimelineScreenshot,
   timelineBucketCountForWidth,
   timelineEventScreenshotId,
   timelineEventSummaryCountForFilters,
@@ -127,12 +130,14 @@ export function ScreenshotHistoryPanel({
   active = true,
   refreshNonce = 0,
   privacyMode = false,
+  onLocateScriptTrace,
 }: {
   node: NodeInfo;
   escapeRef: React.RefObject<(() => boolean) | null>;
   active?: boolean;
   refreshNonce?: number;
   privacyMode?: boolean;
+  onLocateScriptTrace?: (target: { targetTs: string; screenshotName?: string | null; label: string }) => void;
 }) {
   const nodeKey = nodeIdentity(node);
   const nodeRef = useRef(node);
@@ -162,6 +167,8 @@ export function ScreenshotHistoryPanel({
   const [keyboardTargetKey, setKeyboardTargetKey] = useState<string | null>(null);
   const [largeItem, setLargeItem] = useState<ScreenshotHistoryItem | null>(null);
   const [largeItemNavigation, setLargeItemNavigation] = useState<LargeItemNavigation | null>(null);
+  const [largeItemEvent, setLargeItemEvent] = useState<NodeTimelineEvent | null>(null);
+  const [selectedTimelineEvent, setSelectedTimelineEvent] = useState<NodeTimelineEvent | null>(null);
   const [precisionSession, setPrecisionSession] = useState<PrecisionScrubSession | null>(null);
   const [, setThumbnailVersion] = useState(0);
   const [retryableThumbnail, setRetryableThumbnail] = useState<{ rangeKey: string; item: ScreenshotHistoryItem } | null>(null);
@@ -220,6 +227,8 @@ export function ScreenshotHistoryPanel({
       setExpanded(false);
       setLargeItem(null);
       setLargeItemNavigation(null);
+      setLargeItemEvent(null);
+      setSelectedTimelineEvent(null);
     }
   }, [active, panelActive]);
 
@@ -242,6 +251,8 @@ export function ScreenshotHistoryPanel({
     setKeyboardTargetKey(null);
     setLargeItem(null);
     setLargeItemNavigation(null);
+    setLargeItemEvent(null);
+    setSelectedTimelineEvent(null);
     mainOpenRequestTokenRef.current += 1;
     setPrecisionSession(null);
     setTimelineFilters(defaultTimelineFilters());
@@ -497,6 +508,10 @@ export function ScreenshotHistoryPanel({
       setCustomRangeError("");
       return true;
     }
+    if (selectedTimelineEvent) {
+      setSelectedTimelineEvent(null);
+      return true;
+    }
     return false;
   }
 
@@ -574,6 +589,9 @@ export function ScreenshotHistoryPanel({
     && previewItem.captured_at_ms <= windowEndMs
     && (previewItem.event_preview ? timelineFilters.preview.event : timelineFilters.preview.regular)
     ? previewItem
+    : null;
+  const activePreviewEventInfo = activePreviewItem
+    ? resolveScreenshotEventInfo(activePreviewItem, representativeEvents)
     : null;
   const previewPosition = activePreviewItem
     ? screenshotHistoryPosition(activePreviewItem, windowStartMs, windowEndMs)
@@ -788,7 +806,13 @@ export function ScreenshotHistoryPanel({
     precisionAbortControllerRef.current = null;
   }
 
-  function openLargeItem(item: ScreenshotHistoryItem, navigation: LargeItemNavigation) {
+  function openLargeItem(
+    item: ScreenshotHistoryItem,
+    navigation: LargeItemNavigation,
+    associatedEvent: NodeTimelineEvent | null = null,
+  ) {
+    setSelectedTimelineEvent(null);
+    setLargeItemEvent(associatedEvent);
     setLargeItemNavigation(navigation);
     setLargeItem(item);
   }
@@ -796,6 +820,23 @@ export function ScreenshotHistoryPanel({
   function closeLargeItem() {
     setLargeItem(null);
     setLargeItemNavigation(null);
+    setLargeItemEvent(null);
+  }
+
+  function handleLocateFromTimeline(target: {
+    targetTs: string;
+    screenshotName?: string | null;
+    label: string;
+  }) {
+    cancelPendingMainOpen();
+    cancelPrecisionScrub();
+    cancelPointerMoveFrame();
+    setHoveredEventIndex(null);
+    setPreviewItem(null);
+    setSelectedTimelineEvent(null);
+    closeLargeItem();
+    setTimelineExpanded(false);
+    onLocateScriptTrace?.(target);
   }
 
   function cancelPendingMainOpen() {
@@ -845,12 +886,17 @@ export function ScreenshotHistoryPanel({
       return;
     }
     setHoveredEventIndex(null);
-    const targetMs = timelineTimeAtClientX(clientX);
-    if (targetMs === null) return;
-    const target = mainTimelineIndex.screenshots.length > 0
-      ? nearestTimelineSelectionTargetFromIndex(mainTimelineIndex, targetMs, "screenshot")
-      : null;
-    const item = target?.kind === "screenshot" ? target.item : null;
+    const currentSummary = summaryRef.current;
+    if (!currentSummary) return;
+    const item = selectUpperTimelineScreenshot({
+      clientX,
+      trackRect: rect,
+      windowStartMs: currentSummary.window_start_ms,
+      windowEndMs: currentSummary.window_end_ms,
+      buckets: mainScreenshotBuckets,
+      targetIndex: mainTimelineIndex,
+      magnetRadiusPx: EVENT_SCREENSHOT_MAGNET_RADIUS_PX,
+    });
     setPreviewItem((current) => current?.id === item?.id ? current : item);
   }
 
@@ -884,7 +930,10 @@ export function ScreenshotHistoryPanel({
 
   async function openMainTimelineEvent(timelineEvent: NodeTimelineEvent) {
     const currentSummary = summaryRef.current;
-    if (!currentSummary || payloadBoolean(timelineEvent.payload, "preview_uploaded") === false) return;
+    if (!currentSummary || payloadBoolean(timelineEvent.payload, "preview_uploaded") === false) {
+      setSelectedTimelineEvent(timelineEvent);
+      return;
+    }
     const targetMs = timelineEventPreviewTargetMs(timelineEvent);
     const screenshotId = timelineEventScreenshotId(timelineEvent);
     const requestToken = ++mainOpenRequestTokenRef.current;
@@ -899,16 +948,21 @@ export function ScreenshotHistoryPanel({
       const item = previewItemForTimelineEvent(timelineEvent, response?.item
         ? [...representativeItems, response.item]
         : representativeItems);
-      if (!item) return;
+      if (!item) {
+        setSelectedTimelineEvent(timelineEvent);
+        return;
+      }
       setPreviewItem(item);
       const included = eventPreview === undefined || eventPreview === Boolean(item.event_preview);
       openLargeItem(item, included ? {
         kind: "remote",
         ...window,
         eventPreview: eventPreview ?? undefined,
-      } : { kind: "single" });
+      } : { kind: "single" }, timelineEvent);
     } catch {
-      // Events without a resolvable image remain selectable information only.
+      if (requestToken === mainOpenRequestTokenRef.current && requestNodeKey === thumbnailNodeKeyRef.current) {
+        setSelectedTimelineEvent(timelineEvent);
+      }
     }
   }
 
@@ -1021,24 +1075,35 @@ export function ScreenshotHistoryPanel({
     precisionSessionRef.current = null;
     precisionTrackRectRef.current = null;
     setPrecisionSession(null);
-    const selectedItem = session.selectedTarget?.previewItem ?? null;
-    if (!selectedItem) return;
+    const target = session.selectedTarget;
+    const selectedItem = target?.previewItem ?? null;
+    if (!selectedItem) {
+      if (target?.kind === "event") {
+        setSelectedTimelineEvent(target.event);
+      }
+      return;
+    }
     setPreviewItem(selectedItem);
-    openLargeItem(selectedItem, session.navigationItems.some((item) => item.id === selectedItem.id)
-      ? { kind: "local", items: session.navigationItems }
-      : { kind: "single" });
+    openLargeItem(
+      selectedItem,
+      session.navigationItems.some((item) => item.id === selectedItem.id)
+        ? { kind: "local", items: session.navigationItems }
+        : { kind: "single" },
+      target?.kind === "event" ? target.event : null,
+    );
   }
 
   function handleTimelinePointerDown(event: React.PointerEvent<HTMLDivElement>) {
-    timelineRectRef.current = event.currentTarget.getBoundingClientRect();
+    const trackRect = timelineRef.current?.getBoundingClientRect() ?? null;
+    timelineRectRef.current = trackRect;
     if (event.pointerType !== "mouse" || event.button !== 0 || !event.isPrimary || precisionSessionRef.current) return;
     cancelPendingMainOpen();
     clearPendingTimelineMouseClick();
     clearTimelineClickSuppression();
     cancelledPrecisionPointerIdRef.current = null;
-    const rect = timelineRectRef.current;
     const currentSummary = summaryRef.current;
-    if (!currentSummary) return;
+    if (!currentSummary || !trackRect) return;
+    const rect = trackRect;
     const captureElement = event.currentTarget;
     try {
       captureElement.setPointerCapture(event.pointerId);
@@ -1196,10 +1261,22 @@ export function ScreenshotHistoryPanel({
     setPrecisionSession(null);
     releasePrecisionPointerCapture(nextSession);
     if (!nextSession.activated || nextSession.loadError) return;
-    const selectedItem = nextSession.selectedTarget?.previewItem ?? null;
-    if (!selectedItem) return;
+    const target = nextSession.selectedTarget;
+    const selectedItem = target?.previewItem ?? null;
+    if (!selectedItem) {
+      if (target?.kind === "event") {
+        setSelectedTimelineEvent(target.event);
+      }
+      return;
+    }
     setPreviewItem(selectedItem);
-    openLargeItem(selectedItem, { kind: "local", items: nextSession.navigationItems });
+    openLargeItem(
+      selectedItem,
+      nextSession.navigationItems.some((item) => item.id === selectedItem.id)
+        ? { kind: "local", items: nextSession.navigationItems }
+        : { kind: "single" },
+      target?.kind === "event" ? target.event : null,
+    );
   }
 
   function handleTimelinePointerCancel(event: React.PointerEvent<HTMLDivElement>) {
@@ -1222,15 +1299,38 @@ export function ScreenshotHistoryPanel({
   }
 
   function handleTimelineClick(event: React.MouseEvent<HTMLDivElement>) {
-    timelineRectRef.current = event.currentTarget.getBoundingClientRect();
+    const rect = timelineRef.current?.getBoundingClientRect() ?? null;
+    timelineRectRef.current = rect;
     const pendingClick = consumePendingTimelineMouseClick();
     const clientX = pendingClick?.clientX ?? event.clientX;
     const clientY = pendingClick?.clientY ?? event.clientY;
-    const rect = currentTimelineRect();
     if (rect && clientY - rect.top >= MAIN_EVENT_ROW_TOP_PX) {
       const bucket = hitTimelineEventBucket(clientX, rect, mainEventBuckets, mainBucketCount);
       if (bucket?.event) void openMainTimelineEvent(bucket.event);
       return;
+    }
+    const currentSummary = summaryRef.current;
+    const eventPreview = selectedEventPreviewFilter(timelineFiltersRef.current);
+    if (rect && currentSummary && eventPreview !== null) {
+      const snappedItem = selectUpperTimelineScreenshot({
+        clientX,
+        trackRect: rect,
+        windowStartMs: currentSummary.window_start_ms,
+        windowEndMs: currentSummary.window_end_ms,
+        buckets: mainScreenshotBuckets,
+        targetIndex: mainTimelineIndex,
+        magnetRadiusPx: EVENT_SCREENSHOT_MAGNET_RADIUS_PX,
+      });
+      if (snappedItem) {
+        setPreviewItem(snappedItem);
+        openLargeItem(snappedItem, {
+          kind: "remote",
+          startMs: currentSummary.window_start_ms,
+          endMs: currentSummary.window_end_ms,
+          eventPreview,
+        });
+        return;
+      }
     }
     void openNearestMainScreenshot(clientX);
   }
@@ -1312,6 +1412,7 @@ export function ScreenshotHistoryPanel({
     setPreviewItem(null);
     setHoveredEventIndex(null);
     setKeyboardTargetKey(null);
+    setSelectedTimelineEvent(null);
     setCustomRangeOpen(false);
     setCustomRangeError("");
     if (range) {
@@ -1353,6 +1454,7 @@ export function ScreenshotHistoryPanel({
     cancelPendingMainOpen();
     cancelPointerMoveFrame();
     setHoveredEventIndex(null);
+    setSelectedTimelineEvent(null);
     setTimelineFilters((current) => ({
       ...current,
       events: { ...current.events, [bucket]: !current.events[bucket] },
@@ -1594,7 +1696,27 @@ export function ScreenshotHistoryPanel({
       ) : !timelineHasVisibleContent ? (
         <div className="history-empty">暂无时间线截图和节点事件</div>
       ) : (
-        <div className="history-timeline">
+        <div
+          className="history-timeline"
+          onPointerEnter={() => {
+            timelineRectRef.current = timelineRef.current?.getBoundingClientRect() ?? null;
+          }}
+          onPointerDown={handleTimelinePointerDown}
+          onPointerMove={handleTimelinePointerMove}
+          onPointerUp={handleTimelinePointerUp}
+          onPointerCancel={handleTimelinePointerCancel}
+          onLostPointerCapture={handleTimelineLostPointerCapture}
+          onDragStart={(event) => event.preventDefault()}
+          onMouseLeave={() => {
+            setHoveredEventIndex(null);
+            if (!precisionSessionRef.current?.activated) {
+              cancelPointerMoveFrame();
+              setPreviewItem(keyboardTarget?.previewItem ?? null);
+            }
+          }}
+          onClickCapture={handleTimelineClickCapture}
+          onClick={handleTimelineClick}
+        >
           <div className="history-timeline-axis">
             <span>{formatTimelineTick(windowStartMs)}</span>
             <span>{formatTimelineTick(windowEndMs)}</span>
@@ -1606,24 +1728,6 @@ export function ScreenshotHistoryPanel({
             tabIndex={0}
             aria-label="截图与事件时间线"
             aria-activedescendant={activeOptionId}
-            onPointerEnter={(event) => {
-              timelineRectRef.current = event.currentTarget.getBoundingClientRect();
-            }}
-            onPointerDown={handleTimelinePointerDown}
-            onPointerMove={handleTimelinePointerMove}
-            onPointerUp={handleTimelinePointerUp}
-            onPointerCancel={handleTimelinePointerCancel}
-            onLostPointerCapture={handleTimelineLostPointerCapture}
-            onDragStart={(event) => event.preventDefault()}
-            onMouseLeave={() => {
-              setHoveredEventIndex(null);
-              if (!precisionSessionRef.current?.activated) {
-                cancelPointerMoveFrame();
-                setPreviewItem(keyboardTarget?.previewItem ?? null);
-              }
-            }}
-            onClickCapture={handleTimelineClickCapture}
-            onClick={handleTimelineClick}
             onKeyDown={handleTimelineKeyDown}
           >
             <div className="history-timeline-rail" />
@@ -1631,6 +1735,8 @@ export function ScreenshotHistoryPanel({
               screenshotBuckets={mainScreenshotBuckets}
               eventBuckets={mainEventBuckets}
               bucketCount={mainBucketCount}
+              windowStartMs={windowStartMs}
+              windowEndMs={windowEndMs}
             />
             {hoveredEventBucket && hoveredEvent && !activePrecisionSession && (
               <>
@@ -1648,32 +1754,40 @@ export function ScreenshotHistoryPanel({
                   {hoveredEventBucket.count > 1 && (
                     <small>该处共 {hoveredEventBucket.count} 个事件 · 按住上滑精细查看</small>
                   )}
-                  {payloadBoolean(hoveredEvent.payload, "preview_uploaded") !== false && <small>点击尝试查看截图</small>}
+                  {payloadBoolean(hoveredEvent.payload, "preview_uploaded") !== false
+                    ? <small>点击查看截图 / 定位脚本日志</small>
+                    : <small>点击查看事件 / 定位脚本日志</small>}
                 </div>
               </>
             )}
             {activePreviewItem && !activePrecisionSession && (
               <>
                 <span
-                  className="history-active-marker"
+                  className={`history-active-marker ${activePreviewEventInfo?.isEventPreview ? "is-event-preview" : ""}`.trim()}
                   aria-hidden="true"
                   style={{ "--history-active-left": `${previewPosition}%` } as React.CSSProperties}
                 />
                 <div
-                  className="history-preview-bubble"
+                  className={`history-preview-bubble ${activePreviewEventInfo?.isEventPreview ? "is-event-preview" : ""}`.trim()}
                   style={{ "--history-preview-left": `${previewPosition}%` } as React.CSSProperties}
                 >
                   {activeThumbnailUrl ? (
                     <img
                       src={activeThumbnailUrl}
-                      alt={`时间线截图 ${formatDateTime(activePreviewItem.captured_at)}`}
+                      alt={`${activePreviewEventInfo?.isEventPreview ? (activePreviewEventInfo.label ? `事件截图 · ${activePreviewEventInfo.label}` : "事件截图") : "时间线截图"} ${formatDateTime(activePreviewItem.captured_at)}`}
                       draggable={false}
                       onError={() => markThumbnailBroken(activePreviewItem, activeThumbnailUrl)}
                     />
                   ) : (
                     <div className="history-preview-loading">{activeThumbnailUrl === null ? "缩略图不可用" : "加载中"}</div>
                   )}
-                  <span>{formatDateTime(activePreviewItem.captured_at)}</span>
+                  {activePreviewEventInfo?.isEventPreview && (
+                    <div className="history-preview-event-line">
+                      <i className={`history-event-dot ${historyEventClass(activePreviewEventInfo.timelineKind)}`} aria-hidden="true" />
+                      <span>{activePreviewEventInfo.label ? `事件截图 · ${activePreviewEventInfo.label}` : "事件截图"}</span>
+                    </div>
+                  )}
+                  <span className="history-preview-time">{formatDateTime(activePreviewItem.captured_at)}</span>
                 </div>
               </>
             )}
@@ -1686,9 +1800,51 @@ export function ScreenshotHistoryPanel({
                 aria-posinset={activeOptionIndex + 1}
                 aria-setsize={mainTimelineIndex.all.length}
               >
-                {targetAccessibleLabel(keyboardTarget)}
+                {targetAccessibleLabel(keyboardTarget, representativeEvents)}
               </span>
             )}
+          </div>
+        </div>
+      )}
+      {selectedTimelineEvent && (
+        <div className="history-event-detail-strip" role="region" aria-label="时间线事件详情">
+          <div className="history-event-detail-main">
+            <div className="history-event-detail-head tabular-nums">
+              <i className={`history-event-dot ${historyEventClass(selectedTimelineEvent.timeline_kind)}`} aria-hidden="true" />
+              <strong>{nodeTimelinePointLabel(selectedTimelineEvent)}</strong>
+              {formatTimelineEventDailyOccurrence(selectedTimelineEvent) && (
+                <span className="history-event-detail-occ">{formatTimelineEventDailyOccurrence(selectedTimelineEvent)}</span>
+              )}
+              <time className="mono">{formatDateTime(selectedTimelineEvent.created_at)}</time>
+            </div>
+            <p className="history-event-detail-summary">
+              {nodeTimelineEventDisplayText(selectedTimelineEvent, { privacyMode })}
+            </p>
+          </div>
+          <div className="history-event-detail-actions">
+            {onLocateScriptTrace && (
+              <button
+                className="secondary-button history-event-detail-locate-btn"
+                type="button"
+                onClick={() => handleLocateFromTimeline({
+                  targetTs: selectedTimelineEvent.created_at,
+                  screenshotName: payloadString(selectedTimelineEvent.payload, "screenshot_name") || null,
+                  label: nodeTimelinePointLabel(selectedTimelineEvent),
+                })}
+              >
+                <Crosshair size={13} aria-hidden="true" />
+                <span>定位脚本日志</span>
+              </button>
+            )}
+            <button
+              className="icon-button history-event-detail-close"
+              type="button"
+              title="关闭事件详情"
+              aria-label="关闭事件详情"
+              onClick={() => setSelectedTimelineEvent(null)}
+            >
+              <X size={15} aria-hidden="true" />
+            </button>
           </div>
         </div>
       )}
@@ -1817,7 +1973,14 @@ export function ScreenshotHistoryPanel({
           node={node}
           item={largeItem}
           navigation={largeItemNavigation}
-          onSelect={setLargeItem}
+          associatedEvent={largeItemEvent}
+          fallbackEvents={representativeEvents}
+          privacyMode={privacyMode}
+          onLocateScriptTrace={onLocateScriptTrace ? handleLocateFromTimeline : undefined}
+          onSelect={(nextItem) => {
+            setLargeItemEvent(null);
+            setLargeItem(nextItem);
+          }}
           onClose={closeLargeItem}
         />
       )}
@@ -1855,10 +2018,15 @@ function timelineEventPreviewTargetMs(event: NodeTimelineEvent): number | null {
   return Number.isFinite(value) ? value : null;
 }
 
-function targetAccessibleLabel(target: TimelineSelectionTarget): string {
-  return target.kind === "screenshot"
-    ? `${target.item.event_preview ? "事件截图" : "时间线截图"} ${formatDateTime(target.item.captured_at)}`
-    : [nodeTimelinePointLabel(target.event), formatTimelineEventDailyOccurrence(target.event), formatDateTime(target.event.created_at)].filter(Boolean).join(" ");
+function targetAccessibleLabel(target: TimelineSelectionTarget, fallbackEvents: readonly NodeTimelineEvent[] = []): string {
+  if (target.kind === "screenshot") {
+    const info = resolveScreenshotEventInfo(target.item, fallbackEvents);
+    const title = info.isEventPreview
+      ? info.label ? `事件截图 ${info.label}` : "事件截图"
+      : "时间线截图";
+    return `${title} ${formatDateTime(target.item.captured_at)}`;
+  }
+  return [nodeTimelinePointLabel(target.event), formatTimelineEventDailyOccurrence(target.event), formatDateTime(target.event.created_at)].filter(Boolean).join(" ");
 }
 
 function sameSummarySnapshot(

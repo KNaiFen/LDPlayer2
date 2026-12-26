@@ -3675,10 +3675,11 @@ async def list_core_node_preview_history(
             "preview_history",
             lambda: asyncio.to_thread(core_registry.list_preview_history, core_id, node_id),
         )
+        await asyncio.to_thread(_timeline_queries().attach_events_to_preview_items, core_id, node_id, items)
         return {"items": items}
     start_at, end_at = _preview_history_datetime_range(start_ms, end_ms)
     try:
-        return await preview_history_limiter.run(
+        result = await preview_history_limiter.run(
             "preview_history_page",
             lambda: asyncio.to_thread(
                 core_registry.list_preview_history_page,
@@ -3691,6 +3692,8 @@ async def list_core_node_preview_history(
                 event_preview=event_preview,
             ),
         )
+        await asyncio.to_thread(_timeline_queries().attach_events_to_preview_items, core_id, node_id, result.get("items", []))
+        return result
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
@@ -3711,7 +3714,7 @@ async def summarize_core_node_preview_history(
         raise HTTPException(status_code=422, detail="preset cannot be combined with start_ms or end_ms")
     start_at, end_at = _preview_history_datetime_range(start_ms, end_ms)
     span = _preview_history_preset_span(preset)
-    return await preview_history_limiter.run(
+    result = await preview_history_limiter.run(
         "preview_history_summary",
         lambda: asyncio.to_thread(
             core_registry.preview_history_summary,
@@ -3723,6 +3726,13 @@ async def summarize_core_node_preview_history(
             span=span,
         ),
     )
+    event_items = [
+        item
+        for bucket in result.get("buckets", [])
+        if isinstance(item := bucket.get("event_item"), dict)
+    ]
+    await asyncio.to_thread(_timeline_queries().attach_events_to_preview_items, core_id, node_id, event_items)
+    return result
 
 
 @router.get("/cores/{core_id}/nodes/{node_id}/preview/history/nearest")
@@ -3754,6 +3764,8 @@ async def get_nearest_core_node_preview_history(
             event_preview=event_preview,
         ),
     )
+    if item is not None:
+        await asyncio.to_thread(_timeline_queries().attach_events_to_preview_items, core_id, node_id, [item])
     return {"item": item}
 
 
@@ -3787,6 +3799,12 @@ async def get_core_node_preview_history_context(
         raise HTTPException(status_code=422, detail=str(error)) from error
     if result is None:
         raise HTTPException(status_code=404, detail="preview history not found")
+    await asyncio.to_thread(
+        _timeline_queries().attach_events_to_preview_items,
+        core_id,
+        node_id,
+        [item for item in (result.get("item"), result.get("previous"), result.get("next")) if isinstance(item, dict)],
+    )
     return result
 
 

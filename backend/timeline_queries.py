@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 from collections import deque
-from collections.abc import Iterator, Mapping, Set
+from collections.abc import Iterable, Iterator, Mapping, Set
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 import hashlib
@@ -313,6 +313,78 @@ class TimelineQueries:
     timeline_page_limit_max: int
     query_chunk_size: int
     script_trace_store: ScriptTraceStore | None = None
+
+    def attach_events_to_preview_items(self, core_id: str, node_id: int, items: Iterable[dict[str, Any]]) -> None:
+        preview_items = [
+            item for item in items
+            if isinstance(item, dict) and item.get("event_preview") is True
+        ]
+        if not preview_items:
+            return
+        try:
+            captured = [
+                value for item in preview_items
+                if (value := _parse_iso_datetime(item.get("captured_at"))) is not None
+            ]
+            if not captured:
+                return
+            start_at = min(captured) - timedelta(seconds=120)
+            end_at = max(captured) + timedelta(seconds=120)
+            snapshot = self._timeline_page_snapshot(core_id, node_id)
+            events = self._timeline_events_for_node(
+                core_id, node_id, start_at=start_at, end_at=end_at, **snapshot,
+            )
+            for item in preview_items:
+                captured_at = _parse_iso_datetime(item.get("captured_at"))
+                if captured_at is None:
+                    continue
+                payload_matches = []
+                for event in events:
+                    payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+                    image_id = item.get("id")
+                    if ((image_id is not None and str(payload.get("screenshot_id") or "") == str(image_id))
+                            or (image_id is not None and str(payload.get("image_id") or "") == str(image_id))
+                            or payload.get("screenshot_captured_at") == item.get("captured_at")):
+                        payload_matches.append(event)
+                match = min(payload_matches, key=self._timeline_event_sort_key, default=None)
+                if match is None:
+                    timed = []
+                    for event in events:
+                        event_at = _parse_iso_datetime(event.get("created_at"))
+                        if event_at is None:
+                            continue
+                        delta = abs((event_at - captured_at).total_seconds())
+                        payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+                        if delta <= 120 and payload.get("preview_uploaded") is not False:
+                            timed.append((delta, 0 if event.get("timeline_kind") else 1, event))
+                    if timed:
+                        match = min(timed, key=lambda row: (row[0], row[1], self._timeline_event_sort_key(row[2])))[2]
+                if match is None:
+                    nearby = []
+                    for event in events:
+                        event_at = _parse_iso_datetime(event.get("created_at"))
+                        if event_at is not None:
+                            delta = abs((event_at - captured_at).total_seconds())
+                            if delta <= 60:
+                                nearby.append((delta, self._timeline_event_sort_key(event), event))
+                    if nearby:
+                        match = min(nearby, key=lambda row: (row[0], row[1]))[2]
+                if match is None:
+                    continue
+                payload = match.get("payload") if isinstance(match.get("payload"), dict) else {}
+                item["event"] = {
+                    "id": str(match["id"]),
+                    "created_at": str(match["created_at"]),
+                    "kind": str(match.get("kind") or ""),
+                    "timeline_kind": match.get("timeline_kind"),
+                    "label": str(match.get("label") or ""),
+                    "summary": str(match.get("summary") or match.get("message") or ""),
+                    "severity": str(match.get("severity") or "info"),
+                    "screenshot_name": payload.get("screenshot_name"),
+                    "rule_id": payload.get("matched_rule_id") or payload.get("rule_id"),
+                }
+        except Exception as error:
+            log.warning(f"failed to attach events to preview history items: {error}")
 
     def _node_events_limit(self, limit: int) -> int:
         return max(1, min(self.node_event_limit_max, int(limit)))

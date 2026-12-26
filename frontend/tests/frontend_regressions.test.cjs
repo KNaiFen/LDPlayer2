@@ -180,3 +180,236 @@ test("modal stack gives Escape and Tab to the top portal and unlocks body only o
   assert.equal(document.body.style.overflow, "auto");
   assert.equal(key("Tab"), false);
 });
+
+test("resolveScreenshotEventInfo follows explicitEvent > item.event > fallbackEvents priority", () => {
+  const { resolveScreenshotEventInfo } = loadTsModule("features/nodes/logic.ts");
+  const baseMs = Date.parse("2026-12-26T10:00:00Z");
+  const iso = (offsetMs) => new Date(baseMs + offsetMs).toISOString();
+
+  const regularItem = { id: "reg-1", captured_at: iso(0), captured_at_ms: baseMs, size: 100, event_preview: false };
+  assert.deepEqual(resolveScreenshotEventInfo(regularItem), {
+    isEventPreview: false,
+    label: "",
+    timelineKind: null,
+    createdAt: null,
+    summary: "",
+    screenshotName: null,
+    ruleId: null,
+  });
+
+  const backendEventItem = {
+    id: "evt-1",
+    captured_at: iso(1000),
+    captured_at_ms: baseMs + 1000,
+    size: 120,
+    event_preview: true,
+    event: {
+      id: "ev-backend",
+      created_at: iso(2000),
+      kind: "detection_reboot",
+      timeline_kind: "reboot",
+      label: "重启",
+      summary: "卡死检测：连续 3 帧静止",
+      severity: "error",
+      screenshot_name: "shot-backend.jpg",
+      rule_id: "rule_stuck_01",
+    },
+  };
+  const fallbackById = {
+    id: "ev-fallback",
+    created_at: iso(3000),
+    source: "detection",
+    kind: "detection_quit_success",
+    severity: "info",
+    label: "完成",
+    message: "卡死检测：完成退出",
+    timeline_kind: "stop_success",
+    payload: { screenshot_id: "evt-1", screenshot_name: "shot-fallback.png", rule_id: "rule_fb" },
+  };
+  const explicitEvent = {
+    id: "ev-explicit",
+    created_at: iso(4000),
+    source: "scheduler",
+    kind: "timeout_stop",
+    severity: "warning",
+    label: "超时",
+    message: "调度超时停止",
+    timeline_kind: "timeout_stop",
+    payload: { screenshot_name: "shot-explicit.jpg", rule_id: "rule_exp" },
+  };
+
+  // explicitEvent wins over item.event and fallbackEvents
+  const fromExplicit = resolveScreenshotEventInfo(backendEventItem, [fallbackById], explicitEvent);
+  assert.equal(fromExplicit.isEventPreview, true);
+  assert.equal(fromExplicit.label, "超时");
+  assert.equal(fromExplicit.timelineKind, "timeout_stop");
+  assert.equal(fromExplicit.createdAt, iso(4000));
+  assert.equal(fromExplicit.screenshotName, "shot-explicit.jpg");
+  assert.equal(fromExplicit.ruleId, "rule_exp");
+
+  // item.event wins over fallbackEvents and normalizes timeline_kind label
+  const fromBackend = resolveScreenshotEventInfo(backendEventItem, [fallbackById], null);
+  assert.equal(fromBackend.isEventPreview, true);
+  assert.equal(fromBackend.label, "卡死重启");
+  assert.equal(fromBackend.timelineKind, "reboot");
+  assert.equal(fromBackend.summary, "卡死检测：连续 3 帧静止");
+  assert.equal(fromBackend.screenshotName, "shot-backend.jpg");
+  assert.equal(fromBackend.ruleId, "rule_stuck_01");
+
+  // Legacy backend fallback: match by screenshot_name stripping extension, exact capture time, or 5m window
+  const legacyItem = { id: "shot-legacy", captured_at: iso(60_000), captured_at_ms: baseMs + 60_000, size: 120, event_preview: true };
+  const fallbackByName = {
+    id: "ev-name",
+    created_at: iso(65_000),
+    source: "detection",
+    kind: "detection_reboot",
+    severity: "critical",
+    label: "重启",
+    message: "卡死检测：黑屏重启",
+    timeline_kind: "reboot",
+    payload: { screenshot_name: "shot-legacy.jpg", preview_uploaded: true, rule_id: "black_screen" },
+  };
+  const fromName = resolveScreenshotEventInfo(legacyItem, [fallbackByName]);
+  assert.equal(fromName.isEventPreview, true);
+  assert.equal(fromName.label, "卡死重启");
+  assert.equal(fromName.ruleId, "black_screen");
+
+  const notUploaded = {
+    ...fallbackByName,
+    id: "ev-skip",
+    payload: { screenshot_name: "shot-legacy.jpg", preview_uploaded: false },
+  };
+  assert.equal(resolveScreenshotEventInfo(legacyItem, [notUploaded]).label, "");
+
+  const nearEvent = {
+    id: "ev-near",
+    created_at: iso(180_000),
+    source: "scheduler",
+    kind: "launch",
+    severity: "info",
+    label: "启动",
+    message: "计划启动",
+    timeline_kind: "launch",
+    payload: { preview_uploaded: true },
+  };
+  assert.equal(resolveScreenshotEventInfo(legacyItem, [nearEvent]).label, "启动");
+
+  const farEvent = { ...nearEvent, created_at: iso(60_000 + 6 * 60_000) };
+  const bareEventItem = resolveScreenshotEventInfo(legacyItem, [farEvent]);
+  assert.equal(bareEventItem.isEventPreview, true);
+  assert.equal(bareEventItem.label, "");
+
+  // When switching lightbox from event screenshot to regular screenshot, resolved info clears cleanly
+  const nextRegular = resolveScreenshotEventInfo(regularItem, [fallbackById], null);
+  assert.equal(nextRegular.isEventPreview, false);
+  assert.equal(nextRegular.label, "");
+});
+
+test("selectUpperTimelineScreenshot magnetically snaps to event screenshots inside mixed buckets and respects radius", () => {
+  const {
+    createTimelineSelectionIndex,
+    precisionSelectionTargets,
+    selectUpperTimelineScreenshot,
+  } = loadTsModule("features/nodes/logic.ts");
+  const startMs = Date.parse("2026-12-26T00:00:00Z");
+  const endMs = startMs + 1000 * 1000; // 1000s span on 1000px track => 1px = 1s
+  const trackRect = { left: 100, width: 1000 };
+  const mkShot = (id, sec, event_preview) => ({
+    id,
+    captured_at: new Date(startMs + sec * 1000).toISOString(),
+    captured_at_ms: startMs + sec * 1000,
+    size: 50,
+    event_preview,
+  });
+
+  const regNear = mkShot("reg-near", 500, false);
+  const evt = mkShot("evt-1", 505, true);
+  const evt2 = mkShot("evt-2", 514, true);
+  const regFar = mkShot("reg-far", 800, false);
+  const items = [regNear, evt, evt2, regFar];
+  const buckets = [
+    { index: 1, startMs: startMs + 495_000, endMs: startMs + 520_000, regularCount: 1, eventPreviewCount: 1, regularItem: regNear, eventItem: evt },
+    { index: 2, startMs: startMs + 510_000, endMs: startMs + 525_000, regularCount: 0, eventPreviewCount: 1, regularItem: null, eventItem: evt2 },
+    { index: 3, startMs: startMs + 790_000, endMs: startMs + 810_000, regularCount: 1, eventPreviewCount: 0, regularItem: regFar, eventItem: null },
+  ];
+  const targetIndex = createTimelineSelectionIndex(precisionSelectionTargets(items, [], items));
+
+  // Cursor at x=600 (500s) is directly on regNear (0s away) yet only 5px from evt => snaps magnetically to evt!
+  const snappedMixed = selectUpperTimelineScreenshot({
+    clientX: 600,
+    trackRect,
+    windowStartMs: startMs,
+    windowEndMs: endMs,
+    buckets,
+    targetIndex,
+    magnetRadiusPx: 7,
+  });
+  assert.equal(snappedMixed.id, "evt-1");
+
+  // Cursor at x=612 (512s) is inside both evt (7px) and evt2 (2px) => picks horizontally closer evt2!
+  const snappedCloserEvent = selectUpperTimelineScreenshot({
+    clientX: 612,
+    trackRect,
+    windowStartMs: startMs,
+    windowEndMs: endMs,
+    buckets,
+    targetIndex,
+    magnetRadiusPx: 7,
+  });
+  assert.equal(snappedCloserEvent.id, "evt-2");
+
+  // Cursor at x=596 (496s) is 9px away from evt (>7px) => falls back cleanly to regNear!
+  const snappedRegular = selectUpperTimelineScreenshot({
+    clientX: 596,
+    trackRect,
+    windowStartMs: startMs,
+    windowEndMs: endMs,
+    buckets,
+    targetIndex,
+    magnetRadiusPx: 7,
+  });
+  assert.equal(snappedRegular.id, "reg-near");
+
+  // When event preview filter is off (eventPreviewCount === 0 / eventItem === null), never snaps to event screenshot.
+  const regularOnlyBuckets = buckets.map((b) => ({ ...b, eventPreviewCount: 0, eventItem: null }));
+  const regularOnlyIndex = createTimelineSelectionIndex(precisionSelectionTargets([regNear, regFar], [], [regNear, regFar]));
+  const filteredOut = selectUpperTimelineScreenshot({
+    clientX: 605,
+    trackRect,
+    windowStartMs: startMs,
+    windowEndMs: endMs,
+    buckets: regularOnlyBuckets,
+    targetIndex: regularOnlyIndex,
+    magnetRadiusPx: 7,
+  });
+  assert.equal(filteredOut.id, "reg-near");
+});
+
+test("lightbox event enrichment and ScriptTracePanel cache/scroll/concurrency guards are wired", () => {
+  const { readFileSync } = require("node:fs");
+  const path = require("node:path");
+  const readSrc = (rel) => readFileSync(path.resolve(__dirname, "../src", rel), "utf8");
+
+  const lightboxSrc = readSrc("features/nodes/TimelineScreenshotLightbox.tsx");
+  assert.match(lightboxSrc, /context\?\.item && context\.item\.id === item\.id/);
+  assert.match(lightboxSrc, /resolveScreenshotEventInfo\(displayItem, fallbackEvents, currentAssociatedEvent\)/);
+  assert.match(lightboxSrc, /setBoundEvent\(null\)/);
+  assert.match(lightboxSrc, /eventInfo\.createdAt \?\? displayItem\.captured_at/);
+  assert.match(lightboxSrc, /eventInfo\.screenshotName \|\| displayItem\.id/);
+
+  const historySrc = readSrc("features/nodes/ScreenshotHistoryPanel.tsx");
+  assert.match(historySrc, /className="history-timeline"[\s\S]*?onPointerMove=\{handleTimelinePointerMove\}/);
+  assert.match(historySrc, /selectUpperTimelineScreenshot\(/);
+  assert.match(historySrc, /fallbackEvents=\{representativeEvents\}/);
+
+  const traceSrc = readSrc("features/shared/ScriptTracePanel.tsx");
+  assert.match(traceSrc, /useState<\{ nonce: number; refresh: boolean; useCache: boolean \}>\(\{\s*nonce: 0,\s*refresh: false,\s*useCache: false,\s*\}\)/);
+  assert.match(traceSrc, /const lastScrolledAnchorTokenRef = useRef\(0\)/);
+  assert.match(traceSrc, /\[anchorScrollToken, loading, scrollToAnchoredRow\]/);
+  assert.match(traceSrc, /loadingOlder \|\| loadingNewer \|\| !canPaginateOlder \|\| olderAbortRef\.current \|\| newerAbortRef\.current/);
+  assert.match(traceSrc, /loadingNewer \|\| loadingOlder \|\| !canPaginateNewer \|\| newerAbortRef\.current \|\| olderAbortRef\.current/);
+  const returnLatestBlock = traceSrc.match(/const handleReturnToLatest = useCallback\([\s\S]*?\}, \[resetAnchorState\]\);/);
+  assert.ok(returnLatestBlock && /useCache: false/.test(returnLatestBlock[0]));
+  const selectLiveBlock = traceSrc.match(/const handleSelectLive = useCallback\([\s\S]*?\}, \[[^\]]+\]\);/);
+  assert.ok(selectLiveBlock && !/useCache: true/.test(selectLiveBlock[0]));
+});

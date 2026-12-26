@@ -1,9 +1,8 @@
 import type { AppSettingsConfig } from "../../types";
 
 export type SettingsTab =
-  | "common"
-  | "scheduler"
   | "runtime"
+  | "scheduler"
   | "emulator"
   | "console"
   | "notifications"
@@ -15,10 +14,9 @@ export type RecognitionSettingsTab = "rules" | "regions" | "hashes" | "targets";
 export type ProxySettingsTab = "egresses" | "receivers" | "cores";
 
 export const SETTINGS_TABS: Array<{ id: SettingsTab; title: string }> = [
-  { id: "common", title: "常用设置" },
-  { id: "scheduler", title: "调度设置" },
   { id: "runtime", title: "运行参数" },
-  { id: "emulator", title: "模拟器与路径" },
+  { id: "scheduler", title: "调度设置" },
+  { id: "emulator", title: "核心与模拟器" },
   { id: "console", title: "控制台与安全" },
   { id: "notifications", title: "通知与邮件" },
   { id: "recognition", title: "卡死检测与点击" },

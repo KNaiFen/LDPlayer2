@@ -592,101 +592,7 @@ export function DiskCompactTab({
         </div>
       </section>
 
-      {/* Section 3: Node Disk Details & Refusal Table */}
-      <section className="ops-section ops-disk-section" aria-labelledby="ops-disk-nodes-heading">
-        <div className="ops-section-header ops-disk-section-header">
-          <div className="ops-logs-title-group">
-            <h2 id="ops-disk-nodes-heading" className="ops-section-title">节点磁盘明细</h2>
-            <span className="ops-cursor-hint tabular-nums">
-              {data ? `${data.nodes.length} 台实例` : "—"}
-              {selectedNodeIds.length > 0 ? ` · 已选 ${selectedNodeIds.length} 台` : " · 未勾选时默认作用于全部实例"}
-            </span>
-          </div>
-          {allNodeIds.length > 0 && (
-            <div className="ops-disk-selection-actions">
-              <button className="ghost-button ops-compact-btn" type="button" onClick={toggleAllNodes}>
-                {allSelected ? "取消全选" : "全选节点"}
-              </button>
-            </div>
-          )}
-        </div>
-
-        {loading && !data ? (
-          <div className="ops-skeleton-rows" aria-label="正在加载节点磁盘明细">
-            <div className="ops-skeleton-line" />
-            <div className="ops-skeleton-line" />
-          </div>
-        ) : !data || data.nodes.length === 0 ? (
-          <div className="ops-empty-state ops-empty-compact">
-            <p>{coreOnline ? "未扫描到包含 leidian.vbox 的实例磁盘。" : "Core 当前离线且尚无运行期快照；历史审计与备份账本仍可查。"}</p>
-          </div>
-        ) : (
-          <div className="ops-disk-table" role="region" aria-label="在线磁盘大小与上次离线审计明细">
-            <div className="ops-disk-table-head" aria-hidden="true">
-              <span className="ops-disk-check-col">
-                <input
-                  type="checkbox"
-                  aria-label="全选所有节点"
-                  checked={allSelected}
-                  onChange={toggleAllNodes}
-                />
-              </span>
-              <span>实例 / 运行态</span>
-              <span>在线文件大小（stat）</span>
-              <span>上次离线审计（只读快照）</span>
-            </div>
-
-            {data.nodes.map((node) => (
-              <DiskNodeTableRow
-                key={`${node.node_id}:${node.vm_uuid}`}
-                node={node}
-                checked={selectedNodeSet.has(node.node_id)}
-                onToggle={() => toggleNodeSelection(node.node_id)}
-              />
-            ))}
-          </div>
-        )}
-      </section>
-
-      {/* Section 4: Managed Backups Summary Strip */}
-      <section className="ops-section ops-disk-section" aria-labelledby="ops-disk-backup-heading">
-        <div className="ops-disk-backup-strip">
-          <div className="ops-disk-backup-meta tabular-nums">
-            <h2 id="ops-disk-backup-heading" className="ops-section-title">受管备份账本</h2>
-            <span className="ops-disk-backup-stat">
-              总计 <strong>{data?.backups.length ?? 0}</strong> 条
-            </span>
-            <span className="ops-disk-backup-stat">
-              保留中 <strong>{(data?.backups ?? []).filter((b) => b.status === "retained").length}</strong> 条
-            </span>
-            <span className="ops-disk-backup-stat is-ok">
-              已验活可清理 <strong>{backupSummary.eligibleCount}</strong> 条
-              {eligibleReclaimBytes > 0 ? `（${formatDiskBytes(eligibleReclaimBytes)}）` : ""}
-            </span>
-            {backupSummary.cleanedCount > 0 && (
-              <span className="ops-disk-backup-stat">
-                已清理历史 <strong>{backupSummary.cleanedCount}</strong> 条
-              </span>
-            )}
-            {backupSummary.unverifiedCount > 0 && (
-              <span className="ops-disk-backup-stat is-warn">
-                待启动验活 <strong>{backupSummary.unverifiedCount}</strong> 条
-              </span>
-            )}
-          </div>
-          <button
-            className="secondary-button ops-compact-btn"
-            type="button"
-            disabled={!selectedCoreId || (data?.backups.length ?? 0) === 0}
-            onClick={() => setCleanupModalOpen(true)}
-          >
-            <Trash2 size={14} aria-hidden="true" />
-            <span>管理与清理备份</span>
-          </button>
-        </div>
-      </section>
-
-      {/* Section 5: Auto Disk Compact Schedule Config */}
+      {/* Section 3: Auto Disk Compact Schedule Config */}
       <section className="ops-section ops-disk-section" aria-labelledby="ops-disk-schedule-heading">
         <div className="ops-section-header ops-disk-section-header">
           <div className="ops-logs-title-group">
@@ -951,6 +857,100 @@ export function DiskCompactTab({
             </button>
           </div>
         </form>
+      </section>
+
+      {/* Section 4: Managed Backups Summary Strip */}
+      <section className="ops-section ops-disk-section" aria-labelledby="ops-disk-backup-heading">
+        <div className="ops-disk-backup-strip">
+          <div className="ops-disk-backup-meta tabular-nums">
+            <h2 id="ops-disk-backup-heading" className="ops-section-title">受管备份账本</h2>
+            <span className="ops-disk-backup-stat">
+              总计 <strong>{data?.backups.length ?? 0}</strong> 条
+            </span>
+            <span className="ops-disk-backup-stat">
+              保留中 <strong>{(data?.backups ?? []).filter((b) => b.status === "retained").length}</strong> 条
+            </span>
+            <span className="ops-disk-backup-stat is-ok">
+              已验活可清理 <strong>{backupSummary.eligibleCount}</strong> 条
+              {eligibleReclaimBytes > 0 ? `（${formatDiskBytes(eligibleReclaimBytes)}）` : ""}
+            </span>
+            {backupSummary.cleanedCount > 0 && (
+              <span className="ops-disk-backup-stat">
+                已清理历史 <strong>{backupSummary.cleanedCount}</strong> 条
+              </span>
+            )}
+            {backupSummary.unverifiedCount > 0 && (
+              <span className="ops-disk-backup-stat is-warn">
+                待启动验活 <strong>{backupSummary.unverifiedCount}</strong> 条
+              </span>
+            )}
+          </div>
+          <button
+            className="secondary-button ops-compact-btn"
+            type="button"
+            disabled={!selectedCoreId || (data?.backups.length ?? 0) === 0}
+            onClick={() => setCleanupModalOpen(true)}
+          >
+            <Trash2 size={14} aria-hidden="true" />
+            <span>管理与清理备份</span>
+          </button>
+        </div>
+      </section>
+
+      {/* Section 5: Node Disk Details & Refusal Table */}
+      <section className="ops-section ops-disk-section" aria-labelledby="ops-disk-nodes-heading">
+        <div className="ops-section-header ops-disk-section-header">
+          <div className="ops-logs-title-group">
+            <h2 id="ops-disk-nodes-heading" className="ops-section-title">节点磁盘明细</h2>
+            <span className="ops-cursor-hint tabular-nums">
+              {data ? `${data.nodes.length} 台实例` : "—"}
+              {selectedNodeIds.length > 0 ? ` · 已选 ${selectedNodeIds.length} 台` : " · 未勾选时默认作用于全部实例"}
+            </span>
+          </div>
+          {allNodeIds.length > 0 && (
+            <div className="ops-disk-selection-actions">
+              <button className="ghost-button ops-compact-btn" type="button" onClick={toggleAllNodes}>
+                {allSelected ? "取消全选" : "全选节点"}
+              </button>
+            </div>
+          )}
+        </div>
+
+        {loading && !data ? (
+          <div className="ops-skeleton-rows" aria-label="正在加载节点磁盘明细">
+            <div className="ops-skeleton-line" />
+            <div className="ops-skeleton-line" />
+          </div>
+        ) : !data || data.nodes.length === 0 ? (
+          <div className="ops-empty-state ops-empty-compact">
+            <p>{coreOnline ? "未扫描到包含 leidian.vbox 的实例磁盘。" : "Core 当前离线且尚无运行期快照；历史审计与备份账本仍可查。"}</p>
+          </div>
+        ) : (
+          <div className="ops-disk-table" role="region" aria-label="在线磁盘大小与上次离线审计明细">
+            <div className="ops-disk-table-head" aria-hidden="true">
+              <span className="ops-disk-check-col">
+                <input
+                  type="checkbox"
+                  aria-label="全选所有节点"
+                  checked={allSelected}
+                  onChange={toggleAllNodes}
+                />
+              </span>
+              <span>实例 / 运行态</span>
+              <span>在线文件大小（stat）</span>
+              <span>上次离线审计（只读快照）</span>
+            </div>
+
+            {data.nodes.map((node) => (
+              <DiskNodeTableRow
+                key={`${node.node_id}:${node.vm_uuid}`}
+                node={node}
+                checked={selectedNodeSet.has(node.node_id)}
+                onToggle={() => toggleNodeSelection(node.node_id)}
+              />
+            ))}
+          </div>
+        )}
       </section>
 
       {actionModal && selectedCoreId && (

@@ -198,148 +198,12 @@ export function MemoryMonitorSection({
   }
 
   return (
-    <section className="ops-section ops-opt-section ops-mem-section" aria-labelledby="ops-mem-heading">
-      <div className="ops-section-header">
-        <div className="ops-logs-title-group">
-          <h3 id="ops-mem-heading" className="ops-opt-heading">内存压力与配额对比</h3>
-          {runsData && (
-            <span className="ops-cursor-hint tabular-nums">
-              近 {runsData.days} 天 · {runsData.total_runs} 条运行样本
-            </span>
-          )}
-        </div>
-        <div className="ops-opt-actions ops-mem-header-actions">
-          <div className="ops-mem-day-tabs" role="group" aria-label="统计天数范围">
-            {MEMORY_RUN_DAY_OPTIONS.map((optionDays) => {
-              const active = days === optionDays;
-              return (
-                <button
-                  key={optionDays}
-                  type="button"
-                  aria-pressed={active}
-                  className={`ops-mem-day-btn ${active ? "active" : ""}`.trim()}
-                  onClick={() => setDays(optionDays)}
-                >
-                  {optionDays} 天
-                </button>
-              );
-            })}
-          </div>
-          <button
-            className={`secondary-button ops-compact-btn ${runsLoading ? "is-refreshing" : ""}`.trim()}
-            type="button"
-            disabled={runsLoading || !coreId}
-            onClick={() => void loadRuns(coreId, days)}
-          >
-            <RefreshCw size={13} aria-hidden="true" />
-            <span>刷新</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Upper Half: Historical RAMSize Group Comparison Table */}
-      {runsError && (
-        <div className="ops-inline-error" role="alert">
-          <AlertTriangle size={15} aria-hidden="true" />
-          <span>{runsError}</span>
-          <button
-            className="secondary-button ops-inline-retry"
-            type="button"
-            onClick={() => void loadRuns(coreId, days)}
-          >
-            重试
-          </button>
-        </div>
-      )}
-
-      {runsLoading && !runsData ? (
-        <div className="ops-skeleton-rows" aria-label="正在加载内存运行分组统计">
-          <div className="ops-skeleton-line" />
-          <div className="ops-skeleton-line" />
-        </div>
-      ) : !runsError && groups.length === 0 ? (
-        <div className="ops-group-empty">近 {days} 天暂无按配额分组的内存运行样本。</div>
-      ) : groups.length > 0 ? (
-        <div className="ops-mem-table ops-mem-groups-table tabular-nums" role="table" aria-label="按 RAM 配额分组的历史内存对照表">
-          <div className="ops-mem-head is-groups" role="row">
-            <span role="columnheader">RAM 配额</span>
-            <span role="columnheader">ROOT 轻量化</span>
-            <span role="columnheader">计划</span>
-            <span role="columnheader" className="is-num">样本数</span>
-            <span role="columnheader" className="is-num">物理页均值 / P95 / 峰值 (MiB)</span>
-            <span role="columnheader" className="is-num">均时长</span>
-            <span role="columnheader" className="is-num">成功率</span>
-            <span role="columnheader" className="is-num">超时率</span>
-            <span role="columnheader" className="is-num">均预警</span>
-            <span role="columnheader" className="is-num">LMK 次数</span>
-          </div>
-          {groups.map((group, index) => {
-            const hasTimeout = typeof group.timeout_rate === "number" && group.timeout_rate > 0;
-            const hasLmk = group.lmk_kill_total > 0;
-            const trimClass = group.memory_trim_applied === true
-              ? "is-succeeded"
-              : group.memory_trim_applied === false
-                ? "is-stopped"
-                : "is-degraded";
-            const trimTone = group.memory_trim_applied === true
-              ? "green"
-              : group.memory_trim_applied === false
-                ? "gray"
-                : "yellow";
-            return (
-              <div
-                className="ops-mem-row is-groups"
-                role="row"
-                key={`${group.ram_size_mb ?? "na"}:${String(group.memory_trim_applied)}:${group.plan_id ?? "na"}:${index}`}
-              >
-                <span className="ops-mem-cell ops-mem-primary mono" role="cell" data-label="RAM 配额">
-                  {formatMemoryQuotaMb(group.ram_size_mb)}
-                </span>
-                <span className="ops-mem-cell" role="cell" data-label="ROOT 轻量化">
-                  <span className={`ops-state-chip ${trimClass}`}>
-                    <span className={`sq ${trimTone}`} aria-hidden="true" />
-                    <span>{formatMemoryTrimFlag(group.memory_trim_applied)}</span>
-                  </span>
-                </span>
-                <span className="ops-mem-cell mono ops-mem-ellipsis" role="cell" data-label="计划" title={group.plan_id ?? undefined}>
-                  {group.plan_id ?? "—"}
-                </span>
-                <span className="ops-mem-cell is-num mono" role="cell" data-label="样本数">
-                  {group.sample_count}
-                </span>
-                <span className="ops-mem-cell is-num mono" role="cell" data-label="物理页 (MiB)">
-                  {formatMemoryNumber(group.avg_guest_phys_peak_mib, 0)}
-                  {" / "}
-                  {formatMemoryNumber(group.p95_guest_phys_peak_mib, 0)}
-                  {" / "}
-                  <strong>{formatMemoryNumber(group.max_guest_phys_peak_mib, 0)}</strong>
-                </span>
-                <span className="ops-mem-cell is-num mono" role="cell" data-label="均时长">
-                  {formatMemoryDurationSec(group.avg_vbox_duration_sec)}
-                </span>
-                <span className="ops-mem-cell is-num mono" role="cell" data-label="成功率">
-                  {formatMemoryRatePct(group.success_rate)}
-                </span>
-                <span className={`ops-mem-cell is-num mono ${hasTimeout ? "is-warn-num" : ""}`.trim()} role="cell" data-label="超时率">
-                  {formatMemoryRatePct(group.timeout_rate)}
-                </span>
-                <span className="ops-mem-cell is-num mono" role="cell" data-label="均预警">
-                  {formatMemoryNumber(group.avg_pressure_warn_count, 2)}
-                </span>
-                <span className={`ops-mem-cell is-num mono ${hasLmk ? "is-critical-num" : ""}`.trim()} role="cell" data-label="LMK 次数">
-                  {group.lmk_kill_total}
-                </span>
-              </div>
-            );
-          })}
-        </div>
-      ) : null}
-
-      {/* Lower Half: One-Click 10s Live Memory Pressure Probe */}
-      <div className="ops-mem-probe-block">
-        <div className="ops-mem-probe-toolbar">
-          <div className="ops-mem-probe-lead">
-            <h4 className="ops-mem-subheading">实时压力体检</h4>
+    <>
+      {/* Upper Section: One-Click 10s Live Memory Pressure Probe */}
+      <section className="ops-section ops-opt-section ops-mem-section" aria-labelledby="ops-mem-probe-heading">
+        <div className="ops-section-header">
+          <div className="ops-logs-title-group">
+            <h3 id="ops-mem-probe-heading" className="ops-opt-heading">实时压力体检</h3>
             {probeData && (
               <span className="ops-cursor-hint mono tabular-nums">
                 采集于 {formatOpsCompactTimestamp(probeData.probed_at)} · 窗口 {probeData.duration_seconds}s · 共 {probeData.node_count} 台
@@ -525,7 +389,145 @@ export function MemoryMonitorSection({
             })}
           </div>
         )}
-      </div>
-    </section>
+      </section>
+
+      {/* Lower Section: Historical RAMSize Group Comparison Table */}
+      <section className="ops-section ops-opt-section ops-mem-section" aria-labelledby="ops-mem-heading">
+        <div className="ops-section-header">
+          <div className="ops-logs-title-group">
+            <h3 id="ops-mem-heading" className="ops-opt-heading">内存压力与配额对比</h3>
+            {runsData && (
+              <span className="ops-cursor-hint tabular-nums">
+                近 {runsData.days} 天 · {runsData.total_runs} 条运行样本
+              </span>
+            )}
+          </div>
+          <div className="ops-opt-actions ops-mem-header-actions">
+            <div className="ops-mem-day-tabs" role="group" aria-label="统计天数范围">
+              {MEMORY_RUN_DAY_OPTIONS.map((optionDays) => {
+                const active = days === optionDays;
+                return (
+                  <button
+                    key={optionDays}
+                    type="button"
+                    aria-pressed={active}
+                    className={`ops-mem-day-btn ${active ? "active" : ""}`.trim()}
+                    onClick={() => setDays(optionDays)}
+                  >
+                    {optionDays} 天
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              className={`secondary-button ops-compact-btn ${runsLoading ? "is-refreshing" : ""}`.trim()}
+              type="button"
+              disabled={runsLoading || !coreId}
+              onClick={() => void loadRuns(coreId, days)}
+            >
+              <RefreshCw size={13} aria-hidden="true" />
+              <span>刷新</span>
+            </button>
+          </div>
+        </div>
+
+        {runsError && (
+          <div className="ops-inline-error" role="alert">
+            <AlertTriangle size={15} aria-hidden="true" />
+            <span>{runsError}</span>
+            <button
+              className="secondary-button ops-inline-retry"
+              type="button"
+              onClick={() => void loadRuns(coreId, days)}
+            >
+              重试
+            </button>
+          </div>
+        )}
+
+        {runsLoading && !runsData ? (
+          <div className="ops-skeleton-rows" aria-label="正在加载内存运行分组统计">
+            <div className="ops-skeleton-line" />
+            <div className="ops-skeleton-line" />
+          </div>
+        ) : !runsError && groups.length === 0 ? (
+          <div className="ops-group-empty">近 {days} 天暂无按配额分组的内存运行样本。</div>
+        ) : groups.length > 0 ? (
+          <div className="ops-mem-table ops-mem-groups-table tabular-nums" role="table" aria-label="按 RAM 配额分组的历史内存对照表">
+            <div className="ops-mem-head is-groups" role="row">
+              <span role="columnheader">RAM 配额</span>
+              <span role="columnheader">ROOT 轻量化</span>
+              <span role="columnheader">计划</span>
+              <span role="columnheader" className="is-num">样本数</span>
+              <span role="columnheader" className="is-num">物理页均值 / P95 / 峰值 (MiB)</span>
+              <span role="columnheader" className="is-num">均时长</span>
+              <span role="columnheader" className="is-num">成功率</span>
+              <span role="columnheader" className="is-num">超时率</span>
+              <span role="columnheader" className="is-num">均预警</span>
+              <span role="columnheader" className="is-num">LMK 次数</span>
+            </div>
+            {groups.map((group, index) => {
+              const hasTimeout = typeof group.timeout_rate === "number" && group.timeout_rate > 0;
+              const hasLmk = group.lmk_kill_total > 0;
+              const trimClass = group.memory_trim_applied === true
+                ? "is-succeeded"
+                : group.memory_trim_applied === false
+                  ? "is-stopped"
+                  : "is-degraded";
+              const trimTone = group.memory_trim_applied === true
+                ? "green"
+                : group.memory_trim_applied === false
+                  ? "gray"
+                  : "yellow";
+              return (
+                <div
+                  className="ops-mem-row is-groups"
+                  role="row"
+                  key={`${group.ram_size_mb ?? "na"}:${String(group.memory_trim_applied)}:${group.plan_id ?? "na"}:${index}`}
+                >
+                  <span className="ops-mem-cell ops-mem-primary mono" role="cell" data-label="RAM 配额">
+                    {formatMemoryQuotaMb(group.ram_size_mb)}
+                  </span>
+                  <span className="ops-mem-cell" role="cell" data-label="ROOT 轻量化">
+                    <span className={`ops-state-chip ${trimClass}`}>
+                      <span className={`sq ${trimTone}`} aria-hidden="true" />
+                      <span>{formatMemoryTrimFlag(group.memory_trim_applied)}</span>
+                    </span>
+                  </span>
+                  <span className="ops-mem-cell mono ops-mem-ellipsis" role="cell" data-label="计划" title={group.plan_id ?? undefined}>
+                    {group.plan_id ?? "—"}
+                  </span>
+                  <span className="ops-mem-cell is-num mono" role="cell" data-label="样本数">
+                    {group.sample_count}
+                  </span>
+                  <span className="ops-mem-cell is-num mono" role="cell" data-label="物理页 (MiB)">
+                    {formatMemoryNumber(group.avg_guest_phys_peak_mib, 0)}
+                    {" / "}
+                    {formatMemoryNumber(group.p95_guest_phys_peak_mib, 0)}
+                    {" / "}
+                    <strong>{formatMemoryNumber(group.max_guest_phys_peak_mib, 0)}</strong>
+                  </span>
+                  <span className="ops-mem-cell is-num mono" role="cell" data-label="均时长">
+                    {formatMemoryDurationSec(group.avg_vbox_duration_sec)}
+                  </span>
+                  <span className="ops-mem-cell is-num mono" role="cell" data-label="成功率">
+                    {formatMemoryRatePct(group.success_rate)}
+                  </span>
+                  <span className={`ops-mem-cell is-num mono ${hasTimeout ? "is-warn-num" : ""}`.trim()} role="cell" data-label="超时率">
+                    {formatMemoryRatePct(group.timeout_rate)}
+                  </span>
+                  <span className="ops-mem-cell is-num mono" role="cell" data-label="均预警">
+                    {formatMemoryNumber(group.avg_pressure_warn_count, 2)}
+                  </span>
+                  <span className={`ops-mem-cell is-num mono ${hasLmk ? "is-critical-num" : ""}`.trim()} role="cell" data-label="LMK 次数">
+                    {group.lmk_kill_total}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        ) : null}
+      </section>
+    </>
   );
 }

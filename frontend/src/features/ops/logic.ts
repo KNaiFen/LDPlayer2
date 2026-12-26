@@ -124,6 +124,16 @@ export const OPS_SUBTABS: ReadonlyArray<{
     available: true,
   },
   {
+    id: "config_guard",
+    label: "配置守护",
+    available: true,
+  },
+  {
+    id: "memory",
+    label: "内存压力与配额",
+    available: true,
+  },
+  {
     id: "artifacts",
     label: "物料与分发",
     available: true,

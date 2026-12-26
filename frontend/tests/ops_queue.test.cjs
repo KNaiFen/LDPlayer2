@@ -64,11 +64,13 @@ function makeItem(overrides = {}) {
 test("OPS_SUBTABS exposes all operational subtabs with zero placeholders", () => {
   const logic = loadTsModule("features/ops/logic.ts");
   const byId = Object.fromEntries(logic.OPS_SUBTABS.map((tab) => [tab.id, tab]));
-  assert.equal(logic.OPS_SUBTABS.length, 6);
+  assert.equal(logic.OPS_SUBTABS.length, 8);
   assert.equal(byId.health.available, true);
   assert.equal(byId.jobs.available, true);
   assert.equal(byId.disk.available, true);
   assert.equal(byId.tuning.available, true);
+  assert.equal(byId.config_guard.available, true);
+  assert.equal(byId.memory.available, true);
   assert.equal(byId.artifacts.available, true);
   assert.equal(byId.script_config.available, true);
 });

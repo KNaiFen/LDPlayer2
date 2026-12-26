@@ -16,7 +16,6 @@ import {
   type ConfigGuardConfirmState,
 } from "./ConfigGuardShared";
 import {
-  buildConfigGuardSummaryPills,
   canAdoptConfigGuardItem,
   canEnrollConfigGuardItem,
   canResetCircuitConfigGuardItem,
@@ -80,7 +79,6 @@ export function ConfigGuardSection({
   const [error, setError] = useState("");
   const [filter, setFilter] = useState<VmConfigGuardFilter>("all");
   const [onlyLdp, setOnlyLdp] = useState(true);
-  const [listExpanded, setListExpanded] = useState(false);
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [expandedIds, setExpandedIds] = useState<number[]>([]);
   const [diffCache, setDiffCache] = useState<Record<string, DiffCacheEntry>>({});
@@ -162,7 +160,6 @@ export function ConfigGuardSection({
     setSelectedIds([]);
     setExpandedIds([]);
     setFilter("all");
-    setListExpanded(false);
     setNotice(null);
     setConfirmState(null);
     setInspect(null);
@@ -366,12 +363,6 @@ export function ConfigGuardSection({
   const bannerMeta = inspect ? resolveConfigGuardBannerMeta(inspect) : null;
   const globalMeta = inspect ? resolveConfigGuardGlobalMeta(inspect.global_config) : null;
   const canOperate = Boolean(inspect?.online && inspect?.supported && !mutating);
-  const summaryPills = useMemo(() => buildConfigGuardSummaryPills(scopedCounts), [scopedCounts]);
-
-  function handleSummaryPillClick(tabId: VmConfigGuardFilter) {
-    setFilter(tabId);
-    setListExpanded(true);
-  }
 
   function tabCount(tabId: VmConfigGuardFilter): number {
     if (tabId === "all") return scopedCounts.total;
@@ -471,42 +462,7 @@ export function ConfigGuardSection({
         <div className="ops-group-empty">未扫描到任何模拟器实例配置文件。</div>
       ) : inspect ? (
         <>
-          <div className="ops-collapse-summary-bar tabular-nums" role="region" aria-label="实例配置守护汇总">
-            {listExpanded ? (
-              <div className="ops-collapse-meta">
-                <span className="ops-collapse-stat">
-                  共 <strong>{scopedCounts.total}</strong> 台 · 当前筛选 <strong>{filteredItems.length}</strong> 台
-                </span>
-              </div>
-            ) : (
-              <div className="ops-collapse-pills">
-                {summaryPills.map((pill) => (
-                  <button
-                    key={pill.id}
-                    type="button"
-                    className={`ops-summary-pill is-${pill.tone}`.trim()}
-                    onClick={() => handleSummaryPillClick(pill.id)}
-                  >
-                    <span>{pill.label}</span>
-                    <strong>{pill.count}</strong>
-                  </button>
-                ))}
-              </div>
-            )}
-            <button
-              className="ops-collapse-toggle-btn"
-              type="button"
-              aria-expanded={listExpanded}
-              onClick={() => setListExpanded((open) => !open)}
-            >
-              {listExpanded ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
-              <span>{listExpanded ? "收起列表" : `展开节点列表 (${scopedCounts.total})`}</span>
-            </button>
-          </div>
-
-          {listExpanded && (
-            <>
-              <div className="ops-cg-filter-bar">
+          <div className="ops-cg-filter-bar">
                 <div className="ops-cg-filter-tabs" role="tablist" aria-label="配置守护状态筛选">
                   {FILTER_TABS.map((tab) => {
                     const count = tabCount(tab.id);
@@ -815,8 +771,6 @@ export function ConfigGuardSection({
                   })}
                 </div>
               )}
-            </>
-          )}
         </>
       ) : null}
 

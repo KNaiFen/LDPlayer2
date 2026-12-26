@@ -539,6 +539,10 @@
   line-height: 1.4;
 }
 
+.emulator-core-identity-grid {
+  margin-bottom: 14px;
+}
+
 .emulator-path-grid.settings-form-grid.two,
 .emulator-template-path-grid.settings-form-grid.two {
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));

@@ -173,19 +173,47 @@ test("optimizer collapse helpers and component defaults keep long tables folded 
   }, 1);
   assert.equal(rollbackConflict.isClean, false);
 
-  // Component defaults.
+  // Component layout invariants after Ops / Proxy / Settings IA cleanup.
   const cgSrc = readSrc("features/ops/ConfigGuardSection.tsx");
-  assert.match(cgSrc, /const \[listExpanded, setListExpanded\] = useState\(false\);/);
-  assert.match(cgSrc, /展开节点列表/);
+  assert.doesNotMatch(cgSrc, /const \[listExpanded, setListExpanded\]/);
+  assert.doesNotMatch(cgSrc, /展开节点列表/);
 
   const optSrc = readSrc("features/ops/OptimizerTab.tsx");
   assert.match(optSrc, /const \[adblockExpanded, setAdblockExpanded\] = useState\(false\);/);
-  assert.match(optSrc, /const \[trimListExpanded, setTrimListExpanded\] = useState\(false\);/);
-  assert.match(optSrc, /展开选择节点/);
+  assert.doesNotMatch(optSrc, /const \[trimListExpanded, setTrimListExpanded\]/);
+  assert.doesNotMatch(optSrc, /展开选择节点/);
+  assert.doesNotMatch(optSrc, /ConfigGuardSection/);
+  assert.doesNotMatch(optSrc, /MemoryMonitorSection/);
 
   const memSrc = readSrc("features/ops/MemoryMonitorSection.tsx");
   assert.match(memSrc, /const \[probeDetailsExpanded, setProbeDetailsExpanded\] = useState\(true\);/);
   assert.match(memSrc, /收起体检明细/);
+  assert.ok(
+    memSrc.indexOf("ops-mem-probe-heading") > 0
+      && memSrc.indexOf("ops-mem-heading") > memSrc.indexOf("ops-mem-probe-heading"),
+    "实时压力体检 section should render above 内存压力与配额对比",
+  );
+
+  const diskSrc = readSrc("features/ops/DiskCompactTab.tsx");
+  assert.ok(
+    diskSrc.indexOf("ops-disk-schedule-heading") > 0
+      && diskSrc.indexOf("ops-disk-nodes-heading") > diskSrc.indexOf("ops-disk-schedule-heading"),
+    "自动定期瘦身配置 should render above 节点磁盘明细",
+  );
+
+  const proxySrc = readSrc("features/proxy/ProxyPage.tsx");
+  assert.match(proxySrc, /export const PROXY_SUBTABS/);
+  assert.match(proxySrc, /className="proxy-subnav"/);
+
+  const settingsConstants = loadTsModule("features/settings/constants.ts");
+  assert.equal(settingsConstants.SETTINGS_TABS[0].id, "runtime");
+  assert.equal(settingsConstants.SETTINGS_TABS.some((item) => item.id === "common"), false);
+  const settingsStateSrc = readSrc("features/settings/useSettingsPageState.ts");
+  assert.match(settingsStateSrc, /requestedTab\?\.tab \?\? "runtime"/);
+  const genSettingsSrc = readSrc("features/settings/GeneralSettingsSections.tsx");
+  assert.doesNotMatch(genSettingsSrc, /export function CommonSettingsSection/);
+  assert.match(genSettingsSrc, /title="远程核心与模拟器路径"/);
+  assert.match(genSettingsSrc, /<CoreIdRenameField/);
 });
 
 test("host resource monitor helpers handle presets, gap breaking, geometry, ticks, and API", async (t) => {

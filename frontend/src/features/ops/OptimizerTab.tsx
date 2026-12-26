@@ -13,8 +13,6 @@ import {
 import { fetchNodes } from "../../api";
 import type { NodeInfo } from "../../types";
 import { ModalShell } from "../shared/ui";
-import { ConfigGuardSection } from "./ConfigGuardSection";
-import { MemoryMonitorSection } from "./MemoryMonitorSection";
 import { OpsPreviewSummary } from "./OpsJobCreatorModal";
 import {
   createOpsJobs,
@@ -117,7 +115,6 @@ export function OptimizerTab({
   const [adblockConflicts, setAdblockConflicts] = useState<OpsAdblockConflictItem[]>([]);
   const [adblockConflictJobId, setAdblockConflictJobId] = useState<string | null>(null);
   const [adblockExpanded, setAdblockExpanded] = useState(false);
-  const [trimListExpanded, setTrimListExpanded] = useState(false);
   const adblockUserToggledCoreRef = useRef<string>("");
 
   const [coreNodes, setCoreNodes] = useState<NodeInfo[]>([]);
@@ -133,7 +130,6 @@ export function OptimizerTab({
   const [trimConcurrency, setTrimConcurrency] = useState(4);
 
   const [copiedSlot, setCopiedSlot] = useState<CopySlot>(null);
-  const [guardRefreshNonce, setGuardRefreshNonce] = useState(0);
   const [notice, setNotice] = useState<{ tone: "success" | "info" | "warning"; text: string; jobIds?: string[] } | null>(null);
 
   const [pendingAction, setPendingAction] = useState<PendingAction | null>(null);
@@ -290,7 +286,6 @@ export function OptimizerTab({
   useEffect(() => {
     setSelectedNodeIds([]);
     setAdblockExpanded(false);
-    setTrimListExpanded(false);
     adblockUserToggledCoreRef.current = "";
     if (!selectedCoreId) return;
     void loadAdblock(selectedCoreId);
@@ -462,7 +457,6 @@ export function OptimizerTab({
 
   function refreshAll() {
     if (!selectedCoreId) return;
-    setGuardRefreshNonce((nonce) => nonce + 1);
     void loadAdblock(selectedCoreId);
     void loadTrimData(selectedCoreId);
   }
@@ -545,21 +539,6 @@ export function OptimizerTab({
           </button>
         </div>
       </div>
-
-      {/* VM Config Guard Section */}
-      <ConfigGuardSection
-        coreId={selectedCoreId}
-        coreOnline={coreOnline}
-        refreshNonce={guardRefreshNonce}
-        onChanged={onOpsChanged}
-      />
-
-      {/* Scheme 1: Memory Pressure & RAM Quota Comparison */}
-      <MemoryMonitorSection
-        coreId={selectedCoreId}
-        coreOnline={coreOnline}
-        refreshNonce={guardRefreshNonce}
-      />
 
       {/* Upper Section: Host Adblock & Persistent Firewall */}
       <section className="ops-section ops-opt-section" aria-labelledby="ops-adblock-heading">
@@ -926,87 +905,68 @@ export function OptimizerTab({
         ) : coreNodes.length === 0 ? (
           <div className="ops-group-empty">当前 Core 下暂无可用节点（客机裁剪仅支持编号 0–999）。</div>
         ) : (
-          <>
-            <button
-              className={`ops-collapse-trigger-bar tabular-nums ${trimListExpanded ? "is-expanded" : ""}`.trim()}
-              type="button"
-              aria-expanded={trimListExpanded}
-              onClick={() => setTrimListExpanded((open) => !open)}
-            >
-              <span className="ops-collapse-trigger-lead">
-                {trimListExpanded ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
-                <span>节点列表（共 {coreNodes.length} 台 · 已选 {selectedNodeIds.length} 台）</span>
-              </span>
-              <span className="ops-collapse-trigger-action">
-                {trimListExpanded ? "收起列表" : "展开选择节点"}
-              </span>
-            </button>
+          <div className="ops-opt-table" role="table" aria-label="客机裁剪目标节点列表">
+            <div className="ops-opt-head is-nodes" role="row">
+              <span role="columnheader">选择</span>
+              <span role="columnheader">节点</span>
+              <span role="columnheader">运行状态</span>
+              <span role="columnheader">最近裁剪核验</span>
+              <span role="columnheader">任务</span>
+            </div>
+            {coreNodes.map((node) => {
+              const nodeId = node.node_id ?? node.index;
+              const nodeKey = node.node_key ?? `${selectedCoreId}:${nodeId}`;
+              const checked = selectedNodeIds.includes(nodeId);
+              const latest = trimHistory[nodeKey];
+              const latestStateMeta = latest ? resolveOpsStateMeta(latest.state) : null;
 
-            {trimListExpanded && (
-              <div className="ops-opt-table" role="table" aria-label="客机裁剪目标节点列表">
-                <div className="ops-opt-head is-nodes" role="row">
-                  <span role="columnheader">选择</span>
-                  <span role="columnheader">节点</span>
-                  <span role="columnheader">运行状态</span>
-                  <span role="columnheader">最近裁剪核验</span>
-                  <span role="columnheader">任务</span>
-                </div>
-                {coreNodes.map((node) => {
-                  const nodeId = node.node_id ?? node.index;
-                  const nodeKey = node.node_key ?? `${selectedCoreId}:${nodeId}`;
-                  const checked = selectedNodeIds.includes(nodeId);
-                  const latest = trimHistory[nodeKey];
-                  const latestStateMeta = latest ? resolveOpsStateMeta(latest.state) : null;
-
-                  return (
-                    <label
-                      className={`ops-opt-row is-nodes ops-node-select-row ${checked ? "is-selected" : ""}`.trim()}
-                      key={nodeKey}
-                      role="row"
-                    >
-                      <span className="ops-opt-cell ops-node-check-cell" role="cell">
-                        <input
-                          type="checkbox"
-                          aria-label={`选择节点 #${nodeId} ${node.name}`}
-                          checked={checked}
-                          onChange={() => toggleNodeSelection(nodeId)}
-                        />
+              return (
+                <label
+                  className={`ops-opt-row is-nodes ops-node-select-row ${checked ? "is-selected" : ""}`.trim()}
+                  key={nodeKey}
+                  role="row"
+                >
+                  <span className="ops-opt-cell ops-node-check-cell" role="cell">
+                    <input
+                      type="checkbox"
+                      aria-label={`选择节点 #${nodeId} ${node.name}`}
+                      checked={checked}
+                      onChange={() => toggleNodeSelection(nodeId)}
+                    />
+                  </span>
+                  <span className="ops-opt-cell ops-opt-node-id" role="cell" data-label="节点">
+                    <strong className="mono">#{nodeId}</strong>
+                    <span>{node.name}</span>
+                  </span>
+                  <span className="ops-opt-cell mono" role="cell" data-label="状态">
+                    {node.state}
+                  </span>
+                  <span className="ops-opt-cell ops-opt-latest" role="cell" data-label="最近核验">
+                    {latest && latestStateMeta ? (
+                      <span className="ops-opt-latest-inline">
+                        <span className={`ops-state-chip ${latestStateMeta.className}`}>
+                          <span className={`sq ${latestStateMeta.squareTone}`} aria-hidden="true" />
+                          <span>{latestStateMeta.label}</span>
+                        </span>
+                        <span>
+                          {resolveGuestTrimActionLabel(latest.action)}
+                          {latest.tier !== null ? ` Tier ${latest.tier}` : ""}
+                        </span>
+                        <span className="mono ops-cursor-hint">
+                          {formatOpsCompactTimestamp(latest.timestamp)}
+                        </span>
                       </span>
-                      <span className="ops-opt-cell ops-opt-node-id" role="cell" data-label="节点">
-                        <strong className="mono">#{nodeId}</strong>
-                        <span>{node.name}</span>
-                      </span>
-                      <span className="ops-opt-cell mono" role="cell" data-label="状态">
-                        {node.state}
-                      </span>
-                      <span className="ops-opt-cell ops-opt-latest" role="cell" data-label="最近核验">
-                        {latest && latestStateMeta ? (
-                          <span className="ops-opt-latest-inline">
-                            <span className={`ops-state-chip ${latestStateMeta.className}`}>
-                              <span className={`sq ${latestStateMeta.squareTone}`} aria-hidden="true" />
-                              <span>{latestStateMeta.label}</span>
-                            </span>
-                            <span>
-                              {resolveGuestTrimActionLabel(latest.action)}
-                              {latest.tier !== null ? ` Tier ${latest.tier}` : ""}
-                            </span>
-                            <span className="mono ops-cursor-hint">
-                              {formatOpsCompactTimestamp(latest.timestamp)}
-                            </span>
-                          </span>
-                        ) : (
-                          <span className="ops-readonly-mark">暂无记录</span>
-                        )}
-                      </span>
-                      <span className="ops-opt-cell mono" role="cell" data-label="任务">
-                        {latest ? formatShortJobId(latest.jobId) : "—"}
-                      </span>
-                    </label>
-                  );
-                })}
-              </div>
-            )}
-          </>
+                    ) : (
+                      <span className="ops-readonly-mark">暂无记录</span>
+                    )}
+                  </span>
+                  <span className="ops-opt-cell mono" role="cell" data-label="任务">
+                    {latest ? formatShortJobId(latest.jobId) : "—"}
+                  </span>
+                </label>
+              );
+            })}
+          </div>
         )}
       </section>
 

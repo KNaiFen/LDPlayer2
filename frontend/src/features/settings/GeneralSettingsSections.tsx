@@ -170,202 +170,6 @@ function CoreIdRenameField({
   );
 }
 
-export function CommonSettingsSection({
-  draft,
-  opsHealth,
-  onPatch,
-}: {
-  draft: AppSettingsConfig;
-  opsHealth?: OpsHealthResponse | null;
-  onPatch: (patch: Partial<AppSettingsConfig>) => void;
-}) {
-  const cores = draft.cores ?? [];
-  const [renamedCoreKeys, setRenamedCoreKeys] = useState<Record<string, boolean>>({});
-
-  function updateCore(index: number, patch: Partial<CoreConfig>) {
-    const currentCore = cores[index];
-    if (!currentCore) {
-      return;
-    }
-    const rowKey = String(draftRowKey(currentCore));
-    if (typeof patch.token === "string" && patch.token.trim() && renamedCoreKeys[rowKey]) {
-      setRenamedCoreKeys((prev) => {
-        const next = { ...prev };
-        delete next[rowKey];
-        return next;
-      });
-    }
-    onPatch({
-      cores: cores.map((core, currentIndex) => currentIndex === index ? keepDraftRowKey(core, { ...core, ...patch }) : core),
-    });
-  }
-
-  function commitCoreRename(index: number, nextRawId: string): { ok: true; unchanged: boolean } | { ok: false; error: string } {
-    const currentCore = cores[index];
-    if (!currentCore) {
-      return { ok: false, error: "目标核心不存在" };
-    }
-    const result = renameCoreIdInDraft(draft, index, nextRawId);
-    if (!result.ok) {
-      return { ok: false, error: result.error };
-    }
-    if (result.unchanged) {
-      return { ok: true, unchanged: true };
-    }
-    const rowKey = String(draftRowKey(currentCore));
-    setRenamedCoreKeys((prev) => ({ ...prev, [rowKey]: true }));
-    onPatch(result.patch);
-    return { ok: true, unchanged: false };
-  }
-
-  function removeCore(index: number) {
-    const target = cores[index];
-    if (target) {
-      const rowKey = String(draftRowKey(target));
-      setRenamedCoreKeys((prev) => {
-        if (!prev[rowKey]) return prev;
-        const next = { ...prev };
-        delete next[rowKey];
-        return next;
-      });
-    }
-    onPatch({ cores: cores.filter((_, currentIndex) => currentIndex !== index) });
-  }
-
-  function addCore() {
-    const used = new Set(cores.map((core) => core.id));
-    let nextId = "remote";
-    let suffix = 1;
-    while (used.has(nextId)) {
-      suffix += 1;
-      nextId = `remote${suffix}`;
-    }
-    onPatch({
-      cores: [...cores, {
-        id: nextId,
-        name: nextId,
-        token: generateCoreToken(),
-        token_configured: false,
-        token_fingerprint: "",
-        paths: { ...draft.paths },
-        global_settings: { ...draft.global_settings },
-        cpu_affinity_enabled: false,
-        ops: defaultCoreOpsConfig(),
-      }],
-    });
-  }
-
-  return (
-    <div className="settings-grid compact">
-      <div className="settings-card-grid">
-        <SettingCard title="并发与截图">
-          <NumberField
-            label="最大同时运行节点"
-            value={draft.runtime.max_running_nodes}
-            min={1}
-            onChange={(value) => onPatch({ runtime: { ...draft.runtime, max_running_nodes: value } })}
-          />
-          <HostMemoryConcurrencyWarningNote opsHealth={opsHealth} maxRunningNodes={draft.runtime.max_running_nodes} />
-          <NumberField
-            label="截图间隔（秒）"
-            value={draft.runtime.screenshot_interval_seconds}
-            min={1}
-            onChange={(value) => onPatch({ runtime: { ...draft.runtime, screenshot_interval_seconds: value } })}
-          />
-          <NumberField
-            label="最小截图大小（字节）"
-            value={draft.runtime.min_screenshot_bytes}
-            min={0}
-            onChange={(value) => onPatch({ runtime: { ...draft.runtime, min_screenshot_bytes: value } })}
-          />
-        </SettingCard>
-        <SettingCard title="完成与冷却">
-          <NumberField
-            label="成功冷却（分钟）"
-            value={draft.runtime.cooldown_minutes}
-            min={0}
-            onChange={(value) => onPatch({ runtime: { ...draft.runtime, cooldown_minutes: value } })}
-          />
-        </SettingCard>
-      </div>
-      <SettingCard title="控制台登录">
-        <TextField
-          label="用户名"
-          value={draft.console.auth_username}
-          onChange={(value) => onPatch({ console: { ...draft.console, auth_username: value } })}
-        />
-        <TextField
-          label="新密码"
-          type="password"
-          value={draft.console.auth_password ?? ""}
-          placeholder="留空表示不修改"
-          onChange={(value) => onPatch({ console: { ...draft.console, auth_password: value } })}
-        />
-      </SettingCard>
-      <SettingCard title="远程核心">
-        <div className="settings-toolbar">
-          <button className="secondary-button" type="button" onClick={addCore}>
-            <Plus size={16} />新增核心
-          </button>
-        </div>
-        <div className="settings-grid compact">
-          {cores.length > 0 ? cores.map((core, index) => {
-            const rowKey = String(draftRowKey(core));
-            const needsTokenAfterRename = Boolean(renamedCoreKeys[rowKey] && !core.token_configured && !(core.token ?? "").trim());
-            return (
-              <article className="config-card" key={rowKey}>
-                <div className="config-card-header">
-                  <div>
-                    <strong>{core.id || "未命名 core"}</strong>
-                    <span>{core.name || "未填写名称"}</span>
-                  </div>
-                  <button className="icon-button danger" type="button" title="删除核心" aria-label="删除核心" onClick={() => removeCore(index)}>
-                    <Trash2 size={16} />
-                  </button>
-                </div>
-                {needsTokenAfterRename && (
-                  <div className="settings-memory-warning core-rename-token-hint" role="alert">
-                    <AlertTriangle size={14} aria-hidden="true" />
-                    <span>Core ID 已变更为「{core.id}」，原配置引用已迁移；请重新填写或生成该核心的 Token 后保存。</span>
-                  </div>
-                )}
-                <div className="settings-form-grid three">
-                  <CoreIdRenameField coreId={core.id} onCommit={(nextRawId) => commitCoreRename(index, nextRawId)} />
-                  <TextField label="名称" value={core.name} onChange={(value) => updateCore(index, { name: value })} />
-                  <div className="core-token-control">
-                    <TextField
-                      label={core.token_configured ? "新 Token" : "Token"}
-                      type="password"
-                      value={core.token ?? ""}
-                      placeholder={core.token_configured ? "留空表示不轮换" : "重命名或新建必填"}
-                      onChange={(value) => updateCore(index, { token: value })}
-                    />
-                    <button
-                      className="icon-button"
-                      type="button"
-                      title="生成新 Token"
-                      aria-label="生成新 Token"
-                      onClick={() => updateCore(index, { token: generateCoreToken() })}
-                    >
-                      <KeyRound size={16} />
-                    </button>
-                    {core.token_fingerprint && (
-                      <span className="core-token-fingerprint" title="当前 Token 指纹">
-                        {core.token_fingerprint}
-                      </span>
-                    )}
-                  </div>
-                </div>
-                <CorePathsAndGlobalsFields core={core} onChange={(patch) => updateCore(index, patch)} />
-              </article>
-            );
-          }) : <div className="empty-inline">当前没有远程核心配置</div>}
-        </div>
-      </SettingCard>
-    </div>
-  );
-}
-
 function GlobalEmulatorFields({
   settings,
   onChange,
@@ -608,26 +412,22 @@ function CoreProbeInlineResult({ state }: { state: CoreProbeState }) {
 }
 
 export function EmulatorSettingsSection({
-  paths,
-  globalSettings,
-  cores,
+  draft,
   regionKeys = [],
   hashKeys = [],
-  onPathsChange,
-  onGlobalChange,
-  onCoresChange,
+  onPatch,
   onOpenRecognitionSubTab,
 }: {
-  paths: AppSettingsConfig["paths"];
-  globalSettings: AppSettingsConfig["global_settings"];
-  cores: AppSettingsConfig["cores"];
+  draft: AppSettingsConfig;
   regionKeys?: string[];
   hashKeys?: string[];
-  onPathsChange: (paths: AppSettingsConfig["paths"]) => void;
-  onGlobalChange: (settings: AppSettingsConfig["global_settings"]) => void;
-  onCoresChange: (cores: AppSettingsConfig["cores"]) => void;
+  onPatch: (patch: Partial<AppSettingsConfig>) => void;
   onOpenRecognitionSubTab?: (subTab: "regions" | "hashes") => void;
 }) {
+  const paths = draft.paths;
+  const globalSettings = draft.global_settings;
+  const cores = draft.cores ?? [];
+  const [renamedCoreKeys, setRenamedCoreKeys] = useState<Record<string, boolean>>({});
   const [probeStates, setProbeStates] = useState<Record<string, CoreProbeState>>({});
   const [expandedAdvanced, setExpandedAdvanced] = useState<Record<string, boolean>>({});
   const [customFpsUnlocked, setCustomFpsUnlocked] = useState<Record<string, boolean>>({});
@@ -647,7 +447,76 @@ export function EmulatorSettingsSection({
   }, []);
 
   function updateCore(index: number, patch: Partial<CoreConfig>) {
-    onCoresChange(cores.map((core, currentIndex) => currentIndex === index ? keepDraftRowKey(core, { ...core, ...patch }) : core));
+    const currentCore = cores[index];
+    if (!currentCore) {
+      return;
+    }
+    const rowKey = String(draftRowKey(currentCore));
+    if (typeof patch.token === "string" && patch.token.trim() && renamedCoreKeys[rowKey]) {
+      setRenamedCoreKeys((prev) => {
+        const next = { ...prev };
+        delete next[rowKey];
+        return next;
+      });
+    }
+    onPatch({
+      cores: cores.map((core, currentIndex) => currentIndex === index ? keepDraftRowKey(core, { ...core, ...patch }) : core),
+    });
+  }
+
+  function commitCoreRename(index: number, nextRawId: string): { ok: true; unchanged: boolean } | { ok: false; error: string } {
+    const currentCore = cores[index];
+    if (!currentCore) {
+      return { ok: false, error: "目标核心不存在" };
+    }
+    const result = renameCoreIdInDraft(draft, index, nextRawId);
+    if (!result.ok) {
+      return { ok: false, error: result.error };
+    }
+    if (result.unchanged) {
+      return { ok: true, unchanged: true };
+    }
+    const rowKey = String(draftRowKey(currentCore));
+    setRenamedCoreKeys((prev) => ({ ...prev, [rowKey]: true }));
+    onPatch(result.patch);
+    return { ok: true, unchanged: false };
+  }
+
+  function removeCore(index: number) {
+    const target = cores[index];
+    if (target) {
+      const rowKey = String(draftRowKey(target));
+      setRenamedCoreKeys((prev) => {
+        if (!prev[rowKey]) return prev;
+        const next = { ...prev };
+        delete next[rowKey];
+        return next;
+      });
+    }
+    onPatch({ cores: cores.filter((_, currentIndex) => currentIndex !== index) });
+  }
+
+  function addCore() {
+    const used = new Set(cores.map((core) => core.id));
+    let nextId = "remote";
+    let suffix = 1;
+    while (used.has(nextId)) {
+      suffix += 1;
+      nextId = `remote${suffix}`;
+    }
+    onPatch({
+      cores: [...cores, {
+        id: nextId,
+        name: nextId,
+        token: generateCoreToken(),
+        token_configured: false,
+        token_fingerprint: "",
+        paths: { ...paths },
+        global_settings: { ...globalSettings },
+        cpu_affinity_enabled: false,
+        ops: defaultCoreOpsConfig(),
+      }],
+    });
   }
 
   function updateCoreOps(index: number, core: CoreConfig, opsPatch: Partial<CoreOpsConfig>) {
@@ -719,10 +588,16 @@ export function EmulatorSettingsSection({
 
   return (
     <div className="settings-grid">
-      <SettingCard title="核心运行命令路径">
+      <SettingCard title="远程核心与模拟器路径">
+        <div className="settings-toolbar">
+          <button className="secondary-button" type="button" onClick={addCore}>
+            <Plus size={16} />新增核心
+          </button>
+        </div>
         <div className="settings-grid compact emulator-core-list">
           {cores.length > 0 ? cores.map((core, index) => {
             const rowKey = String(draftRowKey(core));
+            const needsTokenAfterRename = Boolean(renamedCoreKeys[rowKey] && !core.token_configured && !(core.token ?? "").trim());
             const ops = normalizeCoreOps(core.ops);
             const perf = ops.performance_mode;
             const showAffinityWarning = shouldShowAffinityWarning({ global_settings: core.global_settings, ops });
@@ -742,7 +617,49 @@ export function EmulatorSettingsSection({
                     <strong>{core.name || core.id || "未命名 core"}</strong>
                     <span>{core.id || "未填写 Core ID"}</span>
                   </div>
+                  <button
+                    className="icon-button danger"
+                    type="button"
+                    title="删除核心"
+                    aria-label="删除核心"
+                    onClick={() => removeCore(index)}
+                  >
+                    <Trash2 size={16} />
+                  </button>
                 </header>
+                {needsTokenAfterRename && (
+                  <div className="settings-memory-warning core-rename-token-hint" role="alert">
+                    <AlertTriangle size={14} aria-hidden="true" />
+                    <span>Core ID 已变更为「{core.id}」，原配置引用已迁移；请重新填写或生成该核心的 Token 后保存。</span>
+                  </div>
+                )}
+                <div className="settings-form-grid three emulator-core-identity-grid">
+                  <CoreIdRenameField coreId={core.id} onCommit={(nextRawId) => commitCoreRename(index, nextRawId)} />
+                  <TextField label="名称" value={core.name} onChange={(value) => updateCore(index, { name: value })} />
+                  <div className="core-token-control">
+                    <TextField
+                      label={core.token_configured ? "新 Token" : "Token"}
+                      type="password"
+                      value={core.token ?? ""}
+                      placeholder={core.token_configured ? "留空表示不轮换" : "重命名或新建必填"}
+                      onChange={(value) => updateCore(index, { token: value })}
+                    />
+                    <button
+                      className="icon-button"
+                      type="button"
+                      title="生成新 Token"
+                      aria-label="生成新 Token"
+                      onClick={() => updateCore(index, { token: generateCoreToken() })}
+                    >
+                      <KeyRound size={16} />
+                    </button>
+                    {core.token_fingerprint && (
+                      <span className="core-token-fingerprint" title="当前 Token 指纹">
+                        {core.token_fingerprint}
+                      </span>
+                    )}
+                  </div>
+                </div>
                 <CorePathsAndGlobalsFields emulator core={core} onChange={(patch) => updateCore(index, patch)} />
 
                 <div className="emulator-toolkit-row">
@@ -1021,7 +938,7 @@ export function EmulatorSettingsSection({
               className={`emulator-path-field${field.key === "temp_screenshots" ? " wide" : ""}`}
               key={field.key}
             >
-              <TextField label={field.label} value={paths[field.key]} onChange={(value) => onPathsChange({ ...paths, [field.key]: value })} />
+              <TextField label={field.label} value={paths[field.key]} onChange={(value) => onPatch({ paths: { ...paths, [field.key]: value } })} />
             </div>
           ))}
         </div>
@@ -1033,7 +950,7 @@ export function EmulatorSettingsSection({
         <GlobalEmulatorFields
           className="settings-form-grid four emulator-bool-grid emulator-runtime-grid emulator-default-runtime-grid"
           settings={globalSettings}
-          onChange={onGlobalChange}
+          onChange={(nextGlobal) => onPatch({ global_settings: nextGlobal })}
         />
       </SettingCard>
     </div>

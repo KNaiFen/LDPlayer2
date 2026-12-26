@@ -56,7 +56,7 @@ export function useSettingsPageState({
 }) {
   const [response, setResponse] = useState<SettingsConfigResponse | null>(null);
   const [draft, setDraft] = useState<AppSettingsConfig | null>(null);
-  const [tab, setTab] = useState<SettingsTab>(() => requestedTab?.tab ?? "common");
+  const [tab, setTab] = useState<SettingsTab>(() => requestedTab?.tab ?? "runtime");
   const [schedulerTab, setSchedulerTab] = useState<SchedulerSettingsTab>("modes");
   const [recognitionTab, setRecognitionTab] = useState<RecognitionSettingsTab>("rules");
   const [proxyTab, setProxyTab] = useState<ProxySettingsTab>("egresses");

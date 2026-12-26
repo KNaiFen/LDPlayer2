@@ -103,6 +103,15 @@ type EgressActionModalTarget = {
   egress: ProxyEgressStatus;
 };
 
+export type ProxySubTab = "overview" | "nodes" | "metrics" | "ddns";
+
+export const PROXY_SUBTABS: Array<{ id: ProxySubTab; label: string }> = [
+  { id: "overview", label: "出口与总览" },
+  { id: "nodes", label: "节点分配与绑定" },
+  { id: "metrics", label: "线路质量统计" },
+  { id: "ddns", label: "DDNS 与 Receiver" },
+];
+
 export function ProxyPage({
   privacyMode,
   syncKey,
@@ -123,6 +132,7 @@ export function ProxyPage({
   const [cores, setCores] = useState<ProxyCoreOverview[]>([]);
   const [receivers, setReceivers] = useState<ProxyReceiverOverview[]>([]);
   const [selectedCoreId, setSelectedCoreId] = useState<string>("");
+  const [subTab, setSubTab] = useState<ProxySubTab>("overview");
   const [detail, setDetail] = useState<ProxyCoreDetailResponse | null>(null);
   const [bindingJob, setBindingJob] = useState<ProxyBindingJob | null>(null);
   const [loading, setLoading] = useState(true);
@@ -964,6 +974,23 @@ export function ProxyPage({
     : !restartCandidate?.canSubmit
       ? "缺少网关实例或配置版本，暂无法安全重启"
       : "";
+  const overviewHasAlert = Boolean(
+    matchedDetail?.configured
+    && (
+      matchedDetail.restart_required
+      || matchedDetail.code_update_pending
+      || matchedDetail.egresses.some((egress) => {
+        const disabled = egress.disabled || egress.manual_disabled || egress.auto_disabled;
+        if (disabled) return false;
+        return resolveEgressHealthMeta(egress, privacyMode).state === "unhealthy";
+      })
+    ),
+  );
+  const nodesHasActiveJob = isBindingJobActive(matchedBindingJob);
+  const ddnsHasIssue = Boolean(
+    matchedDetail?.configured
+    && (matchedDetail.ddns?.state === "error" || receiverRows.some((row) => row.status === "error")),
+  );
 
   return (
     <div className="proxy-page">
@@ -1001,6 +1028,31 @@ export function ProxyPage({
           })}
         </div>
       )}
+
+      <nav className="proxy-subnav" aria-label="代理功能页签">
+        {PROXY_SUBTABS.map((item) => {
+          const active = subTab === item.id;
+          const dotTone = item.id === "overview" && overviewHasAlert
+            ? "red"
+            : item.id === "nodes" && nodesHasActiveJob
+              ? "orange"
+              : item.id === "ddns" && ddnsHasIssue
+                ? "red"
+                : "";
+          return (
+            <button
+              key={item.id}
+              type="button"
+              className={`proxy-subnav-tab ${active ? "active" : ""}`.trim()}
+              aria-current={active ? "page" : undefined}
+              onClick={() => setSubTab(item.id)}
+            >
+              <span>{item.label}</span>
+              {dotTone && <span className={`sq ${dotTone}`} aria-hidden="true" />}
+            </button>
+          );
+        })}
+      </nav>
 
       {matchedDetail && error && (
         <div className="proxy-banner is-error" role="alert">
@@ -1045,15 +1097,18 @@ export function ProxyPage({
           </div>
         )
       ) : !matchedDetail.configured ? (
-        <div className="proxy-empty-state">
-          <div className="proxy-empty-box">
-            <strong>{maskIpsInText(matchedDetail.name || matchedDetail.core_id, privacyMode)} 尚未配置代理网络</strong>
-            <p>为该 Core 初始化 Shadowsocks 监听端口、共享出口槽位与监控参数后即可在此集中运维。</p>
-            <button className="primary-button" type="button" onClick={onOpenProxySettings}>
-              <Settings size={15} aria-hidden="true" /> 前往设置 → 代理网络
-            </button>
+        <>
+          <div className="proxy-empty-state">
+            <div className="proxy-empty-box">
+              <strong>{maskIpsInText(matchedDetail.name || matchedDetail.core_id, privacyMode)} 尚未配置代理网络</strong>
+              <p>为该 Core 初始化 Shadowsocks 监听端口、共享出口槽位与监控参数后即可在此集中运维。</p>
+              <button className="primary-button" type="button" onClick={onOpenProxySettings}>
+                <Settings size={15} aria-hidden="true" /> 前往设置 → 代理网络
+              </button>
+            </div>
           </div>
-        </div>
+          {subTab === "ddns" && globalV2Section}
+        </>
       ) : (
         <>
           {(matchedDetail.restart_required || matchedDetail.code_update_pending) && (
@@ -1104,7 +1159,9 @@ export function ProxyPage({
             </div>
           )}
 
-          <section className="proxy-command-strip" aria-label="代理运行控制栏">
+          {subTab === "overview" && (
+            <>
+              <section className="proxy-command-strip" aria-label="代理运行控制栏">
             <div className="proxy-command-meta">
               <span className="proxy-gateway-badge mono">
                 <span className={`sq ${gatewayMeta.tone}`} aria-hidden="true" />
@@ -1221,29 +1278,6 @@ export function ProxyPage({
               )}
             </div>
           </section>
-
-          <ProxyBindingsSection
-            detail={matchedDetail}
-            bindingJob={matchedBindingJob}
-            privacyMode={privacyMode}
-            busyAction={busyAction}
-            onOpenSyncModal={() => {
-              setActionError("");
-              setBindingSyncModalOpen(true);
-            }}
-            onOpenRoutesModal={() => {
-              setActionError("");
-              setRouteAllocationModalOpen(true);
-            }}
-            onRecover={() => void runBindingRecover()}
-            onCancelJob={() => setBindingCancelConfirmOpen(true)}
-          />
-
-          <ProxyLineMetricsSection
-            coreId={matchedDetail.core_id}
-            privacyMode={privacyMode}
-            syncKey={syncKey}
-          />
 
           <section className="proxy-section" aria-label="出口健康矩阵">
             <div className="proxy-section-header">
@@ -1503,24 +1537,69 @@ export function ProxyPage({
               </div>
             )}
           </section>
+            </>
+          )}
 
-          <ProxyNodesSection
-            coreId={matchedDetail.core_id}
-            nodes={nodes}
-            privacyMode={privacyMode}
-            onOpenNode={onOpenNode}
-          />
+          {subTab === "nodes" && (
+            <>
+              <ProxyBindingsSection
+                detail={matchedDetail}
+                bindingJob={matchedBindingJob}
+                privacyMode={privacyMode}
+                busyAction={busyAction}
+                onOpenSyncModal={() => {
+                  setActionError("");
+                  setBindingSyncModalOpen(true);
+                }}
+                onOpenRoutesModal={() => {
+                  setActionError("");
+                  setRouteAllocationModalOpen(true);
+                }}
+                onRecover={() => void runBindingRecover()}
+                onCancelJob={() => setBindingCancelConfirmOpen(true)}
+              />
 
-          <section className="proxy-section" aria-label="DDNS 与 VPS Receiver 状态">
-            <div className="proxy-section-header">
-              <div className="proxy-section-title">
-                <h2>DDNS 与 VPS Receiver</h2>
-                <span className="mono tabular-nums">{receiverRows.length} 个关联节点</span>
-              </div>
-              <span className="proxy-section-note mono">
-                导出配置含明文 DDNS Token，前端不缓存或展示凭据
-              </span>
-            </div>
+              <ProxyNodesSection
+                coreId={matchedDetail.core_id}
+                nodes={nodes}
+                privacyMode={privacyMode}
+                onOpenNode={onOpenNode}
+              />
+            </>
+          )}
+
+          {subTab === "metrics" && (
+            <ProxyLineMetricsSection
+              coreId={matchedDetail.core_id}
+              privacyMode={privacyMode}
+              syncKey={syncKey}
+            />
+          )}
+
+          {subTab === "ddns" && (
+            <>
+              <section className="proxy-section" aria-label="DDNS 与 VPS Receiver 状态">
+                <div className="proxy-section-header">
+                  <div className="proxy-section-title">
+                    <h2>DDNS 与 VPS Receiver</h2>
+                    <span className="mono tabular-nums">{receiverRows.length} 个关联节点</span>
+                  </div>
+                  <div className="proxy-ddns-header-right">
+                    <span className="proxy-section-note mono tabular-nums">
+                      公网 IP {maskProxyIp(matchedDetail.ddns.current_public_ip, privacyMode)} · {ddnsMeta.label} · 导出含明文 Token，前端不缓存
+                    </span>
+                    <button
+                      className="secondary-button proxy-compact-action"
+                      type="button"
+                      disabled={Boolean(ddnsDisabledReason) || Boolean(busyAction)}
+                      title={ddnsDisabledReason || "立即获取公网 IP 并同步至 Receiver"}
+                      onClick={() => void runDdnsSync()}
+                    >
+                      <RefreshCw size={14} className={busyAction === "ddns" ? "spin" : ""} aria-hidden="true" />
+                      {busyAction === "ddns" ? "同步中..." : "立即同步 DDNS"}
+                    </button>
+                  </div>
+                </div>
 
             {receiverRows.length === 0 ? (
               <div className="proxy-section-empty">
@@ -1611,10 +1690,11 @@ export function ProxyPage({
               </div>
             )}
           </section>
+              {globalV2Section}
+            </>
+          )}
         </>
       )}
-
-      {globalV2Section}
 
       {restartSnapshot && restartSnapshot.coreId === selectedCoreId && (
         <RestartGatewayConfirmModal

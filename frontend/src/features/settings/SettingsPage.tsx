@@ -10,7 +10,6 @@ import {
   SettingsDiffModal,
 } from "./ConfigBackupSection";
 import {
-  CommonSettingsSection,
   ConsoleSettingsSection,
   EmulatorSettingsSection,
   RuntimeSettingsSection,
@@ -90,8 +89,12 @@ export function SettingsPage({
             </div>
           )}
 
-          {state.tab === "common" && (
-            <CommonSettingsSection draft={state.draft} opsHealth={opsHealth} onPatch={state.updateDraft} />
+          {state.tab === "runtime" && (
+            <RuntimeSettingsSection
+              runtime={state.draft.runtime}
+              opsHealth={opsHealth}
+              onChange={(runtime) => state.updateDraft({ runtime })}
+            />
           )}
           {state.tab === "scheduler" && (
             <SchedulerSettingsSection
@@ -103,23 +106,12 @@ export function SettingsPage({
               onError={state.setError}
             />
           )}
-          {state.tab === "runtime" && (
-            <RuntimeSettingsSection
-              runtime={state.draft.runtime}
-              opsHealth={opsHealth}
-              onChange={(runtime) => state.updateDraft({ runtime })}
-            />
-          )}
           {state.tab === "emulator" && (
             <EmulatorSettingsSection
-              paths={state.draft.paths}
-              globalSettings={state.draft.global_settings}
-              cores={state.draft.cores}
+              draft={state.draft}
               regionKeys={Object.keys(state.draft.screenshot_detection?.regions ?? {})}
               hashKeys={Object.keys(state.draft.hash_list ?? {})}
-              onPathsChange={(paths) => state.updateDraft({ paths })}
-              onGlobalChange={(global_settings) => state.updateDraft({ global_settings })}
-              onCoresChange={(cores) => state.updateDraft({ cores })}
+              onPatch={state.updateDraft}
               onOpenRecognitionSubTab={(subTab) => {
                 state.setRecognitionTab(subTab);
                 state.changeTab("recognition");

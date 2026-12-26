@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ArtifactsDistributeTab } from "./ArtifactsDistributeTab";
+import { ConfigGuardTab } from "./ConfigGuardTab";
 import { DiskCompactTab } from "./DiskCompactTab";
 import { HealthLogsTab } from "./HealthLogsTab";
 import { OPS_SUBTABS } from "./logic";
+import { MemoryMonitorTab } from "./MemoryMonitorTab";
 import { OpsErrorBoundary } from "./OpsErrorBoundary";
 import { OptimizerTab } from "./OptimizerTab";
 import { ScriptConfigTab } from "./ScriptConfigTab";
@@ -102,6 +104,13 @@ export function OpsPage({
             onOpenQueue={() => openQueue()}
             onOpsChanged={() => void onRefreshHealth()}
           />
+        ) : activeTab === "config_guard" ? (
+          <ConfigGuardTab
+            health={health}
+            onOpsChanged={() => void onRefreshHealth()}
+          />
+        ) : activeTab === "memory" ? (
+          <MemoryMonitorTab health={health} />
         ) : activeTab === "artifacts" ? (
           <ArtifactsDistributeTab
             health={health}

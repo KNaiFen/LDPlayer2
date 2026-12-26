@@ -1308,6 +1308,10 @@ class OpsService:
                   if key in first["params"]}
         if first["kind"] in _DISTRIBUTION_OPTIONS:
             params.update({key: first["params"][key] for key in ("filename", "size_bytes", "metadata")})
+        if first["kind"] == "executor_config_push":
+            for extra_key in ("controls", "executor_package"):
+                if extra_key in first["params"]:
+                    params[extra_key] = first["params"][extra_key]
         params.update(first["params"].get("by_core", {}).get(conn.core_id, {}))
         if first["kind"] == "performance_mode_switch" and "_allow_drain" in first["params"]:
             params["_allow_drain"] = first["params"]["_allow_drain"]

@@ -730,7 +730,7 @@ class AdbRawScreencapCapturer:
         try:
             async with asyncio.timeout(6.0):
                 reader, writer = await self._open_device_service(
-                    node_id, "exec:pm list packages -3", retry_on_refused=True,
+                    node_id, "exec:pm list packages -3 -e", retry_on_refused=True,
                 )
                 try:
                     response = await reader.read()

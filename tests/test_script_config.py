@@ -234,5 +234,62 @@ class ScriptConfigOpsAndApiTests(unittest.TestCase):
             self.assertIn("save_超进化物语.dat", html_resp.text)
 
 
+class ExecutorConfigPushDispatchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_ops_begin_forwards_controls_and_executor_package_for_config_push(self):
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from backend.ops_service import OpsService
+        from backend.ops_store import OpsStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = OpsStore(Path(tmp) / "ops.sqlite3")
+            sent: list[dict] = []
+
+            async def fake_request(core_id, command, payload, **kwargs):
+                sent.append({"core_id": core_id, "command": command, "payload": payload})
+                return {"accepted": True}
+
+            core_cfg = SimpleNamespace(
+                id="Core_1",
+                ops=SimpleNamespace(
+                    maintenance_concurrency=4,
+                    boot_flow=SimpleNamespace(executor_package="com.xxexecutor.app"),
+                ),
+            )
+            conn = SimpleNamespace(core_id="Core_1", generation=1, capabilities={"ops_v1": True})
+            registry = SimpleNamespace(
+                config=SimpleNamespace(cores=[core_cfg]),
+                connections={"Core_1": conn},
+                request=AsyncMock(side_effect=fake_request),
+                is_current_connection=lambda c: c is conn,
+            )
+            admission = SimpleNamespace(
+                changed=SimpleNamespace(set=lambda: None),
+                set_intercept=lambda *args, **kwargs: None,
+                is_node_owned=lambda *args, **kwargs: False,
+            )
+            task_center = SimpleNamespace(
+                admission=admission,
+                _admission_connections=lambda: {"Core_1"},
+                check_maintenance_admission=lambda: None,
+            )
+            service = OpsService(store, registry, task_center, lambda **kw: None)
+            enqueued = service.enqueue(
+                "executor_config_push",
+                {"Core_1": ["Core_1:7"]},
+                {"values": {"xmzr": "2"}, "mode": "replace", "concurrency": 1},
+            )
+            job = store.get(enqueued["jobs"][0]["id"])
+            item = job["items"][0]
+            item_with_meta = {**item, "kind": job["kind"], "mode": job["mode"], "params": job["params"]}
+            await service._begin(conn, [item_with_meta], {item["id"]: 1})
+            self.assertEqual(len(sent), 1)
+            params = sent[0]["payload"]["params"]
+            self.assertEqual(params["executor_package"], "com.xxexecutor.app")
+            self.assertEqual(len(params["controls"]), 94)
+            self.assertEqual(params["values"], {"xmzr": "2"})
+
+
 if __name__ == "__main__":
     unittest.main()

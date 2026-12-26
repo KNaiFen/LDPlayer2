@@ -15,7 +15,7 @@ from .disk_maintenance import unlinked, vm_uuid
 from .ld5_runtime import call_fresh_list2
 from .logger import log
 from .ops_kit import FLEET
-from .utils import CommandExecutionError, async_run_exec
+from .utils import CommandExecutionError, CommandTimeoutError, async_run_exec
 from .vm_config_guard import (
     VMConfigGuard,
     decode_ld_config_bytes,
@@ -57,10 +57,14 @@ def generate_random_android_id() -> str:
 
 
 def generate_random_mac() -> str:
-    # Locally administered unicast MAC (bit 1 set, bit 0 clear).
+    # Locally administered unicast MAC in LDPlayer's native 12-char uppercase hex format (no colons).
     first = (secrets.randbits(8) | 0x02) & 0xFE
     rest = [secrets.randbits(8) for _ in range(5)]
-    return ":".join(f"{octet:02x}" for octet in (first, *rest))
+    return "".join(f"{octet:02X}" for octet in (first, *rest))
+
+
+def _normalize_mac(value: str) -> str:
+    return re.sub(r"[:\-]", "", value.strip()).upper()
 
 
 def _collect_existing_identities(config_dir: Path, *, exclude_node_id: int) -> tuple[set[str], set[str], set[str]]:
@@ -80,7 +84,7 @@ def _collect_existing_identities(config_dir: Path, *, exclude_node_id: int) -> t
         if isinstance(v := raw.get("propertySettings.phoneAndroidId"), str) and v.strip():
             android_ids.add(v.strip().lower())
         if isinstance(v := raw.get("propertySettings.macAddress"), str) and v.strip():
-            macs.add(v.strip().lower())
+            macs.add(_normalize_mac(v))
     return imeis, android_ids, macs
 
 
@@ -101,14 +105,14 @@ def ensure_cloned_instance_identity_and_name(
     if template_path.is_file():
         try:
             tpl_raw = decode_ld_config_bytes(unlinked(template_path).read_bytes())
-            for key, bucket, lower in (
-                ("propertySettings.phoneIMEI", existing_imeis, False),
-                ("propertySettings.phoneAndroidId", existing_android_ids, True),
-                ("propertySettings.macAddress", existing_macs, True),
+            for key, bucket, norm in (
+                ("propertySettings.phoneIMEI", existing_imeis, lambda s: s.strip()),
+                ("propertySettings.phoneAndroidId", existing_android_ids, lambda s: s.strip().lower()),
+                ("propertySettings.macAddress", existing_macs, _normalize_mac),
             ):
                 val = tpl_raw.get(key)
                 if isinstance(val, str) and val.strip():
-                    bucket.add(val.strip().lower() if lower else val.strip())
+                    bucket.add(norm(val))
         except (OSError, ValueError):
             pass
 
@@ -138,9 +142,9 @@ def ensure_cloned_instance_identity_and_name(
         changed = True
 
     cur_mac = str(raw.get("propertySettings.macAddress") or "").strip()
-    if not cur_mac or cur_mac.lower() in existing_macs:
+    if not cur_mac or _normalize_mac(cur_mac) in existing_macs:
         candidate = generate_random_mac()
-        while candidate.lower() in existing_macs:
+        while _normalize_mac(candidate) in existing_macs:
             candidate = generate_random_mac()
         raw["propertySettings.macAddress"] = candidate
         refreshed_fields.append("mac")
@@ -188,8 +192,8 @@ async def clone_instances_from_template(
         install_dir = Path(kit.install).resolve()
         template_vm_dir = install_dir / "vms" / f"leidian{template_node_id}"
         template_cfg_path = install_dir / "vms" / "config" / f"leidian{template_node_id}.config"
-        if not (template_vm_dir / "leidian.vbox").is_file() or not template_cfg_path.is_file():
-            return {"ok": False, "error": f"模板机 {template_node_id} 缺少 leidian.vbox 或配置文件"}
+        if not (template_vm_dir / "data.vmdk").is_file() or not template_cfg_path.is_file():
+            return {"ok": False, "error": f"模板机 {template_node_id} 缺少 data.vmdk 或配置文件"}
         try:
             validate_vm_config_health(decode_ld_config_bytes(unlinked(template_cfg_path).read_bytes()))
         except (OSError, ValueError) as error:
@@ -233,13 +237,26 @@ async def clone_instances_from_template(
                 player_name = sanitize_instance_name(spec.get("name"), fallback_name)
                 try:
                     before = set((await call_fresh_list2(runtime)).keys())
-                    await run(
-                        runtime.console("copy", "--name", player_name, "--from", str(template_node_id)),
-                        timeout=180,
-                        log_output=False,
-                    )
+                    copy_error: CommandExecutionError | None = None
+                    try:
+                        await run(
+                            runtime.console("copy", "--name", player_name, "--from", str(template_node_id)),
+                            timeout=180,
+                            log_output=False,
+                        )
+                    except CommandTimeoutError:
+                        raise
+                    except CommandExecutionError as err:
+                        # LDPlayer 4/5 ldconsole copy exits with the newly allocated VM index as its return code.
+                        copy_error = err
                     after = set((await call_fresh_list2(runtime)).keys())
                     diff = sorted(after - before)
+                    if copy_error is not None and not (
+                        len(diff) == 1
+                        and copy_error.signed_return_code is not None
+                        and copy_error.signed_return_code == diff[0]
+                    ):
+                        raise copy_error
                     if len(diff) != 1:
                         raise ValueError(f"克隆后无法唯一识别新实例编号（新增集合：{diff}）")
                     new_node_id = int(diff[0])

@@ -452,16 +452,27 @@ export function ScriptConfigTab({
               {profiles.map((profile, idx) => {
                 const modified = countModifiedControls(schema, profile.script_ui);
                 const active = idx === activeProfileIdx;
+                const displayName = profile.node_name || `节点 ${idx + 1}`;
+                const accountTag = profile.account.username.trim();
+                const badgeText = accountTag
+                  ? `${accountTag}${modified > 0 ? ` · 改${modified}` : ""}`
+                  : modified > 0
+                    ? `改 ${modified}`
+                    : "默认";
                 return (
                   <button
                     key={profile.id}
                     type="button"
                     className={`sc-profile-item${active ? " is-active" : ""}`}
+                    title={`${displayName} · ${accountTag ? `账号 ${accountTag}` : "仅挂机配置"} · 改 ${modified} 项`}
                     onClick={() => setActiveProfileIdx(idx)}
                   >
-                    <span className="sc-profile-name">{profile.node_name || `节点 ${idx + 1}`}</span>
-                    <span className="sc-profile-sub mono">
-                      {profile.account.username ? `账号 ${profile.account.username}` : "仅挂机配置"} · 改 {modified} 项
+                    <span className="sc-profile-lead">
+                      <span className="sc-profile-idx mono">#{idx + 1}</span>
+                      <span className="sc-profile-name">{displayName}</span>
+                    </span>
+                    <span className={`sc-profile-sub mono${modified > 0 ? " is-modified" : ""}`}>
+                      {badgeText}
                     </span>
                   </button>
                 );
@@ -483,7 +494,7 @@ export function ScriptConfigTab({
                 }}
               >
                 <Copy size={12} aria-hidden="true" />
-                <span>复制当前配置</span>
+                <span>复制方案</span>
               </button>
               <button
                 type="button"
@@ -745,8 +756,8 @@ export function ScriptConfigTab({
                     </div>
                     <div className="sc-clone-summary-list">
                       {profiles.map((profile, idx) => (
-                        <div key={profile.id} className="sc-clone-summary-row mono">
-                          <span>#{idx + 1}</span>
+                        <div key={profile.id} className="sc-clone-summary-row">
+                          <span className="mono">#{idx + 1}</span>
                           <strong>{profile.node_name || `节点 ${idx + 1}`}</strong>
                           <span>{profile.plan_id ? `计划 ${profile.plan_id}` : "未分配计划"}</span>
                           <span>{profile.account.username ? `待登账号 ${profile.account.username}` : "无账号"}</span>

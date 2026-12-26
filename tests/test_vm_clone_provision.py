@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 from backend.ops_service import OpsRequest, OpsService
 from backend.ops_store import OpsStore
 from ldplayer2_core.cpu_affinity import LDPlayerProcessRecord
+from ldplayer2_core.utils import CommandExecutionError
 from ldplayer2_core.vm_clone import (
     clone_instances_from_template,
     ensure_cloned_instance_identity_and_name,
@@ -67,9 +68,9 @@ class VmCloneIdentityTests(unittest.TestCase):
         int(aid, 16)
 
         mac = generate_random_mac()
-        octets = mac.split(":")
-        self.assertEqual(len(octets), 6)
-        first = int(octets[0], 16)
+        self.assertEqual(len(mac), 12)
+        self.assertEqual(mac, mac.upper())
+        first = int(mac[:2], 16)
         self.assertEqual(first & 0x03, 0x02)
 
     def test_ensure_cloned_identity_replaces_duplicate_fingerprint_and_sets_name(self):
@@ -116,6 +117,9 @@ class VmCloneOrchestrationTests(unittest.IsolatedAsyncioTestCase):
                     _write_vbox(install / "vms" / f"leidian{nid}", f"22222222-2222-2222-2222-22222222222{nid}")
                     (cfg_dir / f"leidian{nid}.config").write_bytes(serialize_ld_config(tpl_cfg))
                     rows[nid] = LDPlayerProcessRecord(nid, f"leidian{nid}", False, None, None)
+                    # Simulate real LDPlayer4/5 returning the new VM index as process exit code.
+                    if nid == 2:
+                        raise CommandExecutionError("command exited with exit code 2", signed_return_code=2)
                 return ""
 
             kit = SimpleNamespace(

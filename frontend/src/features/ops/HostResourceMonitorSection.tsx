@@ -12,6 +12,7 @@ import {
   formatHostResourceFullTime,
   formatHostResourcePercent,
   formatHostResourceRangeLabel,
+  formatHostResourceVmCount,
   formatMibToGib,
   HOST_RESOURCE_DEFAULT_MAX_POINTS,
   HOST_RESOURCE_DEFAULT_PRESET,
@@ -28,12 +29,13 @@ import type {
   OpsHealthResponse,
 } from "./types";
 
-type SeriesVisibility = "all" | "cpu" | "mem";
+type SeriesVisibility = "all" | "cpu" | "mem" | "vms";
 
 const SERIES_OPTIONS: ReadonlyArray<{ id: SeriesVisibility; label: string }> = [
   { id: "all", label: "全部" },
   { id: "cpu", label: "仅 CPU" },
   { id: "mem", label: "仅内存" },
+  { id: "vms", label: "仅节点数" },
 ];
 
 const DEFAULT_RANGE: HostResourceRangeSelection = {
@@ -237,6 +239,8 @@ export function HostResourceMonitorSection({
   const hasPoints = Boolean(geometry && geometry.sortedPoints.length > 0);
   const showCpu = seriesMode === "all" || seriesMode === "cpu";
   const showMem = seriesMode === "all" || seriesMode === "mem";
+  const showVms = seriesMode === "all" || seriesMode === "vms";
+  const showPercentAxis = showCpu || showMem;
   const rangeLabel = formatHostResourceRangeLabel(range);
 
   const isMoreRangeActive = range.kind === "custom"
@@ -340,7 +344,7 @@ export function HostResourceMonitorSection({
     <section className="ops-section ops-res-section" aria-labelledby="ops-res-heading">
       <div className="ops-res-header">
         <div className="ops-res-title-group">
-          <h2 id="ops-res-heading" className="ops-section-title">宿主机 CPU 与内存趋势</h2>
+          <h2 id="ops-res-heading" className="ops-section-title">宿主机资源与节点趋势</h2>
           <div className="ops-res-core-meta">
             {coreIds.length > 1 ? (
               <label className="ops-inline-core-select">
@@ -516,14 +520,13 @@ export function HostResourceMonitorSection({
         </div>
 
         <div className="ops-res-kpi-cell">
-          <span className="ops-res-kpi-label">运行实例峰值</span>
-          <strong className="ops-res-kpi-value mono">
-            {summary?.peak_running_vms !== null && summary?.peak_running_vms !== undefined
-              ? `${summary.peak_running_vms} 台`
-              : "—"}
-          </strong>
+          <span className="ops-res-kpi-label">
+            <span className="ops-res-swatch is-vms" aria-hidden="true" />
+            <span>启动节点数</span>
+          </span>
+          <strong className="ops-res-kpi-value mono">{formatHostResourceVmCount(currentVms)}</strong>
           <span className="ops-res-kpi-sub mono">
-            当前 {currentVms !== null ? `${currentVms} 台` : "—"}
+            峰值 {formatHostResourceVmCount(summary?.peak_running_vms)}
           </span>
         </div>
 
@@ -576,6 +579,10 @@ export function HostResourceMonitorSection({
             <span className="ops-res-legend-line is-mem" aria-hidden="true" />
             <span>内存</span>
           </span>
+          <span className={`ops-res-legend-item ${showVms ? "" : "is-muted"}`.trim()}>
+            <span className="ops-res-legend-line is-vms" aria-hidden="true" />
+            <span>启动节点</span>
+          </span>
         </div>
       </div>
 
@@ -590,7 +597,7 @@ export function HostResourceMonitorSection({
         ) : !hasPoints && !error ? (
           <div className="ops-res-empty" role="status">
             <p>暂无该时段采样，Core 每 30 秒心跳自动写入。</p>
-            {(liveCpuPct !== null || liveMemPct !== null) && (
+            {(liveCpuPct !== null || liveMemPct !== null || currentVms !== null) && (
               <span className="ops-res-empty-live mono tabular-nums">
                 当前心跳瞬时：
                 {liveCpuPct !== null ? `CPU ${formatHostResourcePercent(liveCpuPct)}` : "CPU —"}
@@ -598,6 +605,7 @@ export function HostResourceMonitorSection({
                 {liveMemPct !== null && liveMem
                   ? `内存 ${formatHostResourcePercent(liveMemPct)}（${formatMibToGib(liveMem.phys_used_mib)} / ${formatMibToGib(liveMem.phys_total_mib)} GiB）`
                   : "内存 —"}
+                {currentVms !== null ? ` · 启动节点 ${formatHostResourceVmCount(currentVms)}` : ""}
               </span>
             )}
           </div>
@@ -609,13 +617,13 @@ export function HostResourceMonitorSection({
               width="100%"
               height={geometry.height}
               role="img"
-              aria-label={`${selectedCoreId} ${rangeLabel} 宿主机 CPU 与内存占用趋势图`}
+              aria-label={`${selectedCoreId} ${rangeLabel} 宿主机 CPU、内存占用与启动节点数趋势图`}
               onPointerMove={handlePointerUpdate}
               onPointerDown={handlePointerUpdate}
               onPointerLeave={() => setHoveredIndex(null)}
               onPointerCancel={() => setHoveredIndex(null)}
             >
-              {/* Horizontal Percentage Gridlines */}
+              {/* Horizontal Gridlines & Left Percentage Ticks */}
               {geometry.yTicks.map((tick) => (
                 <g key={tick.value}>
                   <line
@@ -629,11 +637,24 @@ export function HostResourceMonitorSection({
                     x={geometry.margin.left - 8}
                     y={tick.y + 3.5}
                     textAnchor="end"
-                    className="ops-res-tick-label"
+                    className={`ops-res-tick-label ${showPercentAxis ? "" : "is-muted"}`.trim()}
                   >
                     {tick.label}
                   </text>
                 </g>
+              ))}
+
+              {/* Right Running Node Count Axis Ticks */}
+              {geometry.vmTicks.map((tick) => (
+                <text
+                  key={`vm-tick-${tick.value}`}
+                  x={geometry.margin.left + geometry.plotWidth + (geometry.width < 440 ? 6 : 8)}
+                  y={tick.y + 3.5}
+                  textAnchor="start"
+                  className={`ops-res-tick-label ops-res-tick-right ${showVms ? "" : "is-muted"}`.trim()}
+                >
+                  {tick.label}
+                </text>
               ))}
 
               {/* X Axis Time Ticks */}
@@ -683,6 +704,20 @@ export function HostResourceMonitorSection({
                 />
               ))}
 
+              {/* Running Nodes Line (Right Count Axis, No Area Wash) */}
+              {showVms && geometry.vms.linePath && (
+                <path d={geometry.vms.linePath} className="ops-res-line is-vms" />
+              )}
+              {showVms && geometry.vms.singlePoints.map((pt) => (
+                <circle
+                  key={`vms-pt-${pt.ts}`}
+                  cx={pt.x}
+                  cy={pt.y}
+                  r={3.0}
+                  className="ops-res-single-dot is-vms"
+                />
+              ))}
+
               {/* Interactive Crosshair & Active Point Rings */}
               {activePoint && (
                 <g pointerEvents="none">
@@ -707,6 +742,14 @@ export function HostResourceMonitorSection({
                       cy={geometry.margin.top + (1 - Math.max(0, Math.min(100, activePoint.cpu_percent)) / 100) * geometry.plotHeight}
                       r={4.2}
                       className="ops-res-active-dot is-cpu"
+                    />
+                  )}
+                  {showVms && typeof activePoint.core_running_vms === "number" && Number.isFinite(activePoint.core_running_vms) && (
+                    <circle
+                      cx={activePointX}
+                      cy={geometry.margin.top + (1 - Math.max(0, Math.min(geometry.vmAxisMax, activePoint.core_running_vms)) / geometry.vmAxisMax) * geometry.plotHeight}
+                      r={4.0}
+                      className="ops-res-active-dot is-vms"
                     />
                   )}
                 </g>
@@ -749,6 +792,17 @@ export function HostResourceMonitorSection({
                     </span>
                   </div>
                 )}
+                {showVms && (
+                  <div className="ops-res-tooltip-row">
+                    <span className="ops-res-tooltip-label">
+                      <span className="ops-res-swatch is-vms" aria-hidden="true" />
+                      <span>启动节点</span>
+                    </span>
+                    <span className="ops-res-tooltip-val mono">
+                      {formatHostResourceVmCount(activePoint.core_running_vms)}
+                    </span>
+                  </div>
+                )}
                 {showMem && activePoint.mem_max_percent > activePoint.mem_percent && (
                   <div className="ops-res-tooltip-row is-subtle">
                     <span className="ops-res-tooltip-label">内存峰值</span>
@@ -763,10 +817,10 @@ export function HostResourceMonitorSection({
                     </span>
                   </div>
                 )}
-                {activePoint.core_running_vms !== null && (
+                {!showVms && activePoint.core_running_vms !== null && (
                   <div className="ops-res-tooltip-row is-subtle">
-                    <span className="ops-res-tooltip-label">运行实例</span>
-                    <span className="ops-res-tooltip-val mono">{activePoint.core_running_vms} 台</span>
+                    <span className="ops-res-tooltip-label">启动节点</span>
+                    <span className="ops-res-tooltip-val mono">{formatHostResourceVmCount(activePoint.core_running_vms)}</span>
                   </div>
                 )}
                 <div className="ops-res-tooltip-row is-subtle">

@@ -163,6 +163,41 @@ test("MSE catch-up seeks to the newer IDR and sourceclose distinguishes failure 
   assert.deepEqual(teardownErrors, []);
 });
 
+test("MSE player triggers fallback when consecutive media appends stop advancing buffered end", (t) => {
+  const sources = installMediaSource(t);
+  const video = makeVideo();
+  const errors = [];
+  const player = makePlayer(video, errors, []);
+  t.after(() => player.dispose());
+
+  player.pushPacket(1, 1, new Uint8Array([1]));
+  sources[0].open();
+  player.pushPacket(2, 1, new Uint8Array([2]));
+  const buffer = sources[0].buffers[0];
+  buffer.finish(0);     // init segment
+  buffer.finish(0.042); // IDR advances buffered end -> stalled = 0
+
+  // 11 stalled P-frames do not fail yet
+  for (let i = 0; i < 11; i += 1) {
+    player.pushPacket(3, 1, new Uint8Array([10 + i]));
+    buffer.finish(0.042);
+  }
+  assert.deepEqual(errors, []);
+
+  // Advancing once resets the stall counter
+  player.pushPacket(3, 1, new Uint8Array([99]));
+  buffer.finish(0.125);
+  assert.deepEqual(errors, []);
+
+  // 12 consecutive non-advancing media appends trigger fallback error
+  for (let i = 0; i < 12; i += 1) {
+    player.pushPacket(3, 1, new Uint8Array([30 + i]));
+    buffer.finish(0.125);
+  }
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /缓冲停滞/);
+});
+
 async function startSessionHooks(t, count = 1) {
   const states = [];
   let stateIndex = 0;

@@ -256,6 +256,17 @@ test("host resource monitor helpers handle presets, gap breaking, geometry, tick
   assert.equal(opsLogic.formatHostResourceBucket(3600), "1h/点");
   assert.equal(opsLogic.formatHostResourcePercent(42.345), "42.3%");
   assert.equal(opsLogic.formatHostResourcePercent(null), "—");
+  assert.equal(opsLogic.formatHostResourceVmCount(12), "12 台");
+  assert.equal(opsLogic.formatHostResourceVmCount(0), "0 台");
+  assert.equal(opsLogic.formatHostResourceVmCount(null), "—");
+  assert.equal(opsLogic.computeHostResourceVmAxisMax(0), 4);
+  assert.equal(opsLogic.computeHostResourceVmAxisMax(3), 4);
+  assert.equal(opsLogic.computeHostResourceVmAxisMax(6), 8);
+  assert.equal(opsLogic.computeHostResourceVmAxisMax(10), 12);
+  assert.equal(opsLogic.computeHostResourceVmAxisMax(12), 16);
+  assert.equal(opsLogic.computeHostResourceVmAxisMax(16), 20);
+  assert.equal(opsLogic.computeHostResourceVmAxisMax(36), 40);
+  assert.equal(opsLogic.computeHostResourceVmAxisMax(72), 80);
   assert.equal(opsLogic.computeHostResourceGapThresholdSeconds(30), 180);
   assert.equal(opsLogic.computeHostResourceGapThresholdSeconds(120), 600);
 
@@ -265,7 +276,7 @@ test("host resource monitor helpers handle presets, gap breaking, geometry, tick
   assert.match(shortTick, /^\d{2}:\d{2}$/);
   assert.match(longTick, /^\d{2}-\d{2} \d{2}:\d{2}$/);
 
-  const mkPoint = (offsetSec, cpu, mem) => ({
+  const mkPoint = (offsetSec, cpu, mem, vms = 12) => ({
     ts: baseTs + offsetSec,
     recorded_at: new Date((baseTs + offsetSec) * 1000).toISOString(),
     cpu_percent: cpu,
@@ -276,17 +287,17 @@ test("host resource monitor helpers handle presets, gap breaking, geometry, tick
     phys_total_mib: 65536,
     commit_total_mib: 40000,
     commit_limit_mib: 80000,
-    core_running_vms: 12,
+    core_running_vms: vms,
     sample_count: 2,
   });
 
   // Unsorted input with a >180s gap and one isolated trailing point + null CPU in middle.
   const rawPoints = [
-    mkPoint(600, 30, 62),
-    mkPoint(0, 20, 58),
-    mkPoint(60, null, 60),
-    mkPoint(120, 24, 61),
-    mkPoint(1000, 48, 70),
+    mkPoint(600, 30, 62, 16),
+    mkPoint(0, 20, 58, 10),
+    mkPoint(60, null, 60, 12),
+    mkPoint(120, 24, 61, null),
+    mkPoint(1000, 48, 70, 18),
   ];
   const segments = opsLogic.splitHostResourceSegments(rawPoints, 30);
   assert.equal(segments.length, 3);
@@ -302,6 +313,11 @@ test("host resource monitor helpers handle presets, gap breaking, geometry, tick
   assert.equal(geom.yTicks.length, 5);
   assert.equal(geom.yTicks[0].label, "0%");
   assert.equal(geom.yTicks[4].label, "100%");
+  assert.equal(geom.vmAxisMax, 20);
+  assert.equal(geom.vmTicks.length, 5);
+  assert.deepStrictEqual(geom.vmTicks.map((t) => t.label), ["0台", "5台", "10台", "15台", "20台"]);
+  assert.deepStrictEqual(geom.vmTicks.map((t) => t.y), geom.yTicks.map((t) => t.y));
+  assert.equal(geom.margin.right, 40);
   assert.equal(geom.xTicks.length, 6);
   // Memory has one contiguous segment of 3 points (linePath) and two single-point segments.
   assert.equal((geom.mem.linePath.match(/M/g) ?? []).length, 1);
@@ -309,6 +325,15 @@ test("host resource monitor helpers handle presets, gap breaking, geometry, tick
   // CPU has null at +60s, so all 4 valid CPU points become isolated singlePoints!
   assert.equal(geom.cpu.linePath, "");
   assert.equal(geom.cpu.singlePoints.length, 4);
+  // VMs has 2 contiguous points (0s, 60s), null at 120s, and two isolated points (600s, 1000s).
+  assert.equal((geom.vms.linePath.match(/M/g) ?? []).length, 1);
+  assert.equal(geom.vms.singlePoints.length, 2);
+  assert.equal(geom.vms.validCount, 4);
+
+  const resSrc = readSrc("features/ops/HostResourceMonitorSection.tsx");
+  assert.match(resSrc, /仅节点数/);
+  assert.match(resSrc, /geometry\.vmTicks\.map/);
+  assert.match(resSrc, /ops-res-line is-vms/);
 
   // Two multi-point segments across a gap emit two 'M' subpaths.
   const gappedMulti = [

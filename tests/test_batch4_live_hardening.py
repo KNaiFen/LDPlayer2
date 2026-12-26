@@ -27,7 +27,7 @@ def fmp4_decode_time(packet: bytes) -> int:
 
 
 class Batch4MuxerTests(unittest.TestCase):
-    def test_monotonic_clock_tracks_rates_jitter_long_pause_and_segment_reopen(self):
+    def test_monotonic_clock_emits_mse_contiguous_tfdt_and_clamped_adaptive_duration(self):
         for fps in (6, 12, 30, 60):
             with self.subTest(fps=fps):
                 now = [10.0]
@@ -41,31 +41,41 @@ class Batch4MuxerTests(unittest.TestCase):
                     ))
                 self.assertEqual(sample_duration(packets[0]), 3750)
                 times = [fmp4_decode_time(packet) for packet in packets]
+                durations = [sample_duration(packet) for packet in packets]
                 self.assertEqual(times[0], 0)
                 self.assertTrue(all(a < b for a, b in zip(times, times[1:])))
-                self.assertAlmostEqual(times[-1], round(4 * 90_000 / fps), delta=4)
-                self.assertTrue(all(1500 <= sample_duration(packet) <= 90_000 for packet in packets[1:]))
+                # Every fragment must start exactly where the previous fragment ended (zero MSE gap/overlap).
+                for idx in range(1, len(packets)):
+                    self.assertEqual(times[idx], times[idx - 1] + durations[idx - 1])
+                expected_step = round(90_000 / fps)
+                self.assertTrue(all(abs(dur - expected_step) <= 1 for dur in durations[1:]))
+                self.assertTrue(all(1500 <= dur <= 15_000 for dur in durations[1:]))
+                # Burst / short jitter clamps duration to 1500 ticks without creating overlap.
                 now[0] += 0.010
                 jitter = pack_ldmp_packet(
                     LDMP_DELTA, muxer.init_gen, muxer.sequence_number + 1, muxer.mux_access_unit(DELTA_AU),
                 )
+                self.assertEqual(fmp4_decode_time(jitter), times[-1] + durations[-1])
                 self.assertEqual(sample_duration(jitter), 1500)
+                # Long static pause / segment reopen stays contiguous and caps duration to 15000 ticks (6 FPS).
                 now[0] += 2.5
                 after_pause = pack_ldmp_packet(
                     LDMP_KEYFRAME, muxer.init_gen, muxer.sequence_number + 1, muxer.mux_access_unit(IDR_AU),
                 )
-                self.assertEqual(sample_duration(after_pause), 90_000)
-                self.assertGreater(fmp4_decode_time(after_pause), fmp4_decode_time(packets[-1]))
+                self.assertEqual(fmp4_decode_time(after_pause), fmp4_decode_time(jitter) + 1500)
+                self.assertEqual(sample_duration(after_pause), 15_000)
 
-    def test_explicit_pts_ticks_sets_decode_time_and_clamped_duration(self):
+    def test_explicit_pts_ticks_stays_contiguous_with_clamped_duration(self):
         muxer = Fmp4Muxer()
         muxer.update_init(SPS_480, PPS)
         first = pack_ldmp_packet(LDMP_KEYFRAME, 1, 1, muxer.mux_access_unit(IDR_AU, pts_ticks=12_000))
         second = pack_ldmp_packet(LDMP_DELTA, 1, 2, muxer.mux_access_unit(DELTA_AU, pts_ticks=13_000))
         third = pack_ldmp_packet(LDMP_DELTA, 1, 3, muxer.mux_access_unit(DELTA_AU, pts_ticks=1_000))
-        self.assertEqual(fmp4_decode_time(first), 12_000)
-        self.assertEqual((fmp4_decode_time(second), sample_duration(second)), (13_000, 1500))
-        self.assertGreater(fmp4_decode_time(third), fmp4_decode_time(second))
+        fourth = pack_ldmp_packet(LDMP_DELTA, 1, 4, muxer.mux_access_unit(DELTA_AU, pts_ticks=19_000))
+        self.assertEqual((fmp4_decode_time(first), sample_duration(first)), (12_000, 3_750))
+        self.assertEqual((fmp4_decode_time(second), sample_duration(second)), (15_750, 1_500))
+        self.assertEqual((fmp4_decode_time(third), sample_duration(third)), (17_250, 1_500))
+        self.assertEqual((fmp4_decode_time(fourth), sample_duration(fourth)), (18_750, 6_000))
 
 
 class Batch4CaptureTests(unittest.IsolatedAsyncioTestCase):

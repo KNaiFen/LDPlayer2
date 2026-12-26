@@ -10,6 +10,8 @@ import {
 
 const MAX_PENDING_CHUNKS = 60;
 const MAX_PENDING_BYTES = 4 * 1024 * 1024;
+const MAX_STALLED_MEDIA_APPENDS = 12;
+const BUFFERED_PROGRESS_EPSILON_SECONDS = 0.0005;
 const LIVE_EDGE_CATCHUP_START_SECONDS = 0.30;
 const LIVE_EDGE_CATCHUP_FAST_SECONDS = 0.80;
 const LIVE_EDGE_KEYFRAME_JUMP_SECONDS = 1.50;
@@ -23,6 +25,7 @@ const KEYFRAME_TRIM_EPSILON_SECONDS = 0.01;
 type QueuedChunk = {
   data: Uint8Array;
   keyframePts: number | null;
+  isMedia: boolean;
 };
 
 export type LiveMseCallbacks = {
@@ -49,6 +52,9 @@ export class LiveMsePlayer {
   private queue: QueuedChunk[] = [];
   private queueBytes = 0;
   private inFlightKeyframePts: number | null = null;
+  private inFlightIsMedia = false;
+  private lastObservedBufferedEnd: number | null = null;
+  private stalledMediaAppends = 0;
   private appendedKeyframeTimes: number[] = [];
 
   private readonly handleVideoReady = () => {
@@ -110,7 +116,7 @@ export class LiveMsePlayer {
       }
       this.waitingForKeyframe = false;
       if (!this.initAppended) {
-        this.enqueue(this.initPayload, null);
+        this.enqueue(this.initPayload, null, false);
         this.initAppended = true;
       }
     }
@@ -118,7 +124,7 @@ export class LiveMsePlayer {
     const keyframePts = kind === LDMP_KIND_KEYFRAME
       ? parseFmp4DecodeTimeSeconds(payload, this.timescale)
       : null;
-    this.enqueue(payload, keyframePts);
+    this.enqueue(payload, keyframePts, true);
     this.pump();
   }
 
@@ -177,12 +183,12 @@ export class LiveMsePlayer {
     this.video.src = objectUrl;
   }
 
-  private enqueue(data: Uint8Array, keyframePts: number | null): void {
+  private enqueue(data: Uint8Array, keyframePts: number | null, isMedia: boolean): void {
     if (this.queue.length >= MAX_PENDING_CHUNKS || this.queueBytes + data.byteLength > MAX_PENDING_BYTES) {
       this.fail("H.264 播放缓冲溢出，切换兼容模式");
       return;
     }
-    this.queue.push({ data, keyframePts });
+    this.queue.push({ data, keyframePts, isMedia });
     this.queueBytes += data.byteLength;
   }
 
@@ -214,9 +220,30 @@ export class LiveMsePlayer {
 
   private onUpdateEnd(buffer: SourceBuffer): void {
     if (this.disposed || this.sourceBuffer !== buffer) return;
+    const completedMediaAppend = this.inFlightIsMedia;
+    this.inFlightIsMedia = false;
     if (this.inFlightKeyframePts !== null) {
       this.recordAppendedKeyframe(this.inFlightKeyframePts);
       this.inFlightKeyframePts = null;
+    }
+    if (completedMediaAppend) {
+      const rangeEnd = buffer.buffered.length > 0
+        ? buffer.buffered.end(buffer.buffered.length - 1)
+        : null;
+      if (
+        rangeEnd !== null
+        && Number.isFinite(rangeEnd)
+        && (this.lastObservedBufferedEnd === null || rangeEnd > this.lastObservedBufferedEnd + BUFFERED_PROGRESS_EPSILON_SECONDS)
+      ) {
+        this.lastObservedBufferedEnd = rangeEnd;
+        this.stalledMediaAppends = 0;
+      } else {
+        this.stalledMediaAppends += 1;
+        if (this.stalledMediaAppends >= MAX_STALLED_MEDIA_APPENDS) {
+          this.fail("H.264 画面缓冲停滞，切换兼容模式");
+          return;
+        }
+      }
     }
     this.syncLiveEdge(buffer);
     if (this.tryTrimBuffer(buffer)) {
@@ -319,9 +346,11 @@ export class LiveMsePlayer {
       const copy = new Uint8Array(next.data.byteLength);
       copy.set(next.data);
       this.inFlightKeyframePts = next.keyframePts;
+      this.inFlightIsMedia = next.isMedia;
       buffer.appendBuffer(copy);
     } catch (error) {
       this.inFlightKeyframePts = null;
+      this.inFlightIsMedia = false;
       this.fail(error instanceof Error ? error.message : "写入 H.264 视频帧失败");
     }
   }
@@ -330,6 +359,9 @@ export class LiveMsePlayer {
     this.queue = [];
     this.queueBytes = 0;
     this.inFlightKeyframePts = null;
+    this.inFlightIsMedia = false;
+    this.lastObservedBufferedEnd = null;
+    this.stalledMediaAppends = 0;
     this.appendedKeyframeTimes = [];
     this.sourceBuffer = null;
     this.initAppended = false;

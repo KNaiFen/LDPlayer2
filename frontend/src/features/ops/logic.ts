@@ -3128,6 +3128,27 @@ export function formatHostResourcePercent(value: number | null | undefined, deci
   return `${clamped.toFixed(decimals)}%`;
 }
 
+export function formatHostResourceVmCount(value: number | null | undefined): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+  return `${Math.max(0, Math.round(value))} 台`;
+}
+
+const HOST_RESOURCE_VM_AXIS_STEPS: readonly number[] = [1, 2, 3, 4, 5, 8, 10, 15, 20, 25, 30, 40, 50];
+
+export function computeHostResourceVmAxisMax(maxValue: number | null | undefined): number {
+  if (typeof maxValue !== "number" || !Number.isFinite(maxValue) || maxValue <= 0) {
+    return 4;
+  }
+  const target = Math.max(4, Math.ceil(maxValue * 1.1));
+  for (const step of HOST_RESOURCE_VM_AXIS_STEPS) {
+    if (step * 4 >= target) {
+      return step * 4;
+    }
+  }
+  const step = Math.ceil(target / 40) * 10;
+  return step * 4;
+}
+
 export function formatHostResourceBucket(bucketSeconds: number | null | undefined): string {
   if (typeof bucketSeconds !== "number" || !Number.isFinite(bucketSeconds) || bucketSeconds <= 0) {
     return "—";
@@ -3223,9 +3244,12 @@ export type HostResourceSvgGeometry = {
   spanSeconds: number;
   sortedPoints: HostResourcePoint[];
   yTicks: ReadonlyArray<{ value: number; y: number; label: string }>;
+  vmAxisMax: number;
+  vmTicks: ReadonlyArray<{ value: number; y: number; label: string }>;
   xTicks: ReadonlyArray<{ ts: number; x: number; label: string }>;
   cpu: HostResourceSeriesGeometry;
   mem: HostResourceSeriesGeometry;
+  vms: HostResourceSeriesGeometry;
 };
 
 function buildSeriesPaths(
@@ -3235,6 +3259,7 @@ function buildSeriesPaths(
   xOf: (ts: number) => number,
   yOf: (value: number) => number,
   baselineY: number,
+  clampMax = 100,
 ): HostResourceSeriesGeometry {
   const lineParts: string[] = [];
   const areaParts: string[] = [];
@@ -3269,7 +3294,7 @@ function buildSeriesPaths(
         x: xOf(point.ts),
         y: yOf(value),
         ts: point.ts,
-        value: Math.max(0, Math.min(100, value)),
+        value: Math.max(0, Math.min(clampMax, value)),
         index: indexByPoint.get(point) ?? 0,
       });
     }
@@ -3295,7 +3320,7 @@ export function buildHostResourceSvgGeometry(
   const height = Math.max(180, Math.round(options.height ?? 232));
   const margin = {
     top: 14,
-    right: width < 440 ? 14 : 18,
+    right: width < 440 ? 34 : 40,
     bottom: 28,
     left: width < 440 ? 36 : 42,
   };
@@ -3322,12 +3347,24 @@ export function buildHostResourceSvgGeometry(
   }
   const spanSeconds = domainEndTs - domainStartTs;
 
+  let maxRunningVms = 0;
+  for (const pt of sortedPoints) {
+    if (typeof pt.core_running_vms === "number" && Number.isFinite(pt.core_running_vms) && pt.core_running_vms > maxRunningVms) {
+      maxRunningVms = pt.core_running_vms;
+    }
+  }
+  const vmAxisMax = computeHostResourceVmAxisMax(maxRunningVms);
+
   const xOf = (ts: number) => {
     const ratio = (ts - domainStartTs) / spanSeconds;
     return margin.left + Math.max(0, Math.min(1, ratio)) * plotWidth;
   };
   const yOf = (val: number) => {
     const ratio = Math.max(0, Math.min(100, val)) / 100;
+    return margin.top + (1 - ratio) * plotHeight;
+  };
+  const yOfVm = (val: number) => {
+    const ratio = Math.max(0, Math.min(vmAxisMax, val)) / vmAxisMax;
     return margin.top + (1 - ratio) * plotHeight;
   };
   const baselineY = margin.top + plotHeight;
@@ -3342,6 +3379,16 @@ export function buildHostResourceSvgGeometry(
     y: yOf(value),
     label: `${value}%`,
   }));
+
+  const vmStep = vmAxisMax / 4;
+  const vmTicks = [0, 1, 2, 3, 4].map((index) => {
+    const value = index * vmStep;
+    return {
+      value,
+      y: yOfVm(value),
+      label: `${value}台`,
+    };
+  });
 
   const xTickCount = width < 440 ? 4 : width < 720 ? 5 : 6;
   const xTicks: Array<{ ts: number; x: number; label: string }> = [];
@@ -3366,9 +3413,12 @@ export function buildHostResourceSvgGeometry(
     spanSeconds,
     sortedPoints,
     yTicks,
+    vmAxisMax,
+    vmTicks,
     xTicks,
     cpu: buildSeriesPaths(segments, indexByPoint, (pt) => pt.cpu_percent, xOf, yOf, baselineY),
     mem: buildSeriesPaths(segments, indexByPoint, (pt) => pt.mem_percent, xOf, yOf, baselineY),
+    vms: buildSeriesPaths(segments, indexByPoint, (pt) => pt.core_running_vms, xOf, yOfVm, baselineY, vmAxisMax),
   };
 }
 

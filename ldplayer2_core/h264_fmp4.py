@@ -265,6 +265,8 @@ _IDENTITY_MATRIX = struct.pack(">9I", 65536, 0, 0, 0, 65536, 0, 0, 0, 0x40000000
 class Fmp4Muxer:
     timescale = 90_000
     default_sample_duration = 3_750
+    min_sample_duration = 1_500
+    max_sample_duration = 15_000
 
     def __init__(self, clock: Callable[[], float] | None = None) -> None:
         self.parameter_sets: tuple[bytes, bytes] | None = None
@@ -272,7 +274,7 @@ class Fmp4Muxer:
         self.sequence_number = 0
         self.base_media_decode_time = 0
         self._clock = clock
-        self._clock_start: float | None = None
+        self._last_clock: float | None = None
         self._last_pts_ticks: int | None = None
 
     def update_init(self, sps: bytes, pps: bytes) -> tuple[int, str, int, int, bytes] | None:
@@ -319,6 +321,7 @@ class Fmp4Muxer:
         )
         self.parameter_sets = (sps, pps)
         self.init_gen = self.init_gen % 65535 + 1
+        self._last_clock = None
         return self.init_gen, info.codec_mime, width, height, init
 
     def mux_access_unit(self, au: AccessUnit, *, pts_ticks: int | None = None) -> bytes:
@@ -326,38 +329,35 @@ class Fmp4Muxer:
             raise ValueError("H.264 access unit has no matching MP4 init")
         sample = b"".join(struct.pack(">I", len(nal)) + nal for nal in au.nals if nal[0] & 31 in (1, 5, 6))
         duration = self.default_sample_duration
-        if pts_ticks is None and self._clock is not None:
-            now = self._clock()
-            if self._clock_start is None:
-                self._clock_start = now
-                pts_ticks = 0
-            else:
-                elapsed = max(0.0, now - self._clock_start)
-                pts_ticks = int(round(elapsed * self.timescale))
-                if self._last_pts_ticks is not None:
-                    pts_ticks = max(pts_ticks, self._last_pts_ticks + 1)
-                    duration = min(max(pts_ticks - self._last_pts_ticks, 1_500), 90_000)
-        elif pts_ticks is not None:
-            pts_ticks = max(0, int(pts_ticks))
-            if self._last_pts_ticks is not None:
-                pts_ticks = max(pts_ticks, self._last_pts_ticks + 1)
-                duration = min(max(pts_ticks - self._last_pts_ticks, 1_500), 90_000)
         if pts_ticks is not None:
-            self.base_media_decode_time = pts_ticks
-            self._last_pts_ticks = pts_ticks
+            requested = max(0, int(pts_ticks))
+            if self._last_pts_ticks is None:
+                decode_time = requested
+                self._last_pts_ticks = requested
+            else:
+                delta = max(0, requested - self._last_pts_ticks)
+                duration = min(max(delta, self.min_sample_duration), self.max_sample_duration)
+                decode_time = self.base_media_decode_time
+                self._last_pts_ticks = max(self._last_pts_ticks, requested)
+            self.base_media_decode_time = decode_time + duration
+        else:
+            if self._clock is not None:
+                now = self._clock()
+                if self._last_clock is not None:
+                    elapsed_ticks = int(round(max(0.0, now - self._last_clock) * self.timescale))
+                    duration = min(max(elapsed_ticks, self.min_sample_duration), self.max_sample_duration)
+                self._last_clock = now
+            decode_time = self.base_media_decode_time
+            self._last_pts_ticks = decode_time
+            self.base_media_decode_time += duration
         self.sequence_number += 1
         mfhd = _full_box(b"mfhd", 0, struct.pack(">I", self.sequence_number))
         tfhd = _full_box(b"tfhd", 0x020000, struct.pack(">I", 1))
-        tfdt = _full_box(b"tfdt", 0x01000000, struct.pack(">Q", self.base_media_decode_time))
+        tfdt = _full_box(b"tfdt", 0x01000000, struct.pack(">Q", decode_time))
         # moof/traf headers, trun header/full-box/sample fields, then the mdat header.
         data_offset = len(mfhd) + len(tfhd) + len(tfdt) + 8 + 8 + 32 + 8
         flags = 0x02000000 if au.is_keyframe else 0x01010000
         trun = _full_box(
             b"trun", 0x000701, struct.pack(">IiIII", 1, data_offset, duration, len(sample), flags),
         )
-        if pts_ticks is None:
-            self._last_pts_ticks = self.base_media_decode_time
-            self.base_media_decode_time += duration
-        else:
-            self.base_media_decode_time += duration
         return _box(b"moof", mfhd, _box(b"traf", tfhd, tfdt, trun)) + _box(b"mdat", sample)

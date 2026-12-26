@@ -5852,12 +5852,14 @@
 .ops-res-section {
   --chart-cpu: var(--accent);
   --chart-mem: #2c6a73;
+  --chart-vms: #52514c;
   border-bottom: 1px solid var(--line-strong);
   background: var(--bg);
 }
 
 :root[data-theme="dark"] .ops-res-section {
   --chart-mem: #6eb4be;
+  --chart-vms: #a9a69d;
 }
 
 .ops-res-header {
@@ -6183,6 +6185,10 @@
   background: var(--chart-mem);
 }
 
+.ops-res-swatch.is-vms {
+  background: var(--chart-vms);
+}
+
 /* Series Toggle & Minimal Legend */
 .ops-res-chart-toolbar {
   display: flex;
@@ -6265,6 +6271,12 @@
   background: var(--chart-mem);
 }
 
+.ops-res-legend-line.is-vms {
+  height: 0;
+  border-top: 2px dashed var(--chart-vms);
+  background: transparent;
+}
+
 /* SVG Chart Stage */
 .ops-res-chart-wrap {
   padding: 8px 28px 16px;
@@ -6305,6 +6317,11 @@
   font-family: var(--font-mono);
   font-size: 10.5px;
   font-variant-numeric: tabular-nums;
+  transition: opacity var(--motion-fast) var(--ease-smooth);
+}
+
+.ops-res-tick-label.is-muted {
+  opacity: 0.35;
 }
 
 .ops-res-area {
@@ -6336,12 +6353,22 @@
   stroke: var(--chart-mem);
 }
 
+.ops-res-line.is-vms {
+  stroke: var(--chart-vms);
+  stroke-width: 1.65;
+  stroke-dasharray: 4 3;
+}
+
 .ops-res-single-dot.is-cpu {
   fill: var(--chart-cpu);
 }
 
 .ops-res-single-dot.is-mem {
   fill: var(--chart-mem);
+}
+
+.ops-res-single-dot.is-vms {
+  fill: var(--chart-vms);
 }
 
 .ops-res-crosshair {
@@ -6361,6 +6388,10 @@
 
 .ops-res-active-dot.is-mem {
   fill: var(--chart-mem);
+}
+
+.ops-res-active-dot.is-vms {
+  fill: var(--chart-vms);
 }
 
 /* Floating Opaque Tooltip (Non-clipping Left/Center/Right Anchoring) */

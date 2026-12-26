@@ -1909,32 +1909,19 @@
   background: var(--foreground);
 }
 
-/* Dedicated Signal Orange event screenshot marker overlaid cleanly above density ticks */
+/* Dedicated Signal Orange event screenshot tick aligned on the exact rail centerline (top: 22px) */
 .history-event-screenshot-mark {
   position: absolute;
   z-index: 4;
   left: var(--history-event-shot-left);
-  top: 17px;
-  width: 3px;
-  height: 24px;
+  top: 22px;
+  width: 4px;
+  height: 18px;
   border-radius: 1px;
   background: var(--accent);
   box-shadow: 0 0 0 1px var(--bg);
   transform: translate(-50%, -50%);
   pointer-events: none;
-}
-
-.history-event-screenshot-mark::before {
-  content: "";
-  position: absolute;
-  left: 50%;
-  top: -4px;
-  width: 5px;
-  height: 5px;
-  border-radius: 1px;
-  background: var(--accent);
-  box-shadow: 0 0 0 1px var(--bg);
-  transform: translateX(-50%);
 }
 
 /* Lower track event markers (MUST keep top: 36px >= MAIN_EVENT_ROW_TOP_PX = 30!) */
@@ -2373,12 +2360,9 @@
 }
 
 .history-precision-track .history-event-screenshot-mark {
-  top: 21px;
-  height: 20px;
-  box-shadow: 0 0 0 1px var(--float-solid);
-}
-
-.history-precision-track .history-event-screenshot-mark::before {
+  top: 25px;
+  width: 4px;
+  height: 17px;
   box-shadow: 0 0 0 1px var(--float-solid);
 }
 
@@ -2602,8 +2586,7 @@
   padding-bottom: 36px;
 }
 
-.history-expanded-dialog .history-event-screenshot-mark,
-.history-expanded-dialog .history-event-screenshot-mark::before {
+.history-expanded-dialog .history-event-screenshot-mark {
   box-shadow: 0 0 0 1px var(--float-solid);
 }
 
@@ -2677,20 +2660,7 @@
 }
 
 .history-legend-swatch.tick-event {
-  position: relative;
   background: var(--accent);
-}
-
-.history-legend-swatch.tick-event::before {
-  content: "";
-  position: absolute;
-  left: 50%;
-  top: -2px;
-  width: 5px;
-  height: 5px;
-  border-radius: 1px;
-  background: var(--accent);
-  transform: translateX(-50%);
 }
 
 .history-legend-swatch.event-launch {

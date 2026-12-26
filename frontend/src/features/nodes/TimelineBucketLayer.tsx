@@ -24,7 +24,7 @@ export const TimelineBucketLayer = React.memo(function TimelineBucketLayer({
 }) {
   const visibleScreenshotBuckets = screenshotBuckets.filter((bucket) => bucket.regularCount + bucket.eventPreviewCount > 0);
   const visibleEventBuckets = eventBuckets.filter((bucket) => bucket.count > 0 && bucket.event);
-  const maxScreenshotCount = Math.max(1, ...visibleScreenshotBuckets.map((bucket) => bucket.regularCount + bucket.eventPreviewCount));
+  const maxRegularCount = Math.max(1, ...visibleScreenshotBuckets.map((bucket) => bucket.regularCount));
   const maxEventCount = Math.max(1, ...visibleEventBuckets.map((bucket) => bucket.count));
   const safeBucketCount = Math.max(1, bucketCount);
   const bucketWidth = `${100 / safeBucketCount}%`;
@@ -33,26 +33,27 @@ export const TimelineBucketLayer = React.memo(function TimelineBucketLayer({
   return (
     <div className={precision ? "history-precision-buckets" : "history-timeline-buckets"} aria-hidden="true">
       {visibleScreenshotBuckets.map((bucket) => {
-        const total = bucket.regularCount + bucket.eventPreviewCount;
-        const density = Math.log1p(total) / Math.log1p(maxScreenshotCount);
-        const eventOnly = bucket.regularCount === 0 && bucket.eventPreviewCount > 0;
-        const mixed = bucket.regularCount > 0 && bucket.eventPreviewCount > 0;
+        const regularCount = bucket.regularCount;
+        const density = regularCount > 0 ? Math.log1p(regularCount) / Math.log1p(maxRegularCount) : 0;
+        const mixed = regularCount > 0 && bucket.eventPreviewCount > 0;
         const bucketCenterPct = ((bucket.index + 0.5) / safeBucketCount) * 100;
         const eventShotLeftPct = hasWindowBounds && bucket.eventItem
           ? screenshotHistoryPosition(bucket.eventItem, windowStartMs, windowEndMs)
           : bucketCenterPct;
         return (
           <React.Fragment key={`screenshot:${bucket.index}`}>
-            <span
-              className={`history-density-bucket ${total === 1 ? "single" : "dense"} ${eventOnly ? "event-only" : ""} ${mixed ? "mixed" : ""}`}
-              data-history-bucket-kind="regular"
-              data-history-count={total}
-              style={{
-                "--history-bucket-left": `${bucketCenterPct}%`,
-                "--history-bucket-width": bucketWidth,
-                "--history-bucket-density": density,
-              } as React.CSSProperties}
-            />
+            {regularCount > 0 && (
+              <span
+                className={`history-density-bucket ${regularCount === 1 ? "single" : "dense"} ${mixed ? "mixed" : ""}`.trim()}
+                data-history-bucket-kind="regular"
+                data-history-count={regularCount}
+                style={{
+                  "--history-bucket-left": `${bucketCenterPct}%`,
+                  "--history-bucket-width": bucketWidth,
+                  "--history-bucket-density": density,
+                } as React.CSSProperties}
+              />
+            )}
             {bucket.eventPreviewCount > 0 && (
               <span
                 className="history-event-screenshot-mark"

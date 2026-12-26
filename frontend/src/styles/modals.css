@@ -4907,6 +4907,7 @@
   min-width: 0;
   border-top: 1px solid var(--line);
   overflow-y: auto;
+  overflow-anchor: none;
   overscroll-behavior: contain;
   transition: opacity var(--motion-fast) var(--ease-smooth);
 }

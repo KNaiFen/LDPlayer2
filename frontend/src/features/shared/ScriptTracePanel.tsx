@@ -131,6 +131,7 @@ export function ScriptTracePanel({
   const requestGenerationRef = useRef(0);
   const lastProcessedAnchorNonceRef = useRef<number | null>(anchorRequest?.nonce ?? null);
   const lastScrolledAnchorTokenRef = useRef(0);
+  const lastScrollTopRef = useRef(0);
   const entriesRef = useRef<ScriptTraceEntry[]>([]);
   entriesRef.current = entries;
   const pendingPrependScrollRef = useRef<{ prevScrollHeight: number; prevScrollTop: number } | null>(null);
@@ -244,6 +245,7 @@ export function ScriptTracePanel({
           setAnchorScrollToken((token) => token + 1);
         } else if (listRef.current) {
           listRef.current.scrollTop = 0;
+          lastScrollTopRef.current = 0;
         }
       })
       .catch((err) => {
@@ -283,7 +285,13 @@ export function ScriptTracePanel({
     const rowRect = rowEl.getBoundingClientRect();
     const rowTopWithinList = rowRect.top - listRect.top + listEl.scrollTop;
     const targetTop = Math.max(0, rowTopWithinList - (listEl.clientHeight - rowEl.offsetHeight) / 2);
-    listEl.scrollTo({ top: targetTop, behavior });
+    if (behavior === "auto") {
+      listEl.scrollTop = targetTop;
+      lastScrollTopRef.current = listEl.scrollTop;
+    } else {
+      lastScrollTopRef.current = targetTop;
+      listEl.scrollTo({ top: targetTop, behavior });
+    }
   }, []);
 
   useLayoutEffect(() => {
@@ -291,7 +299,9 @@ export function ScriptTracePanel({
     if (pending && listRef.current) {
       pendingPrependScrollRef.current = null;
       const heightDelta = listRef.current.scrollHeight - pending.prevScrollHeight;
-      listRef.current.scrollTop = pending.prevScrollTop + Math.max(0, heightDelta);
+      const nextTop = pending.prevScrollTop + Math.max(0, heightDelta);
+      listRef.current.scrollTop = nextTop;
+      lastScrollTopRef.current = nextTop;
     }
   }, [entries]);
 
@@ -535,13 +545,67 @@ export function ScriptTracePanel({
   }, [canPaginateOlder, displayEntries.length, loadOlderEntries, loading, loadingNewer, loadingOlder, olderError]);
 
   const handleListScroll = useCallback((event: React.UIEvent<HTMLDivElement>) => {
-    if (!canPaginateOlder || loading || loadingOlder || loadingNewer || olderError) return;
     const target = event.currentTarget;
-    const distanceToBottom = target.scrollHeight - target.scrollTop - target.clientHeight;
-    if (distanceToBottom <= SCROLL_LOAD_THRESHOLD_PX && target.scrollHeight > target.clientHeight) {
-      loadOlderEntries();
+    const currentTop = target.scrollTop;
+    const prevTop = lastScrollTopRef.current;
+    lastScrollTopRef.current = currentTop;
+    if (loading || loadingOlder || loadingNewer) return;
+
+    if (canPaginateNewer && !newerError && currentTop <= SCROLL_LOAD_THRESHOLD_PX && currentTop < prevTop) {
+      loadNewerEntries();
+      return;
     }
-  }, [canPaginateOlder, loadOlderEntries, loading, loadingNewer, loadingOlder, olderError]);
+
+    if (canPaginateOlder && !olderError && target.scrollHeight > target.clientHeight) {
+      const distanceToBottom = target.scrollHeight - currentTop - target.clientHeight;
+      if (distanceToBottom <= SCROLL_LOAD_THRESHOLD_PX) {
+        loadOlderEntries();
+      }
+    }
+  }, [
+    canPaginateNewer,
+    canPaginateOlder,
+    loadNewerEntries,
+    loadOlderEntries,
+    loading,
+    loadingNewer,
+    loadingOlder,
+    newerError,
+    olderError,
+  ]);
+
+  const handleListWheel = useCallback((event: React.WheelEvent<HTMLDivElement>) => {
+    if (loading || loadingOlder || loadingNewer) return;
+    const target = event.currentTarget;
+    if (event.deltaY < 0 && canPaginateNewer && !newerError && target.scrollTop <= SCROLL_LOAD_THRESHOLD_PX) {
+      loadNewerEntries();
+      return;
+    }
+    if (event.deltaY > 0 && canPaginateOlder && !olderError) {
+      const distanceToBottom = target.scrollHeight - target.scrollTop - target.clientHeight;
+      if (distanceToBottom <= SCROLL_LOAD_THRESHOLD_PX) {
+        loadOlderEntries();
+      }
+    }
+  }, [
+    canPaginateNewer,
+    canPaginateOlder,
+    loadNewerEntries,
+    loadOlderEntries,
+    loading,
+    loadingNewer,
+    loadingOlder,
+    newerError,
+    olderError,
+  ]);
+
+  const handleCheckLiveContinuation = useCallback(() => {
+    if (isLocked || !activeAnchorReq) return;
+    setRequestMode("live");
+    setRequestSnapshotId(null);
+    setActiveAnchorReq((prev) => (prev ? { ...prev, screenshotName: null } : prev));
+    setFetchControl((prev) => ({ nonce: prev.nonce + 1, refresh: false, useCache: false }));
+  }, [activeAnchorReq, isLocked]);
 
   const resetAnchorState = useCallback(() => {
     setActiveAnchorReq(null);
@@ -818,6 +882,17 @@ export function ScriptTracePanel({
                   <Crosshair size={12} aria-hidden="true" />
                   <span>回到定位点</span>
                 </button>
+                {!isLocked && activeSource === "snapshot" && !pageInfo.has_newer && data?.online && data?.capability_supported && data?.node_running !== false && (
+                  <button
+                    className="script-trace-inline-btn"
+                    type="button"
+                    disabled={loading}
+                    onClick={handleCheckLiveContinuation}
+                  >
+                    <ArrowUp size={12} aria-hidden="true" />
+                    <span>实时查后续</span>
+                  </button>
+                )}
                 <button
                   className="script-trace-inline-btn"
                   type="button"
@@ -978,8 +1053,8 @@ export function ScriptTracePanel({
                 ) : (
                   <span>
                     {pageInfo.newer_count > 0
-                      ? `上方还有 ${pageInfo.newer_count.toLocaleString("en-US")} 条更新日志`
-                      : "上方还有更新日志"}
+                      ? `上方还有 ${pageInfo.newer_count.toLocaleString("en-US")} 条更新日志（上滚自动加载）`
+                      : "上方还有更新日志（上滚自动加载）"}
                   </span>
                 )}
               </span>
@@ -1011,6 +1086,7 @@ export function ScriptTracePanel({
             role="list"
             aria-label="轨迹条目"
             onScroll={handleListScroll}
+            onWheel={handleListWheel}
           >
             {displayEntries.map((entry, idx) => {
               const tone = resolveTraceEntryTone(entry);

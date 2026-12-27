@@ -8,13 +8,15 @@ import {
   startLivePreview,
   stopLivePreview,
 } from "../../api";
-import type { LivePreviewStatus, NodeInfo } from "../../types";
+import type { LiveInputCommand, LiveInputKey, LivePreviewStatus, NodeInfo } from "../../types";
 import { LiveMsePlayer } from "./liveMsePlayer";
 import {
+  isExtendedLiveInputKey,
   parseLiveBinaryFrame,
   queueLiveSessionOperation,
   startQueuedLiveSession,
   supportsH264Mse,
+  validateLiveInputText,
   type LiveInputAck,
   type LiveQualityPreset,
 } from "./livePreviewLogic";
@@ -23,6 +25,7 @@ const LIVE_POLL_MS = 1000;
 const WS_HANDSHAKE_TIMEOUT_MS = 2000;
 const WS_PING_MS = 2000;
 const MSE_FIRST_FRAME_TIMEOUT_MS = 8000;
+const LIVE_INPUT_ACK_TIMEOUT_MS = 4000;
 const TERMINAL_STATES = new Set(["ended", "error", "expired", "stopped"]);
 
 type LivePreviewPhase = "starting" | "active" | "ended" | "error";
@@ -46,6 +49,19 @@ type LivePreviewControlCallbacks = {
   clearInputFeedback: () => void;
   clearTransientGesture: () => void;
   clearAllRipples: () => void;
+};
+
+export type LiveInputDispatchResult = {
+  ok: boolean;
+  id?: number;
+  error?: string;
+};
+
+type PendingLiveInput = {
+  epoch: number;
+  seq: number;
+  action: LiveInputCommand["action"];
+  timer: ReturnType<typeof setTimeout>;
 };
 
 export function useLivePreviewSession({
@@ -73,6 +89,18 @@ export function useLivePreviewSession({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const activeWsRef = useRef<WebSocket | null>(null);
   const readyFrameRef = useRef<FrameDimensions | null>(null);
+  const phaseRef = useRef<LivePreviewPhase>(phase);
+  phaseRef.current = phase;
+  const statusRef = useRef<LivePreviewStatus | null>(status);
+  statusRef.current = status;
+  const hasFrameRef = useRef<boolean>(hasFrame);
+  hasFrameRef.current = hasFrame;
+  const transportModeRef = useRef<"ws" | "poll">(transportMode);
+  transportModeRef.current = transportMode;
+  const inputSeqRef = useRef(0);
+  const inputEpochRef = useRef(0);
+  const latestInputFeedbackSeqRef = useRef(0);
+  const pendingInputsRef = useRef<Map<number, PendingLiveInput>>(new Map());
   const coreId = node.core_id ?? "default";
   const nodeId = node.node_id ?? node.index;
   const nodeIndex = node.index;
@@ -80,6 +108,88 @@ export function useLivePreviewSession({
   // The running session delivers ACKs and resets controls without reconnecting.
   const controlCallbacksRef = useRef(controlCallbacks);
   controlCallbacksRef.current = controlCallbacks;
+
+  function resetPendingInputs() {
+    inputEpochRef.current += 1;
+    for (const entry of pendingInputsRef.current.values()) {
+      window.clearTimeout(entry.timer);
+    }
+    pendingInputsRef.current.clear();
+  }
+
+  function sendLiveCommand(
+    command: LiveInputCommand,
+    options?: { requireFrame?: boolean },
+  ): LiveInputDispatchResult {
+    const socket = activeWsRef.current;
+    const currentStatus = statusRef.current;
+    if (
+      transportModeRef.current !== "ws"
+      || phaseRef.current !== "active"
+      || currentStatus?.input_supported !== true
+      || !socket
+      || socket.readyState !== WebSocket.OPEN
+    ) {
+      return { ok: false, error: "当前连接不支持实时操控" };
+    }
+
+    let payload: LiveInputCommand = command;
+    const requireFrame = options?.requireFrame ?? (command.action === "tap" || command.action === "swipe");
+    if (command.action === "text") {
+      if (currentStatus.input_text_supported !== true) {
+        return { ok: false, error: "当前 Core 版本暂不支持键盘文本输入" };
+      }
+      const validated = validateLiveInputText(command.text);
+      if (!validated.ok) {
+        return { ok: false, error: validated.error };
+      }
+      payload = { action: "text", text: validated.text };
+    } else if (command.action === "key" && isExtendedLiveInputKey(command.key)) {
+      if (currentStatus.input_text_supported !== true) {
+        return { ok: false, error: "当前 Core 版本暂不支持扩展编辑键" };
+      }
+    } else if (command.action === "tap" || command.action === "swipe") {
+      const frame = readyFrameRef.current;
+      if (!hasFrameRef.current || !frame || frame.width < 1 || frame.height < 1 || frame.width > 4096 || frame.height > 4096) {
+        return { ok: false, error: "等待画面就绪" };
+      }
+      payload = { ...command, frame_width: frame.width, frame_height: frame.height };
+    } else if (requireFrame && !hasFrameRef.current) {
+      return { ok: false, error: "等待画面就绪" };
+    }
+
+    const seq = ++inputSeqRef.current;
+    const id = ((seq - 1) % 2_147_483_647) + 1;
+    const epoch = inputEpochRef.current;
+    const action = payload.action;
+    try {
+      socket.send(JSON.stringify({ type: "input", id, ...payload }));
+    } catch {
+      latestInputFeedbackSeqRef.current = seq;
+      return { ok: false, error: "发送操控指令失败" };
+    }
+    const timer = window.setTimeout(() => {
+      pendingInputsRef.current.delete(id);
+      if (epoch !== inputEpochRef.current || seq < latestInputFeedbackSeqRef.current) return;
+      latestInputFeedbackSeqRef.current = seq;
+      controlCallbacksRef.current.onInputAck({
+        id,
+        action,
+        ok: false,
+        error: "操控结果未确认",
+      });
+    }, LIVE_INPUT_ACK_TIMEOUT_MS);
+    pendingInputsRef.current.set(id, { epoch, seq, action, timer });
+    return { ok: true, id };
+  }
+
+  function sendLiveKey(key: LiveInputKey): LiveInputDispatchResult {
+    return sendLiveCommand({ action: "key", key }, { requireFrame: false });
+  }
+
+  function sendLiveText(text: string): LiveInputDispatchResult {
+    return sendLiveCommand({ action: "text", text }, { requireFrame: false });
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -107,6 +217,10 @@ export function useLivePreviewSession({
     let pendingBlob: PendingJpeg | null = null;
     let jpegSinceStatus: Blob | null = null;
 
+    phaseRef.current = "starting";
+    statusRef.current = null;
+    hasFrameRef.current = false;
+    transportModeRef.current = "ws";
     setPhase("starting");
     setStatus(null);
     setHasFrame(false);
@@ -116,6 +230,7 @@ export function useLivePreviewSession({
     setSessionError("");
     setFrameError("");
     readyFrameRef.current = null;
+    resetPendingInputs();
     controlCallbacksRef.current.clearInputFeedback();
     controlCallbacksRef.current.clearTransientGesture();
     controlCallbacksRef.current.clearAllRipples();
@@ -128,6 +243,7 @@ export function useLivePreviewSession({
       jpegSinceStatus = null;
       readyFrameRef.current = null;
       h264FrameDelivered = false;
+      hasFrameRef.current = false;
       setHasFrame(false);
       setFrameDims(null);
       setFrameError("");
@@ -146,6 +262,7 @@ export function useLivePreviewSession({
         readyFrameRef.current = dims;
         setFrameDims(dims);
       }
+      hasFrameRef.current = true;
       setHasFrame(true);
       setFrameError("");
     }
@@ -248,9 +365,14 @@ export function useLivePreviewSession({
       sessionId = null;
       if (sendStop && endingSessionId) queueLiveSessionStop(endingSessionId);
       resetMediaFrame();
-      if (nextStatus) setStatus(nextStatus);
+      resetPendingInputs();
+      if (nextStatus) {
+        statusRef.current = nextStatus;
+        setStatus(nextStatus);
+      }
       controlCallbacksRef.current.clearInteractiveIntent();
       controlCallbacksRef.current.clearInputFeedback();
+      phaseRef.current = "ended";
       setPhase("ended");
       setSessionError(message);
       onActiveChange(false);
@@ -346,6 +468,7 @@ export function useLivePreviewSession({
       if (cancelled || !sessionId) return;
       const previous = latestStatus;
       latestStatus = nextStatus;
+      statusRef.current = nextStatus;
       setStatus(nextStatus);
       if (TERMINAL_STATES.has(nextStatus.state)) {
         releaseSession(nextStatus, nextStatus.last_error || "直播会话已结束", { sendStop: false });
@@ -379,10 +502,12 @@ export function useLivePreviewSession({
         msePlayer.setCodecMime(nextStatus.codec_mime);
       }
       if (nextStatus.input_supported === false && previous?.input_supported === true) {
+        resetPendingInputs();
         controlCallbacksRef.current.clearInteractiveIntent();
         controlCallbacksRef.current.clearTransientGesture();
         controlCallbacksRef.current.clearInputFeedback();
       }
+      phaseRef.current = "active";
       setPhase("active");
       setSessionError(nextStatus.last_error ?? "");
       if (fetchFrame) {
@@ -430,10 +555,13 @@ export function useLivePreviewSession({
       setActiveCodec("jpeg");
       resetMediaFrame();
       latestStatus = null;
+      statusRef.current = null;
       setFrameError("");
       setSessionError("");
+      resetPendingInputs();
       controlCallbacksRef.current.clearInteractiveIntent();
       controlCallbacksRef.current.clearInputFeedback();
+      phaseRef.current = "starting";
       setPhase("starting");
 
       try {
@@ -444,6 +572,7 @@ export function useLivePreviewSession({
           reportLiveSessionCleanupError(error);
           return;
         }
+        phaseRef.current = "error";
         setPhase("error");
         setSessionError(readableError(error, "切换兼容直播失败"));
         onActiveChange(false);
@@ -485,9 +614,11 @@ export function useLivePreviewSession({
         handshakeTimer = null;
       }
       closeSocket();
+      resetPendingInputs();
       controlCallbacksRef.current.clearInteractiveIntent();
       controlCallbacksRef.current.clearTransientGesture();
       controlCallbacksRef.current.clearInputFeedback();
+      transportModeRef.current = "poll";
       setTransportMode("poll");
       void pollStatus();
       if (pollTimer === null) {
@@ -589,6 +720,14 @@ export function useLivePreviewSession({
             if (message.type === "status" && message.payload) {
               applyStatus(message.payload, { fetchFrame: false });
             } else if (message.type === "input.ack") {
+              if (typeof message.id === "number") {
+                const pending = pendingInputsRef.current.get(message.id);
+                if (!pending || pending.epoch !== inputEpochRef.current) return;
+                window.clearTimeout(pending.timer);
+                pendingInputsRef.current.delete(message.id);
+                if (pending.seq < latestInputFeedbackSeqRef.current) return;
+                latestInputFeedbackSeqRef.current = pending.seq;
+              }
               controlCallbacksRef.current.onInputAck(message);
             } else if (message.type === "ended") {
               wsEndedByServer = true;
@@ -630,8 +769,10 @@ export function useLivePreviewSession({
           reportLiveSessionCleanupError(error);
           return;
         }
+        resetPendingInputs();
         controlCallbacksRef.current.clearInteractiveIntent();
         controlCallbacksRef.current.clearTransientGesture();
+        phaseRef.current = "error";
         setPhase("error");
         setSessionError(readableError(error, "直播启动失败"));
         onActiveChange(false);
@@ -649,6 +790,7 @@ export function useLivePreviewSession({
       sessionId = null;
       if (endingSessionId) queueLiveSessionStop(endingSessionId);
       readyFrameRef.current = null;
+      resetPendingInputs();
       controlCallbacksRef.current.clearInputFeedback();
       controlCallbacksRef.current.clearTransientGesture();
       controlCallbacksRef.current.clearAllRipples();
@@ -669,6 +811,9 @@ export function useLivePreviewSession({
     videoRef,
     activeWsRef,
     readyFrameRef,
+    sendLiveCommand,
+    sendLiveKey,
+    sendLiveText,
   };
 }
 

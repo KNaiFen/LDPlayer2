@@ -362,7 +362,8 @@ class ReconcileTests(unittest.IsolatedAsyncioTestCase):
 
     def test_all_five_names_pass_the_real_command_validator(self):
         import time
-        self.assertEqual(len(OPS_COMMANDS), 5)
+        self.assertEqual(len(OPS_COMMANDS), 6)
+        self.assertIn("ops_manual_decision", OPS_COMMANDS)
         for name in OPS_COMMANDS:
             CoreAgent._validate_command_request({"command": name, "request_id": "1", "idempotency_key": "1",
                 "deadline_unix_ms": int(time.time() * 1000) + 5000, "payload": {}})

@@ -98,6 +98,8 @@ export function DashboardPage({
   runtimeMetricsRange,
   operationalEvents,
   operationsError,
+  error,
+  onRetry,
   onRuntimeMetricsRangeChange,
   onStart,
   onStop,
@@ -119,6 +121,8 @@ export function DashboardPage({
   runtimeMetricsRange: RuntimeMetricsRange;
   operationalEvents: OperationalEvent[];
   operationsError: string;
+  error?: string;
+  onRetry?: () => void;
   onRuntimeMetricsRangeChange: (range: RuntimeMetricsRange) => void;
   onStart: () => void;
   onStop: () => void;
@@ -129,6 +133,8 @@ export function DashboardPage({
   onOpenNode: (node: NodeInfo) => void;
   onOpenProxy?: () => void;
 }) {
+  const hasSnapshot = dashboard !== null;
+  const controlsDisabled = lifecycleBusy || !hasSnapshot;
   const summary = dashboard?.summary;
   const attention = dashboard?.attention_summary ?? {};
   const criticalCount = attention.critical ?? 0;
@@ -144,20 +150,27 @@ export function DashboardPage({
   const warningHealthCount = healthCounts.warning ?? 0;
   const criticalHealthCount = healthCounts.critical ?? 0;
   const idleCount = healthCounts.idle ?? 0;
-  const healthStepCells = buildHealthStepCells(
-    healthyCount,
-    warningHealthCount,
-    criticalHealthCount,
-    idleCount,
-  );
+  const healthStepCells = hasSnapshot
+    ? buildHealthStepCells(healthyCount, warningHealthCount, criticalHealthCount, idleCount)
+    : Array.from({ length: HEALTH_STEP_CELLS }, () => "empty" as HealthStepTone);
 
-  const healthTone = criticalCount > 0 ? "critical" : warningCount > 0 ? "warning" : "healthy";
-  const healthLabel = criticalCount > 0 ? "异常" : warningCount > 0 ? "留意" : "健康";
-  const healthInlineCount = criticalCount > 0
-    ? `${criticalCount} 异常`
-    : warningCount > 0
-      ? `${warningCount} 预警`
-      : null;
+  const healthTone = !hasSnapshot
+    ? "unknown"
+    : criticalCount > 0
+      ? "critical"
+      : warningCount > 0
+        ? "warning"
+        : "healthy";
+  const healthLabel = !hasSnapshot
+    ? (error ? "加载失败" : "状态未知")
+    : criticalCount > 0
+      ? "异常"
+      : warningCount > 0
+        ? "留意"
+        : "健康";
+  const healthInlineCount = hasSnapshot
+    ? (criticalCount > 0 ? `${criticalCount} 异常` : warningCount > 0 ? `${warningCount} 预警` : null)
+    : null;
 
   const windowProgress = dashboard?.window_progress ?? [];
   const progressTotal = windowProgress.reduce((total, item) => total + item.total, 0);
@@ -168,7 +181,7 @@ export function DashboardPage({
   const timeouts = summary?.total_timeouts ?? 0;
   const reboots = summary?.total_reboots ?? 0;
   const outcomeTotal = successes + timeouts;
-  const successRateText = outcomeTotal > 0 ? `${Math.round((successes / outcomeTotal) * 100)}%` : "—";
+  const successRateText = hasSnapshot && outcomeTotal > 0 ? `${Math.round((successes / outcomeTotal) * 100)}%` : "—";
 
   const currentWindows = dashboard?.task_center.scheduler.current_windows ?? [];
   const taskCenterState = dashboard?.task_center.state
@@ -181,11 +194,15 @@ export function DashboardPage({
       ? "yellow"
       : taskCenterStatus.tone === "busy"
         ? "orange"
-        : "gray";
+        : taskCenterStatus.tone === "unknown"
+          ? (error ? "red" : "gray")
+          : "gray";
   const canResume = Boolean(dashboard?.task_center.resume_available ?? dashboard?.task_center.scheduler.resume_available);
-  const currentWindowSummary = currentWindows.length > 0
-    ? currentWindows.map((item) => `${item.plan_name ?? item.group_name} ${item.start}-${item.end} · ${item.mode}`).join(" / ")
-    : "当前不在运行时间段";
+  const currentWindowSummary = !hasSnapshot
+    ? (error ? "加载失败，暂无法获取调度状态" : "暂未获取调度快照")
+    : currentWindows.length > 0
+      ? currentWindows.map((item) => `${item.plan_name ?? item.group_name} ${item.start}-${item.end} · ${item.mode}`).join(" / ")
+      : "当前不在运行时间段";
   const proxySummary = dashboard?.proxy_summary;
   const showProxySummary = Boolean(proxySummary && proxySummary.configured_cores > 0);
   const proxySummarySquareTone = resolveProxySummarySquareTone(proxySummary);
@@ -193,10 +210,25 @@ export function DashboardPage({
 
   return (
     <div className="dashboard-page">
+      {!hasSnapshot && (error || onRetry) && (
+        <div className="dashboard-operations-notice is-error" role="alert">
+          <div className="dashboard-notice-copy">
+            <AlertCircle size={15} aria-hidden="true" />
+            <span>{error ? `状态未知 / 加载失败：${error}` : "状态未知，暂未获取控制台快照"}</span>
+          </div>
+          {onRetry && (
+            <button className="secondary-button" type="button" onClick={onRetry}>
+              <RefreshCw size={14} aria-hidden="true" /> 重试
+            </button>
+          )}
+        </div>
+      )}
       {operationsError && (
         <div className="dashboard-operations-notice" role="status">
-          <AlertCircle size={15} aria-hidden="true" />
-          <span>{operationsError}</span>
+          <div className="dashboard-notice-copy">
+            <AlertCircle size={15} aria-hidden="true" />
+            <span>{operationsError}</span>
+          </div>
         </div>
       )}
 
@@ -209,21 +241,21 @@ export function DashboardPage({
           <p className="command-window-summary mono" title={currentWindowSummary}>{currentWindowSummary}</p>
         </div>
         <div className="command-controls">
-          <button className="ghost-button cmd-btn-pause" type="button" onClick={onPause} disabled={lifecycleBusy}>
+          <button className="ghost-button cmd-btn-pause" type="button" onClick={onPause} disabled={controlsDisabled}>
             <Pause size={14} aria-hidden="true" /> 暂停
           </button>
           <button
             className="ghost-button cmd-btn-resume"
             type="button"
             onClick={onResume}
-            disabled={lifecycleBusy || (!canResume && taskCenterState !== "paused")}
+            disabled={controlsDisabled || (!canResume && taskCenterState !== "paused")}
           >
             <RefreshCw size={14} aria-hidden="true" /> 继续
           </button>
-          <button className="secondary-button cmd-btn-stop" type="button" onClick={onStop} disabled={lifecycleBusy}>
+          <button className="secondary-button cmd-btn-stop" type="button" onClick={onStop} disabled={controlsDisabled}>
             <Power size={14} aria-hidden="true" /> 停止
           </button>
-          <button className="primary-button cmd-btn-start" type="button" onClick={onStart} disabled={lifecycleBusy}>
+          <button className="primary-button cmd-btn-start" type="button" onClick={onStart} disabled={controlsDisabled}>
             <Play size={14} aria-hidden="true" /> 启动
           </button>
         </div>
@@ -245,36 +277,50 @@ export function DashboardPage({
             ))}
           </div>
           <span className="kpi-sub mono">
-            健康 {healthyCount} · 警告 {warningHealthCount} · 异常 {criticalHealthCount} · 空闲 {idleCount}
+            {hasSnapshot
+              ? `健康 ${healthyCount} · 警告 ${warningHealthCount} · 异常 ${criticalHealthCount} · 空闲 ${idleCount}`
+              : (error ? "加载失败，暂无健康快照" : "等待首次健康快照")}
           </span>
         </div>
 
         <div className="kpi-cell">
           <span className="kpi-label mono">02 // 队列压力</span>
-          <strong className="kpi-value mono">{runningNodes} / {totalNodes}</strong>
+          <strong className="kpi-value mono">{hasSnapshot ? `${runningNodes} / ${totalNodes}` : "— / —"}</strong>
           <span className="kpi-sub mono">
-            活跃 {activeCount} · 排队 {queueSize} · 空位 {availableSlots ?? "—"}
+            {hasSnapshot
+              ? `活跃 ${activeCount} · 排队 ${queueSize} · 空位 ${availableSlots ?? "—"}`
+              : "活跃 — · 排队 — · 空位 —"}
           </span>
         </div>
 
         <div className="kpi-cell">
           <span className="kpi-label mono">03 // 当前窗口进度</span>
           <strong className="kpi-value mono">
-            {progressTotal > 0 ? `${progressDone} / ${progressTotal}` : "无窗口"}
+            {!hasSnapshot ? "—" : progressTotal > 0 ? `${progressDone} / ${progressTotal}` : "无窗口"}
           </strong>
           <span className="kpi-sub mono">
-            {windowProgress.length > 0 ? `剩余 ${progressRemaining} 节点` : "等待下一时间段"}
+            {!hasSnapshot
+              ? "等待窗口快照"
+              : windowProgress.length > 0
+                ? `剩余 ${progressRemaining} 节点`
+                : "等待下一时间段"}
           </span>
         </div>
 
         <div className="kpi-cell">
           <span className="kpi-label mono">04 // 今日结果</span>
           <strong className="kpi-value mono">
-            {successes} / {timeouts}
-            <small className="kpi-inline-unit">超时</small>
+            {hasSnapshot ? (
+              <>
+                {successes} / {timeouts}
+                <small className="kpi-inline-unit">超时</small>
+              </>
+            ) : "— / —"}
           </strong>
           <span className="kpi-sub mono">
-            成功率 {successRateText} · 重启 {reboots} 次
+            {hasSnapshot
+              ? `成功率 ${successRateText} · 重启 ${reboots} 次`
+              : "成功率 — · 重启 — 次"}
           </span>
         </div>
       </section>
@@ -348,6 +394,9 @@ export function DashboardPage({
             burstAlerts={dashboard?.burst_alerts ?? []}
             nodes={nodes}
             privacyMode={privacyMode}
+            unavailable={!hasSnapshot}
+            error={error}
+            onRetry={onRetry}
             onOpenNode={onOpenNode}
           />
           <StuckPreviewPanel

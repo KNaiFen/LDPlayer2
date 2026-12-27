@@ -541,9 +541,11 @@ export function BootFlowEditor({
             </div>
           </div>
 
+          {/* Step 5: Guest Memory Trim */}
           <div className="boot-flow-step">
             <div className="boot-flow-step-header">
               <div className="boot-flow-step-title">
+                <span className="boot-flow-step-index tabular-nums" aria-hidden="true">5</span>
                 <strong>开机 ROOT 内存轻量化</strong>
               </div>
               <label className="sequence-toggle boot-flow-step-toggle">
@@ -556,7 +558,7 @@ export function BootFlowEditor({
               </label>
             </div>
             <p className="boot-flow-field-note">
-              仅在托管开机且实例开启 ROOT 时生效，拉起游戏前轻停 cameraserver/drm/mediadrm（保留 audioserver）、限制日志环并调低预读，不改动 GC/LMK。
+              托管开机且开启 ROOT 时生效：停用 cameraserver/drm/mediadrm、限制日志环并调低预读。
             </p>
           </div>
 

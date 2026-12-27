@@ -18,11 +18,15 @@ import numpy as np
 from ldplayer2_core.h264_fmp4 import AccessUnit, AnnexBStreamParser
 
 
-LIVE_INPUT_KEYCODES = {"back": 4, "home": 3, "app_switch": 187}
+LIVE_INPUT_KEYCODES = {"back": 4, "home": 3, "app_switch": 187, "enter": 66, "del": 67, "tab": 61}
 LIVE_INPUT_APP_TARGETS = frozenset({"game", "executor", "proxy"})
 LIVE_INPUT_SCRIPT_COMMANDS = frozenset({"stop", "start", "start_ui"})
 _LIVE_PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+$")
 _LIVE_COMPONENT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+/[A-Za-z0-9_.$]+$")
+
+
+def is_valid_live_input_text(value: object) -> bool:
+    return isinstance(value, str) and 1 <= len(value) <= 256 and all(" " <= ch <= "~" for ch in value)
 
 
 def resolve_live_input_dimensions(
@@ -904,6 +908,21 @@ class AdbRawScreencapCapturer:
         if not isinstance(key, str) or key not in LIVE_INPUT_KEYCODES:
             raise ValueError("unsupported ADB input key")
         await self._run_input(node_id, f"keyevent {LIVE_INPUT_KEYCODES[key]}", 5.0)
+
+    async def input_text(self, node_id: int, text: str) -> None:
+        from .login_automation import _encode_android_input_text
+
+        if not is_valid_live_input_text(text):
+            raise ValueError("键盘文本必须为 1–256 个可打印 ASCII 字符")
+        # Android interprets %s inside one input argument as a space.
+        parts = re.split(r"(?<=%)(?=s)", text)
+        command = " && ".join(_encode_android_input_text(part) for part in parts)
+        if len(parts) > 1:
+            command = f"{{ {command}; }}"
+        try:
+            await self._run_exec_ok(node_id, command, 8.0, label="ADB text input")
+        except RuntimeError:
+            raise AdbRawCaptureError("客机键盘文本输入失败") from None
 
     async def switch_app(self, node_id: int, package_name: str, activity: str | None = None) -> None:
         pkg = str(package_name or "").strip()

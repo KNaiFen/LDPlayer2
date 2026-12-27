@@ -3,7 +3,10 @@ import { createPortal } from "react-dom";
 import {
   AlertTriangle,
   Copy,
+  Eye,
+  EyeOff,
   FileJson,
+  KeyRound,
   RefreshCw,
   Search,
   SlidersHorizontal,
@@ -14,24 +17,37 @@ import {
 import { fetchSettingsConfig } from "../../api";
 import type { SchedulePlanConfig } from "../../types";
 import { ModalShell } from "../shared/ui";
-import { fetchConfigGuard, fetchScriptConfigSchema, mutateConfigGuard } from "./api";
+import { AccountLoginModal, type AccountLoginTargetNode } from "./AccountLoginModal";
+import {
+  createLoginCredentialSession,
+  createOpsJobs,
+  fetchConfigGuard,
+  fetchLoginTemplates,
+  fetchScriptConfigSchema,
+  mutateConfigGuard,
+  previewOpsJobs,
+  revokeLoginCredentialSession,
+} from "./api";
 import {
   ConfigGuardEditModal,
   ConfigGuardStatusChip,
   type ConfigGuardEditModalItem,
 } from "./ConfigGuardShared";
-import { OpsPreviewConfirmModal } from "./OpsJobCreatorModal";
+import { OpsPreviewConfirmModal, OpsPreviewSummary } from "./OpsJobCreatorModal";
 import {
+  attachVmCloneVaultAndLoginParams,
   buildVmRemovePayload,
   canEditConfigGuardItem,
   canRemoveVmItem,
   formatConfigGuardError,
   formatConfigGuardFlags,
   formatConfigGuardSpec,
+  formatOpsQueueError,
   getConfigGuardEditBlockReason,
   getVmRemoveBlockReason,
   isConfigGuardEditBlockedByRunning,
   isLatestRequest,
+  isTemplateUnattendedReady,
   matchesVmManagerFilter,
   summarizeConfigGuardActionResult,
   type VmManagerFilter,
@@ -43,12 +59,16 @@ import {
   loadLocalScriptPresets,
   normalizeValuesForSchema,
   parseImportedProfileBundle,
+  resolveCloneSourceNodeId,
+  resolveEffectiveVmCloneAutoRelogin,
   type ScriptConfigPreset,
   type ScriptProfileEntry,
   type ScriptUiSchema,
 } from "./scriptConfigLogic";
 import type {
+  LoginTemplate,
   OpsHealthResponse,
+  OpsPreviewResponse,
   OpsRequest,
   VmConfigGuardInspectResponse,
   VmConfigGuardItem,
@@ -68,6 +88,7 @@ type VmCloneDraftRow = {
   plan_id: string;
   automation_enabled: boolean;
   account_username: string;
+  account_password: string;
   has_password: boolean;
   preset_label: string;
   script_ui: Record<string, string> | null;
@@ -84,6 +105,7 @@ const VM_FILTER_TABS: ReadonlyArray<{ id: VmManagerFilter; label: string }> = [
 export type VmManagerCloneHandoff = {
   profiles: ScriptProfileEntry[];
   schema: ScriptUiSchema;
+  preferredCoreId?: string;
   nonce: number;
 };
 
@@ -121,17 +143,20 @@ export function VmManagerTab({
 
   const [editItems, setEditItems] = useState<ConfigGuardEditModalItem[] | null>(null);
   const [cloneModalState, setCloneModalState] = useState<{
-    sourceNodeId: number;
+    preferredSourceNodeId: number | null;
+    fromHandoff?: boolean;
     initialProfiles?: ScriptProfileEntry[] | null;
     initialSchema?: ScriptUiSchema | null;
   } | null>(null);
   const [removeModalItems, setRemoveModalItems] = useState<VmConfigGuardItem[] | null>(null);
+  const [loginModalTarget, setLoginModalTarget] = useState<AccountLoginTargetNode | null>(null);
   const [previewRequest, setPreviewRequest] = useState<{
     title: string;
     description: string;
     confirmText: string;
     payload: OpsRequest;
     kindLabel: string;
+    ephemeralCredentialSessionId?: string | null;
   } | null>(null);
 
   const [plans, setPlans] = useState<SchedulePlanConfig[]>([]);
@@ -222,29 +247,62 @@ export function VmManagerTab({
     return () => { active = false; };
   }, []);
 
-  const allItems = inspect?.items ?? [];
-  const defaultSourceNodeId = useMemo(() => {
-    if (allItems.some((item) => item.node_id === 0)) return 0;
-    return allItems[0]?.node_id ?? 0;
-  }, [allItems]);
+  const inspectForCurrentCore = inspect && inspect.core_id === selectedCoreId ? inspect : null;
+  const isCurrentCoreScanning = Boolean(selectedCoreId) && (loading || (!inspectForCurrentCore && !error));
+  const allItems = inspectForCurrentCore?.items ?? [];
+  const cloneableItems = useMemo(
+    () => allItems.filter((item) => item.config_exists !== false && item.status !== "missing"),
+    [allItems],
+  );
+  const defaultSourceNodeId = useMemo(
+    () => resolveCloneSourceNodeId(allItems, null),
+    [allItems],
+  );
 
+  const appliedHandoffCoreNonceRef = useRef(0);
   useEffect(() => {
-    if (!cloneHandoff || cloneHandoff.nonce === handledHandoffNonceRef.current) return;
-    if (!selectedCoreId) return;
+    if (!cloneHandoff) {
+      appliedHandoffCoreNonceRef.current = 0;
+      handledHandoffNonceRef.current = 0;
+      return;
+    }
+    if (cloneHandoff.nonce !== appliedHandoffCoreNonceRef.current) {
+      appliedHandoffCoreNonceRef.current = cloneHandoff.nonce;
+      if (cloneHandoff.preferredCoreId && coreIds.includes(cloneHandoff.preferredCoreId)) {
+        setSelectedCoreId(cloneHandoff.preferredCoreId);
+        if (cloneHandoff.preferredCoreId !== selectedCoreId) {
+          return;
+        }
+      }
+    }
+    if (cloneHandoff.nonce === handledHandoffNonceRef.current) return;
+    if (!selectedCoreId || isCurrentCoreScanning || !inspectForCurrentCore) return;
+    if (!inspectForCurrentCore.online || !inspectForCurrentCore.supported || cloneableItems.length === 0) {
+      return;
+    }
     handledHandoffNonceRef.current = cloneHandoff.nonce;
     setCloneModalState({
-      sourceNodeId: defaultSourceNodeId,
+      preferredSourceNodeId: defaultSourceNodeId,
+      fromHandoff: true,
       initialProfiles: cloneHandoff.profiles,
       initialSchema: cloneHandoff.schema,
     });
-    onConsumeCloneHandoff?.();
-  }, [cloneHandoff, defaultSourceNodeId, onConsumeCloneHandoff, selectedCoreId]);
+  }, [
+    cloneHandoff,
+    cloneableItems.length,
+    coreIds,
+    defaultSourceNodeId,
+    inspectForCurrentCore,
+    isCurrentCoreScanning,
+    selectedCoreId,
+  ]);
 
+  const handoffWaiting = Boolean(cloneHandoff && !cloneModalState);
   const coreHealth = selectedCoreId ? health?.cores?.[selectedCoreId] ?? null : null;
   const coreOnline = Boolean(coreHealth?.online);
-  const canOperate = Boolean(inspect?.online && inspect?.supported && !mutating);
-  const editSupported = Boolean(inspect?.online && inspect?.supported && inspect?.edit_supported === true);
-  const renameSupported = Boolean(editSupported && inspect?.rename_supported === true);
+  const canOperate = Boolean(inspectForCurrentCore?.online && inspectForCurrentCore?.supported && !mutating);
+  const editSupported = Boolean(inspectForCurrentCore?.online && inspectForCurrentCore?.supported && inspectForCurrentCore?.edit_supported === true);
+  const renameSupported = Boolean(editSupported && inspectForCurrentCore?.rename_supported === true);
 
   const counts = useMemo(() => ({
     all: allItems.length,
@@ -370,8 +428,8 @@ export function VmManagerTab({
           <button
             className="primary-button ops-compact-btn"
             type="button"
-            disabled={!canOperate || allItems.length === 0}
-            onClick={() => setCloneModalState({ sourceNodeId: defaultSourceNodeId })}
+            disabled={!canOperate || cloneableItems.length === 0}
+            onClick={() => setCloneModalState({ preferredSourceNodeId: defaultSourceNodeId })}
           >
             <Copy size={13} aria-hidden="true" />
             <span>复制虚拟机</span>
@@ -397,6 +455,56 @@ export function VmManagerTab({
             </span>
           </div>
         </div>
+
+        {handoffWaiting && cloneHandoff && (
+          <div className="ops-notice ops-vm-handoff-banner is-info" role="status">
+            <div className="ops-notice-content ops-cg-notice-content">
+              <div className="ops-vm-notice-row">
+                <strong>待克隆方案已保留（{cloneHandoff.profiles.length} 份）</strong>
+                <span>
+                  {isCurrentCoreScanning
+                    ? `正在扫描 ${selectedCoreId} 的可克隆源机，确认后自动打开克隆向导…`
+                    : error
+                      ? `${selectedCoreId} 扫描失败，请切换目标 Core 或重试扫描。`
+                      : inspectForCurrentCore && !inspectForCurrentCore.online
+                        ? `${selectedCoreId} 当前离线，请切换在线 Core 或等待上线。`
+                        : inspectForCurrentCore && !inspectForCurrentCore.supported
+                          ? `${selectedCoreId} 版本不支持克隆，请切换其他 Core。`
+                          : `${selectedCoreId} 暂无可克隆源机，请切换其他 Core 或重试扫描。`}
+                </span>
+              </div>
+            </div>
+            <div className="ops-vm-handoff-actions">
+              <label className="ops-inline-core-select">
+                <span>目标 Core</span>
+                <select
+                  className="ops-select"
+                  value={selectedCoreId}
+                  onChange={(event) => setSelectedCoreId(event.target.value)}
+                >
+                  {coreIds.map((id) => (
+                    <option key={id} value={id}>{id}</option>
+                  ))}
+                </select>
+              </label>
+              <button
+                type="button"
+                className="secondary-button ops-compact-btn"
+                disabled={isCurrentCoreScanning}
+                onClick={() => void loadInspect(selectedCoreId)}
+              >
+                重试扫描
+              </button>
+              <button
+                type="button"
+                className="ghost-button ops-compact-btn"
+                onClick={() => onConsumeCloneHandoff?.()}
+              >
+                取消交接
+              </button>
+            </div>
+          </div>
+        )}
 
         {notice && (
           <div className={`ops-notice ops-cg-notice is-${notice.tone}`} role={notice.tone === "error" ? "alert" : "status"}>
@@ -628,10 +736,26 @@ export function VmManagerTab({
                             type="button"
                             disabled={!canOperate || missingOnHost}
                             title={missingOnHost ? "宿主机配置文件缺失，不可作为复制源" : `基于虚拟机 #${item.node_id} 复制新虚拟机`}
-                            onClick={() => setCloneModalState({ sourceNodeId: item.node_id })}
+                            onClick={() => setCloneModalState({ preferredSourceNodeId: item.node_id })}
                           >
                             复制
                           </button>
+                          {item.configured_in_ldp && !missingOnHost && (
+                            <button
+                              className="secondary-button ops-row-btn ops-cg-row-btn"
+                              type="button"
+                              disabled={!canOperate}
+                              title="使用登号动作模板对该节点执行自动登号"
+                              onClick={() => setLoginModalTarget({
+                                core_id: selectedCoreId,
+                                node_id: item.node_id,
+                                name: item.ldp_name || vmName,
+                              })}
+                            >
+                              <KeyRound size={12} aria-hidden="true" />
+                              <span>登号</span>
+                            </button>
+                          )}
                           {editSupported && (
                             <button
                               className="secondary-button ops-row-btn ops-cg-row-btn"
@@ -686,17 +810,35 @@ export function VmManagerTab({
       {cloneModalState && selectedCoreId && createPortal(
         <VmCloneModal
           coreId={selectedCoreId}
-          items={allItems}
-          initialSourceNodeId={cloneModalState.sourceNodeId}
+          coreIds={coreIds}
+          onSelectCore={(nextCoreId) => setSelectedCoreId(nextCoreId)}
+          inspect={inspectForCurrentCore}
+          scanning={isCurrentCoreScanning}
+          scanError={error}
+          onRetryScan={() => void loadInspect(selectedCoreId)}
+          preferredSourceNodeId={cloneModalState.preferredSourceNodeId}
           initialProfiles={cloneModalState.initialProfiles ?? null}
           initialSchema={cloneModalState.initialSchema ?? null}
           plans={plans}
           schema={schema}
           onSchemaLoaded={setSchema}
-          onClose={() => setCloneModalState(null)}
-          onRequestPreview={(req) => {
+          onClose={() => {
+            const wasHandoff = Boolean(cloneModalState.fromHandoff);
             setCloneModalState(null);
-            setPreviewRequest(req);
+            if (wasHandoff) onConsumeCloneHandoff?.();
+          }}
+          onSubmitted={(jobIds) => {
+            const wasHandoff = Boolean(cloneModalState.fromHandoff);
+            const count = jobIds.length || 1;
+            setCloneModalState(null);
+            if (wasHandoff) onConsumeCloneHandoff?.();
+            setSelectedIds([]);
+            setNotice({
+              tone: "success",
+              text: `已提交 ${count} 个复制虚拟机任务`,
+              showQueueLink: true,
+            });
+            onOpsChanged?.();
           }}
         />,
         document.body,
@@ -732,13 +874,33 @@ export function VmManagerTab({
         document.body,
       )}
 
+      {loginModalTarget && (
+        <AccountLoginModal
+          target={loginModalTarget}
+          onClose={() => setLoginModalTarget(null)}
+          onSubmitted={() => {
+            setNotice({
+              tone: "success",
+              text: `已提交节点 #${loginModalTarget.node_id} 的自动登号任务`,
+              showQueueLink: true,
+            });
+            onOpsChanged?.();
+          }}
+        />
+      )}
+
       {previewRequest && (
         <OpsPreviewConfirmModal
           title={previewRequest.title}
           description={previewRequest.description}
           confirmText={previewRequest.confirmText}
           payload={previewRequest.payload}
-          onClose={() => setPreviewRequest(null)}
+          onClose={() => {
+            if (previewRequest.ephemeralCredentialSessionId) {
+              void revokeLoginCredentialSession(previewRequest.ephemeralCredentialSessionId).catch(() => {});
+            }
+            setPreviewRequest(null);
+          }}
           onSubmitted={(jobIds) => {
             const count = jobIds.length || 1;
             const kindLabel = previewRequest.kindLabel;
@@ -759,52 +921,67 @@ export function VmManagerTab({
 
 function VmCloneModal({
   coreId,
-  items,
-  initialSourceNodeId,
+  coreIds,
+  onSelectCore,
+  inspect,
+  scanning,
+  scanError,
+  onRetryScan,
+  preferredSourceNodeId,
   initialProfiles,
   initialSchema,
   plans,
   schema,
   onSchemaLoaded,
   onClose,
-  onRequestPreview,
+  onSubmitted,
 }: {
   coreId: string;
-  items: VmConfigGuardItem[];
-  initialSourceNodeId: number;
+  coreIds: string[];
+  onSelectCore: (nextCoreId: string) => void;
+  inspect: VmConfigGuardInspectResponse | null;
+  scanning: boolean;
+  scanError: string;
+  onRetryScan: () => void;
+  preferredSourceNodeId: number | null;
   initialProfiles: ScriptProfileEntry[] | null;
   initialSchema: ScriptUiSchema | null;
   plans: SchedulePlanConfig[];
   schema: ScriptUiSchema | null;
   onSchemaLoaded: (next: ScriptUiSchema) => void;
   onClose: () => void;
-  onRequestPreview: (req: {
-    title: string;
-    description: string;
-    confirmText: string;
-    payload: OpsRequest;
-    kindLabel: string;
-  }) => void;
+  onSubmitted: (jobIds: string[], batchGroupId: string) => void;
 }) {
   const presets = useMemo<ScriptConfigPreset[]>(() => loadLocalScriptPresets(), []);
+  const items = inspect?.items ?? [];
   const cloneableItems = useMemo(
     () => items.filter((item) => item.config_exists !== false && item.status !== "missing"),
     [items],
   );
-  const [sourceNodeId, setSourceNodeId] = useState<number>(() => (
-    cloneableItems.some((item) => item.node_id === initialSourceNodeId)
-      ? initialSourceNodeId
-      : (cloneableItems[0]?.node_id ?? initialSourceNodeId)
+  const canUseSource = Boolean(!scanning && inspect?.online && inspect?.supported && cloneableItems.length > 0);
+  const [sourceNodeId, setSourceNodeId] = useState<number | null>(() => (
+    canUseSource ? resolveCloneSourceNodeId(items, preferredSourceNodeId) : null
   ));
   const [mode, setMode] = useState<"single" | "bundle">(
     initialProfiles && initialProfiles.length > 0 ? "bundle" : "single",
   );
+
+  // Sync sourceNodeId whenever target Core scan completes or cloneable list changes.
+  useEffect(() => {
+    if (!canUseSource) {
+      setSourceNodeId(null);
+      return;
+    }
+    setSourceNodeId((current) => resolveCloneSourceNodeId(items, current ?? preferredSourceNodeId));
+  }, [canUseSource, coreId, items, preferredSourceNodeId]);
 
   // Single-copy state
   const [singleName, setSingleName] = useState<string>(() => suggestNextVmName(items));
   const [singlePlanId, setSinglePlanId] = useState<string>("");
   const [singlePresetName, setSinglePresetName] = useState<string>("");
   const [singleAccount, setSingleAccount] = useState<string>("");
+  const [singlePassword, setSinglePassword] = useState<string>("");
+  const [showSinglePassword, setShowSinglePassword] = useState(false);
 
   // Imported / handoff bundle rows
   const [bundleRows, setBundleRows] = useState<VmCloneDraftRow[]>(() => (
@@ -815,6 +992,7 @@ function VmCloneModal({
           plan_id: profile.plan_id || "",
           automation_enabled: Boolean(profile.automation_enabled),
           account_username: profile.account.username.trim(),
+          account_password: profile.account.password || "",
           has_password: Boolean(profile.account.password),
           preset_label: "脚本配置方案",
           script_ui: { ...profile.script_ui },
@@ -828,10 +1006,130 @@ function VmCloneModal({
   const [autoRegisterNodes, setAutoRegisterNodes] = useState(true);
   const [autoPushScriptConfig, setAutoPushScriptConfig] = useState(true);
   const [pushConcurrency, setPushConcurrency] = useState(4);
+  const [loginTemplates, setLoginTemplates] = useState<LoginTemplate[]>([]);
+  const [saveToVaultEnabled, setSaveToVaultEnabled] = useState(false);
+  const [vaultTemplateId, setVaultTemplateId] = useState("");
+  const [vaultAutoReloginEnabled, setVaultAutoReloginEnabled] = useState(false);
+  const [autoLoginEnabled, setAutoLoginEnabled] = useState(false);
+  const [autoLoginTemplateId, setAutoLoginTemplateId] = useState("");
+  const [autoLoginConcurrency, setAutoLoginConcurrency] = useState(1);
   const [localSchema, setLocalSchema] = useState<ScriptUiSchema | null>(() => initialSchema ?? schema);
   const [loadingSchema, setLoadingSchema] = useState(false);
   const [feedback, setFeedback] = useState<{ tone: "info" | "warning" | "error"; text: string } | null>(null);
+
+  // Two-step flow (form <-> preview) keeps non-sensitive draft mounted on cancel/error.
+  const [step, setStep] = useState<"form" | "preview">("form");
+  const [preparingPreview, setPreparingPreview] = useState(false);
+  const [previewState, setPreviewState] = useState<{
+    title: string;
+    description: string;
+    payload: OpsRequest;
+    ephemeralSessionId: string | null;
+    hadCredentials: boolean;
+  } | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewData, setPreviewData] = useState<OpsPreviewResponse | null>(null);
+  const [previewError, setPreviewError] = useState("");
+  const [submitBusy, setSubmitBusy] = useState(false);
+  const [submitError, setSubmitError] = useState("");
+
   const importInputRef = useRef<HTMLInputElement | null>(null);
+  const mountedRef = useRef(true);
+  const submitLockRef = useRef(false);
+  const activeSessionRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (activeSessionRef.current) {
+        const sid = activeSessionRef.current;
+        activeSessionRef.current = null;
+        void revokeLoginCredentialSession(sid).catch(() => {});
+      }
+    };
+  }, []);
+
+  const clearPasswords = useCallback(() => {
+    setSinglePassword("");
+    setShowSinglePassword(false);
+    setBundleRows((prev) => prev.map((row) => ({ ...row, account_password: "", has_password: false })));
+  }, []);
+
+  const revokeActiveSession = useCallback(() => {
+    if (activeSessionRef.current) {
+      const sid = activeSessionRef.current;
+      activeSessionRef.current = null;
+      void revokeLoginCredentialSession(sid).catch(() => {});
+    }
+  }, []);
+
+  const modalBusy = preparingPreview || submitBusy;
+
+  const handleClose = useCallback(() => {
+    if (modalBusy || submitLockRef.current) return;
+    revokeActiveSession();
+    clearPasswords();
+    onClose();
+  }, [clearPasswords, modalBusy, onClose, revokeActiveSession]);
+
+  const handleBackToForm = useCallback(() => {
+    if (submitBusy || submitLockRef.current) return;
+    const hadCredentials = Boolean(previewState?.hadCredentials);
+    revokeActiveSession();
+    setPreviewState(null);
+    setPreviewData(null);
+    setPreviewError("");
+    setSubmitError("");
+    setStep("form");
+    if (hadCredentials) {
+      setFeedback({
+        tone: "info",
+        text: "已返回修改并保留全部非敏感草稿；出于安全考虑，如需保存凭据或立即登号请重新填写密码。",
+      });
+    }
+  }, [previewState?.hadCredentials, revokeActiveSession, submitBusy]);
+
+  useEffect(() => {
+    if (step !== "preview" || !previewState) return;
+    const controller = new AbortController();
+    setPreviewLoading(true);
+    setPreviewData(null);
+    setPreviewError("");
+    setSubmitError("");
+    void previewOpsJobs(previewState.payload, controller.signal)
+      .then((result) => {
+        if (!mountedRef.current || controller.signal.aborted) return;
+        setPreviewData(result);
+      })
+      .catch((err) => {
+        if (!mountedRef.current || controller.signal.aborted) return;
+        setPreviewError(formatOpsQueueError(err, "preview"));
+      })
+      .finally(() => {
+        if (mountedRef.current && !controller.signal.aborted) {
+          setPreviewLoading(false);
+        }
+      });
+    return () => controller.abort();
+  }, [previewState, step]);
+
+  useEffect(() => {
+    let active = true;
+    void fetchLoginTemplates()
+      .then((res) => {
+        if (!active) return;
+        setLoginTemplates(res.items);
+        if (res.items.length > 0) {
+          setAutoLoginTemplateId((cur) => cur || res.items[0].id);
+          setVaultTemplateId((cur) => cur || res.items[0].id);
+        }
+      })
+      .catch(() => {
+        // Optional when user does not enable auto login or vault save.
+      });
+    return () => { active = false; };
+  }, []);
 
   useEffect(() => {
     if (initialSchema) {
@@ -868,27 +1166,31 @@ function VmCloneModal({
   }
 
   async function handleImportJsonFile(file: File) {
+    if (modalBusy) return;
     setFeedback(null);
     try {
       const resolvedSchema = await ensureSchema();
-      const { profiles: imported, warnings } = parseImportedProfileBundle(await file.text(), resolvedSchema);
+      const { profiles: imported, warnings, summary } = parseImportedProfileBundle(await file.text(), resolvedSchema);
       const nextRows: VmCloneDraftRow[] = imported.map((profile, idx) => ({
         id: profile.id || `import_${Date.now()}_${idx}`,
         name: profile.node_name || `节点 ${idx + 1}`,
         plan_id: profile.plan_id || "",
         automation_enabled: Boolean(profile.automation_enabled),
         account_username: profile.account.username.trim(),
+        account_password: profile.account.password || "",
         has_password: Boolean(profile.account.password),
         preset_label: "JSON 导入",
         script_ui: { ...profile.script_ui },
       }));
       setBundleRows(nextRows);
       setMode("bundle");
+      const sourceText = sourceNodeId !== null ? `，将从 #${sourceNodeId} 克隆` : "，等待确认可克隆源机";
+      const countText = `已载入 ${nextRows.length} 份配置（含脚本 ${summary.with_script_count} / 仅账号 ${summary.account_only_count}）`;
       setFeedback({
         tone: warnings.length > 0 ? "warning" : "info",
         text: warnings.length > 0
-          ? `已载入 ${nextRows.length} 份配置（${warnings.join("；")}）`
-          : `已载入 ${nextRows.length} 份配置，将从 #${sourceNodeId} 克隆对应虚拟机`,
+          ? `${countText}（${warnings.join("；")}）`
+          : `${countText}${sourceText}`,
       });
     } catch (err) {
       setFeedback({
@@ -899,6 +1201,7 @@ function VmCloneModal({
   }
 
   async function handleAddPresetRow() {
+    if (modalBusy) return;
     const preset = presets.find((p) => p.name === addPresetName);
     if (!preset) return;
     setFeedback(null);
@@ -914,6 +1217,7 @@ function VmCloneModal({
           plan_id: "",
           automation_enabled: false,
           account_username: "",
+          account_password: "",
           has_password: false,
           preset_label: `预设：${preset.name}`,
           script_ui: normalized,
@@ -932,42 +1236,196 @@ function VmCloneModal({
     return bundleRows.some((row) => Boolean(row.script_ui));
   }, [bundleRows, mode, singlePresetName]);
 
-  async function handleSubmit() {
+  const effectiveVaultTemplateId = vaultTemplateId || (autoLoginEnabled ? autoLoginTemplateId : "");
+  const effectiveVaultTemplate = useMemo(
+    () => loginTemplates.find((tpl) => tpl.id === effectiveVaultTemplateId) ?? null,
+    [effectiveVaultTemplateId, loginTemplates],
+  );
+  const canVaultAutoRelogin = saveToVaultEnabled && isTemplateUnattendedReady(effectiveVaultTemplate);
+  const effectiveAutoReloginEnabled = resolveEffectiveVmCloneAutoRelogin({
+    saveToVaultEnabled,
+    canVaultAutoRelogin,
+    vaultAutoReloginEnabled,
+  });
+
+  useEffect(() => {
+    if (!canVaultAutoRelogin && vaultAutoReloginEnabled) {
+      setVaultAutoReloginEnabled(false);
+    }
+  }, [canVaultAutoRelogin, vaultAutoReloginEnabled]);
+
+  const bundleCompleteCredCount = useMemo(
+    () => bundleRows.filter((row) => row.account_username.trim() && row.account_password).length,
+    [bundleRows],
+  );
+  const bundleAutomationCount = useMemo(
+    () => bundleRows.filter((row) => row.automation_enabled).length,
+    [bundleRows],
+  );
+
+  async function handleNextPreview() {
+    if (modalBusy || submitLockRef.current) return;
     setFeedback(null);
-    const shouldPush = autoPushScriptConfig && hasAnyScriptConfig;
-    let resolvedSchema = localSchema;
-    if (shouldPush && !resolvedSchema) {
-      try {
-        resolvedSchema = await ensureSchema();
-      } catch (err) {
-        setFeedback({
-          tone: "error",
-          text: err instanceof Error ? `无法同步脚本 Schema：${err.message}` : "无法同步脚本 Schema",
-        });
-        return;
-      }
+    if (!canUseSource || sourceNodeId === null) {
+      setFeedback({
+        tone: "warning",
+        text: scanning
+          ? `正在扫描 ${coreId} 可克隆源机，请稍候…`
+          : `当前 Core（${coreId}）暂无可克隆源机，请切换目标 Core 或重新扫描`,
+      });
+      return;
     }
 
-    if (mode === "single") {
-      const cleanedName = singleName.trim();
-      if (!cleanedName) {
-        setFeedback({ tone: "warning", text: "请输入新虚拟机名称" });
+    const activeSourceNodeId = sourceNodeId;
+    submitLockRef.current = true;
+    setPreparingPreview(true);
+    let ephemeralSessionId: string | null = null;
+    try {
+      const shouldPush = autoPushScriptConfig && hasAnyScriptConfig;
+      let resolvedSchema = localSchema;
+      if (shouldPush && !resolvedSchema) {
+        try {
+          resolvedSchema = await ensureSchema();
+        } catch (err) {
+          setFeedback({
+            tone: "error",
+            text: err instanceof Error ? `无法同步脚本 Schema：${err.message}` : "无法同步脚本 Schema",
+          });
+          return;
+        }
+      }
+
+      if (mode === "single") {
+        const cleanedName = singleName.trim();
+        if (!cleanedName) {
+          setFeedback({ tone: "warning", text: "请输入新虚拟机名称" });
+          return;
+        }
+        const preset = singlePresetName ? presets.find((p) => p.name === singlePresetName) ?? null : null;
+        const payload: OpsRequest = resolvedSchema && shouldPush && preset
+          ? buildVmCloneBatchPayload({
+              coreId,
+              templateNodeId: activeSourceNodeId,
+              profiles: [
+                createScriptProfile(resolvedSchema, 1, {
+                  node_name: cleanedName,
+                  plan_id: singlePlanId,
+                  automation_enabled: false,
+                  account: { username: singleAccount.trim(), password: "" },
+                  script_ui: preset.values,
+                }),
+              ],
+              schema: resolvedSchema,
+              autoEnrollConfigGuard: autoEnrollGuard,
+              autoRegisterNodes,
+              autoPushScriptConfig: true,
+              pushConcurrency,
+            })
+          : {
+              kind: "vm_clone_batch",
+              core_ids: [coreId],
+              params: {
+                template_node_id: activeSourceNodeId,
+                nodes: [
+                  {
+                    name: cleanedName.slice(0, 60),
+                    plan_id: singlePlanId || null,
+                    automation_enabled: false,
+                  },
+                ],
+                auto_enroll_config_guard: autoEnrollGuard,
+                auto_register_nodes: autoRegisterNodes,
+                auto_push_script_config: false,
+              },
+            };
+
+        const needCredentials = autoLoginEnabled || saveToVaultEnabled;
+        if (needCredentials) {
+          if (autoLoginEnabled && !autoLoginTemplateId) {
+            setFeedback({ tone: "warning", text: "请选择立即自动登号动作模板（或先在「登号模板」新建）" });
+            return;
+          }
+          if (!singleAccount.trim() || !singlePassword) {
+            setFeedback({ tone: "warning", text: "保存凭据或立即自动登号需填写完整的游戏账号与密码" });
+            return;
+          }
+          const sess = await createLoginCredentialSession(
+            [{ profile_index: 0, username: singleAccount.trim(), password: singlePassword }],
+            3600,
+          );
+          if (!mountedRef.current) {
+            void revokeLoginCredentialSession(sess.session_id).catch(() => {});
+            return;
+          }
+          ephemeralSessionId = sess.session_id;
+          activeSessionRef.current = sess.session_id;
+          payload.params = attachVmCloneVaultAndLoginParams(payload.params ?? {}, {
+            saveToVault: saveToVaultEnabled,
+            autoLogin: autoLoginEnabled,
+            credentialSessionId: sess.session_id,
+            autoLoginTemplateId: autoLoginEnabled ? autoLoginTemplateId : null,
+            autoLoginConcurrency: 1,
+            vaultTemplateId: saveToVaultEnabled ? (vaultTemplateId || null) : null,
+            autoReloginEnabled: effectiveAutoReloginEnabled,
+          });
+        }
+
+        const descParts = [
+          `目标核心：${coreId}`,
+          `源虚拟机：#${activeSourceNodeId}`,
+          `新虚拟机：${cleanedName}`,
+          shouldPush && preset ? `克隆后自动写入预设「${preset.name}」` : "仅复制虚拟机（保持源机脚本存档原样）",
+        ];
+        if (saveToVaultEnabled && autoLoginEnabled && ephemeralSessionId) {
+          descParts.push("建机后加密入库并立即排队登号（复用一次性内存会话）");
+        } else if (saveToVaultEnabled && ephemeralSessionId) {
+          descParts.push("建机后加密保存至节点凭据库（不立即登号）");
+        } else if (autoLoginEnabled && ephemeralSessionId) {
+          descParts.push("建机后立即自动登号（密码仅存一次性内存会话）");
+        } else if (singleAccount.trim()) {
+          descParts.push(`备注账号 ${singleAccount.trim()}（密码不入任务库）`);
+        }
+
+        if (needCredentials) {
+          clearPasswords();
+        }
+        setPreviewState({
+          title: `从 #${activeSourceNodeId} 复制新虚拟机「${cleanedName}」`,
+          description: descParts.join(" · "),
+          payload,
+          ephemeralSessionId,
+          hadCredentials: needCredentials,
+        });
+        setStep("preview");
         return;
       }
-      const preset = singlePresetName ? presets.find((p) => p.name === singlePresetName) ?? null : null;
-      const payload: OpsRequest = resolvedSchema && shouldPush && preset
+
+      // Bundle mode
+      if (bundleRows.length === 0) {
+        setFeedback({ tone: "warning", text: "请先导入脚本配置 JSON 或从预设模板添加至少一条记录" });
+        return;
+      }
+      if (bundleRows.length > 20) {
+        setFeedback({ tone: "warning", text: "单批最多同时克隆 20 台虚拟机，请精简列表后提交" });
+        return;
+      }
+      if (shouldPush && !resolvedSchema) {
+        setFeedback({ tone: "error", text: "脚本 Schema 未就绪，无法附带写入脚本配置" });
+        return;
+      }
+
+      const payload: OpsRequest = resolvedSchema && shouldPush
         ? buildVmCloneBatchPayload({
             coreId,
-            templateNodeId: sourceNodeId,
-            profiles: [
-              createScriptProfile(resolvedSchema, 1, {
-                node_name: cleanedName,
-                plan_id: singlePlanId,
-                automation_enabled: false,
-                account: { username: singleAccount.trim(), password: "" },
-                script_ui: preset.values,
-              }),
-            ],
+            templateNodeId: activeSourceNodeId,
+            profiles: bundleRows.map((row, idx) => createScriptProfile(resolvedSchema!, idx + 1, {
+              id: row.id,
+              node_name: row.name.trim() || `节点 ${idx + 1}`,
+              plan_id: row.plan_id,
+              automation_enabled: row.automation_enabled,
+              account: { username: row.account_username, password: "" },
+              script_ui: row.script_ui ?? resolvedSchema!.defaults,
+            })),
             schema: resolvedSchema,
             autoEnrollConfigGuard: autoEnrollGuard,
             autoRegisterNodes,
@@ -978,174 +1436,266 @@ function VmCloneModal({
             kind: "vm_clone_batch",
             core_ids: [coreId],
             params: {
-              template_node_id: sourceNodeId,
-              nodes: [
-                {
-                  name: cleanedName.slice(0, 60),
-                  plan_id: singlePlanId || null,
-                  automation_enabled: false,
-                },
-              ],
+              template_node_id: activeSourceNodeId,
+              nodes: bundleRows.map((row, idx) => ({
+                name: (row.name.trim() || `节点 ${idx + 1}`).slice(0, 60),
+                plan_id: row.plan_id || null,
+                automation_enabled: row.automation_enabled,
+              })),
               auto_enroll_config_guard: autoEnrollGuard,
               auto_register_nodes: autoRegisterNodes,
               auto_push_script_config: false,
             },
           };
 
+      const credEntries = bundleRows
+        .map((row, idx) => ({
+          profile_index: idx,
+          username: row.account_username.trim(),
+          password: row.account_password,
+        }))
+        .filter((entry) => entry.username && entry.password);
+
+      const needCredentials = autoLoginEnabled || saveToVaultEnabled;
+      if (needCredentials) {
+        if (autoLoginEnabled && !autoLoginTemplateId) {
+          setFeedback({ tone: "warning", text: "请选择立即自动登号动作模板（或先在「登号模板」新建）" });
+          return;
+        }
+        if (credEntries.length === 0) {
+          setFeedback({ tone: "warning", text: "当前导入的配置包里没有完整的账号和密码，无法保存凭据或自动登号" });
+          return;
+        }
+        const sess = await createLoginCredentialSession(credEntries, 3600);
+        if (!mountedRef.current) {
+          void revokeLoginCredentialSession(sess.session_id).catch(() => {});
+          return;
+        }
+        ephemeralSessionId = sess.session_id;
+        activeSessionRef.current = sess.session_id;
+        payload.params = attachVmCloneVaultAndLoginParams(payload.params ?? {}, {
+          saveToVault: saveToVaultEnabled,
+          autoLogin: autoLoginEnabled,
+          credentialSessionId: sess.session_id,
+          autoLoginTemplateId: autoLoginEnabled ? autoLoginTemplateId : null,
+          autoLoginConcurrency: Math.max(1, Math.min(4, autoLoginConcurrency)),
+          vaultTemplateId: saveToVaultEnabled ? (vaultTemplateId || null) : null,
+          autoReloginEnabled: effectiveAutoReloginEnabled,
+        });
+      }
+
+      const withAccounts = bundleRows.filter((row) => row.account_username || row.has_password).length;
+      const enabledCount = bundleRows.filter((row) => row.automation_enabled).length;
       const descParts = [
         `目标核心：${coreId}`,
-        `源虚拟机：#${sourceNodeId}`,
-        `新虚拟机：${cleanedName}`,
-        shouldPush && preset ? `克隆后自动写入预设「${preset.name}」` : "仅复制虚拟机（保持源机脚本存档原样）",
+        `源虚拟机：#${activeSourceNodeId}`,
+        `克隆数量：${bundleRows.length} 台`,
+        `自动调度开启：${enabledCount}/${bundleRows.length} 台`,
+        shouldPush ? "克隆后自动排队写入各自脚本配置" : "仅复制虚拟机",
       ];
-      if (singleAccount.trim()) {
-        descParts.push(`备注账号 ${singleAccount.trim()}（密码不入任务库）`);
+      if (saveToVaultEnabled && autoLoginEnabled && ephemeralSessionId) {
+        descParts.push(`含 ${credEntries.length} 台加密入库并立即登号（复用一次性内存会话）`);
+      } else if (saveToVaultEnabled && ephemeralSessionId) {
+        descParts.push(`含 ${credEntries.length} 台加密保存至节点凭据库（不立即登号）`);
+      } else if (autoLoginEnabled && ephemeralSessionId) {
+        descParts.push(`含 ${credEntries.length} 台立即自动登号（密码仅存一次性内存会话）`);
+      } else if (withAccounts > 0) {
+        descParts.push(`含 ${withAccounts} 份账号信息（密码不入任务库，建机完成后可于直播登录）`);
       }
-      onRequestPreview({
-        title: `从 #${sourceNodeId} 复制新虚拟机「${cleanedName}」`,
+
+      if (needCredentials) {
+        clearPasswords();
+      }
+      setPreviewState({
+        title: `从 #${activeSourceNodeId} 按配置包复制 ${bundleRows.length} 台虚拟机`,
         description: descParts.join(" · "),
-        confirmText: "确认提交复制任务",
         payload,
-        kindLabel: "复制虚拟机",
+        ephemeralSessionId,
+        hadCredentials: needCredentials,
       });
-      return;
+      setStep("preview");
+    } catch (err) {
+      if (ephemeralSessionId) {
+        activeSessionRef.current = null;
+        void revokeLoginCredentialSession(ephemeralSessionId).catch(() => {});
+      }
+      if (!mountedRef.current) return;
+      setFeedback({ tone: "error", text: err instanceof Error ? err.message : "准备预检数据失败" });
+    } finally {
+      submitLockRef.current = false;
+      if (mountedRef.current) setPreparingPreview(false);
     }
+  }
 
-    // Bundle mode
-    if (bundleRows.length === 0) {
-      setFeedback({ tone: "warning", text: "请先导入脚本配置 JSON 或从预设模板添加至少一条记录" });
-      return;
+  async function handleConfirmPreviewSubmit() {
+    if (!previewState || submitBusy || submitLockRef.current || previewLoading || !previewData?.ok) return;
+    submitLockRef.current = true;
+    setSubmitBusy(true);
+    setSubmitError("");
+    try {
+      const created = await createOpsJobs(previewState.payload);
+      activeSessionRef.current = null;
+      if (!mountedRef.current) return;
+      clearPasswords();
+      onSubmitted(created.jobs.map((job) => job.id), created.batch_group_id);
+    } catch (err) {
+      if (mountedRef.current) {
+        setSubmitError(formatOpsQueueError(err, "create"));
+      }
+    } finally {
+      submitLockRef.current = false;
+      if (mountedRef.current) setSubmitBusy(false);
     }
-    if (bundleRows.length > 20) {
-      setFeedback({ tone: "warning", text: "单批最多同时克隆 20 台虚拟机，请精简列表后提交" });
-      return;
-    }
-    if (shouldPush && !resolvedSchema) {
-      setFeedback({ tone: "error", text: "脚本 Schema 未就绪，无法附带写入脚本配置" });
-      return;
-    }
-
-    const payload: OpsRequest = resolvedSchema && shouldPush
-      ? buildVmCloneBatchPayload({
-          coreId,
-          templateNodeId: sourceNodeId,
-          profiles: bundleRows.map((row, idx) => createScriptProfile(resolvedSchema!, idx + 1, {
-            id: row.id,
-            node_name: row.name.trim() || `节点 ${idx + 1}`,
-            plan_id: row.plan_id,
-            automation_enabled: row.automation_enabled,
-            account: { username: row.account_username, password: "" },
-            script_ui: row.script_ui ?? resolvedSchema!.defaults,
-          })),
-          schema: resolvedSchema,
-          autoEnrollConfigGuard: autoEnrollGuard,
-          autoRegisterNodes,
-          autoPushScriptConfig: true,
-          pushConcurrency,
-        })
-      : {
-          kind: "vm_clone_batch",
-          core_ids: [coreId],
-          params: {
-            template_node_id: sourceNodeId,
-            nodes: bundleRows.map((row, idx) => ({
-              name: (row.name.trim() || `节点 ${idx + 1}`).slice(0, 60),
-              plan_id: row.plan_id || null,
-              automation_enabled: row.automation_enabled,
-            })),
-            auto_enroll_config_guard: autoEnrollGuard,
-            auto_register_nodes: autoRegisterNodes,
-            auto_push_script_config: false,
-          },
-        };
-
-    const withAccounts = bundleRows.filter((row) => row.account_username || row.has_password).length;
-    const descParts = [
-      `目标核心：${coreId}`,
-      `源虚拟机：#${sourceNodeId}`,
-      `克隆数量：${bundleRows.length} 台`,
-      shouldPush ? "克隆后自动排队写入各自脚本配置" : "仅复制虚拟机",
-    ];
-    if (withAccounts > 0) {
-      descParts.push(`含 ${withAccounts} 份账号信息（密码不入任务库，建机完成后可于直播登录）`);
-    }
-    onRequestPreview({
-      title: `从 #${sourceNodeId} 按配置包复制 ${bundleRows.length} 台虚拟机`,
-      description: descParts.join(" · "),
-      confirmText: "确认提交复制任务",
-      payload,
-      kindLabel: "复制虚拟机",
-    });
   }
 
   return (
-    <ModalShell className="ops-vm-clone-modal" onClose={onClose}>
+    <ModalShell className="ops-vm-clone-modal" onClose={handleClose}>
       <div className="modal-header">
         <div>
-          <h2>复制现有虚拟机</h2>
-          <p className="mono">{coreId} · 基于已有虚拟机受控克隆，自动刷新设备指纹</p>
+          <h2>{step === "preview" && previewState ? previewState.title : "复制现有虚拟机"}</h2>
+          <p className="mono">
+            {step === "preview" && previewState
+              ? previewState.description
+              : `${coreId} · 基于已有虚拟机受控克隆，自动刷新设备指纹`}
+          </p>
         </div>
         <button
           className="ghost-button icon-button"
           type="button"
           title="关闭"
           aria-label="关闭复制虚拟机弹窗"
-          onClick={onClose}
+          disabled={modalBusy}
+          onClick={handleClose}
         >
           <X size={16} aria-hidden="true" />
         </button>
       </div>
 
-      {feedback && (
-        <div className={`sc-notice is-${feedback.tone}`} role={feedback.tone === "error" ? "alert" : "status"}>
-          <span>{feedback.text}</span>
-        </div>
-      )}
-
-      <div className="ops-vm-clone-body">
-        <div className="ops-vm-clone-top-row">
-          <label className="sc-field-row ops-vm-source-field">
-            <span className="sc-field-label">源虚拟机（复制母本）</span>
-            <select
-              aria-label="选择源虚拟机"
-              value={sourceNodeId}
-              onChange={(event) => setSourceNodeId(Number(event.target.value))}
-            >
-              {cloneableItems.map((item) => {
-                const name = item.current_summary?.player_name ?? item.summary?.player_name ?? `leidian${item.node_id}`;
-                return (
-                  <option key={item.node_id} value={item.node_id}>
-                    #{String(item.node_id).padStart(2, "0")} {name}{item.node_id === 0 ? "（0 号模板机）" : ""}
-                  </option>
-                );
-              })}
-            </select>
-          </label>
-
-          <div className="sc-field-row">
-            <span className="sc-field-label">配置来源</span>
-            <div className="sc-seg" role="tablist" aria-label="复制方式">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mode === "single"}
-                className={mode === "single" ? "is-active" : ""}
-                onClick={() => setMode("single")}
-              >
-                单台复制
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mode === "bundle"}
-                className={mode === "bundle" ? "is-active" : ""}
-                onClick={() => setMode("bundle")}
-              >
-                导入脚本配置 / 预设（{bundleRows.length}）
-              </button>
-            </div>
+      {step === "preview" ? (
+        <>
+          <div className="ops-vm-clone-body">
+            <OpsPreviewSummary preview={previewData} loading={previewLoading} error={previewError} />
+            {submitError && (
+              <div className="ops-inline-error ops-modal-error" role="alert">
+                <AlertTriangle size={15} aria-hidden="true" />
+                <span>{submitError}</span>
+              </div>
+            )}
           </div>
-        </div>
+          <div className="button-row confirm-actions">
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={submitBusy}
+              onClick={handleBackToForm}
+            >
+              返回修改
+            </button>
+            <button
+              type="button"
+              className="primary-button"
+              disabled={submitBusy || previewLoading || !previewData?.ok}
+              onClick={() => void handleConfirmPreviewSubmit()}
+            >
+              {submitBusy ? "提交中…" : "确认提交复制任务"}
+            </button>
+          </div>
+        </>
+      ) : (
+        <>
+          {feedback && (
+            <div className={`sc-notice is-${feedback.tone}`} role={feedback.tone === "error" ? "alert" : "status"}>
+              <span>{feedback.text}</span>
+            </div>
+          )}
+
+          {!canUseSource && (
+            <div className={`sc-notice ${scanning ? "is-info" : "is-warning"}`} role="status">
+              <span>
+                {scanning
+                  ? `正在扫描 ${coreId} 的可克隆源机…`
+                  : scanError
+                    ? `扫描 ${coreId} 失败：${scanError}`
+                    : `${coreId} 当前无可用源机，请切换目标 Core 或重新扫描。`}
+              </span>
+              {!scanning && (
+                <button type="button" className="secondary-button sc-mini-btn" onClick={onRetryScan}>
+                  重新扫描
+                </button>
+              )}
+            </div>
+          )}
+
+          <div className="ops-vm-clone-body">
+            <div className="ops-vm-clone-top-row">
+              {coreIds.length > 0 && (
+                <label className="sc-field-row ops-vm-core-field">
+                  <span className="sc-field-label">目标 Core</span>
+                  <select
+                    aria-label="选择克隆目标 Core"
+                    disabled={modalBusy}
+                    value={coreId}
+                    onChange={(event) => onSelectCore(event.target.value)}
+                  >
+                    {coreIds.map((id) => (
+                      <option key={id} value={id}>{id}</option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              <label className="sc-field-row ops-vm-source-field">
+                <span className="sc-field-label">源虚拟机（复制母本）</span>
+                <select
+                  aria-label="选择源虚拟机"
+                  disabled={!canUseSource || modalBusy}
+                  value={sourceNodeId ?? ""}
+                  onChange={(event) => {
+                    const nextVal = event.target.value;
+                    setSourceNodeId(nextVal === "" ? null : Number(nextVal));
+                  }}
+                >
+                  {!canUseSource && (
+                    <option value="">
+                      {scanning ? "正在扫描可克隆源机…" : "暂无可克隆源机"}
+                    </option>
+                  )}
+                  {cloneableItems.map((item) => {
+                    const name = item.current_summary?.player_name ?? item.summary?.player_name ?? `leidian${item.node_id}`;
+                    return (
+                      <option key={item.node_id} value={item.node_id}>
+                        #{String(item.node_id).padStart(2, "0")} {name}{item.node_id === 0 ? "（0 号模板机）" : ""}
+                      </option>
+                    );
+                  })}
+                </select>
+              </label>
+
+              <div className="sc-field-row">
+                <span className="sc-field-label">配置来源</span>
+                <div className="sc-seg" role="tablist" aria-label="复制方式">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={mode === "single"}
+                    disabled={modalBusy}
+                    className={mode === "single" ? "is-active" : ""}
+                    onClick={() => setMode("single")}
+                  >
+                    单台复制
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={mode === "bundle"}
+                    disabled={modalBusy}
+                    className={mode === "bundle" ? "is-active" : ""}
+                    onClick={() => setMode("bundle")}
+                  >
+                    导入脚本配置 / 预设（{bundleRows.length}）
+                  </button>
+                </div>
+              </div>
+            </div>
 
         {mode === "single" ? (
           <div className="ops-vm-single-grid">
@@ -1154,6 +1704,7 @@ function VmCloneModal({
               <input
                 type="text"
                 maxLength={60}
+                disabled={modalBusy}
                 value={singleName}
                 placeholder="例如：大号 12"
                 onChange={(event) => setSingleName(event.target.value)}
@@ -1163,6 +1714,7 @@ function VmCloneModal({
               <span className="sc-field-label">运行计划（登记后生效，可选）</span>
               <select
                 aria-label="选择运行计划"
+                disabled={modalBusy}
                 value={singlePlanId}
                 onChange={(event) => setSinglePlanId(event.target.value)}
               >
@@ -1176,6 +1728,7 @@ function VmCloneModal({
               <span className="sc-field-label">套用脚本配置预设（来自「脚本配置」）</span>
               <select
                 aria-label="选择脚本配置预设"
+                disabled={modalBusy}
                 value={singlePresetName}
                 onChange={(event) => setSinglePresetName(event.target.value)}
               >
@@ -1186,15 +1739,41 @@ function VmCloneModal({
               </select>
             </label>
             <label className="sc-field-row">
-              <span className="sc-field-label">待登账号备注（可选，不入库）</span>
+              <span className="sc-field-label">游戏账号（保存凭据或自动登号时必填）</span>
               <input
                 type="text"
                 autoComplete="off"
+                disabled={modalBusy}
                 value={singleAccount}
-                placeholder="仅用于建机提示"
+                placeholder="输入登录账号"
                 onChange={(event) => setSingleAccount(event.target.value)}
               />
             </label>
+            {(autoLoginEnabled || saveToVaultEnabled) && (
+              <label className="sc-field-row">
+                <span className="sc-field-label">游戏密码（仅内存会话传递，绝不入任务库）</span>
+                <div className="node-vault-pw-wrap">
+                  <input
+                    type={showSinglePassword ? "text" : "password"}
+                    autoComplete="new-password"
+                    disabled={modalBusy}
+                    value={singlePassword}
+                    placeholder="输入登录密码"
+                    onChange={(event) => setSinglePassword(event.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="icon-button sc-icon-mini node-vault-pw-toggle"
+                    title={showSinglePassword ? "隐藏密码" : "显示密码"}
+                    aria-label={showSinglePassword ? "隐藏密码" : "显示密码"}
+                    disabled={modalBusy}
+                    onClick={() => setShowSinglePassword((prev) => !prev)}
+                  >
+                    {showSinglePassword ? <EyeOff size={13} aria-hidden="true" /> : <Eye size={13} aria-hidden="true" />}
+                  </button>
+                </div>
+              </label>
+            )}
           </div>
         ) : (
           <div className="ops-vm-bundle-box">
@@ -1213,6 +1792,7 @@ function VmCloneModal({
               <button
                 type="button"
                 className="secondary-button sc-mini-btn"
+                disabled={modalBusy}
                 onClick={() => importInputRef.current?.click()}
               >
                 <Upload size={13} aria-hidden="true" />
@@ -1222,6 +1802,7 @@ function VmCloneModal({
                 <div className="ops-vm-preset-adder">
                   <select
                     aria-label="选择本地脚本配置预设"
+                    disabled={modalBusy}
                     value={addPresetName}
                     onChange={(event) => setAddPresetName(event.target.value)}
                   >
@@ -1232,7 +1813,7 @@ function VmCloneModal({
                   <button
                     type="button"
                     className="secondary-button sc-mini-btn"
-                    disabled={!addPresetName || loadingSchema}
+                    disabled={!addPresetName || loadingSchema || modalBusy}
                     onClick={() => void handleAddPresetRow()}
                   >
                     <FileJson size={13} aria-hidden="true" />
@@ -1244,6 +1825,7 @@ function VmCloneModal({
                 <button
                   type="button"
                   className="ghost-button sc-mini-btn"
+                  disabled={modalBusy}
                   onClick={() => setBundleRows([])}
                 >
                   清空列表
@@ -1267,6 +1849,7 @@ function VmCloneModal({
                       <input
                         type="text"
                         aria-label={`第 ${idx + 1} 台虚拟机名称`}
+                        disabled={modalBusy}
                         value={row.name}
                         maxLength={60}
                         onChange={(event) => setBundleRows((prev) => prev.map((item, i) => (
@@ -1276,6 +1859,7 @@ function VmCloneModal({
                       <select
                         aria-label={`第 ${idx + 1} 台运行计划`}
                         value={row.plan_id}
+                        disabled={modalBusy}
                         onChange={(event) => setBundleRows((prev) => prev.map((item, i) => (
                           i === idx ? { ...item, plan_id: event.target.value } : item
                         )))}
@@ -1285,8 +1869,22 @@ function VmCloneModal({
                           <option key={plan.id} value={plan.id}>{plan.name}</option>
                         ))}
                       </select>
+                      <label className="ops-vm-bundle-auto-toggle" title="登记后是否默认启用自动调度">
+                        <input
+                          type="checkbox"
+                          checked={row.automation_enabled}
+                          disabled={modalBusy}
+                          aria-label={`第 ${idx + 1} 台启用自动调度`}
+                          onChange={(event) => setBundleRows((prev) => prev.map((item, i) => (
+                            i === idx ? { ...item, automation_enabled: event.target.checked } : item
+                          )))}
+                        />
+                        <span>自动调度</span>
+                      </label>
                       <span className="ops-vm-bundle-meta mono">
-                        {row.account_username ? `账号 ${row.account_username}` : "无账号"}
+                        {row.account_username
+                          ? `账号 ${row.account_username}${row.has_password ? "（含密）" : "（无密）"}`
+                          : "无账号"}
                         {modCount !== null ? ` · 改${modCount}项` : ` · ${row.preset_label}`}
                       </span>
                       <button
@@ -1294,6 +1892,7 @@ function VmCloneModal({
                         className="icon-button sc-icon-mini"
                         title="移除该条目"
                         aria-label={`移除第 ${idx + 1} 条克隆配置`}
+                        disabled={modalBusy}
                         onClick={() => setBundleRows((prev) => prev.filter((_, i) => i !== idx))}
                       >
                         <Trash2 size={12} aria-hidden="true" />
@@ -1301,6 +1900,10 @@ function VmCloneModal({
                     </div>
                   );
                 })}
+                <div className="ops-vm-bundle-summary mono">
+                  共 {bundleRows.length} 台 · 自动调度开启 {bundleAutomationCount} 台
+                  {bundleCompleteCredCount > 0 ? ` · 含完整账密 ${bundleCompleteCredCount} 台` : ""}
+                </div>
               </div>
             )}
           </div>
@@ -1312,6 +1915,7 @@ function VmCloneModal({
               <input
                 type="checkbox"
                 checked={autoEnrollGuard}
+                disabled={modalBusy}
                 onChange={(event) => setAutoEnrollGuard(event.target.checked)}
               />
               <span>自动刷新唯一设备指纹并纳管配置守护</span>
@@ -1319,21 +1923,126 @@ function VmCloneModal({
             <label className="switch-row">
               <input
                 type="checkbox"
-                checked={autoRegisterNodes}
+                checked={autoRegisterNodes || autoLoginEnabled}
+                disabled={autoLoginEnabled || modalBusy}
                 onChange={(event) => setAutoRegisterNodes(event.target.checked)}
               />
-              <span>自动登记到 LDP 节点列表</span>
+              <span>
+                自动登记到 LDP 节点列表
+                {autoLoginEnabled ? "（自动登号与直播接管必需）" : ""}
+              </span>
             </label>
             <label className="switch-row">
               <input
                 type="checkbox"
                 checked={autoPushScriptConfig && hasAnyScriptConfig}
-                disabled={!hasAnyScriptConfig}
+                disabled={!hasAnyScriptConfig || modalBusy}
                 onChange={(event) => setAutoPushScriptConfig(event.target.checked)}
               />
               <span>克隆后自动排队写入各自脚本配置</span>
             </label>
+            <label className="switch-row">
+              <input
+                type="checkbox"
+                checked={saveToVaultEnabled}
+                disabled={modalBusy}
+                onChange={(event) => {
+                  const next = event.target.checked;
+                  setSaveToVaultEnabled(next);
+                  if (!next) setVaultAutoReloginEnabled(false);
+                }}
+              />
+              <span>
+                加密保存账号密码到新节点安全凭据库
+                {mode === "bundle" && bundleRows.length > 0 ? `（当前 ${bundleCompleteCredCount} 条含完整账密）` : ""}
+              </span>
+            </label>
+            <label className="switch-row">
+              <input
+                type="checkbox"
+                checked={autoLoginEnabled}
+                disabled={loginTemplates.length === 0 || modalBusy}
+                onChange={(event) => {
+                  const next = event.target.checked;
+                  setAutoLoginEnabled(next);
+                  if (next) setAutoRegisterNodes(true);
+                }}
+              />
+              <span>
+                克隆与配置完成后立即自动登号
+                {loginTemplates.length === 0 ? "（请先在「登号模板」创建模板）" : ""}
+              </span>
+            </label>
           </div>
+          {saveToVaultEnabled && (
+            <div className="lt-clone-login-row">
+              <label className="sc-field-row">
+                <span className="sc-field-label">凭据库绑定模板（可选）</span>
+                <select
+                  aria-label="选择凭据库绑定登号模板"
+                  disabled={modalBusy}
+                  value={vaultTemplateId}
+                  onChange={(event) => {
+                    const nextId = event.target.value;
+                    setVaultTemplateId(nextId);
+                    const nextTpl = loginTemplates.find((tpl) => tpl.id === nextId) ?? null;
+                    if (!isTemplateUnattendedReady(nextTpl) && !(autoLoginEnabled && !nextId)) {
+                      setVaultAutoReloginEnabled(false);
+                    }
+                  }}
+                >
+                  <option value="">{autoLoginEnabled ? "跟随立即登号模板" : "暂不绑定模板"}</option>
+                  {loginTemplates.map((tpl) => (
+                    <option key={tpl.id} value={tpl.id}>
+                      {tpl.name}{isTemplateUnattendedReady(tpl) ? "（已开检测）" : "（未开检测）"}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="switch-row lt-clone-relogin-check">
+                <input
+                  type="checkbox"
+                  checked={effectiveAutoReloginEnabled}
+                  disabled={!canVaultAutoRelogin || modalBusy}
+                  onChange={(event) => setVaultAutoReloginEnabled(event.target.checked)}
+                />
+                <span>
+                  默认开启开机掉登录自动重登
+                  {!canVaultAutoRelogin ? "（需选已开检测模板）" : ""}
+                </span>
+              </label>
+            </div>
+          )}
+          {autoLoginEnabled && loginTemplates.length > 0 && (
+            <div className="lt-clone-login-row">
+              <label className="sc-field-row">
+                <span className="sc-field-label">立即登号动作模板</span>
+                <select
+                  aria-label="选择克隆后自动登号模板"
+                  disabled={modalBusy}
+                  value={autoLoginTemplateId}
+                  onChange={(event) => setAutoLoginTemplateId(event.target.value)}
+                >
+                  {loginTemplates.map((tpl) => (
+                    <option key={tpl.id} value={tpl.id}>{tpl.name}</option>
+                  ))}
+                </select>
+              </label>
+              {mode === "bundle" && (
+                <label className="sc-inline-num">
+                  <span>登号并发</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={4}
+                    disabled={modalBusy}
+                    value={autoLoginConcurrency}
+                    onChange={(event) => setAutoLoginConcurrency(Math.max(1, Math.min(4, Number(event.target.value) || 1)))}
+                  />
+                </label>
+              )}
+            </div>
+          )}
           {autoPushScriptConfig && hasAnyScriptConfig && (
             <label className="sc-inline-num">
               <span>配置写入并发</span>
@@ -1341,6 +2050,7 @@ function VmCloneModal({
                 type="number"
                 min={1}
                 max={12}
+                disabled={modalBusy}
                 value={pushConcurrency}
                 onChange={(event) => setPushConcurrency(Math.max(1, Math.min(12, Number(event.target.value) || 1)))}
               />
@@ -1350,17 +2060,24 @@ function VmCloneModal({
       </div>
 
       <div className="button-row confirm-actions">
-        <button type="button" className="secondary-button" onClick={onClose}>取消</button>
+        <button type="button" className="secondary-button" disabled={modalBusy} onClick={handleClose}>取消</button>
         <button
           type="button"
           className="primary-button"
-          disabled={mode === "single" ? !singleName.trim() : bundleRows.length === 0}
-          onClick={() => void handleSubmit()}
+          disabled={
+            modalBusy
+            || !canUseSource
+            || sourceNodeId === null
+            || (mode === "single" ? !singleName.trim() : bundleRows.length === 0)
+          }
+          onClick={() => void handleNextPreview()}
         >
           <Copy size={14} aria-hidden="true" />
-          <span>下一步：预检并提交</span>
+          <span>{preparingPreview ? "准备预检…" : "下一步：预检并提交"}</span>
         </button>
       </div>
+        </>
+      )}
     </ModalShell>
   );
 }

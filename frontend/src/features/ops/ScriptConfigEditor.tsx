@@ -4,11 +4,10 @@ import {
   applyTaskSequence,
   countModifiedControls,
   extractTaskSequence,
-  isFormationControl,
-  isReinforcementControl,
-  isSpiritSlotControl,
-  isTaskSlotControl,
+  parseCheckBoxGroupSelection,
+  partitionScriptPageControls,
   resolveBinaryPositiveIndex,
+  toggleCheckBoxGroupOption,
   type ScriptUiControl,
   type ScriptUiSchema,
 } from "./scriptConfigLogic";
@@ -77,48 +76,95 @@ export function ScriptConfigEditor({
     onChange(next);
   }
 
-  const taskControls = useMemo(
-    () => pageControls.filter(isTaskSlotControl),
-    [pageControls],
-  );
-  const isTaskPage = taskControls.length >= 10;
+  const {
+    taskControls,
+    isTaskPage,
+    formations,
+    reinforces,
+    spirits,
+    switchControls,
+    otherControls,
+  } = useMemo(() => partitionScriptPageControls(pageControls), [pageControls]);
 
   const taskState = useMemo(
     () => (isTaskPage ? extractTaskSequence(taskControls, values) : null),
     [isTaskPage, taskControls, values],
   );
 
-  const formations = useMemo(
-    () => (isTaskPage ? [] : pageControls.filter(isFormationControl)),
-    [isTaskPage, pageControls],
-  );
-  const reinforces = useMemo(
-    () => (isTaskPage ? [] : pageControls.filter(isReinforcementControl)),
-    [isTaskPage, pageControls],
-  );
-  const spirits = useMemo(
-    () => (isTaskPage ? [] : pageControls.filter(isSpiritSlotControl)),
-    [isTaskPage, pageControls],
-  );
-
-  const restControls = useMemo(() => {
-    const specialIds = new Set<string>([
-      ...taskControls.map((c) => c.id),
-      ...formations.map((c) => c.id),
-      ...reinforces.map((c) => c.id),
-      ...spirits.map((c) => c.id),
-    ]);
-    return pageControls.filter((c) => !specialIds.has(c.id));
-  }, [formations, pageControls, reinforces, spirits, taskControls]);
-
-  const switchControls = useMemo(
-    () => restControls.filter((c) => resolveBinaryPositiveIndex(c.options) !== null),
-    [restControls],
-  );
-  const otherControls = useMemo(
-    () => restControls.filter((c) => resolveBinaryPositiveIndex(c.options) === null),
-    [restControls],
-  );
+  function renderOtherControls() {
+    if (otherControls.length === 0) return null;
+    return (
+      <div className="sc-generic-grid">
+        {otherControls.map((control) => {
+          const currentVal = String(values[control.id] ?? control.default_value);
+          const changed = currentVal !== String(control.default_value);
+          if (control.type === "CheckBoxGroup") {
+            const selectedIndices = new Set(parseCheckBoxGroupSelection(currentVal, control.options.length));
+            return (
+              <div key={control.id} className={`sc-field-row sc-field-row-wide${changed ? " is-changed" : ""}`}>
+                <span className="sc-field-label">{control.label}</span>
+                <div className="sc-checkbox-group" role="group" aria-label={control.label}>
+                  {control.options.map((opt, idx) => {
+                    const checked = selectedIndices.has(idx);
+                    return (
+                      <label key={`${control.id}-${idx}`} className={`sc-checkbox-chip${checked ? " is-checked" : ""}`}>
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => setField(control.id, toggleCheckBoxGroupOption(currentVal, idx, control.options.length))}
+                        />
+                        <span>{opt}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          }
+          return (
+            <div key={control.id} className={`sc-field-row${changed ? " is-changed" : ""}`}>
+              <label className="sc-field-label" htmlFor={`sc-field-${control.id}`}>{control.label}</label>
+              {(control.type === "ComboBox" || control.type === "RadioGroup") ? (
+                control.options.length <= 5 ? (
+                  <div className="sc-seg" role="group" aria-label={control.label}>
+                    {control.options.map((opt, idx) => (
+                      <button
+                        key={`${control.id}-${idx}`}
+                        type="button"
+                        className={currentVal === String(idx) ? "is-active" : ""}
+                        aria-pressed={currentVal === String(idx)}
+                        onClick={() => setField(control.id, String(idx))}
+                      >
+                        {opt}
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <select
+                    id={`sc-field-${control.id}`}
+                    value={currentVal}
+                    onChange={(event) => setField(control.id, event.target.value)}
+                  >
+                    {control.options.map((opt, idx) => (
+                      <option key={`${control.id}-${idx}`} value={String(idx)}>{opt}</option>
+                    ))}
+                  </select>
+                )
+              ) : (
+                <input
+                  id={`sc-field-${control.id}`}
+                  type="text"
+                  value={currentVal}
+                  placeholder={control.prompt ?? ""}
+                  onChange={(event) => setField(control.id, event.target.value)}
+                />
+              )}
+            </div>
+          );
+        })}
+      </div>
+    );
+  }
 
   function renderBinaryCard(control: ScriptUiControl) {
     const posIdx = resolveBinaryPositiveIndex(control.options);
@@ -304,6 +350,7 @@ export function ScriptConfigEditor({
                   </div>
                 </div>
               </div>
+              {renderOtherControls()}
             </div>
           ) : (
             <div className="sc-sections-stack">
@@ -371,54 +418,7 @@ export function ScriptConfigEditor({
                 </div>
               )}
 
-              {otherControls.length > 0 && (
-                <div className="sc-generic-grid">
-                  {otherControls.map((control) => {
-                    const currentVal = String(values[control.id] ?? control.default_value);
-                    const changed = currentVal !== String(control.default_value);
-                    return (
-                      <div key={control.id} className={`sc-field-row${changed ? " is-changed" : ""}`}>
-                        <label className="sc-field-label" htmlFor={`sc-field-${control.id}`}>{control.label}</label>
-                        {(control.type === "ComboBox" || control.type === "RadioGroup") ? (
-                          control.options.length <= 5 ? (
-                            <div className="sc-seg" role="group" aria-label={control.label}>
-                              {control.options.map((opt, idx) => (
-                                <button
-                                  key={opt}
-                                  type="button"
-                                  className={currentVal === String(idx) ? "is-active" : ""}
-                                  aria-pressed={currentVal === String(idx)}
-                                  onClick={() => setField(control.id, String(idx))}
-                                >
-                                  {opt}
-                                </button>
-                              ))}
-                            </div>
-                          ) : (
-                            <select
-                              id={`sc-field-${control.id}`}
-                              value={currentVal}
-                              onChange={(event) => setField(control.id, event.target.value)}
-                            >
-                              {control.options.map((opt, idx) => (
-                                <option key={`${control.id}-${idx}`} value={String(idx)}>{opt}</option>
-                              ))}
-                            </select>
-                          )
-                        ) : (
-                          <input
-                            id={`sc-field-${control.id}`}
-                            type="text"
-                            value={currentVal}
-                            placeholder={control.prompt ?? ""}
-                            onChange={(event) => setField(control.id, event.target.value)}
-                          />
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
+              {renderOtherControls()}
 
               {spirits.length > 0 && (
                 <div className="sc-spirit-grid">

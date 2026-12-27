@@ -531,7 +531,7 @@ export function ArtifactsDistributeTab({
         <div className="ops-section-header">
           <div className="ops-logs-title-group">
             <h3 id="ops-artifacts-lib-heading" className="ops-opt-heading">物料版本库</h3>
-            <span className="ops-cursor-hint">原始二进制流式上传（APK ≤ 300 MiB · 脚本 ≤ 64 MiB）</span>
+            <span className="ops-cursor-hint">APK ≤ 300 MiB · 脚本 ≤ 64 MiB</span>
           </div>
         </div>
 
@@ -792,7 +792,7 @@ export function ArtifactsDistributeTab({
         <div className="ops-section-header">
           <div className="ops-logs-title-group">
             <h3 id="ops-distribute-heading" className="ops-opt-heading">统一分发</h3>
-            <span className="ops-cursor-hint">先跨 Core 预拉缓存（不占 VM 槽），再按维护并发下发</span>
+            <span className="ops-cursor-hint">先预拉缓存再批量下发</span>
           </div>
         </div>
 

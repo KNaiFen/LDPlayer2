@@ -37,10 +37,11 @@ export function StuckPreviewPanel({
   error: string;
 }) {
   const [open, setOpen] = useState(false);
-  const total = stuckPreviews?.total_events ?? 0;
-  const previewCount = stuckPreviews?.preview_count ?? 0;
-  const nodeCount = stuckPreviews?.node_count ?? stuckPreviews?.nodes.length ?? 0;
-  const previewCountText = stuckPreviews?.summary_only ? "打开后加载" : previewCount;
+  const hasData = stuckPreviews !== null;
+  const total = hasData ? stuckPreviews.total_events : "—";
+  const previewCount = hasData ? stuckPreviews.preview_count : "—";
+  const nodeCount = hasData ? (stuckPreviews.node_count ?? stuckPreviews.nodes.length) : "—";
+  const previewCountText = hasData && stuckPreviews.summary_only ? "打开后加载" : previewCount;
   const statusText = error
     ? "卡死截图摘要加载失败"
     : loading && !stuckPreviews
@@ -129,7 +130,7 @@ function StuckPreviewModal({ stuckPreviews, onClose }: { stuckPreviews: StuckPre
   const loaded = data?.nodes.reduce((total, node) => total + node.event_count, 0) ?? 0;
   const rangeText = stuckPreviewRangeText(startDay, endDay);
   const countText = `已加载 ${loaded.toLocaleString()} / 共 ${data?.total_events.toLocaleString() ?? (eventTypes.size ? "—" : "0")} 例`;
-  const status = error || (loading ? "补全中…" : canLoadMore ? "已暂停自动补全，可按节点或类型筛选，或继续加载。" : "");
+  const status = error || (loading ? "补全中…" : canLoadMore ? "已暂停自动补全，可筛选或继续加载。" : "");
 
   function loadRange(nextStart: string, nextEnd: string) {
     if (!isDateInputValue(nextStart) || !isDateInputValue(nextEnd)) {
@@ -255,7 +256,7 @@ function StuckPreviewModal({ stuckPreviews, onClose }: { stuckPreviews: StuckPre
                 </div>
               </article>
             ))}
-            {!loading && !error && loaded === 0 && <p className="muted-text">{rangeText} 暂无符合筛选条件的事件。</p>}
+            {!loading && !error && loaded === 0 && <div className="runtime-dashboard-empty">{rangeText} 暂无符合筛选条件的事件。</div>}
             {canLoadMore && !loading && (
               <div className="stuck-preview-load-more">
                 <button className="secondary-button" type="button" onClick={loadMore}>

@@ -40,6 +40,7 @@ export function NodeRuntimeMetricsSection({
               className={range === item.value ? "active" : ""}
               type="button"
               key={item.value}
+              aria-pressed={range === item.value}
               onClick={() => onRangeChange(item.value)}
             >
               {item.label}

@@ -81,10 +81,12 @@ class BootFlowRunner:
     def __init__(self, adb_path: str | Path | Callable[[], str], *, run=async_run_exec,
                  capture_frame: Callable[[int], Awaitable[np.ndarray]] | None = None,
                  sleep=asyncio.sleep, clock=monotonic,
-                 post_boot_settle_seconds: float = POST_BOOT_SETTLE_SECONDS):
+                 post_boot_settle_seconds: float = POST_BOOT_SETTLE_SECONDS,
+                 boot_relogin_hook=None):
         self.adb_path, self.run, self.capture_frame = adb_path, run, capture_frame
         self.sleep, self.clock = sleep, clock
         self.post_boot_settle_seconds = max(0.0, float(post_boot_settle_seconds))
+        self.boot_relogin_hook = boot_relogin_hook
 
     def _adb(self) -> str:
         value = self.adb_path() if callable(self.adb_path) else self.adb_path
@@ -376,9 +378,14 @@ class BootFlowRunner:
                             retryable=False,
                         )
                 steps.append("game_started")
-                if config.game_wait_mode == "delay":
+                relogin = await self._boot_relogin(node_id, resolved_game_package, steps, warnings)
+                if relogin == "reboot":
+                    return await failed("自动重登双态检测超时", retryable=True)
+                if relogin == "abort":
+                    return {**(await failed("自动重登已中止", retryable=False)), "boot_relogin_aborted": True}
+                if relogin is None and config.game_wait_mode == "delay":
                     await self.sleep(config.game_wait_seconds)
-                else:
+                elif relogin is None:
                     if not match_context or not self.capture_frame:
                         return await failed("screen_match 缺少就绪区域、哈希上下文或截图采集器", retryable=False)
                     rect = match_context["region_rect"]
@@ -436,3 +443,105 @@ class BootFlowRunner:
             raise
         except Exception as error:
             return await failed(str(error), retryable=True)
+
+    async def _boot_relogin(self, node_id: int, package: str, steps: list[str], warnings: list[str]) -> str | None:
+        hook = self.boot_relogin_hook
+        if hook is None:
+            return None
+        # login_automation also uses this module's game package resolver.
+        from .login_automation import LoginAutomationError, LoginAutomationRunner
+
+        safe_error_codes = frozenset({
+            "login_guard_triggered", "explicit_pause_step", "step_timeout_manual",
+            "non_ascii_input_unsupported", "repeated_password_input", "unattended_missing_success_evidence",
+            "login_step_timeout", "login_step_no_point", "input_text_failed",
+            "screencap_timeout", "screencap_failed", "relogin_timeout", "relogin_failed",
+        })
+
+        def normalize_error_code(code: Any) -> str:
+            text = str(code or "").strip()
+            return text if text in safe_error_codes else "relogin_failed"
+
+        async def report(outcome: str, **details: Any) -> bool:
+            if "error_code" in details and details["error_code"] is not None:
+                details["error_code"] = normalize_error_code(details["error_code"])
+            try:
+                result = await hook.report(node_id, outcome=outcome, **details)
+                if isinstance(result, dict) and result.get("stale"):
+                    warnings.append("自动重登报告已过期")
+                    return False
+                return True
+            except (OSError, TimeoutError, ValueError):
+                warnings.append("未能确认自动重登报告")
+                return False
+
+        try:
+            try:
+                async with asyncio.timeout(5):
+                    plan = await hook.fetch_detect_plan(node_id, package)
+            except (OSError, TimeoutError, ValueError):
+                warnings.append("未能获取自动重登检测计划")
+                return None
+            if not plan["eligible"]:
+                return None
+
+            detection = plan["relogin_detection"]
+            await self.sleep(3)
+            try:
+                runner = LoginAutomationRunner(self._adb(), node_id, plan, plan["assets_b64"], {}, run=self.run)
+                state = (await runner.detect_login_state(detection))["state"]
+            except (LoginAutomationError, CommandExecutionError, OSError, TimeoutError, ValueError):
+                state = "timeout"
+            if state == "logged_in":
+                await report("logged_in")
+                steps.append("boot_relogin_already_logged_in")
+                return "continue"
+            if state in {"timeout", "ambiguous"}:
+                await report("detect_timeout")
+                warnings.append("自动重登双态检测超时" if state == "timeout" else "自动重登双态同时命中，略过重登")
+                return "reboot" if state == "timeout" and detection["on_detect_timeout"] == "reboot" else "continue"
+
+            try:
+                acquired = await hook.acquire(node_id, package)
+            except ValueError as error:
+                if getattr(error, "status_code", None) == 409:
+                    warnings.append("自动重登计划在领密前已变更，回退常规启动")
+                    return "continue"
+                warnings.append("未能领取自动重登凭据")
+                return "abort"
+            except (OSError, TimeoutError):
+                warnings.append("未能领取自动重登凭据")
+                return "abort"
+            credentials = acquired["credentials"]
+            try:
+                async with asyncio.timeout(90):
+                    runner = LoginAutomationRunner(
+                        self._adb(), node_id, acquired["template"], acquired["assets_b64"], credentials, run=self.run,
+                    )
+                    result = await runner.run_flow(skip_launch_game=True, unattended=True)
+            except TimeoutError:
+                result = {"outcome": "failed", "error_code": "relogin_timeout"}
+            except LoginAutomationError as error:
+                result = {"outcome": "failed", "error_code": normalize_error_code(error.code)}
+            except Exception:
+                # Once issued, all execution errors go through the same credential-free terminal report.
+                result = {"outcome": "failed", "error_code": "relogin_failed"}
+            finally:
+                credentials.clear()
+            attempt_id = acquired["attempt_id"]
+            if result.get("ok"):
+                if await report("succeeded", attempt_id=attempt_id):
+                    steps.append("boot_relogin_succeeded")
+                    return "continue"
+            else:
+                await report(
+                    result.get("outcome") or "failed",
+                    attempt_id=attempt_id,
+                    matched_guard=result.get("guard_id"),
+                    error_code=normalize_error_code(result.get("error_code") or "relogin_failed"),
+                )
+            return "abort"
+        finally:
+            finish_node = getattr(hook, "finish_node", None)
+            if callable(finish_node):
+                finish_node(node_id)

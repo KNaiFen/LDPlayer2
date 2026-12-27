@@ -1259,3 +1259,96 @@ test("ProxyNodesSection resets egressFilter state when selected egress temporari
     /const effectiveEgressFilter = egressFilter !== "all" && egressOptions\.some\(\(opt\) => opt\.id === egressFilter\)\s*\?\s*egressFilter\s*:\s*"all";/,
   );
 });
+
+test("Wave 1-D proxy regressions: preview signature gating, error split, line-metrics days match, polling & empty states", () => {
+  const React = require("react");
+  const { renderToStaticMarkup } = require("react-dom/server");
+  const proxyCss = readFileSync(path.resolve(__dirname, "../src/styles/proxy.css"), "utf8");
+  const pageSrc = readFileSync(path.resolve(__dirname, "../src/features/proxy/ProxyPage.tsx"), "utf8");
+  const modalSrc = readFileSync(path.resolve(__dirname, "../src/features/proxy/ProxyBindingModals.tsx"), "utf8");
+  const metricsSrc = readFileSync(path.resolve(__dirname, "../src/features/proxy/ProxyLineMetricsSection.tsx"), "utf8");
+  const {
+    RestartGatewayConfirmModal,
+    ExportReceiverConfirmModal,
+    RevokeSourceConfirmModal,
+  } = loadTsModule("features/proxy/ProxyModals.tsx");
+
+  // Subnav divider, centered empty state, hairline row accent without border-left shift, aligned full-width topbar baseline.
+  assert.match(proxyCss, /\.proxy-subnav-tab:not\(:first-child\)::before/);
+  assert.match(proxyCss, /\.proxy-empty-state\.is-compact/);
+  assert.match(proxyCss, /\.proxy-egress-row\.is-unhealthy\s*\{\s*box-shadow:\s*inset 2px 0 0 var\(--accent\);/);
+  assert.match(proxyCss, /\.proxy-line-metric-row\.has-incidents\s*\{\s*box-shadow:\s*inset 2px 0 0 var\(--accent\);/);
+  assert.match(proxyCss, /\.proxy-node-row\.has-issue\s*\{\s*box-shadow:\s*inset 2px 0 0 var\(--accent\);/);
+  assert.doesNotMatch(proxyCss, /calc\(\(100% - 1560px\) \/ 2\)/);
+  assert.match(proxyCss, /\.proxy-binding-toggles \.inline-check\s*\{\s*align-self:\s*center;/);
+
+  // ProxyPage: onOpenProxySettings contract, onConsumeRequestedCore, retry restores loading, chained timeout poll, single orange restart button.
+  assert.match(pageSrc, /onConsumeRequestedCore\?:\s*\(\) => void/);
+  assert.match(pageSrc, /tab:\s*"emulator"/);
+  assert.match(pageSrc, /tab:\s*"proxy",\s*proxyTab:\s*"cores"/);
+  assert.match(pageSrc, /setLoading\(true\);\s*setError\(""\);\s*void loadProxyState\(\);/);
+  assert.match(pageSrc, /window\.setTimeout\(\(\) => \{\s*timer = null;\s*void pollJob\(\);/s);
+  assert.doesNotMatch(pageSrc, /window\.setInterval\(\(\) => void pollJob\(\)/);
+  assert.match(pageSrc, /matchedDetail\.core_online && \(matchedDetail\.restart_required \|\| matchedDetail\.code_update_pending\)/);
+
+  // ProxyBindingModals: signature match guard + split previewError/submitError so failed reload keeps submitError and clears stale preview.
+  assert.match(modalSrc, /const \[previewError, setPreviewError\] = useState\(""\);/);
+  assert.match(modalSrc, /const \[submitError, setSubmitError\] = useState\(""\);/);
+  assert.match(modalSrc, /previewMatchesCurrent/);
+  assert.match(modalSrc, /setPreviewState\(null\);\s*setPreviewError\(/s);
+  assert.match(modalSrc, /if \(!preview \|\| !previewMatchesCurrent \|\| previewError \|\| loading \|\| applying\) return;/);
+
+  // ProxyLineMetricsSection: matches metrics.days === days and coalesces same-target in-flight requests.
+  assert.match(metricsSrc, /metrics\.core_id === coreId && metrics\.days === days/);
+  assert.match(metricsSrc, /inFlightRef\.current\.coreId === coreId && inFlightRef\.current\.days === days/);
+
+  // ProxyModals: neutral metadata panel instead of all-red modal-warning, no orange button clash on revoke modal.
+  const restartHtml = renderToStaticMarkup(React.createElement(RestartGatewayConfirmModal, {
+    snapshot: {
+      coreId: "Core_1",
+      coreName: "主核心",
+      expectedInstanceId: "inst-1234567890",
+      targetConfigVersion: "ver-1234567890",
+      restartRequiredFields: ["shadowsocks.method"],
+      codeUpdatePending: true,
+      canSubmit: true,
+    },
+    stale: false,
+    busy: false,
+    onCancel: () => {},
+    onConfirm: () => {},
+  }));
+  assert.ok(restartHtml.includes("proxy-impact-neutral"));
+  assert.ok(restartHtml.includes("impact-warning warning"));
+
+  const exportHtml = renderToStaticMarkup(React.createElement(ExportReceiverConfirmModal, {
+    receiver: {
+      id: "r1",
+      name: "VPS 1",
+      protocolVersion: 2,
+      transport: "tcp",
+      config: { host: "example.com", ddns_api_port_lan: 9051, ddns_api_port_wan: 9052 },
+    },
+    privacyMode: false,
+    busy: false,
+    onCancel: () => {},
+    onConfirm: () => {},
+  }));
+  assert.ok(exportHtml.includes("proxy-impact-neutral"));
+
+  const revokeHtml = renderToStaticMarkup(React.createElement(RevokeSourceConfirmModal, {
+    snapshot: {
+      receiverId: "r1",
+      receiverName: "VPS 1",
+      sourceId: "broadband_a",
+      activeBoundCoreNames: ["主核心 (Core_1)"],
+    },
+    privacyMode: false,
+    busy: false,
+    onCancel: () => {},
+    onConfirm: () => {},
+  }));
+  assert.ok(revokeHtml.includes("proxy-impact-neutral"));
+  assert.ok(revokeHtml.includes('class="dark-button"'));
+  assert.ok(!revokeHtml.includes('class="primary-button"'));
+});

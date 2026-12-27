@@ -48,9 +48,12 @@ export function ProxySettingsSection({
   nodes,
   proxyReferences,
   activeTab,
+  selectedCoreId: controlledCoreId,
+  onSelectCore,
   onTabChange,
   onChange,
   onOpenProxyCore,
+  onOpenEmulatorTab,
 }: {
   proxy: ProxySettingsConfig | undefined;
   savedProxy: ProxySettingsConfig | undefined;
@@ -58,12 +61,17 @@ export function ProxySettingsSection({
   nodes: NodeConfig[];
   proxyReferences?: ProxyReferences;
   activeTab: ProxySettingsTab;
+  selectedCoreId?: string;
+  onSelectCore?: (coreId: string) => void;
   onTabChange: (tab: ProxySettingsTab) => void;
   onChange: (proxy: ProxySettingsConfig) => void;
   onOpenProxyCore?: (coreId: string) => void;
+  onOpenEmulatorTab?: () => void;
 }) {
   const currentProxy = proxy ?? createDefaultProxySettings();
-  const [selectedCoreId, setSelectedCoreId] = useState<string>(() => cores[0]?.id.trim() || "");
+  const [internalCoreId, setInternalCoreId] = useState<string>(() => cores[0]?.id.trim() || "");
+  const selectedCoreId = controlledCoreId !== undefined ? controlledCoreId : internalCoreId;
+  const setSelectedCoreId = onSelectCore ?? setInternalCoreId;
   const effectiveCoreId = useMemo(() => {
     const ids = cores.map((item) => item.id.trim()).filter(Boolean);
     if (selectedCoreId && ids.includes(selectedCoreId)) return selectedCoreId;
@@ -141,6 +149,7 @@ export function ProxySettingsSection({
           onSelectCore={setSelectedCoreId}
           onChange={onChange}
           onOpenProxyCore={onOpenProxyCore}
+          onOpenEmulatorTab={onOpenEmulatorTab}
         />
       )}
     </div>
@@ -279,7 +288,7 @@ function SharedEgressesEditor({
                     <span className="proxy-fingerprint mono">已配置 · 指纹 {egress.password_fingerprint}</span>
                   )}
                   {canClearAuth && (
-                    <label className="inline-check proxy-clear-auth-toggle">
+                    <label className="sequence-toggle proxy-clear-auth-toggle">
                       <input
                         type="checkbox"
                         checked={Boolean(egress.clear_password)}
@@ -287,7 +296,7 @@ function SharedEgressesEditor({
                           ? { clear_password: true, username: null, password: "" }
                           : { clear_password: false })}
                       />
-                      清除用户名和密码
+                      <span>清除用户名和密码</span>
                     </label>
                   )}
                 </div>
@@ -445,12 +454,12 @@ function SharedReceiversEditor({
                 </div>
                 {receiver.protocol_version === 2 && (
                   <div className="proxy-receiver-v2-hint" role="note">
-                    切换至 v2 前请先升级该 VPS 上的 Receiver 与所有引用它的 Core/网关；零断流迁移请先仅保持原 Core 启用 DDNS 完成首次 v2 登记后再开启其余 Core，并确保各共享 Core 使用不同的 <code className="mono">source_id</code>。
+                    v2 需先升级 Receiver 及所有关联 Core/网关，并确保各共享 Core 的 <code className="mono">source_id</code> 互不重复。
                   </div>
                 )}
                 {isTcp && (
                   <div className="proxy-receiver-tcp-hint" role="note">
-                    纯明文 TCP 无加密，用于规避部分机房/VPS 的 HTTP 建站拦截。切换前请先升级后端与 Core，保存后重新导出配置并部署到 VPS；以下 HTTP 专属字段仅在 HTTP 模式生效，切换时保留原值不清空。
+                    明文 TCP 无加密，用于规避 HTTP 建站拦截；切换后需重新导出配置并部署至 VPS。
                   </div>
                 )}
                 <OptionalPortField
@@ -495,27 +504,27 @@ function SharedReceiversEditor({
                 <div className={`proxy-receiver-http-fields ${isTcp ? "is-inactive" : ""}`.trim()}>
                   {isTcp && (
                     <div className="proxy-receiver-http-fields-note mono">
-                      HTTP 专属参数（仅 HTTP 模式生效 · 已保留原值）
+                      以下字段仅 HTTP 模式生效，切换时保留原值
                     </div>
                   )}
                   <div className="proxy-receiver-http-fields-grid">
                     <TextField
-                      label={isTcp ? "签名请求头（仅 HTTP 模式生效）" : "签名请求头"}
+                      label="签名请求头"
                       value={receiver.header_name}
                       onChange={(value) => updateReceiver(index, { header_name: value })}
                     />
                     <TextField
-                      label={isTcp ? "时间戳请求头（仅 HTTP 模式生效）" : "时间戳请求头"}
+                      label="时间戳请求头"
                       value={receiver.timestamp_header_name}
                       onChange={(value) => updateReceiver(index, { timestamp_header_name: value })}
                     />
                     <TextField
-                      label={isTcp ? "DDNS 同步路径（仅 HTTP 模式生效）" : "DDNS 同步路径"}
+                      label="DDNS 同步路径"
                       value={receiver.api_path}
                       onChange={(value) => updateReceiver(index, { api_path: value })}
                     />
                     <TextField
-                      label={isTcp ? "探针检测路径（仅 HTTP 模式生效）" : "探针检测路径"}
+                      label="探针检测路径"
                       value={receiver.monitor_probe_path}
                       onChange={(value) => updateReceiver(index, { monitor_probe_path: value })}
                     />
@@ -539,6 +548,7 @@ function CoreProxyBindingsEditor({
   onSelectCore,
   onChange,
   onOpenProxyCore,
+  onOpenEmulatorTab,
 }: {
   proxy: ProxySettingsConfig;
   savedProxy: ProxySettingsConfig | undefined;
@@ -548,6 +558,7 @@ function CoreProxyBindingsEditor({
   onSelectCore: (coreId: string) => void;
   onChange: (proxy: ProxySettingsConfig) => void;
   onOpenProxyCore?: (coreId: string) => void;
+  onOpenEmulatorTab?: () => void;
 }) {
   const configuredOtherCoreIds = useMemo(
     () => cores
@@ -561,7 +572,16 @@ function CoreProxyBindingsEditor({
     : (configuredOtherCoreIds[0] ?? "");
 
   if (cores.length === 0 || !selectedCoreId) {
-    return <div className="empty-inline">请先在「常用设置」中配置至少一个 Core</div>;
+    return (
+      <div className="empty-inline proxy-no-core-empty">
+        <span>请先在「核心与模拟器」中配置至少一个 Core</span>
+        {onOpenEmulatorTab && (
+          <button className="inline-link-button" type="button" onClick={onOpenEmulatorTab}>
+            前往核心与模拟器
+          </button>
+        )}
+      </div>
+    );
   }
 
   const coreConfig = proxy.cores?.[selectedCoreId];
@@ -797,26 +817,30 @@ function CoreProxyEditor({
 
   return (
     <div className="settings-grid">
-      <SettingCard title={`基础开关与分配策略 · ${coreId}`}>
-        <div className="settings-toolbar proxy-core-top-actions">
-          <label className="sequence-toggle">
-            <input
-              type="checkbox"
-              checked={config.enabled}
-              onChange={(event) => onChange({ ...config, enabled: event.target.checked })}
-            />
-            启用代理网关
-          </label>
-          <button
-            className="secondary-button danger"
-            type="button"
-            disabled={removeDisabled}
-            title={removeDisabled ? "请先停用代理并保存配置，确认网关停用后再移除" : "移除此 Core 代理配置"}
-            onClick={onRemove}
-          >
-            <Trash2 size={15} aria-hidden="true" /> 移除此 Core 配置
-          </button>
-        </div>
+      <SettingCard
+        title={`基础开关与分配策略 · ${coreId}`}
+        action={(
+          <div className="config-card-actions proxy-core-top-actions">
+            <label className="sequence-toggle">
+              <input
+                type="checkbox"
+                checked={config.enabled}
+                onChange={(event) => onChange({ ...config, enabled: event.target.checked })}
+              />
+              <span>启用代理网关</span>
+            </label>
+            <button
+              className="secondary-button danger"
+              type="button"
+              disabled={removeDisabled}
+              title={removeDisabled ? "请先停用代理并保存配置，确认网关停用后再移除" : "移除此 Core 代理配置"}
+              onClick={onRemove}
+            >
+              <Trash2 size={15} aria-hidden="true" /> 移除此 Core 配置
+            </button>
+          </div>
+        )}
+      >
         <div className="settings-form-grid three">
           <TextField
             label="source_id"
@@ -916,12 +940,14 @@ function CoreProxyEditor({
         </div>
       </SettingCard>
 
-      <SettingCard title="本机 Direct 直连出口">
-        <div className="settings-toolbar">
+      <SettingCard
+        title="本机 Direct 直连出口"
+        action={(
           <button className="secondary-button" type="button" onClick={addDirectEgress}>
             <Plus size={15} aria-hidden="true" /> 新增直连出口
           </button>
-        </div>
+        )}
+      >
         {config.direct_egresses.length === 0 ? (
           <div className="empty-inline">未配置本机直连出口</div>
         ) : (
@@ -940,13 +966,13 @@ function CoreProxyEditor({
                     value={direct.local_host}
                     onChange={(value) => updateDirectEgress(index, { local_host: value })}
                   />
-                  <label className="inline-check">
+                  <label className="sequence-toggle">
                     <input
                       type="checkbox"
                       checked={direct.allow_fallback}
                       onChange={(event) => updateDirectEgress(index, { allow_fallback: event.target.checked })}
                     />
-                    允许作为备用
+                    <span>允许作为备用</span>
                   </label>
                   <button
                     className="icon-button danger"
@@ -965,8 +991,9 @@ function CoreProxyEditor({
         )}
       </SettingCard>
 
-      <SettingCard title="有序槽位绑定（决定端口轮询分配顺序）">
-        <div className="settings-toolbar">
+      <SettingCard
+        title="有序槽位绑定（决定端口轮询分配顺序）"
+        action={(
           <button
             className="dark-button"
             type="button"
@@ -976,7 +1003,8 @@ function CoreProxyEditor({
           >
             <Plus size={15} aria-hidden="true" /> 新增槽位
           </button>
-        </div>
+        )}
+      >
         {config.slots.length === 0 ? (
           <div className="empty-inline">当前没有槽位绑定</div>
         ) : (
@@ -1256,7 +1284,7 @@ function CoreProxyEditor({
 
       <SettingCard title="出口健康监控与自动禁用">
         <div className="settings-form-grid four">
-          <label className="inline-check">
+          <label className="sequence-toggle">
             <input
               type="checkbox"
               checked={config.monitor.enabled}
@@ -1265,7 +1293,7 @@ function CoreProxyEditor({
                 monitor: { ...config.monitor, enabled: event.target.checked },
               })}
             />
-            启用出口监控
+            <span>启用出口监控</span>
           </label>
           <label className="field-line compact-field">
             探测模式
@@ -1358,7 +1386,7 @@ function CoreProxyEditor({
         </div>
 
         <div className="settings-form-grid three">
-          <label className="inline-check proxy-monitor-auto-toggle">
+          <label className="sequence-toggle proxy-monitor-auto-toggle">
             <input
               type="checkbox"
               checked={config.monitor.auto_disable_enabled}
@@ -1367,7 +1395,7 @@ function CoreProxyEditor({
                 monitor: { ...config.monitor, auto_disable_enabled: event.target.checked },
               })}
             />
-            启用自动熔断禁用
+            <span>启用自动熔断禁用</span>
           </label>
           <DecimalField
             label="健康率触发阈值（%）"
@@ -1429,7 +1457,7 @@ function CoreProxyEditor({
 
       <SettingCard title="DDNS 公网 IP 同步">
         <div className="settings-form-grid three">
-          <label className="inline-check">
+          <label className="sequence-toggle">
             <input
               type="checkbox"
               checked={config.ddns.enabled}
@@ -1438,7 +1466,7 @@ function CoreProxyEditor({
                 ddns: { ...config.ddns, enabled: event.target.checked },
               })}
             />
-            启用 DDNS 同步
+            <span>启用 DDNS 同步</span>
           </label>
           <DecimalField
             label="同步周期（秒）"

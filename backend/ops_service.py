@@ -18,10 +18,12 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, model_
 from starlette.websockets import WebSocketDisconnect
 
 from ldplayer2_core.android_sdk import AndroidSDK, ArtifactError
-from ldplayer2_core.identity import node_key, validate_core_id
-from ldplayer2_core.config import parse_performance_mode
+from ldplayer2_core.identity import NodeKey, node_key, validate_core_id
+from ldplayer2_core.config import _ANDROID_PACKAGE_RE, parse_performance_mode
 from ldplayer2_core.disk_maintenance import DISK_JOBS, DISK_OPTIONS, DISK_TYPES, UNSAFE_DISK, window_open
 from ldplayer2_core.logger import log
+from ldplayer2_core.login_templates import (LoginTemplateError, LoginTemplateStore, validate_template_id,
+                                            validate_template_for_unattended_relogin)
 from ldplayer2_core.operation_records import GateBudget
 from ldplayer2_core.ops_executor import KIND_MODES
 from ldplayer2_core.ops_kit import supports_disk_transactions
@@ -30,6 +32,9 @@ from ldplayer2_core.script_config import ScriptConfigError, resolve_script_ui_sc
 from ldplayer2_core.task_center import MaintenanceConflict
 
 from .artifacts import ArtifactLibrary
+from .login_credentials import LoginCredentialVault, mask_username
+from .login_vault import LoginVaultError, LoginVaultStore
+from .login_vault import _credential as normalize_vault_credential
 from .ops_store import TERMINAL, OpsStore
 
 
@@ -50,10 +55,15 @@ _BUSINESS_PARAMS = {"performance_mode_switch": {"target_enabled", "options", "ta
                     "host_adblock": {"action"}, "artifact_prefetch": _ARTIFACT_KEYS,
                     "vm_clone_batch": {"template_node_id", "nodes", "auto_enroll_config_guard",
                                        "auto_register_nodes", "auto_push_script_config",
-                                       "config_file", "artifact_id", "ui_sha256", "push_concurrency"},
+                                       "config_file", "artifact_id", "ui_sha256", "push_concurrency",
+                                       "auto_login_template_id", "auto_login_credential_session_id",
+                                       "auto_login_concurrency", "save_credentials_to_vault",
+                                       "auto_relogin_enabled", "vault_template_id"},
                     "vm_remove": {"node_ids", "auto_unregister_nodes"},
                     "executor_config_push": {"config_file", "values", "mode", "merge_ids", "artifact_id",
                                              "ui_sha256", "concurrency"},
+                    "account_login": {"template_id", "credential_session_id", "concurrency", "game_package_override",
+                                      "use_saved_credential", "save_credentials_to_vault"},
                     **{kind: {"artifact_id", "sha256"} | options for kind, options in _DISTRIBUTION_OPTIONS.items()}}
 _FEATURES = {"guest_trim": "guest_trim", "host_adblock": "host_adblock",
              "performance_mode_switch": "runtime_vulkan"}
@@ -101,7 +111,7 @@ class OpsRequest(BaseModel):
                   "performance_mode_switch", "guest_trim", "host_adblock",
                   "vm_clone_batch", "vm_remove",
                   "artifact_prefetch", "apk_install", "executor_script_push",
-                  "executor_config_push",
+                  "executor_config_push", "account_login",
                   "disk_audit", "disk_compact", "disk_backup_cleanup"]
     core_ids: list[str] | None = Field(default=None, min_length=1, max_length=200)
     targets: list[OpsTarget] | None = Field(default=None, min_length=1, max_length=2000)
@@ -136,6 +146,8 @@ class OpsRequest(BaseModel):
             self.params = validated.model_dump(mode="json", exclude_none=True)
             return self
         allowed = _BUSINESS_PARAMS.get(self.kind, set()) | ({"maintenance_concurrency"} if mode == "node_online" else set())
+        if self.kind == "executor_config_push":
+            allowed |= {"script_ui"}
         if self.kind in _DISTRIBUTION_OPTIONS:
             allowed |= {"concurrency"}
             if "concurrency" in params and "maintenance_concurrency" in params:
@@ -199,7 +211,8 @@ class OpsRequest(BaseModel):
                             or any(not isinstance(k, str) or not k or isinstance(v, (dict, list, bool)) or v is None
                                    for k, v in sui.items())):
                         raise ValueError(f"第 {idx + 1} 项 script_ui 格式无效")
-            for bkey in ("auto_enroll_config_guard", "auto_register_nodes", "auto_push_script_config"):
+            for bkey in ("auto_enroll_config_guard", "auto_register_nodes", "auto_push_script_config",
+                         "save_credentials_to_vault", "auto_relogin_enabled"):
                 if bkey in params and type(params[bkey]) is not bool:
                     raise ValueError(f"{bkey} 必须为布尔值")
             push_conc = params.get("push_concurrency", 4)
@@ -207,6 +220,56 @@ class OpsRequest(BaseModel):
                 raise ValueError("push_concurrency 必须为 1–12 的整数")
             if "config_file" in params and params["config_file"] is not None:
                 validate_config_filename(params["config_file"])
+            seen_profile_indices: set[int] = set()
+            for idx, item in enumerate(nodes_spec):
+                if "profile_index" in item and item["profile_index"] is not None:
+                    pidx = item["profile_index"]
+                    if type(pidx) is not int or not 0 <= pidx <= 999 or pidx in seen_profile_indices:
+                        raise ValueError(f"第 {idx + 1} 项 profile_index 无效或重复")
+                    seen_profile_indices.add(pidx)
+            save_to_vault = params.get("save_credentials_to_vault", False)
+            vault_template_id = params.get("vault_template_id")
+            if vault_template_id is not None:
+                validate_template_id(vault_template_id)
+            if params.get("auto_relogin_enabled") and (not save_to_vault
+                    or not (vault_template_id or params.get("auto_login_template_id"))):
+                raise ValueError("克隆后开启自动重登须保存账号密码并指定登号模板")
+            if params.get("auto_login_template_id") is not None:
+                validate_template_id(str(params["auto_login_template_id"]))
+                if params.get("auto_register_nodes", True) is not True:
+                    raise ValueError("启用克隆后自动登号必须同时开启自动登记 LDP 节点")
+                login_conc = params.get("auto_login_concurrency", 1)
+                if type(login_conc) is not int or not 1 <= login_conc <= 4:
+                    raise ValueError("auto_login_concurrency 必须为 1–4 的整数")
+            csid = params.get("auto_login_credential_session_id")
+            if save_to_vault or params.get("auto_login_template_id") is not None:
+                if not isinstance(csid, str) or not re.fullmatch(r"[a-f0-9]{32}", csid):
+                    raise ValueError("克隆后自动登号或保存凭据须提供有效的内存凭据会话 ID")
+            elif csid is not None or vault_template_id is not None:
+                raise ValueError("未开启克隆后自动登号或保存凭据")
+        elif self.kind == "account_login":
+            if "concurrency" in params and "maintenance_concurrency" in params:
+                raise ValueError("并发参数只接受 concurrency 或 maintenance_concurrency 之一")
+            if "password" in params:
+                raise ValueError("自动登号任务禁止在任务参数中直接传递明文密码")
+            validate_template_id(str(params.get("template_id") or ""))
+            csid = params.get("credential_session_id")
+            saved = params.get("use_saved_credential", False)
+            save_to_vault = params.get("save_credentials_to_vault", False)
+            if type(saved) is not bool or type(save_to_vault) is not bool:
+                raise ValueError("凭据来源和保存开关必须为布尔值")
+            if saved:
+                if csid is not None or save_to_vault:
+                    raise ValueError("使用已保存凭据时不能同时指定内存会话或重复保存")
+            elif not isinstance(csid, str) or not re.fullmatch(r"[a-f0-9]{32}", csid):
+                raise ValueError("自动登号任务必须提供有效的内存凭据会话 ID 或使用已保存凭据")
+            conc = params.get("concurrency", params.get("maintenance_concurrency", 1))
+            if type(conc) is not int or not 1 <= conc <= 4:
+                raise ValueError("自动登号并发数必须为 1–4 的整数")
+            pkg_override = params.get("game_package_override")
+            if pkg_override is not None:
+                if not isinstance(pkg_override, str) or not pkg_override.strip() or not _ANDROID_PACKAGE_RE.fullmatch(pkg_override.strip()):
+                    raise ValueError("game_package_override 必须是合法的 Android 包名")
         elif self.kind == "vm_remove":
             if len(self.core_ids or ()) != 1:
                 raise ValueError("虚拟机删除每次请求必须指定一个 Core")
@@ -245,6 +308,8 @@ class OpsRequest(BaseModel):
             if "artifact_id" in params and params["artifact_id"] is not None:
                 if not isinstance(params["artifact_id"], str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", params["artifact_id"]):
                     raise ValueError("artifact_id 无效")
+            if "script_ui" in params and not isinstance(params["script_ui"], dict):
+                raise ValueError("script_ui 必须为对象")
         elif self.kind == "artifact_prefetch" or self.kind in _DISTRIBUTION_OPTIONS:
             if any(not isinstance(params.get(key), str) or not re.fullmatch(pattern, params[key])
                    for key, pattern in (("artifact_id", r"[A-Za-z0-9_-]{1,128}"), ("sha256", r"[0-9a-f]{64}"))):
@@ -271,6 +336,10 @@ class OpsService:
                  commit_runtime_mode=None, register_cloned_nodes=None, unregister_removed_nodes=None):
         self.store, self.registry, self.task_center, self.record_event = store, registry, task_center, record_event
         self.artifacts = ArtifactLibrary(store)
+        self.login_templates = LoginTemplateStore(store.path.parent / "login_templates")
+        self.login_credentials = LoginCredentialVault()
+        self.login_vault = LoginVaultStore(store.path.parent / "login_vault.enc")
+        self._account_login_evidence: dict[tuple[str, int], tuple[int, frozenset[str]]] = {}
         self.admission = task_center.admission
         self.commit_runtime_mode = commit_runtime_mode
         self.register_cloned_nodes = register_cloned_nodes
@@ -290,6 +359,8 @@ class OpsService:
         self.toolkit_probes = {}
         self._disk_snapshots = {}
         self._schedule_blocked = {}
+        self._pending_post_config_logins: dict[str, dict] = {}
+        self._notified_manual_items: set[tuple[str, int, int]] = set()
 
     def restore(self):
         self.admission.changed = asyncio.Event()
@@ -526,6 +597,54 @@ class OpsService:
                 tpl_id = int(body.params.get("template_node_id", 0))
                 if tpl_id not in set(observed["node_ids"]):
                     conflicts.append({"core_id": core_id, "code": "unknown_template_node", "node_id": tpl_id})
+                if login_tpl_id := body.params.get("auto_login_template_id"):
+                    if not self._supports(conn, "account_login") or conn.capabilities.get("ops_manual_decision") is not True:
+                        conflicts.append({"core_id": core_id, "code": "core_offline_or_unsupported"})
+                    try:
+                        self.login_templates.build_execution_bundle(str(login_tpl_id))
+                    except LoginTemplateError as error:
+                        conflicts.append({"core_id": core_id, "code": error.code, "detail": error.message})
+                if body.params.get("save_credentials_to_vault"):
+                    if self.login_vault.vault_error:
+                        conflicts.append({"core_id": core_id, "code": "login_vault_unavailable"})
+                    vault_template = body.params.get("vault_template_id") or login_tpl_id
+                    if vault_template:
+                        try:
+                            template = self.login_templates.get_template(vault_template)
+                            if template is None:
+                                raise LoginTemplateError("template_not_found", "找不到登号模板", 404)
+                            if body.params.get("auto_relogin_enabled"):
+                                validate_template_for_unattended_relogin(template)
+                        except LoginTemplateError as error:
+                            conflicts.append({"core_id": core_id, "code": error.code, "detail": error.message})
+                if login_tpl_id or body.params.get("save_credentials_to_vault"):
+                    csid = str(body.params.get("auto_login_credential_session_id") or "")
+                    expected_indices = [
+                        int(node["profile_index"]) if type(node.get("profile_index")) is int else idx
+                        for idx, node in enumerate(body.params.get("nodes") or ())
+                    ]
+                    if not self.login_credentials.has_any_profile(csid, expected_indices):
+                        conflicts.append({"core_id": core_id, "code": "credential_session_missing_or_expired"})
+            if body.kind == "account_login":
+                if conn.capabilities.get("ops_manual_decision") is not True:
+                    conflicts.append({"core_id": core_id, "code": "core_offline_or_unsupported"})
+                try:
+                    self.login_templates.build_execution_bundle(str(body.params["template_id"]))
+                except LoginTemplateError as error:
+                    conflicts.append({"core_id": core_id, "code": error.code, "detail": error.message})
+                try:
+                    missing_creds = [key for key in keys if self._account_credential(body.params, key) is None]
+                    if body.params.get("save_credentials_to_vault") and self.login_vault.vault_error:
+                        conflicts.append({"core_id": core_id, "code": "login_vault_unavailable"})
+                except LoginVaultError as error:
+                    conflicts.append({"core_id": core_id, "code": error.code})
+                    missing_creds = []
+                if missing_creds:
+                    conflicts.append({
+                        "core_id": core_id,
+                        "code": self._missing_credential_code(body.params),
+                        "detail": f"以下节点缺少有效凭据：{', '.join(missing_creds[:5])}",
+                    })
             if body.kind == "vm_remove":
                 observed_ids = set(observed["node_ids"])
                 remove_ids = [int(nid) for nid in body.params.get("node_ids", ())]
@@ -585,6 +704,8 @@ class OpsService:
     async def submit(self, body: OpsRequest) -> dict:
         if body.kind in _DISK_KINDS:
             return await self._submit_disk(body)
+        if self.login_vault.vault_error and (body.params.get("use_saved_credential") or body.params.get("save_credentials_to_vault")):
+            raise LoginVaultError("login_vault_unavailable", "节点凭据库不可用", 503)
         preview = await self.preview(body)
         if not preview["ok"]:
             raise HTTPException(409, preview)
@@ -731,7 +852,7 @@ class OpsService:
                         "name": str(item.get("name") or f"节点 {idx + 1}").strip()[:60],
                         "plan_id": item.get("plan_id") or None,
                         "automation_enabled": bool(item.get("automation_enabled", False)),
-                        "profile_index": idx,
+                        "profile_index": int(item["profile_index"]) if type(item.get("profile_index")) is int else idx,
                         **({"script_ui": {str(k): str(v) for k, v in item["script_ui"].items()}}
                            if isinstance(item.get("script_ui"), dict) and item["script_ui"] else {}),
                     }
@@ -743,12 +864,39 @@ class OpsService:
                 "node_ids": [int(nid) for nid in params["node_ids"]],
                 "auto_unregister_nodes": bool(params.get("auto_unregister_nodes", True)),
             }
+        elif kind == "account_login":
+            try:
+                bundle = self.login_templates.build_execution_bundle(str(params["template_id"]))
+            except LoginTemplateError as error:
+                raise HTTPException(error.status_code, error.message) from error
+            tpl = bundle["template"]
+            csid = params.get("credential_session_id")
+            all_keys = [key for key_list in targets.values() for key in key_list]
+            hints = {}
+            for key in all_keys:
+                hint = self._account_credential(params, key)
+                if hint is None:
+                    raise HTTPException(409, {"code": self._missing_credential_code(params), "message": "登号凭据不存在或已过期"})
+                hints[key] = hint
+            params = {
+                "template_id": tpl["id"],
+                "template_name": tpl["name"],
+                **({"credential_session_id": csid} if csid else {"use_saved_credential": True}),
+                **({"save_credentials_to_vault": True} if params.get("save_credentials_to_vault") else {}),
+                "concurrency": int(params.get("concurrency", params.get("maintenance_concurrency", 1))),
+                "username_hints": hints,
+                **({"game_package_override": str(params["game_package_override"]).strip()}
+                   if params.get("game_package_override") else {}),
+            }
         elif kind == "executor_config_push":
             try:
                 schema = resolve_script_ui_schema(self.artifacts, artifact_id=params.get("artifact_id"))
+                config_file = validate_config_filename(params.get("config_file") or schema["config_file"])
             except ScriptConfigError as error:
                 raise HTTPException(error.status_code, error.message) from error
-            config_file = validate_config_filename(params.get("config_file") or schema["config_file"])
+            requested_digests = (params.get("ui_sha256"), params.get("script_ui", {}).get("ui_sha256"))
+            if any(digest is not None and digest != schema["ui_sha256"] for digest in requested_digests):
+                raise HTTPException(409, "脚本配置界面校验值（ui_sha256）与所选物料不一致，请重新加载配置后提交")
             minimal_controls = [
                 {
                     "id": item["id"],
@@ -758,18 +906,17 @@ class OpsService:
                 }
                 for item in schema["controls"]
             ]
-            first_core = next(iter(targets))
-            core_cfg = next((row for row in self.registry.config.cores if row.id == first_core), None)
-            executor_pkg = (
-                (core_cfg.ops.boot_flow.executor_package if core_cfg is not None else "") or "com.xxexecutor.app"
-            ).strip() or "com.xxexecutor.app"
+            configured_packages = {core.id: core.ops.boot_flow.executor_package for core in self.registry.config.cores
+                                   if core.id in targets}
+            packages = {core_id: {"executor_package": (configured_packages.get(core_id) or "").strip() or "com.xxexecutor.app"}
+                        for core_id in targets}
             params = {
-                **params,
+                **{key: value for key, value in params.items() if key not in {"script_ui", "by_core", "executor_package"}},
                 "config_file": config_file,
                 "mode": params.get("mode", "replace"),
                 "ui_sha256": schema["ui_sha256"],
                 "controls": minimal_controls,
-                "executor_package": executor_pkg,
+                **(next(iter(packages.values())) if len(packages) == 1 else {"by_core": packages}),
                 "values": {str(k): str(v) for k, v in params["values"].items()},
             }
         if mode != "slotless" or kind == "disk_backup_cleanup":
@@ -784,6 +931,22 @@ class OpsService:
                 if disk_overlap or (mode != "slotless" and other["mode"] != "slotless" and (
                         mode == "host_exclusive" or other["mode"] == "host_exclusive" or other["target_key"] in keys)):
                     raise HTTPException(409, "maintenance target overlaps an active job")
+        credentials_to_save = []
+        if kind == "account_login" and params.get("save_credentials_to_vault"):
+            if self.login_vault.vault_error:
+                raise LoginVaultError("login_vault_unavailable", "节点凭据库不可用", 503)
+            for key in all_keys:
+                target = NodeKey.parse(key)
+                credential = self.login_credentials.get_for_dispatch(csid, key)
+                if credential is None:
+                    raise HTTPException(409, "内存登录凭据已过期")
+                credentials_to_save.append((target, normalize_vault_credential(**credential)))
+            if any((self.login_vault.get_node_summary(target.core_id, target.node_id) or {}).get("auto_relogin_enabled")
+                   for target, _ in credentials_to_save):
+                try:
+                    validate_template_for_unattended_relogin(tpl)
+                except LoginTemplateError as error:
+                    raise HTTPException(error.status_code, error.message) from error
         try:
             result = self.store.create(kind, mode, targets, params,
                                        source="schedule" if cycle else "manual", schedule_cycle_key=cycle)
@@ -792,9 +955,49 @@ class OpsService:
             if last and last["schedule_cycle_key"] == cycle:
                 return {"batch_group_id": last["batch_group_id"], "jobs": [last]}
             raise
+        try:
+            for target, credential in credentials_to_save:
+                self.login_vault.upsert_node(target.core_id, target.node_id, **credential, login_template_id=tpl["id"])
+        except LoginVaultError:
+            for created_job in result["jobs"]:
+                self.store.request_cancel(created_job["id"])
+            self.admission.changed.set()
+            raise
+        for target, _ in credentials_to_save:
+            self._clear_relogin_backoff(target.core_id, target.node_id)
         self._sync_intercepts(self.store.pending())
         self.admission.changed.set()
+        if kind == "account_login":
+            if isinstance(csid, str):
+                self.login_credentials.extend_ttl(csid, int(tpl.get("manual_timeout_seconds") or 900) + 1800)
+                for created_job in result.get("jobs", []):
+                    self.login_credentials.bind_job(csid, created_job["id"])
         return result
+
+    @staticmethod
+    def _missing_credential_code(params: dict) -> str:
+        return "saved_credential_missing" if params.get("use_saved_credential") else "credential_session_missing_or_expired"
+
+    def _account_credential(self, params: dict, key: str, *, dispatch: bool = False):
+        target = NodeKey.parse(key)
+        if params.get("use_saved_credential") and dispatch:
+            return self.login_vault.get_plaintext_for_internal(target.core_id, target.node_id)
+        summary = None if self.login_vault.vault_error and not params.get("use_saved_credential") else (
+            self.login_vault.get_node_summary(target.core_id, target.node_id)
+        )
+        if params.get("use_saved_credential"):
+            return summary["username_hint"] if summary and summary["has_credential"] else None
+        credential = self.login_credentials.get_for_dispatch(params["credential_session_id"], key)
+        if credential is None:
+            return None
+        if dispatch:
+            return credential, summary["credential_version"] if summary else 0
+        return mask_username(credential["username"])
+
+    def _clear_relogin_backoff(self, core_id: str, node_id: int) -> None:
+        if clear := getattr(self.task_center, "clear_boot_relogin_backoff", None):
+            clear(core_id, node_id)
+            self.task_center.request_replan("login vault changed")
 
     def get(self, job_id):
         result = self.store.get(job_id)
@@ -848,6 +1051,13 @@ class OpsService:
                     "auto_unregister_nodes": bool(params.get("auto_unregister_nodes", True)),
                 },
             ))
+        if job["kind"] == "account_login":
+            retry_params = {k: v for k, v in params.items() if k in _BUSINESS_PARAMS["account_login"]}
+            return await self.submit(OpsRequest(
+                kind="account_login",
+                targets=[OpsTarget(core_id=job["core_id"], node_id=int(k.rsplit(":", 1)[1])) for k in keys],
+                params=retry_params,
+            ))
         if job["kind"] == "vm_clone_batch":
             already_created = {
                 int(row["profile_index"])
@@ -856,9 +1066,9 @@ class OpsService:
                 if isinstance(row, dict) and type(row.get("profile_index")) is int
             }
             remaining_nodes = [
-                {k: v for k, v in node.items() if k != "profile_index"}
+                dict(node)
                 for idx, node in enumerate(params.get("nodes") or ())
-                if idx not in already_created
+                if (int(node["profile_index"]) if type(node.get("profile_index")) is int else idx) not in already_created
             ]
             if not remaining_nodes:
                 raise HTTPException(409, "所有目标虚拟机均已克隆完成，无需重试")
@@ -996,6 +1206,49 @@ class OpsService:
             await self._finalize_vm_clone_batch(conn.core_id, job, item)
         if changed and job["kind"] == "vm_remove" and item["state"] in TERMINAL:
             await self._finalize_vm_remove(conn.core_id, job, item)
+        if changed and job["kind"] == "executor_config_push" and job.get("finished_at"):
+            await self._maybe_enqueue_post_config_login(job["id"])
+        if job["kind"] == "account_login":
+            if item["state"] == "running" and item.get("phase") == "waiting_manual":
+                marker = (item["id"], item["attempt"], item["last_seq"])
+                if marker not in self._notified_manual_items:
+                    self._notified_manual_items.add(marker)
+                    detail = item.get("result") if isinstance(item.get("result"), dict) else {}
+                    prompt = str(detail.get("manual_prompt") or "自动登号需要人工通过直播窗接管处理")
+                    self.record_event(
+                        category="ops",
+                        action="account_login_waiting_manual",
+                        core_id=conn.core_id,
+                        severity="warning",
+                        message=f"节点 {item['target_key']} 自动登号等待人工接管：{prompt}",
+                        payload={
+                            "job_id": job["id"],
+                            "item_id": item["id"],
+                            "target_key": item["target_key"],
+                            "template_id": detail.get("template_id"),
+                            "step_name": detail.get("step_name"),
+                            "matched_guard": detail.get("matched_guard"),
+                        },
+                    )
+            elif item["state"] in TERMINAL:
+                evidence = self._account_login_evidence.pop((item["id"], item["attempt"]), None)
+                detail = item.get("result") or {}
+                if (changed and item["state"] == "succeeded" and detail.get("ok") is True
+                        and evidence is not None and not self.login_vault.vault_error
+                        and (detail.get("marked_manual_success") is True or any(
+                            step.get("status") == "done" and step.get("step_id") in evidence[1]
+                            for step in detail.get("completed_steps", ()) if isinstance(step, dict)))):
+                    target = NodeKey.parse(item["target_key"])
+                    try:
+                        if self.login_vault.record_manual_login_succeeded(
+                            target.core_id, target.node_id, expected_credential_version=evidence[0],
+                        ):
+                            self._clear_relogin_backoff(target.core_id, target.node_id)
+                    except LoginVaultError as error:
+                        self._record_vault_job_error(conn.core_id, target.node_id, job["id"], error)
+                csid = (job.get("params") or {}).get("credential_session_id")
+                if isinstance(csid, str) and csid:
+                    self.login_credentials.consume_target(csid, item["target_key"])
         if changed or item["id"] in self._claimed and item["state"] in TERMINAL:
             self._after_item(job, item, audit=changed)
         try:
@@ -1017,6 +1270,36 @@ class OpsService:
         if not isinstance(created, list) or not created:
             return
         params = job.get("params") or {}
+        session_id = params.get("auto_login_credential_session_id")
+        for row in created:
+            node_id = row.get("node_id")
+            if type(node_id) is not int:
+                continue
+            profile_index = row.get("profile_index")
+            credential = None
+            if params.get("save_credentials_to_vault") and type(profile_index) is int:
+                credential = self.login_credentials.get_for_profile(session_id, profile_index)
+                if credential is None:
+                    self.record_event(
+                        category="ops",
+                        action="vm_clone_vault_credential_missing",
+                        core_id=core_id,
+                        node_id=node_id,
+                        severity="warning",
+                        message=f"克隆新节点 {core_id}:{node_id} 时临时凭据会话已过期或缺失，未保存到加密凭据库，请在节点详情手动录入",
+                        payload={"job_id": job["id"], "node_id": node_id, "profile_index": profile_index},
+                    )
+            try:
+                self.login_vault.delete_node(core_id, node_id)
+                if credential is not None:
+                    self.login_vault.upsert_node(
+                        core_id, node_id, **credential,
+                        login_template_id=params.get("vault_template_id") or params.get("auto_login_template_id"),
+                        auto_relogin_enabled=params.get("auto_relogin_enabled", False),
+                    )
+                self._clear_relogin_backoff(core_id, node_id)
+            except LoginVaultError as error:
+                self._record_vault_job_error(core_id, node_id, job["id"], error)
         registered_ids: list[int] = []
         if params.get("auto_register_nodes", True) and self.register_cloned_nodes is not None:
             try:
@@ -1032,20 +1315,30 @@ class OpsService:
                     payload={"job_id": job["id"], "created": [row.get("node_id") for row in created]},
                 )
         queued_push_jobs: list[str] = []
+        config_push_required_keys: set[str] = set()
+        config_push_enqueue_failed_keys: set[str] = set()
         if params.get("auto_push_script_config", True):
             nodes_spec = params.get("nodes") or []
+            nodes_by_profile_idx = {
+                (int(node["profile_index"]) if type(node.get("profile_index")) is int else idx): node
+                for idx, node in enumerate(nodes_spec)
+                if isinstance(node, dict)
+            }
             grouped: dict[str, tuple[dict[str, str], list[str]]] = {}
             for row in created:
                 idx = row.get("profile_index")
                 node_id = row.get("node_id")
-                if type(node_id) is not int or type(idx) is not int or not 0 <= idx < len(nodes_spec):
+                spec_entry = nodes_by_profile_idx.get(idx) if type(idx) is int else None
+                if type(node_id) is not int or spec_entry is None:
                     continue
-                sui = nodes_spec[idx].get("script_ui")
+                sui = spec_entry.get("script_ui")
                 if not isinstance(sui, dict) or not sui:
                     continue
+                tkey = node_key(core_id, node_id)
+                config_push_required_keys.add(tkey)
                 sig = json.dumps(sui, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
                 bucket = grouped.setdefault(sig, (sui, []))
-                bucket[1].append(node_key(core_id, node_id))
+                bucket[1].append(tkey)
             push_conc = int(params.get("push_concurrency", 4))
             for sui, target_keys in grouped.values():
                 try:
@@ -1053,10 +1346,12 @@ class OpsService:
                         "executor_config_push",
                         {core_id: target_keys},
                         {
-                            "values": sui,
+                            "values": {key: value for key, value in sui.items() if key != "ui_sha256"},
                             "mode": "replace",
                             **({"config_file": params["config_file"]} if params.get("config_file") else {}),
                             **({"artifact_id": params["artifact_id"]} if params.get("artifact_id") else {}),
+                            **({"ui_sha256": params["ui_sha256"]} if "ui_sha256" in params else {}),
+                            **({"script_ui": {"ui_sha256": sui["ui_sha256"]}} if "ui_sha256" in sui else {}),
                             "concurrency": min(push_conc, len(target_keys)),
                         },
                     )
@@ -1065,18 +1360,180 @@ class OpsService:
                             queued_push_jobs.append(str(pushed["id"]))
                 except Exception as error:
                     log.warning("克隆后自动入队脚本配置推送失败（{}）：{}", core_id, error)
+                    config_push_enqueue_failed_keys.update(target_keys)
+        queued_login_jobs: list[str] = []
+        login_tpl_id = params.get("auto_login_template_id")
+        login_csid = params.get("auto_login_credential_session_id")
+        if isinstance(login_tpl_id, str) and login_tpl_id and isinstance(login_csid, str) and login_csid:
+            registered_key_set = {node_key(core_id, int(nid)) for nid in registered_ids}
+            rebound_keys = self.login_credentials.rebind_cloned_targets(login_csid, core_id, created)
+            eligible_keys: list[str] = []
+            for k in rebound_keys:
+                if k not in registered_key_set or k in config_push_enqueue_failed_keys:
+                    self.login_credentials.consume_target(login_csid, k)
+                else:
+                    eligible_keys.append(k)
+            if eligible_keys:
+                login_conc = max(1, min(4, int(params.get("auto_login_concurrency", 1))))
+                wait_for_config = [k for k in eligible_keys if k in config_push_required_keys]
+                direct_keys = [k for k in eligible_keys if k not in config_push_required_keys]
+                if queued_push_jobs and wait_for_config:
+                    # Wait for config push jobs to finish to avoid node_online maintenance overlap
+                    # and only proceed for nodes whose config push actually succeeded.
+                    plan = {
+                        "core_id": core_id,
+                        "target_keys": eligible_keys,
+                        "config_required_keys": set(wait_for_config),
+                        "config_succeeded_keys": set(),
+                        "template_id": login_tpl_id,
+                        "credential_session_id": login_csid,
+                        "concurrency": min(login_conc, len(eligible_keys)),
+                        "remaining_config_jobs": set(queued_push_jobs),
+                    }
+                    for push_job_id in queued_push_jobs:
+                        self._pending_post_config_logins[push_job_id] = plan
+                elif direct_keys:
+                    try:
+                        enqueued_login = self.enqueue(
+                            "account_login",
+                            {core_id: direct_keys},
+                            {
+                                "template_id": login_tpl_id,
+                                "credential_session_id": login_csid,
+                                "concurrency": min(login_conc, len(direct_keys)),
+                            },
+                        )
+                        for login_job in enqueued_login.get("jobs", []):
+                            if isinstance(login_job, dict) and login_job.get("id"):
+                                queued_login_jobs.append(str(login_job["id"]))
+                    except Exception as error:
+                        log.warning("克隆后自动入队登号任务失败（{}）：{}", core_id, error)
+                        for k in direct_keys:
+                            self.login_credentials.consume_target(login_csid, k)
         self.record_event(
             category="ops",
             action="vm_clone_provisioned",
             core_id=core_id,
-            message=f"从模板机克隆 {len(created)} 台实例，自动登记 {len(registered_ids)} 台，自动入队配置推送 {len(queued_push_jobs)} 批",
+            message=(
+                f"从模板机克隆 {len(created)} 台实例，自动登记 {len(registered_ids)} 台，"
+                f"自动入队配置推送 {len(queued_push_jobs)} 批"
+                + (f"，自动入队登号 {len(queued_login_jobs)} 批" if queued_login_jobs else "")
+            ),
             payload={
                 "job_id": job["id"],
                 "created_node_ids": [row.get("node_id") for row in created],
                 "registered_node_ids": registered_ids,
                 "config_push_job_ids": queued_push_jobs,
+                "login_job_ids": queued_login_jobs,
             },
         )
+
+    async def _maybe_enqueue_post_config_login(self, config_job_id: str) -> None:
+        plan = self._pending_post_config_logins.pop(config_job_id, None)
+        if plan is None:
+            return
+        cfg_job = self.store.get(config_job_id)
+        if cfg_job is not None:
+            for item in cfg_job.get("items") or ():
+                if item.get("state") == "succeeded":
+                    plan["config_succeeded_keys"].add(item["target_key"])
+        remaining: set[str] = plan["remaining_config_jobs"]
+        remaining.discard(config_job_id)
+        if remaining:
+            return
+        core_id = plan["core_id"]
+        csid = plan["credential_session_id"]
+        required_cfg: set[str] = plan.get("config_required_keys") or set()
+        succeeded_cfg: set[str] = plan.get("config_succeeded_keys") or set()
+        target_keys: list[str] = []
+        skipped_keys: list[str] = []
+        for k in plan["target_keys"]:
+            if k in required_cfg and k not in succeeded_cfg:
+                skipped_keys.append(k)
+                self.login_credentials.consume_target(csid, k)
+            elif self.login_credentials.has_target(csid, k):
+                target_keys.append(k)
+        if skipped_keys:
+            self.record_event(
+                category="ops",
+                action="vm_clone_login_skipped_config_failed",
+                core_id=core_id,
+                severity="warning",
+                message=f"部分节点脚本配置写入未成功，已跳过其自动登号并清理内存凭据（{len(skipped_keys)} 台）",
+                payload={"skipped_target_keys": skipped_keys, "template_id": plan["template_id"]},
+            )
+        if not target_keys:
+            return
+        try:
+            enqueued = self.enqueue(
+                "account_login",
+                {core_id: target_keys},
+                {
+                    "template_id": plan["template_id"],
+                    "credential_session_id": csid,
+                    "concurrency": min(int(plan["concurrency"]), len(target_keys)),
+                },
+            )
+            login_ids = [str(j["id"]) for j in enqueued.get("jobs", []) if isinstance(j, dict) and j.get("id")]
+            self.record_event(
+                category="ops",
+                action="vm_clone_login_enqueued",
+                core_id=core_id,
+                message=f"脚本配置写入完成，已自动入队 {len(target_keys)} 台节点的自动登号任务",
+                payload={"login_job_ids": login_ids, "target_keys": target_keys, "template_id": plan["template_id"]},
+            )
+        except Exception as error:
+            log.warning("配置推送完成后自动续接登号任务失败（{}）：{}", core_id, error)
+            for k in target_keys:
+                self.login_credentials.consume_target(csid, k)
+
+    def has_waiting_manual_login(self, core_id: str, node_id: int) -> bool:
+        target = node_key(core_id, node_id)
+        for item in self.store.pending():
+            if (
+                item["core_id"] == core_id
+                and item["kind"] == "account_login"
+                and item["target_key"] == target
+                and item["state"] == "running"
+                and item.get("phase") == "waiting_manual"
+            ):
+                return True
+        return False
+
+    async def send_manual_decision(self, job_id: str, item_id: str, action: str) -> dict:
+        if action not in {"resume", "mark_succeeded", "cancel"}:
+            raise HTTPException(422, "无效的人工接管指令")
+        job = self.get(job_id)
+        if job["kind"] != "account_login":
+            raise HTTPException(409, "仅自动登号任务支持人工接管指令")
+        item = next((i for i in job["items"] if i["id"] == item_id), None)
+        if item is None:
+            raise HTTPException(404, "找不到对应的任务项")
+        if item["state"] != "running" or item.get("phase") != "waiting_manual":
+            raise HTTPException(409, "当前任务项未处于等待人工接管状态")
+        conn = self._connection(job["core_id"])
+        if conn is None or conn.capabilities.get("ops_manual_decision") is not True:
+            raise HTTPException(503, "Core 未在线或不支持人工接管指令")
+        try:
+            result = await self.registry.request(
+                job["core_id"],
+                "ops_manual_decision",
+                {"job_id": job_id, "item_id": item_id, "action": action},
+                timeout=10,
+                expected_connection=conn,
+            )
+        except _RPC_ERRORS as error:
+            raise HTTPException(503, f"下发人工接管指令失败：{error}") from error
+        if not isinstance(result, dict) or result.get("accepted") is not True:
+            raise HTTPException(409, (result.get("error") if isinstance(result, dict) else None) or "Core 拒绝了人工接管指令")
+        self.record_event(
+            category="ops",
+            action="account_login_manual_decision",
+            core_id=job["core_id"],
+            message=f"人工接管指令已下发（{item['target_key']} → {action}）",
+            payload={"job_id": job_id, "item_id": item_id, "target_key": item["target_key"], "action": action},
+        )
+        return {"ok": True, "job_id": job_id, "item_id": item_id, "action": action}
 
     async def _finalize_vm_remove(self, core_id: str, job: dict, item: dict) -> None:
         result = item.get("result")
@@ -1088,6 +1545,12 @@ class OpsService:
         removed_ids = [int(row["node_id"]) for row in removed if type(row.get("node_id")) is int]
         if not removed_ids:
             return
+        for node_id in removed_ids:
+            try:
+                self.login_vault.delete_node(core_id, node_id)
+                self._clear_relogin_backoff(core_id, node_id)
+            except LoginVaultError as error:
+                self._record_vault_job_error(core_id, node_id, job["id"], error)
         params = job.get("params") or {}
         unregistered_ids: list[int] = []
         if params.get("auto_unregister_nodes", True) and self.unregister_removed_nodes is not None:
@@ -1118,6 +1581,11 @@ class OpsService:
     @staticmethod
     def _supports_event(conn):
         return conn.capabilities.get("ops_v1") is True and not conn.capabilities.get("test_mode")
+
+    def _record_vault_job_error(self, core_id: str, node_id: int, job_id: str, error: LoginVaultError) -> None:
+        self.record_event(category="ops", action="login_vault_job_update_failed", core_id=core_id,
+                          severity="warning", message="运维任务无法更新节点凭据库",
+                          payload={"node_id": node_id, "job_id": job_id, "error_code": error.code})
 
     def _after_item(self, job, item, *, audit=True):
         if item["state"] in TERMINAL and item["id"] in self._claimed:
@@ -1270,6 +1738,7 @@ class OpsService:
                 pass
 
     def _advance(self):
+        self.login_credentials.purge_expired()
         pending = self.store.pending()
         self._sync_intercepts(pending)
         jobs = defaultdict(list)
@@ -1292,7 +1761,13 @@ class OpsService:
                 if item["state"] == "queued" and item["cancel_requested"]:
                     job = self.store.cancel_queued(item["id"], error_code=(
                         "maintenance_window_ending" if disk_job and not window_open(first["params"]) else None))
+                    if first["kind"] == "account_login":
+                        csid = (first.get("params") or {}).get("credential_session_id")
+                        if isinstance(csid, str) and csid:
+                            self.login_credentials.consume_target(csid, item["target_key"])
                     if job and job["finished_at"]:
+                        if job["kind"] == "executor_config_push" and job["id"] in self._pending_post_config_logins:
+                            asyncio.create_task(self._maybe_enqueue_post_config_login(job["id"]))
                         self._release_host(job)
                         self._audit(job, "job_finished")
                         self.store.prune()
@@ -1335,6 +1810,12 @@ class OpsService:
                                          if item["wait_reason"] != "awaiting_recovery"], "awaiting_recovery")
                 continue
             if first["kind"] in {"vm_clone_batch", "vm_remove"} and not self._supports(conn, first["kind"]):
+                self.store.waiting_many([item["id"] for item in queued
+                                         if item["wait_reason"] != "awaiting_core"], "awaiting_core")
+                continue
+            if first["kind"] == "account_login" and (
+                not self._supports(conn, "account_login") or conn.capabilities.get("ops_manual_decision") is not True
+            ):
                 self.store.waiting_many([item["id"] for item in queued
                                          if item["wait_reason"] != "awaiting_core"], "awaiting_core")
                 continue
@@ -1425,6 +1906,7 @@ class OpsService:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self._ready.clear()
+        self._account_login_evidence.clear()
 
     async def _send_cancel(self, conn, job_id, items):
         try:
@@ -1446,6 +1928,41 @@ class OpsService:
             for extra_key in ("controls", "executor_package"):
                 if extra_key in first["params"]:
                     params[extra_key] = first["params"][extra_key]
+        if first["kind"] == "account_login":
+            if getattr(conn, "is_secure_or_loopback", True) is False:
+                self._fail_dispatched_items(
+                    conn.core_id, items, attempts, "core_transport_insecure",
+                    "非本机回环 Core 控制连接必须使用 WSS/TLS 才能下发登录凭据",
+                )
+                return
+            tpl_id = str(first["params"]["template_id"])
+            try:
+                bundle = self.login_templates.build_execution_bundle(tpl_id)
+            except LoginTemplateError as error:
+                self._fail_dispatched_items(conn.core_id, items, attempts, error.code, error.message)
+                return
+            transient_creds: dict[str, dict[str, str]] = {}
+            verifiers = frozenset(
+                step["id"] for step in bundle["template"]["steps"] if step.get("enabled", True)
+                and step["action"] == "assert_success" and step["locator"]["type"] in {"ui", "image", "activity"}
+            )
+            evidence: dict[tuple[str, int], tuple[int, frozenset[str]]] = {}
+            try:
+                for item in items:
+                    resolved = self._account_credential(first["params"], item["target_key"], dispatch=True)
+                    if resolved is None:
+                        code = "saved_credential_missing" if params.get("use_saved_credential") else "credential_session_expired"
+                        raise LoginVaultError(code, "登录凭据不存在或已过期，请重新发起自动登号")
+                    credential, version = resolved
+                    transient_creds[item["id"]] = credential
+                    evidence[(item["id"], attempts[item["id"]])] = (version, verifiers)
+            except LoginVaultError as error:
+                self._fail_dispatched_items(conn.core_id, items, attempts, error.code, str(error))
+                return
+            self._account_login_evidence.update(evidence)
+            params["template"] = bundle["template"]
+            params["assets_b64"] = bundle["assets_b64"]
+            params["_transient_credentials"] = transient_creds
         params.update(first["params"].get("by_core", {}).get(conn.core_id, {}))
         if first["kind"] == "performance_mode_switch" and "_allow_drain" in first["params"]:
             params["_allow_drain"] = first["params"]["_allow_drain"]
@@ -1474,3 +1991,30 @@ class OpsService:
         self.store.waiting_many([item["id"] for item in items], "awaiting_reconciliation", dispatch_unknown=True)
         if self.registry.is_current_connection(conn):
             await self.reconcile(conn)
+
+    def _fail_dispatched_items(self, core_id: str, items: list[dict], attempts: dict[str, int],
+                               error_code: str, error_message: str) -> None:
+        for item in items:
+            if item.get("kind") == "account_login":
+                csid = (item.get("params") or {}).get("credential_session_id")
+                if isinstance(csid, str) and csid:
+                    self.login_credentials.consume_target(csid, item["target_key"])
+            event = {
+                "job_id": item["job_id"],
+                "item_id": item["id"],
+                "attempt": attempts[item["id"]],
+                "seq": 1,
+                "state": "failed",
+                "phase": "failed",
+                "wait_reason": None,
+                "result": {"ok": False, "error_code": error_code, "error": error_message},
+                "error_code": error_code,
+                "error_message": error_message,
+            }
+            _, changed = self.store.merge(core_id, event)
+            if changed:
+                job = self.get(item["job_id"])
+                updated = next(i for i in job["items"] if i["id"] == item["id"])
+                self._after_item(job, updated, audit=True)
+                if job["finished_at"]:
+                    self.store.prune()

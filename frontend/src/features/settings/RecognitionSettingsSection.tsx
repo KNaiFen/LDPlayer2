@@ -2,7 +2,7 @@ import React from "react";
 import { ArrowDown, ArrowUp, Plus, Trash2 } from "lucide-react";
 import type {
   AppSettingsConfig,
-  RecognitionReferences,
+  CoreConfig,
   ScreenshotDetectionAction,
   ScreenshotDetectionCondition,
   ScreenshotDetectionRule,
@@ -14,6 +14,7 @@ import {
   TextField,
 } from "../shared/ui";
 import {
+  collectRecognitionReferences,
   DETECTION_ACTIONS,
   uniqueId,
 } from "./logic";
@@ -25,6 +26,7 @@ export function RecognitionSettingsSection({
   hashList,
   clickTargets,
   detection,
+  cores = [],
   activeTab,
   onTabChange,
   onHashChange,
@@ -35,6 +37,7 @@ export function RecognitionSettingsSection({
   hashList: Record<string, string>;
   clickTargets: Record<string, number[]>;
   detection: AppSettingsConfig["screenshot_detection"];
+  cores?: CoreConfig[];
   activeTab: RecognitionSettingsTab;
   onTabChange: (tab: RecognitionSettingsTab) => void;
   onHashChange: (hashList: Record<string, string>) => void;
@@ -42,7 +45,7 @@ export function RecognitionSettingsSection({
   onDetectionChange: (detection: AppSettingsConfig["screenshot_detection"]) => void;
   onError: (message: string) => void;
 }) {
-  const references = screenshotDetectionReferences(detection);
+  const references = collectRecognitionReferences(detection, cores);
 
   return (
     <div className="settings-grid">
@@ -186,13 +189,13 @@ function DetectionRulesEditor({
             {rule.action.type === "warn" && (
               <NumberField label="警告次数" value={rule.action.amount ?? 2} min={1} onChange={(value) => updateRule(index, { action: { ...rule.action, amount: value } })} />
             )}
-            <label className="inline-check">
+            <label className="sequence-toggle">
               <input type="checkbox" checked={rule.enabled} onChange={(event) => updateRule(index, { enabled: event.target.checked })} />
-              启用规则
+              <span>启用规则</span>
             </label>
-            <label className="inline-check">
+            <label className="sequence-toggle">
               <input type="checkbox" checked={rule.stop_on_match} onChange={(event) => updateRule(index, { stop_on_match: event.target.checked })} />
-              命中后停止
+              <span>命中后停止</span>
             </label>
           </div>
           <DetectionConditionsEditor rule={rule} regionIds={regionIds} hashIds={hashIds} onChange={(conditions) => updateRule(index, { conditions })} />
@@ -243,7 +246,10 @@ function DetectionConditionsEditor({
         </div>
       </div>
       {rule.conditions.map((condition, index) => (
-        <div className="condition-row" key={draftRowKey(condition)}>
+        <div
+          className={`condition-row ${condition.type === "hash_match" ? "is-hash-match" : "is-image-distance"}`}
+          key={draftRowKey(condition)}
+        >
           <label className="field-line compact-field">
             类型
             <select value={condition.type} onChange={(event) => setConditionType(index, event.target.value)}>
@@ -304,7 +310,7 @@ function DetectionRegionsEditor({
 
   function deleteRegion(id: string) {
     if ((references[id] ?? []).length > 0) {
-      onError(`区域 ${id} 正在被规则 ${references[id].join("、")} 引用，不能删除。`);
+      onError(`区域 ${id} 正在被 ${references[id].join("、")} 引用，不能删除。`);
       return;
     }
     const regions = { ...detection.regions };
@@ -319,21 +325,42 @@ function DetectionRegionsEditor({
     onChange({ ...detection, regions: { ...detection.regions, [id]: next } });
   }
 
+  const regionEntries = Object.entries(detection.regions);
+  const coordLabels = ["X1", "Y1", "X2", "Y2"];
+
   return (
-    <SettingCard title="截图区域">
-      <div className="settings-toolbar">
-        <button className="secondary-button" type="button" onClick={addRegion}><Plus size={16} />新增区域</button>
-      </div>
-      {Object.entries(detection.regions).map(([id, coords]) => {
+    <SettingCard
+      title="截图区域"
+      action={(
+        <button className="secondary-button" type="button" onClick={addRegion}>
+          <Plus size={16} aria-hidden="true" />新增区域
+        </button>
+      )}
+    >
+      {regionEntries.length > 0 && (
+        <div className="region-row recognition-col-head" aria-hidden="true">
+          <span>区域 ID</span>
+          {coordLabels.map((label) => <span key={label}>{label}</span>)}
+          <span />
+        </div>
+      )}
+      {regionEntries.map(([id, coords]) => {
         const refs = references[id] ?? [];
         return (
           <div className="region-row" key={id}>
-            <input value={id} readOnly />
+            <input value={id} readOnly aria-label={`区域 ID ${id}`} title={refs.length > 0 ? `被 ${refs.join("、")} 引用` : undefined} />
             {[0, 1, 2, 3].map((coordIndex) => (
-              <input key={coordIndex} type="number" min={0} value={coords[coordIndex] ?? 0} onChange={(event) => updateRegion(id, coordIndex, Number(event.target.value) || 0)} />
+              <input
+                key={coordIndex}
+                type="number"
+                min={0}
+                aria-label={`${id} ${coordLabels[coordIndex]}`}
+                value={coords[coordIndex] ?? 0}
+                onChange={(event) => updateRegion(id, coordIndex, Number(event.target.value) || 0)}
+              />
             ))}
-            <button className="icon-button" type="button" disabled={refs.length > 0} title={refs.length > 0 ? `被 ${refs.join("、")} 引用` : "删除区域"} onClick={() => deleteRegion(id)}>
-              <Trash2 size={16} />
+            <button className="icon-button danger" type="button" disabled={refs.length > 0} aria-label={refs.length > 0 ? `被 ${refs.join("、")} 引用` : `删除区域 ${id}`} title={refs.length > 0 ? `被 ${refs.join("、")} 引用` : "删除区域"} onClick={() => deleteRegion(id)}>
+              <Trash2 size={16} aria-hidden="true" />
             </button>
           </div>
         );
@@ -360,7 +387,7 @@ function DetectionHashEditor({
 
   function deleteHash(id: string) {
     if ((references[id] ?? []).length > 0) {
-      onError(`Hash ${id} 正在被规则 ${references[id].join("、")} 引用，不能删除。`);
+      onError(`Hash ${id} 正在被 ${references[id].join("、")} 引用，不能删除。`);
       return;
     }
     const next = { ...hashList };
@@ -368,20 +395,33 @@ function DetectionHashEditor({
     onChange(next);
   }
 
+  const hashEntries = Object.entries(hashList);
+
   return (
-    <SettingCard title="图像识别 Hash">
-      <div className="settings-toolbar">
-        <button className="secondary-button" type="button" onClick={addHash}><Plus size={16} />新增 Hash</button>
-      </div>
+    <SettingCard
+      title="图像识别 Hash"
+      action={(
+        <button className="secondary-button" type="button" onClick={addHash}>
+          <Plus size={16} aria-hidden="true" />新增 Hash
+        </button>
+      )}
+    >
       <div className="hash-list">
-        {Object.entries(hashList).map(([key, value]) => {
+        {hashEntries.length > 0 && (
+          <div className="hash-row with-action recognition-col-head" aria-hidden="true">
+            <span>Hash ID</span>
+            <span>64 位二进制指纹</span>
+            <span />
+          </div>
+        )}
+        {hashEntries.map(([key, value]) => {
           const refs = references[key] ?? [];
           return (
             <div className="hash-row with-action" key={key}>
-              <input value={key} readOnly title={refs.length > 0 ? `被 ${refs.join("、")} 引用` : ""} />
-              <input value={value} spellCheck={false} onChange={(event) => onChange({ ...hashList, [key]: event.target.value.trim() })} />
-              <button className="icon-button" type="button" disabled={refs.length > 0} title={refs.length > 0 ? `被 ${refs.join("、")} 引用` : "删除 Hash"} onClick={() => deleteHash(key)}>
-                <Trash2 size={16} />
+              <input value={key} readOnly aria-label={`Hash ID ${key}`} title={refs.length > 0 ? `被 ${refs.join("、")} 引用` : ""} />
+              <input className="mono" value={value} aria-label={`${key} 指纹值`} spellCheck={false} onChange={(event) => onChange({ ...hashList, [key]: event.target.value.trim() })} />
+              <button className="icon-button danger" type="button" disabled={refs.length > 0} aria-label={refs.length > 0 ? `被 ${refs.join("、")} 引用` : `删除 Hash ${key}`} title={refs.length > 0 ? `被 ${refs.join("、")} 引用` : "删除 Hash"} onClick={() => deleteHash(key)}>
+                <Trash2 size={16} aria-hidden="true" />
               </button>
             </div>
           );
@@ -410,7 +450,7 @@ function DetectionTargetsEditor({
   function deleteTarget(id: string) {
     const refs = references[id] ?? [];
     if (refs.length > 0 || id === "tili_gift") {
-      onError(refs.length > 0 ? `点击坐标 ${id} 正在被规则 ${refs.join("、")} 引用，不能删除。` : "tili_gift 是默认体力礼包点击坐标，必须保留。");
+      onError(refs.length > 0 ? `点击坐标 ${id} 正在被 ${refs.join("、")} 引用，不能删除。` : "tili_gift 是默认体力礼包点击坐标，必须保留。");
       return;
     }
     const next = { ...clickTargets };
@@ -418,21 +458,35 @@ function DetectionTargetsEditor({
     onChange(next);
   }
 
+  const targetEntries = Object.entries(clickTargets);
+
   return (
-    <SettingCard title="点击坐标">
-      <div className="settings-toolbar">
-        <button className="secondary-button" type="button" onClick={addTarget}><Plus size={16} />新增坐标</button>
-      </div>
-      {Object.entries(clickTargets).map(([key, coords]) => {
+    <SettingCard
+      title="点击坐标"
+      action={(
+        <button className="secondary-button" type="button" onClick={addTarget}>
+          <Plus size={16} aria-hidden="true" />新增坐标
+        </button>
+      )}
+    >
+      {targetEntries.length > 0 && (
+        <div className="key-value-row with-action recognition-col-head" aria-hidden="true">
+          <span>目标 ID</span>
+          <span>X</span>
+          <span>Y</span>
+          <span />
+        </div>
+      )}
+      {targetEntries.map(([key, coords]) => {
         const refs = references[key] ?? [];
         const locked = refs.length > 0 || key === "tili_gift";
         return (
           <div className="key-value-row with-action" key={key}>
-            <input value={key} readOnly title={refs.length > 0 ? `被 ${refs.join("、")} 引用` : ""} />
-            <input type="number" min={0} value={coords[0] ?? 0} onChange={(event) => onChange({ ...clickTargets, [key]: [Number(event.target.value) || 0, coords[1] ?? 0] })} />
-            <input type="number" min={0} value={coords[1] ?? 0} onChange={(event) => onChange({ ...clickTargets, [key]: [coords[0] ?? 0, Number(event.target.value) || 0] })} />
-            <button className="icon-button" type="button" disabled={locked} title={locked ? "被规则引用或必须保留" : "删除坐标"} onClick={() => deleteTarget(key)}>
-              <Trash2 size={16} />
+            <input value={key} readOnly aria-label={`目标 ID ${key}`} title={refs.length > 0 ? `被 ${refs.join("、")} 引用` : ""} />
+            <input type="number" min={0} aria-label={`${key} X`} value={coords[0] ?? 0} onChange={(event) => onChange({ ...clickTargets, [key]: [Number(event.target.value) || 0, coords[1] ?? 0] })} />
+            <input type="number" min={0} aria-label={`${key} Y`} value={coords[1] ?? 0} onChange={(event) => onChange({ ...clickTargets, [key]: [coords[0] ?? 0, Number(event.target.value) || 0] })} />
+            <button className="icon-button danger" type="button" disabled={locked} aria-label={locked ? "被规则引用或必须保留" : `删除坐标 ${key}`} title={locked ? (refs.length > 0 ? `被 ${refs.join("、")} 引用` : "默认保留") : "删除坐标"} onClick={() => deleteTarget(key)}>
+              <Trash2 size={16} aria-hidden="true" />
             </button>
           </div>
         );
@@ -462,28 +516,4 @@ function defaultDetectionAction(type: string, targetIds: string[]): ScreenshotDe
   if (type === "click") return { type, target: targetIds[0] ?? "" };
   if (type === "warn") return { type, amount: 2 };
   return { type };
-}
-
-function screenshotDetectionReferences(detection: AppSettingsConfig["screenshot_detection"]): RecognitionReferences {
-  const references: RecognitionReferences = {
-    hashes: {},
-    regions: {},
-    click_targets: {},
-  };
-  for (const rule of detection.rules) {
-    for (const condition of rule.conditions) {
-      if (condition.region) {
-        references.regions[condition.region] = [...(references.regions[condition.region] ?? []), rule.id];
-      }
-      if (condition.type === "hash_match") {
-        for (const hash of condition.hashes ?? []) {
-          references.hashes[hash] = [...(references.hashes[hash] ?? []), rule.id];
-        }
-      }
-    }
-    if (rule.action.type === "click" && rule.action.target) {
-      references.click_targets[rule.action.target] = [...(references.click_targets[rule.action.target] ?? []), rule.id];
-    }
-  }
-  return references;
 }

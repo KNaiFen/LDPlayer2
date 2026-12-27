@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import socket
+import shlex
 import struct
 import tempfile
 from threading import Event
@@ -410,7 +411,7 @@ class AdbScreencapTests(unittest.IsolatedAsyncioTestCase):
                 elif command == "exec:wm size":
                     writer.write(b"OKAY" + self.display_response)
                     await writer.drain()
-                elif command.startswith(("exec:input ", "exec:am ", "exec:comp=")):
+                elif command.startswith(("exec:input ", "exec:{ input ", "exec:am ", "exec:comp=")):
                     writer.write(b"OKAY")
                     if self.input_response is None:
                         await writer.drain()
@@ -589,9 +590,12 @@ class AdbScreencapTests(unittest.IsolatedAsyncioTestCase):
         await self.capture.input_keyevent(1, "back")
         await self.capture.input_keyevent(1, "home")
         await self.capture.input_keyevent(1, "app_switch")
+        for key in ("enter", "del", "tab"):
+            await self.capture.input_keyevent(1, key)
         self.assertEqual(self.services[2::2], [
             f"exec:input {args} >/dev/null 2>&1 && printf OK" for args in (
                 "tap 0 4096", "swipe 10 11 10 11 200", "keyevent 4", "keyevent 3", "keyevent 187",
+                "keyevent 66", "keyevent 67", "keyevent 61",
             )
         ])
         await self.capture.switch_app(1, "com.xxexecutor.app", "com.xxexecutor.ui.MainActivity")
@@ -617,6 +621,25 @@ class AdbScreencapTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 await method(*args)
         self.assertEqual(self.services, original)
+
+    async def test_keyboard_text_is_quoted_and_adb_errors_do_not_echo_it(self):
+        secret = " demo'\"$;|&! %s "
+        await self.capture.input_text(1, secret)
+        self.assertEqual(self.services[-2], "host:transport:127.0.0.1:5557")
+        shell = self.services[-1].removeprefix("exec:{ ").removesuffix("; } >/dev/null 2>&1 && printf OK")
+        first, second = shell.split(" && ")
+        self.assertEqual(shlex.split(first), ["input", "text", "%sdemo'\"$;|&!%s%"])
+        self.assertEqual(shlex.split(second), ["input", "text", "s%s"])
+
+        with patch.object(self.capture, "_open_device_service", side_effect=AdbRawCaptureError(secret)) as open_service:
+            with self.assertRaisesRegex(AdbRawCaptureError, "^客机键盘文本输入失败$") as error:
+                await self.capture.input_text(1, secret)
+            self.assertTrue(error.exception.__suppress_context__)
+            open_service.assert_awaited_once()
+            for invalid in ("", "中", "x" * 257, "line\nbreak", "\x7f", 123):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    await self.capture.input_text(1, invalid)
+            open_service.assert_awaited_once()
 
     async def test_adb_input_does_not_retry_non_ok_eof_or_timeout(self):
         with patch.object(self.capture, "_ensure_adb_server", new_callable=AsyncMock) as restart:
@@ -842,6 +865,7 @@ class CoreLiveStreamingTests(unittest.IsolatedAsyncioTestCase):
     async def test_live_input_test_mode_never_consults_adb_or_command_api(self):
         agent = CoreAgent(agent_config(), test_mode=True)
         self.assertNotIn("live_input", agent._capabilities())
+        self.assertNotIn("live_input_text", agent._capabilities())
         self.assertIs(CoreAgent(agent_config())._capabilities()["live_input"], True)
         agent.commands = SimpleNamespace(tap=AsyncMock())
         forbidden = Mock(side_effect=AssertionError("test mode must not resolve an ADB capturer"))
@@ -1530,7 +1554,7 @@ class BackendLiveRaceTests(unittest.IsolatedAsyncioTestCase):
     async def test_live_input_round_trip_over_both_websockets_with_validation_and_rate_limit(self):
         adb = SimpleNamespace(
             capture_raw=AsyncMock(return_value=raw_frame()), input_tap=AsyncMock(),
-            input_swipe=AsyncMock(), input_keyevent=AsyncMock(),
+            input_swipe=AsyncMock(), input_keyevent=AsyncMock(), input_text=AsyncMock(),
             switch_app=AsyncMock(), control_script=AsyncMock(),
         )
         now = 100.0
@@ -1556,11 +1580,14 @@ class BackendLiveRaceTests(unittest.IsolatedAsyncioTestCase):
                         agent.config = replace(agent.config, core_id=core.id, token=core.token)
                         status = await api.start_live_preview(api.LivePreviewRequest(core_id=core.id, node_id=node.node_id, max_edge=4))
                         self.assertTrue(status["input_supported"])
+                        self.assertTrue(status["input_text_supported"])
                         await agent._start_live_stream(control.websocket.send_json.await_args.args[0]["payload"])
                         try:
                             async with websockets.connect(base + status["stream_url"]) as viewer:
                                 await viewer.send('{"type":"auth","token":"viewer-token"}')
-                                self.assertTrue(json.loads(await viewer.recv())["payload"]["input_supported"])
+                                ws_status = json.loads(await viewer.recv())["payload"]
+                                self.assertTrue(ws_status["input_supported"])
+                                self.assertTrue(ws_status["input_text_supported"])
                                 while isinstance(frame := await viewer.recv(), str):
                                     self.assertEqual(json.loads(frame)["type"], "status")
                                 self.assertEqual(cv2.imdecode(np.frombuffer(frame, dtype=np.uint8), cv2.IMREAD_COLOR).shape[:2], (2, 4))
@@ -1599,6 +1626,7 @@ class BackendLiveRaceTests(unittest.IsolatedAsyncioTestCase):
                                     {"action": "tap", "x": 1.01, "y": 0}, {"action": "tap", "x": True, "y": 0},
                                     {"action": "tap", "x": float("nan"), "y": 0},
                                     {"action": "tap", "x": 0, "y": float("inf")}, {"action": "text"},
+                                    *({"action": "text", "text": item} for item in ("", "中", "x" * 257, "a\tb", 123)),
                                     {"action": "swipe", "x1": 0, "y1": 0, "x2": 1, "y2": 1, "duration_ms": 2001},
                                     {"action": "key", "key": "power"}, {"action": "key", "key": "back", "id": True},
                                     {"action": "switch_app", "target": "settings"},
@@ -1620,6 +1648,24 @@ class BackendLiveRaceTests(unittest.IsolatedAsyncioTestCase):
                                 now += 1.0
                                 self.assertTrue((await send_input(id=14, action="key", key="back"))["ok"])
                                 self.assertEqual(adb.input_keyevent.await_count, 6)
+                                for key in ("enter", "del", "tab"):
+                                    self.assertEqual(await send_input(action="key", key=key),
+                                                     {"type": "input.ack", "action": "key", "ok": True, "key": key})
+                                self.assertEqual([call.args[1] for call in adb.input_keyevent.await_args_list[-3:]],
+                                                 ["enter", "del", "tab"])
+                                secret = " " + "private ' \" $ &" * 17
+                                self.assertEqual(len(secret), 256)
+                                self.assertEqual(await send_input(id=15, action="text", text=secret),
+                                                 {"type": "input.ack", "id": 15, "action": "text", "ok": True})
+                                adb.input_text.assert_awaited_once_with(node.node_id, secret)
+
+                                for error in (AdbRawCaptureError(secret), RuntimeError(secret)):
+                                    adb.input_text.side_effect = error
+                                    with self.assertLogs(agent.logger, level="WARNING") as logs:
+                                        ack = await send_input(action="text", text=secret)
+                                    self.assertEqual(ack, {"type": "input.ack", "action": "text", "ok": False,
+                                                           "error": "客机键盘文本输入失败"})
+                                    self.assertNotIn(secret.strip()[:15], "\n".join(logs.output))
                         finally:
                             await agent._stop_live_stream()
                             await api._stop_live_session(status["session_id"], "closed")
@@ -1654,12 +1700,26 @@ class BackendLiveRaceTests(unittest.IsolatedAsyncioTestCase):
                             "type": "input.ack", "action": "tap", "ok": False,
                             "error": "发送操控指令失败" if supported else "当前连接不支持实时操控",
                         })
+                        self.assertFalse(api._live_session_status(session)["input_text_supported"])
+                        viewer_in.put_nowait({"type": "websocket.receive",
+                                               "text": '{"type":"input","action":"text","text":"hello"}'})
+                        self.assertEqual(await asyncio.wait_for(viewer_out.get(), 1), {
+                            "type": "input.ack", "action": "text", "ok": False,
+                            "error": "当前连接不支持键盘文本输入" if supported else "当前连接不支持实时操控",
+                        })
                         source.send_json.assert_awaited_once_with({"type": "live.hello.ok"})
                 finally:
                     finish.set()
                     incoming.put_nowait({"type": "websocket.disconnect"})
                     await asyncio.wait_for(source_task, 2)
                 self.assertFalse(session["core_ws_ready"])
+
+    def test_text_ack_drops_unexpected_fields_and_error_details(self):
+        raw = {"id": 7, "action": "text", "text": "private user input", "x": 99, "y": 10}
+        self.assertEqual(api._sanitize_live_input_ack({**raw, "ok": True}),
+                         {"id": 7, "action": "text", "ok": True})
+        self.assertEqual(api._sanitize_live_input_ack({**raw, "ok": False, "error": raw["text"]}),
+                         {"id": 7, "action": "text", "ok": False, "error": "客机键盘文本输入失败"})
 
     async def test_live_input_replacement_and_logout_drop_stale_messages_and_acks(self):
         caps = {"live_stream": "ws", "live_input": True}
@@ -1740,7 +1800,7 @@ class BackendLiveRaceTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(source_task, 2)
 
     async def test_live_input_send_failure_and_ack_do_not_refresh_frame_watchdog(self):
-        caps = {"live_stream": "ws", "live_input": True}
+        caps = {"live_stream": "ws", "live_input": True, "live_input_text": True}
         with backend_fixture(capabilities=caps) as (core, node, _), patch.object(api, "LIVE_PREVIEW_WATCHDOG_SECONDS", 0.05):
             session_id = await self.start(core, node)
             session = api.live_session
@@ -1749,7 +1809,7 @@ class BackendLiveRaceTests(unittest.IsolatedAsyncioTestCase):
 
             def forward(payload):
                 if payload["id"] == 1:
-                    raise OSError("simulated send failure")
+                    raise OSError(payload["text"])
                 forwarded.put_nowait(payload)
 
             source.send_json.side_effect = forward
@@ -1757,10 +1817,14 @@ class BackendLiveRaceTests(unittest.IsolatedAsyncioTestCase):
                 await self.push_live(session, core_in, preview_jpeg(5))
                 watchdog = api.live_lease_task
                 async with self.live_viewer(session_id) as (_, viewer_in, viewer_out, _):
-                    viewer_in.put_nowait({"type": "websocket.receive", "text": '{"type":"input","id":1,"action":"key","key":"back"}'})
-                    self.assertEqual(await asyncio.wait_for(viewer_out.get(), 1), {
-                        "type": "input.ack", "id": 1, "action": "key", "ok": False, "error": "发送操控指令失败",
-                    })
+                    with patch.object(api.log, "warning") as warning:
+                        viewer_in.put_nowait({"type": "websocket.receive",
+                                               "text": '{"type":"input","id":1,"action":"text","text":"private input"}'})
+                        self.assertEqual(await asyncio.wait_for(viewer_out.get(), 1), {
+                            "type": "input.ack", "id": 1, "action": "text", "ok": False, "error": "发送操控指令失败",
+                        })
+                        warning.assert_called_once()
+                        self.assertNotIn("private input", repr(warning.call_args))
                     viewer_in.put_nowait({"type": "websocket.receive", "text": '{"type":"input","id":2,"action":"key","key":"home"}'})
                     request = await asyncio.wait_for(forwarded.get(), 1)
                     activity = datetime.now() - timedelta(seconds=19)

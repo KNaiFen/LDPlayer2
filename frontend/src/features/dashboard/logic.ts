@@ -3,10 +3,12 @@ import type {
   DashboardProxySummary,
   DashboardStatus,
   HostMemoryGuardCoreStatus,
+  RuntimeMetricsRange,
+  RuntimeMetricsResponse,
   SchedulerPreview,
 } from "../../types";
 
-type TaskCenterStatusTone = "running" | "paused" | "stopped" | "busy";
+type TaskCenterStatusTone = "running" | "paused" | "stopped" | "busy" | "unknown";
 type WindowProgressItem = DashboardStatus["window_progress"][number];
 type WindowProgressCycle = WindowProgressItem["cycle_progress"][number];
 
@@ -19,25 +21,61 @@ function formatPendingNodeLabel(node: WindowProgressCycle["pending_nodes"][numbe
 }
 
 export function taskCenterDisplayStatus(dashboard: DashboardStatus | null): { label: string; tone: TaskCenterStatusTone } {
-  const state = dashboard?.task_center.state
-    ?? dashboard?.task_center.scheduler.lifecycle_state
-    ?? (dashboard?.task_center.running ? "running" : "stopped");
+  if (!dashboard) {
+    return { label: "状态未知", tone: "unknown" };
+  }
+  const state = dashboard.task_center.state
+    ?? dashboard.task_center.scheduler.lifecycle_state
+    ?? (dashboard.task_center.running ? "running" : "stopped");
   if (state === "paused") {
     return { label: "调度暂停", tone: "paused" };
   }
-  if (dashboard?.task_center.stop_requested || state === "stopping") {
+  if (dashboard.task_center.stop_requested || state === "stopping") {
     return { label: "正在停止", tone: "busy" };
   }
   if (state === "starting") {
     return { label: "正在启动", tone: "busy" };
   }
-  if (dashboard?.task_center.running || state === "running") {
-    return { label: "调度继续", tone: "running" };
+  if (dashboard.task_center.running || state === "running") {
+    return { label: "调度运行中", tone: "running" };
   }
-  if (dashboard?.task_center.resume_available || dashboard?.task_center.scheduler.resume_available) {
+  if (dashboard.task_center.resume_available || dashboard.task_center.scheduler.resume_available) {
     return { label: "可继续", tone: "paused" };
   }
   return { label: "未启动", tone: "stopped" };
+}
+
+function localDayString(date: Date): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+export function runtimeMetricsMatchesRange(
+  metrics: Pick<RuntimeMetricsResponse, "range" | "start_day" | "end_day"> | null | undefined,
+  range: RuntimeMetricsRange,
+  now = new Date(),
+): boolean {
+  if (!metrics) return false;
+  if (range === "yesterday") {
+    const yesterday = new Date(now);
+    yesterday.setDate(yesterday.getDate() - 1);
+    const expectedDay = localDayString(yesterday);
+    return (
+      metrics.range === "day"
+      && metrics.start_day === expectedDay
+      && (metrics.end_day == null || metrics.end_day === expectedDay)
+    );
+  }
+  if (range === "day") {
+    const today = localDayString(now);
+    return (
+      metrics.range === "day"
+      && (metrics.start_day == null || metrics.start_day === today)
+    );
+  }
+  return metrics.range === range;
 }
 
 export function reconcileWindowProgressCycleSelection(

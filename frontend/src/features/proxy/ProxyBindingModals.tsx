@@ -93,9 +93,9 @@ export function BindingSyncModal({
   const [preflight, setPreflight] = useState<ProxyBindingPreflightResponse | null>(null);
   const [loadingPreflight, setLoadingPreflight] = useState(true);
   const [preflightError, setPreflightError] = useState("");
-  const [preview, setPreview] = useState<ProxyBindingPreviewResponse | null>(null);
+  const [previewState, setPreviewState] = useState<{ signature: string; data: ProxyBindingPreviewResponse } | null>(null);
   const [loadingPreview, setLoadingPreview] = useState(true);
-  const [planError, setPlanError] = useState("");
+  const [previewError, setPreviewError] = useState("");
   const [actionBusy, setActionBusy] = useState<"" | "sync" | "resume" | "cancel" | "recover" | "quit">("");
   const [actionError, setActionError] = useState("");
   const [confirmStartOpen, setConfirmStartOpen] = useState(false);
@@ -157,13 +157,31 @@ export function BindingSyncModal({
     }
   }, [coreId, privacyMode]);
 
+  const buildSyncPreviewSignature = useCallback((hostValue: string) => JSON.stringify({
+    coreId,
+    mode: assignRoutes ? "ports_and_routes" : "ports_only",
+    ss_client_host: hostValue.trim(),
+    switch_to_explicit_only: assignRoutes ? switchToExplicitOnly : false,
+    include_direct: assignRoutes ? includeDirect : true,
+    route_overrides: assignRoutes
+      ? Object.entries(routeOverrides).sort(([left], [right]) => left.localeCompare(right))
+      : [],
+  }), [assignRoutes, coreId, includeDirect, routeOverrides, switchToExplicitOnly]);
+
+  const currentPreviewSignature = useMemo(
+    () => buildSyncPreviewSignature(ssHost),
+    [buildSyncPreviewSignature, ssHost],
+  );
+  const preview = previewState?.data ?? null;
+  const previewMatchesCurrent = Boolean(previewState && previewState.signature === currentPreviewSignature);
+
   const loadPreview = useCallback(async (hostOverride?: string) => {
     previewAbortRef.current?.abort();
     const controller = new AbortController();
     previewAbortRef.current = controller;
     const requestId = ++previewRequestIdRef.current;
     setLoadingPreview(true);
-    setPlanError("");
+    setPreviewError("");
 
     const candidateHost = (hostOverride ?? ssHostRef.current).trim();
     const hostValidationError = candidateHost ? validateSsClientHost(candidateHost) : null;
@@ -171,6 +189,7 @@ export function BindingSyncModal({
     const effectiveSwitchToExplicitOnly = assignRoutes ? switchToExplicitOnly : false;
     const effectiveIncludeDirect = assignRoutes ? includeDirect : true;
     const effectiveRouteOverrides = assignRoutes ? routeOverrides : {};
+    const requestSignature = buildSyncPreviewSignature(effectiveHost ?? "");
 
     try {
       const next = await previewProxyBindings(
@@ -186,17 +205,17 @@ export function BindingSyncModal({
       );
       if (controller.signal.aborted || requestId !== previewRequestIdRef.current) return;
       lastPreviewHostRef.current = effectiveHost ?? null;
-      setPreview(next);
+      setPreviewState({ signature: requestSignature, data: next });
     } catch (err) {
       if (controller.signal.aborted || requestId !== previewRequestIdRef.current) return;
-      setPreview(null);
-      setPlanError(formatBindingErrorMessage(err, privacyMode));
+      setPreviewState(null);
+      setPreviewError(formatBindingErrorMessage(err, privacyMode));
     } finally {
       if (!controller.signal.aborted && requestId === previewRequestIdRef.current) {
         setLoadingPreview(false);
       }
     }
-  }, [assignRoutes, coreId, includeDirect, privacyMode, routeOverrides, switchToExplicitOnly]);
+  }, [assignRoutes, buildSyncPreviewSignature, coreId, includeDirect, privacyMode, routeOverrides, switchToExplicitOnly]);
 
   useEffect(() => {
     if (viewMode !== "plan") return undefined;
@@ -264,6 +283,8 @@ export function BindingSyncModal({
   const canStartSync = Boolean(
     !loadingPlan
     && !previewHostStale
+    && previewMatchesCurrent
+    && !previewError
     && !actionBusy
     && gatewayEnabled
     && ssProvisionSupported
@@ -272,6 +293,7 @@ export function BindingSyncModal({
   );
 
   function setNodeRouteOverride(nodeId: number, slotId: string) {
+    setActionError("");
     setRouteOverrides((current) => {
       const key = String(nodeId);
       if (!slotId) {
@@ -286,7 +308,7 @@ export function BindingSyncModal({
   }
 
   async function handleConfirmStart() {
-    if (!preview || actionBusy || loadingPreview || ssHostValidation || previewHostStale) return;
+    if (!preview || !previewMatchesCurrent || previewError || actionBusy || loadingPreview || ssHostValidation || previewHostStale) return;
     const effectiveSwitchToExplicitOnly = assignRoutes ? switchToExplicitOnly : false;
     const effectiveIncludeDirect = assignRoutes ? includeDirect : true;
     const effectiveRouteOverrides = assignRoutes ? routeOverrides : {};
@@ -433,6 +455,7 @@ export function BindingSyncModal({
 
         {viewMode === "job" && displayJob && progress && jobMeta ? (
           <div className="proxy-binding-job-view">
+            <div className="proxy-binding-scroll-body">
             <div className="proxy-binding-progress-head">
               <div className="proxy-binding-job-status">
                 <span className={`sq ${jobMeta.tone}`} aria-hidden="true" />
@@ -595,8 +618,9 @@ export function BindingSyncModal({
                 <div className="proxy-v2-muted mono">本次无需要启动写入的节点。</div>
               )}
             </div>
+            </div>
 
-            <div className="button-row confirm-actions">
+            <div className="button-row confirm-actions proxy-binding-modal-footer">
               {!isBindingJobActive(displayJob) && (
                 <button
                   className="secondary-button"
@@ -629,6 +653,7 @@ export function BindingSyncModal({
           </div>
         ) : (
           <div className="proxy-binding-plan-view">
+            <div className="proxy-binding-scroll-body">
             {displayJob && !isBindingJobActive(displayJob) && (
               <div className="proxy-binding-last-job-note">
                 <span className="mono">
@@ -821,7 +846,7 @@ export function BindingSyncModal({
               </div>
             )}
 
-            {planError && <div className="form-error" role="alert">{planError}</div>}
+            {previewError && <div className="form-error" role="alert">{previewError}</div>}
 
             {loadingPlan && !preview ? (
               <div className="loading-state">正在计算端口与线路分配方案...</div>
@@ -951,7 +976,14 @@ export function BindingSyncModal({
               </>
             ) : null}
 
-            <div className="button-row confirm-actions">
+            {!previewMatchesCurrent && !loadingPreview && !previewError && preview && (
+              <div className="proxy-v2-inline-hint mono" role="status">
+                参数已变更，等待预览刷新后可启动端口绑定。
+              </div>
+            )}
+            </div>
+
+            <div className="button-row confirm-actions proxy-binding-modal-footer">
               <button className="secondary-button" type="button" data-modal-focus onClick={onClose} disabled={Boolean(actionBusy)}>
                 取消
               </button>
@@ -987,7 +1019,7 @@ export function BindingSyncModal({
             </div>
           )}
           confirmText="确认启动"
-          busy={actionBusy === "sync" || loadingPreview || previewHostStale}
+          busy={actionBusy === "sync" || loadingPreview || previewHostStale || !previewMatchesCurrent || Boolean(previewError)}
           onCancel={() => { if (!actionBusy) setConfirmStartOpen(false); }}
           onConfirm={() => void handleConfirmStart()}
         />,
@@ -1064,9 +1096,10 @@ export function RouteAllocationModal({
   const [switchToExplicitOnly, setSwitchToExplicitOnly] = useState(initialStrategy !== "explicit_only");
   const [rebalanceNodeIds, setRebalanceNodeIds] = useState<number[]>([]);
   const [routeOverrides, setRouteOverrides] = useState<Record<string, string>>({});
-  const [preview, setPreview] = useState<ProxyBindingPreviewResponse | null>(null);
+  const [previewState, setPreviewState] = useState<{ signature: string; data: ProxyBindingPreviewResponse } | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
+  const [previewError, setPreviewError] = useState("");
+  const [submitError, setSubmitError] = useState("");
   const [applying, setApplying] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const requestIdRef = useRef(0);
@@ -1077,13 +1110,25 @@ export function RouteAllocationModal({
     [includeDirect, slots],
   );
 
+  const currentPreviewSignature = useMemo(() => JSON.stringify({
+    coreId,
+    include_direct: includeDirect,
+    switch_to_explicit_only: switchToExplicitOnly,
+    rebalance_node_ids: [...rebalanceNodeIds].sort((left, right) => left - right),
+    route_overrides: Object.entries(routeOverrides).sort(([left], [right]) => left.localeCompare(right)),
+  }), [coreId, includeDirect, rebalanceNodeIds, routeOverrides, switchToExplicitOnly]);
+
+  const preview = previewState?.data ?? null;
+  const previewMatchesCurrent = Boolean(previewState && previewState.signature === currentPreviewSignature);
+
   const loadPreview = useCallback(async () => {
     previewAbortRef.current?.abort();
     const controller = new AbortController();
     previewAbortRef.current = controller;
     const requestId = ++requestIdRef.current;
+    const requestSignature = currentPreviewSignature;
     setLoading(true);
-    setError("");
+    setPreviewError("");
     try {
       const next = await previewProxyBindings(coreId, {
         mode: "routes_only",
@@ -1093,16 +1138,17 @@ export function RouteAllocationModal({
         route_overrides: routeOverrides,
       }, controller.signal);
       if (controller.signal.aborted || requestId !== requestIdRef.current) return;
-      setPreview(next);
+      setPreviewState({ signature: requestSignature, data: next });
     } catch (err) {
       if (controller.signal.aborted || requestId !== requestIdRef.current) return;
-      setError(formatBindingErrorMessage(err, privacyMode));
+      setPreviewState(null);
+      setPreviewError(formatBindingErrorMessage(err, privacyMode));
     } finally {
       if (!controller.signal.aborted && requestId === requestIdRef.current) {
         setLoading(false);
       }
     }
-  }, [coreId, includeDirect, privacyMode, rebalanceNodeIds, routeOverrides, switchToExplicitOnly]);
+  }, [coreId, currentPreviewSignature, includeDirect, privacyMode, rebalanceNodeIds, routeOverrides, switchToExplicitOnly]);
 
   useEffect(() => {
     void loadPreview();
@@ -1113,6 +1159,7 @@ export function RouteAllocationModal({
 
   function toggleRebalanceAll(enable: boolean) {
     if (!preview) return;
+    setSubmitError("");
     setRouteOverrides({});
     if (enable) {
       setRebalanceNodeIds(
@@ -1124,6 +1171,7 @@ export function RouteAllocationModal({
   }
 
   function toggleNodeRebalance(nodeId: number, checked: boolean) {
+    setSubmitError("");
     setRouteOverrides((current) => {
       const key = String(nodeId);
       if (!(key in current)) return current;
@@ -1139,6 +1187,7 @@ export function RouteAllocationModal({
   }
 
   function setNodeOverride(nodeId: number, slotId: string) {
+    setSubmitError("");
     setRebalanceNodeIds((current) => current.filter((id) => id !== nodeId));
     setRouteOverrides((current) => {
       const key = String(nodeId);
@@ -1152,10 +1201,10 @@ export function RouteAllocationModal({
   }
 
   async function confirmApply() {
-    if (!preview || applying) return;
+    if (!preview || !previewMatchesCurrent || previewError || loading || applying) return;
     try {
       setApplying(true);
-      setError("");
+      setSubmitError("");
       const result = await updateProxyBindingRoutes(coreId, {
         mode: "routes_only",
         plan_revision: preview.plan_revision,
@@ -1168,7 +1217,7 @@ export function RouteAllocationModal({
       await onApplied(result);
     } catch (err) {
       setConfirmOpen(false);
-      setError(formatBindingErrorMessage(err, privacyMode));
+      setSubmitError(formatBindingErrorMessage(err, privacyMode));
       void loadPreview();
     } finally {
       setApplying(false);
@@ -1183,6 +1232,8 @@ export function RouteAllocationModal({
   const hasConflicts = Boolean(preview && preview.conflicts.length > 0);
   const canApply = Boolean(
     preview
+    && previewMatchesCurrent
+    && !previewError
     && !loading
     && !applying
     && !hasConflicts
@@ -1230,6 +1281,7 @@ export function RouteAllocationModal({
                 disabled={applying}
                 onChange={(event) => {
                   const checked = event.target.checked;
+                  setSubmitError("");
                   setIncludeDirect(checked);
                   if (!checked) {
                     const directIds = new Set(slots.filter((s) => s.egress_type === "direct").map((s) => s.slot_id));
@@ -1246,7 +1298,10 @@ export function RouteAllocationModal({
                 type="checkbox"
                 checked={initialStrategy === "explicit_only" || switchToExplicitOnly}
                 disabled={applying || initialStrategy === "explicit_only"}
-                onChange={(event) => setSwitchToExplicitOnly(event.target.checked)}
+                onChange={(event) => {
+                  setSubmitError("");
+                  setSwitchToExplicitOnly(event.target.checked);
+                }}
               />
               {initialStrategy === "explicit_only" ? "已为仅显式绑定策略" : "同时切换为仅显式绑定"}
             </label>
@@ -1278,7 +1333,8 @@ export function RouteAllocationModal({
           </div>
         )}
 
-        {error && <div className="form-error" role="alert">{error}</div>}
+        {submitError && <div className="form-error" role="alert">{submitError}</div>}
+        {previewError && <div className="form-error" role="alert">{previewError}</div>}
 
         {loading && !preview ? (
           <div className="loading-state">正在计算线路分布方案...</div>

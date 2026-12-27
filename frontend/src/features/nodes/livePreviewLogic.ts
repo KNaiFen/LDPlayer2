@@ -368,10 +368,131 @@ export function formatLiveStreamPipelineStats(
 
 export const LIVE_SWIPE_MIN_DISTANCE_PX = 8;
 export const LIVE_LONG_PRESS_MS = 450;
+export const LIVE_INPUT_TEXT_MAX_LENGTH = 256;
+export const LIVE_DIRECT_TEXT_BATCH_MS = 110;
+
+const LIVE_EXTENDED_KEYS = new Set<string>(["enter", "del", "tab"]);
+
+export function isExtendedLiveInputKey(key: LiveInputKey | string): boolean {
+  return LIVE_EXTENDED_KEYS.has(key);
+}
+
+export function validateLiveInputText(
+  value: string,
+): { ok: true; text: string } | { ok: false; error: string } {
+  if (typeof value !== "string" || value.length < 1) {
+    return { ok: false, error: "请输入至少 1 个 ASCII 字符" };
+  }
+  if (value.length > LIVE_INPUT_TEXT_MAX_LENGTH) {
+    return { ok: false, error: `单次最多发送 ${LIVE_INPUT_TEXT_MAX_LENGTH} 个 ASCII 字符` };
+  }
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code > 0x7e) {
+      return { ok: false, error: "仅支持可打印 ASCII 字符，中文等非 ASCII 字符请改用粘贴或手动输入" };
+    }
+  }
+  return { ok: true, text: value };
+}
+
+export function isEditableEventTarget(target: EventTarget | null): boolean {
+  if (!target || typeof target !== "object") return false;
+  const el = target as {
+    tagName?: unknown;
+    isContentEditable?: unknown;
+    getAttribute?: (name: string) => string | null;
+  };
+  if (el.isContentEditable === true) return true;
+  if (typeof el.getAttribute === "function") {
+    const contentEditable = el.getAttribute("contenteditable");
+    if (contentEditable === "" || contentEditable === "true" || contentEditable === "plaintext-only") {
+      return true;
+    }
+  }
+  const tag = typeof el.tagName === "string" ? el.tagName.toUpperCase() : "";
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+}
+
+export type LiveDirectKeyboardAction =
+  | { kind: "key"; key: LiveInputKey }
+  | { kind: "text"; text: string }
+  | { kind: "unsupported"; error: string };
+
+export function mapKeyboardEventToLiveDirectInput(event: {
+  key: string;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  altKey?: boolean;
+  isComposing?: boolean;
+  keyCode?: number;
+}): LiveDirectKeyboardAction | null {
+  if (event.isComposing || event.keyCode === 229) return null;
+  if (event.ctrlKey || event.metaKey || event.altKey) return null;
+  if (event.key === "Enter") return { kind: "key", key: "enter" };
+  if (event.key === "Backspace") return { kind: "key", key: "del" };
+  if (event.key === "Tab") return { kind: "key", key: "tab" };
+  if (event.key === "Escape") return { kind: "key", key: "back" };
+  if (event.key.length === 1) {
+    const code = event.key.charCodeAt(0);
+    if (code >= 0x20 && code <= 0x7e) {
+      return { kind: "text", text: event.key };
+    }
+    return { kind: "unsupported", error: "键盘直输仅支持可打印 ASCII 字符，已忽略非 ASCII 按键" };
+  }
+  return null;
+}
+
+export function createLiveTextBatcher(
+  onFlush: (text: string) => void,
+  delayMs = LIVE_DIRECT_TEXT_BATCH_MS,
+) {
+  let buffer = "";
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearTimer() {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  }
+
+  function flush() {
+    clearTimer();
+    if (!buffer) return;
+    const chunk = buffer;
+    buffer = "";
+    onFlush(chunk);
+  }
+
+  function push(text: string) {
+    if (!text) return;
+    for (let i = 0; i < text.length; i += 1) {
+      buffer += text[i];
+      if (buffer.length >= LIVE_INPUT_TEXT_MAX_LENGTH) {
+        flush();
+      }
+    }
+    if (buffer && timer === null) {
+      timer = setTimeout(() => flush(), delayMs);
+    }
+  }
+
+  function reset() {
+    clearTimer();
+    buffer = "";
+  }
+
+  return {
+    push,
+    flush,
+    reset,
+    pendingLength: () => buffer.length,
+  };
+}
 
 export type LiveInputAck = {
   id?: number;
-  action?: "tap" | "swipe" | "key" | "switch_app" | "script" | string;
+  action?: "tap" | "swipe" | "key" | "text" | "switch_app" | "script" | string;
   ok: boolean;
   x?: number;
   y?: number;
@@ -385,10 +506,16 @@ export function formatLiveInputAckFeedback(message: Partial<LiveInputAck>): stri
   if (typeof message.x === "number" && typeof message.y === "number") {
     return `${message.x}, ${message.y}`;
   }
+  if (message.action === "text") {
+    return message.ok ? "已发送键盘文本" : null;
+  }
   if (message.action === "key") {
     if (message.key === "back") return "返回";
     if (message.key === "home") return "主页";
     if (message.key === "app_switch") return "多任务";
+    if (message.key === "enter") return "已按下回车";
+    if (message.key === "del") return "已按下退格";
+    if (message.key === "tab") return "已按下 Tab";
     return null;
   }
   if (message.action === "switch_app") {

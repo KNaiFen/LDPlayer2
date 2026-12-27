@@ -341,7 +341,7 @@ class LaunchGate:
 
         task.add_done_callback(finished)
 
-    async def enter(self, job_id: str, members: tuple[int, ...]) -> None:
+    async def enter(self, job_id: str, members: tuple[int, ...], *, group_budget: float | None = None) -> None:
         if not _valid_members(members):
             raise ValueError("maintenance group requires 1–12 distinct nodes")
         loop = asyncio.get_running_loop()
@@ -364,7 +364,8 @@ class LaunchGate:
                 raise RegularDrainTimeout("regular startups did not drain before record changes") from error
             raise
         self.state = "holding_maintenance"
-        self.deadline = loop.time() + self.budget.group
+        effective_budget = self.budget.group if group_budget is None else max(self.budget.group, float(group_budget))
+        self.deadline = loop.time() + effective_budget
         try:
             self.records.disable(job_id=job_id, core_id=self.core_id, members=members)
             self._save_retirement()

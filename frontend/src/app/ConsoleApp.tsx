@@ -1,10 +1,11 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Eye, EyeOff, LogOut, MoonStar, RefreshCw, Sun } from "lucide-react";
+import { Eye, EyeOff, LogOut, MoonStar, RefreshCw, Sun, X } from "lucide-react";
 import { pauseTaskCenter, resumeTaskCenter, startTaskCenter, stopTaskCenter } from "../api";
 import { DashboardPage } from "../features/dashboard/DashboardPage";
 import {
   collectNodeProxyEgressOptions,
   filterNodes,
+  filterNodesByStatus,
   resolveNodeProxyFilter,
   type NodeProxyFilterValue,
 } from "../features/nodes/logic";
@@ -64,12 +65,19 @@ export function ConsoleApp({
   const [nodeProxyFilter, setNodeProxyFilter] = useState<NodeProxyFilterValue>("all");
   const [privacyMode, setPrivacyMode] = useState(false);
   const [settingsDirty, setSettingsDirty] = useState(false);
-  const [requestedSettingsTab, setRequestedSettingsTab] = useState<{ tab: SettingsTab; nonce: number } | null>(null);
+  const [requestedSettingsTab, setRequestedSettingsTab] = useState<{
+    tab: SettingsTab;
+    proxyTab?: "egresses" | "receivers" | "cores";
+    coreId?: string;
+    nonce: number;
+  } | null>(null);
   const [requestedOpsTab, setRequestedOpsTab] = useState<{ tab: OpsSubTab; nonce: number } | null>(null);
   const [requestedProxyCore, setRequestedProxyCore] = useState<{ coreId: string; nonce: number } | null>(null);
   const [pendingLifecycleAction, setPendingLifecycleAction] = useState<TaskCenterLifecycleAction | null>(null);
   const [pendingSettingsDiscard, setPendingSettingsDiscard] = useState<SettingsDiscardAction | null>(null);
   const [lifecycleBusy, setLifecycleBusy] = useState(false);
+  const [lifecycleError, setLifecycleError] = useState("");
+  const [actionError, setActionError] = useState("");
   const [livePreviewActive, setLivePreviewActive] = useState(false);
   const [dockNotice, setDockNotice] = useState("");
   const lifecycleRequestInFlightRef = useRef(false);
@@ -80,6 +88,9 @@ export function ConsoleApp({
   const {
     dashboard,
     nodes,
+    nodesLoaded,
+    dashboardError,
+    nodesError,
     schedulerPreview,
     previewHealth,
     stuckPreviews,
@@ -94,16 +105,20 @@ export function ConsoleApp({
     refreshing,
     lastSyncedAt,
     consecutiveFailures,
-    setError,
+    pollIntervalSeconds,
     refresh,
     changeRuntimeMetricsRange,
   } = useConsoleData(page, { autoRefreshPaused, viewerPingPaused: livePreviewActive });
 
   const opsHealth = useOpsHealthBadge();
+  const handleRefresh = useCallback(() => {
+    void refresh({ force: true });
+  }, [refresh]);
+  const handleRefreshOpsHealth = useCallback(() => opsHealth.refreshHealth(), [opsHealth.refreshHealth]);
+  const handleConsumeRequestedTab = useCallback(() => setRequestedSettingsTab(null), []);
+  const handleConsumeRequestedCore = useCallback(() => setRequestedProxyCore(null), []);
   const nodeOperations = useNodeOperations({
-    onOperationSettled: () => {
-      void refresh({ force: true });
-    },
+    onOperationSettled: handleRefresh,
   });
 
   nodesRef.current = nodes;
@@ -122,11 +137,22 @@ export function ConsoleApp({
     }
   }
 
-  function applyPageIntent(intent?: { proxyCoreId?: string; opsTab?: OpsSubTab; settingsTab?: SettingsTab }) {
+  function applyPageIntent(intent?: {
+    proxyCoreId?: string;
+    opsTab?: OpsSubTab;
+    settingsTab?: SettingsTab;
+    settingsProxyTab?: "egresses" | "receivers" | "cores";
+    settingsCoreId?: string;
+  }) {
     if (!intent) return;
-    const { settingsTab, proxyCoreId, opsTab } = intent;
+    const { settingsTab, settingsProxyTab, settingsCoreId, proxyCoreId, opsTab } = intent;
     if (settingsTab !== undefined) {
-      setRequestedSettingsTab((current) => ({ tab: settingsTab, nonce: (current?.nonce ?? 0) + 1 }));
+      setRequestedSettingsTab((current) => ({
+        tab: settingsTab,
+        ...(settingsProxyTab ? { proxyTab: settingsProxyTab } : {}),
+        ...(settingsCoreId ? { coreId: settingsCoreId } : {}),
+        nonce: (current?.nonce ?? 0) + 1,
+      }));
     }
     if (proxyCoreId !== undefined) {
       setRequestedProxyCore((current) => ({ coreId: proxyCoreId, nonce: (current?.nonce ?? 0) + 1 }));
@@ -138,7 +164,13 @@ export function ConsoleApp({
 
   function changePage(
     nextPage: Page,
-    intent?: { proxyCoreId?: string; opsTab?: OpsSubTab; settingsTab?: SettingsTab },
+    intent?: {
+      proxyCoreId?: string;
+      opsTab?: OpsSubTab;
+      settingsTab?: SettingsTab;
+      settingsProxyTab?: "egresses" | "receivers" | "cores";
+      settingsCoreId?: string;
+    },
   ): boolean {
     if (nextPage === page) {
       applyPageIntent(intent);
@@ -153,9 +185,24 @@ export function ConsoleApp({
     return true;
   }
 
+  const changePageRef = useRef(changePage);
+  changePageRef.current = changePage;
+
   function openSettingsTab(tab: SettingsTab): boolean {
     return changePage("settings", { settingsTab: tab });
   }
+
+  const handleOpenProxySettings = useCallback((target?: {
+    coreId?: string;
+    tab?: SettingsTab;
+    proxyTab?: "egresses" | "receivers" | "cores";
+  }) => {
+    changePageRef.current("settings", {
+      settingsTab: target?.tab ?? "proxy",
+      settingsProxyTab: target?.proxyTab,
+      settingsCoreId: target?.coreId,
+    });
+  }, []);
 
   function openProxyCore(coreId: string): boolean {
     return changePage("proxy", { proxyCoreId: coreId });
@@ -200,9 +247,11 @@ export function ConsoleApp({
   async function runLifecycleRequest(action: TaskCenterLifecycleAction | "pause" | "resume") {
     if (lifecycleRequestInFlightRef.current) return false;
     lifecycleRequestInFlightRef.current = true;
+    const isModalAction = action === "start" || action === "stop";
     try {
       setLifecycleBusy(true);
-      setError("");
+      if (isModalAction) setLifecycleError("");
+      else setActionError("");
       if (action === "start") {
         await startTaskCenter();
       } else if (action === "stop") {
@@ -215,7 +264,9 @@ export function ConsoleApp({
       await refresh({ force: true });
       return true;
     } catch (err) {
-      setError(err instanceof Error ? err.message : "任务中心状态切换失败");
+      const message = err instanceof Error ? err.message : "任务中心状态切换失败";
+      if (isModalAction) setLifecycleError(message);
+      else setActionError(message);
       return false;
     } finally {
       lifecycleRequestInFlightRef.current = false;
@@ -224,7 +275,10 @@ export function ConsoleApp({
   }
 
   async function runTaskCenterLifecycleAction(action: TaskCenterLifecycleAction) {
-    if (await runLifecycleRequest(action)) setPendingLifecycleAction(null);
+    if (await runLifecycleRequest(action)) {
+      setLifecycleError("");
+      setPendingLifecycleAction(null);
+    }
   }
 
   async function runImmediateTaskCenterLifecycleAction(action: "pause" | "resume") {
@@ -247,6 +301,10 @@ export function ConsoleApp({
     () => filterNodes(nodes, query, effectiveNodeProxyFilter),
     [effectiveNodeProxyFilter, nodes, query],
   );
+  const visibleNodes = useMemo(
+    () => filterNodesByStatus(filteredNodes, nodeStatusFilter),
+    [filteredNodes, nodeStatusFilter],
+  );
 
   const selectedNode = useMemo(
     () => selectedNodeSnapshot && selectedNodeKey ? selectedNodeSnapshot : null,
@@ -260,6 +318,10 @@ export function ConsoleApp({
 
   const openBatchModal = useCallback(() => {
     setBatchOpen(true);
+  }, []);
+
+  const closeBatchModal = useCallback(() => {
+    setBatchOpen(false);
   }, []);
 
   const openNodeByKey = useCallback((nodeKey: string) => {
@@ -286,22 +348,41 @@ export function ConsoleApp({
     setSelectedNodeSnapshot(null);
   }, []);
 
-  const syncStale = consecutiveFailures > 0 || (lastSyncedAt ? Date.now() - lastSyncedAt.getTime() > STALE_SYNC_MS : false);
+  const staleSyncThresholdMs = Math.max(STALE_SYNC_MS, pollIntervalSeconds * 3000);
+  const syncStale = !autoRefreshPaused && (
+    consecutiveFailures > 0 || (lastSyncedAt ? Date.now() - lastSyncedAt.getTime() > staleSyncThresholdMs : false)
+  );
   const formattedSyncTime = lastSyncedAt ? formatSyncTime(lastSyncedAt) : "";
-  const syncStatusClass = refreshing ? "syncing" : syncStale ? "stale" : "fresh";
-  const syncSquareTone = refreshing ? "orange" : syncStale ? "red" : "green";
+  const syncStatusClass = refreshing
+    ? "syncing"
+    : autoRefreshPaused
+      ? "paused"
+      : syncStale
+        ? "stale"
+        : "fresh";
+  const syncSquareTone = refreshing
+    ? "orange"
+    : autoRefreshPaused
+      ? "gray"
+      : syncStale
+        ? "red"
+        : "green";
   const syncStatusText = refreshing
     ? "正在同步"
-    : lastSyncedAt
-      ? syncStale
-        ? `过期 ${formattedSyncTime}`
-        : `已同步 ${formattedSyncTime}`
-      : "等待同步";
+    : autoRefreshPaused
+      ? "详情查看中，同步已暂停"
+      : lastSyncedAt
+        ? syncStale
+          ? `过期 ${formattedSyncTime}`
+          : `已同步 ${formattedSyncTime}`
+        : "等待同步";
   const syncCompactText = refreshing
     ? "同步中"
-    : lastSyncedAt
-      ? formattedSyncTime
-      : "等待";
+    : autoRefreshPaused
+      ? "已暂停"
+      : lastSyncedAt
+        ? formattedSyncTime
+        : "等待";
   const cardPreviewPaused = selectedNodeKey !== null || livePreviewActive || Boolean(previewHealth?.worker.paused);
   const cardPreviewIntervalSeconds = previewHealth?.worker.active_interval_seconds ?? 30;
 
@@ -328,7 +409,13 @@ export function ConsoleApp({
                 active={page === "ops"}
                 onClick={openOpsHealth}
               />
-              <span className={`sync-status mono ${syncStatusClass}`} title={syncStatusText}>
+              <span
+                className={`sync-status mono ${syncStatusClass}`}
+                role="status"
+                aria-live="polite"
+                aria-label={syncStatusText}
+                title={syncStatusText}
+              >
                 <span className={`sq ${syncSquareTone}`} aria-hidden="true" />
                 <span className="sync-status-full">{syncStatusText}</span>
                 <span className="sync-status-compact">{syncCompactText}</span>
@@ -338,7 +425,7 @@ export function ConsoleApp({
                 type="button"
                 title="刷新"
                 aria-label="刷新"
-                onClick={() => void refresh({ force: true })}
+                onClick={handleRefresh}
               >
                 <RefreshCw size={16} aria-hidden="true" />
               </button>
@@ -374,7 +461,21 @@ export function ConsoleApp({
           </div>
         </header>
         <div className="main-container">
-          {error && page !== "ops" && <div className="banner-error">{error}</div>}
+          {error && page !== "ops" && <div className="banner-error" role="alert">{error}</div>}
+          {actionError && page !== "ops" && (
+            <div className="banner-error banner-error-dismissible" role="alert">
+              <span>{actionError}</span>
+              <button
+                className="banner-error-close"
+                type="button"
+                title="关闭提示"
+                aria-label="关闭操作错误提示"
+                onClick={() => setActionError("")}
+              >
+                <X size={14} aria-hidden="true" />
+              </button>
+            </div>
+          )}
           {page === "ops" ? (
             <OpsErrorBoundary resetKey={requestedOpsTab?.nonce ?? 0}>
               <Suspense fallback={<div className="loading-state">加载运维页面...</div>}>
@@ -386,7 +487,7 @@ export function ConsoleApp({
                   healthError={opsHealth.error}
                   healthUpdatedAt={opsHealth.lastUpdatedAt}
                   readCursorId={opsHealth.readCursorId}
-                  onRefreshHealth={() => opsHealth.refreshHealth()}
+                  onRefreshHealth={handleRefreshOpsHealth}
                   onMarkAllRead={opsHealth.markAllRead}
                 />
               </Suspense>
@@ -406,9 +507,17 @@ export function ConsoleApp({
               runtimeMetricsRange={runtimeMetricsRange}
               operationalEvents={operationalEvents}
               operationsError={operationsError}
+              error={dashboardError || error}
+              onRetry={handleRefresh}
               onRuntimeMetricsRangeChange={changeRuntimeMetricsRange}
-              onStart={() => setPendingLifecycleAction("start")}
-              onStop={() => setPendingLifecycleAction("stop")}
+              onStart={() => {
+                setLifecycleError("");
+                setPendingLifecycleAction("start");
+              }}
+              onStop={() => {
+                setLifecycleError("");
+                setPendingLifecycleAction("stop");
+              }}
               onPause={() => void runImmediateTaskCenterLifecycleAction("pause")}
               onResume={() => void runImmediateTaskCenterLifecycleAction("resume")}
               lifecycleBusy={lifecycleBusy}
@@ -431,6 +540,7 @@ export function ConsoleApp({
                 privacyMode={privacyMode}
                 cardPreviewPaused={cardPreviewPaused}
                 cardPreviewIntervalSeconds={cardPreviewIntervalSeconds}
+                loadError={!nodesLoaded ? nodesError : ""}
                 onQuery={setQuery}
                 onSortModeChange={setNodeSortMode}
                 onStatusFilterChange={setNodeStatusFilter}
@@ -446,18 +556,20 @@ export function ConsoleApp({
                 privacyMode={privacyMode}
                 syncKey={lastSyncedAt?.getTime() ?? 0}
                 requestedCore={requestedProxyCore}
+                onConsumeRequestedCore={handleConsumeRequestedCore}
                 nodes={nodes}
                 onOpenNode={openNodeModal}
-                onNodesChanged={() => void refresh({ force: true })}
-                onOpenProxySettings={() => openSettingsTab("proxy")}
+                onNodesChanged={handleRefresh}
+                onOpenProxySettings={handleOpenProxySettings}
               />
             </Suspense>
           ) : (
             <Suspense fallback={<div className="loading-state">加载设置...</div>}>
               <LazySettingsPage
                 requestedTab={requestedSettingsTab}
+                onConsumeRequestedTab={handleConsumeRequestedTab}
                 opsHealth={opsHealth.health}
-                onChanged={() => void refresh({ force: true })}
+                onChanged={handleRefresh}
                 onDirtyChange={setSettingsDirty}
                 onOpenProxyCore={openProxyCore}
                 onOpenOpsTab={openOpsTab}
@@ -470,8 +582,12 @@ export function ConsoleApp({
         <TaskCenterConfirmModal
           action={pendingLifecycleAction}
           busy={lifecycleBusy}
+          error={lifecycleError}
           onCancel={() => {
-            if (!lifecycleBusy) setPendingLifecycleAction(null);
+            if (!lifecycleBusy) {
+              setLifecycleError("");
+              setPendingLifecycleAction(null);
+            }
           }}
           onConfirm={() => void runTaskCenterLifecycleAction(pendingLifecycleAction)}
         />
@@ -481,6 +597,7 @@ export function ConsoleApp({
           title={UNSAVED_SETTINGS_CONFIRMATION.title}
           body={UNSAVED_SETTINGS_CONFIRMATION.body}
           confirmText={UNSAVED_SETTINGS_CONFIRMATION.confirmText}
+          tone="warning"
           onCancel={() => setPendingSettingsDiscard(null)}
           onConfirm={confirmSettingsDiscard}
         />
@@ -509,19 +626,27 @@ export function ConsoleApp({
             onDismissOperation={nodeOperations.dismissOperation}
             onLivePreviewActiveChange={setLivePreviewActive}
             onClose={closeNodeModal}
-            onChanged={() => void refresh({ force: true })}
+            onChanged={handleRefresh}
             onOpenProxyCore={(coreId) => {
               if (openProxyCore(coreId)) closeNodeModal();
             }}
             onOpenOpsQueue={() => {
               if (openOpsTab("jobs")) closeNodeModal();
             }}
+            onOpenOpsLoginTemplates={() => {
+              if (openOpsTab("login_templates")) closeNodeModal();
+            }}
           />
         </Suspense>
       )}
       {batchOpen && (
-        <Suspense fallback={<LoadingModal title="加载批量设置..." onCancel={() => setBatchOpen(false)} />}>
-          <LazyBatchModal nodes={nodes} onClose={() => setBatchOpen(false)} onChanged={() => void refresh({ force: true })} />
+        <Suspense fallback={<LoadingModal title="加载批量设置..." onCancel={closeBatchModal} />}>
+          <LazyBatchModal
+            nodes={nodes}
+            visibleNodes={visibleNodes}
+            onClose={closeBatchModal}
+            onChanged={handleRefresh}
+          />
         </Suspense>
       )}
     </div>
@@ -549,11 +674,13 @@ function LoadingModal({ title, onCancel }: { title: string; onCancel: () => void
 function TaskCenterConfirmModal({
   action,
   busy,
+  error,
   onCancel,
   onConfirm,
 }: {
   action: TaskCenterLifecycleAction;
   busy: boolean;
+  error?: string;
   onCancel: () => void;
   onConfirm: () => void;
 }) {
@@ -563,6 +690,8 @@ function TaskCenterConfirmModal({
       title={copy.title}
       body={copy.body}
       confirmText={copy.confirmText}
+      tone={action === "stop" ? "danger" : "warning"}
+      error={error}
       busy={busy}
       onCancel={onCancel}
       onConfirm={onConfirm}

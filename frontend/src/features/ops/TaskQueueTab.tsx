@@ -1,6 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  CheckCircle2,
+  Play,
+  Radio,
   RefreshCw,
   RotateCcw,
   RotateCw,
@@ -8,6 +11,9 @@ import {
   Square,
   X,
 } from "lucide-react";
+import { fetchNodes } from "../../api";
+import type { NodeInfo } from "../../types";
+import { LivePreviewLightbox } from "../nodes/LivePreviewLightbox";
 import { ModalShell } from "../shared/ui";
 import {
   cancelOpsJob,
@@ -16,6 +22,7 @@ import {
   fetchOpsSummary,
   recoverOpsJob,
   retryOpsJob,
+  sendOpsManualDecision,
 } from "./api";
 import {
   canCancelOpsJob,
@@ -68,6 +75,7 @@ import {
   sortOpsJobsNewestFirst,
 } from "./logic";
 import type {
+  ManualDecisionAction,
   OpsCoreSummary,
   OpsJob,
   OpsJobDetail,
@@ -127,6 +135,10 @@ export function TaskQueueTab({
   const [actionBusy, setActionBusy] = useState(false);
   const [actionError, setActionError] = useState("");
   const [notice, setNotice] = useState<{ tone: "success" | "info" | "warning"; text: string } | null>(null);
+  const [manualDecisionBusyItemId, setManualDecisionBusyItemId] = useState<string | null>(null);
+  const [manualLiveNode, setManualLiveNode] = useState<NodeInfo | null>(null);
+  const handleCloseManualLive = useCallback(() => setManualLiveNode(null), []);
+  const handleManualLiveActiveChange = useCallback((_active: boolean) => {}, []);
 
   const mountedRef = useRef(true);
   const overviewControllerRef = useRef<AbortController | null>(null);
@@ -571,6 +583,102 @@ export function TaskQueueTab({
       ?? historyJobs.find((job) => job.id === selectedJobId)
       ?? null;
   }, [activeJobs, historyJobs, selectedJobId]);
+  const handleOpenManualLive = useCallback(async (targetKey: string) => {
+    const sep = targetKey.lastIndexOf(":");
+    const coreId = sep > 0 ? targetKey.slice(0, sep) : "default";
+    const nodeId = sep > 0 ? Number(targetKey.slice(sep + 1)) : 0;
+    try {
+      const res = await fetchNodes();
+      const matched = res.nodes.find((n) => (n.core_id ?? "default") === coreId && (n.node_id ?? n.index) === nodeId);
+      if (matched) {
+        setManualLiveNode({ ...matched, status: true });
+        return;
+      }
+    } catch {
+      // Fall back to minimal placeholder node info so live takeover remains usable.
+    }
+    setManualLiveNode({
+      core_id: coreId,
+      node_id: nodeId,
+      node_key: targetKey,
+      index: nodeId,
+      status: true,
+      state: "running",
+      health: "warning",
+      current_action: "等待人工登号接管",
+      last_error: null,
+      next_screenshot_at: null,
+      screenshot_detection_paused_reason: null,
+      cooldown_until: null,
+      pending_events: 0,
+      last_actor_event: null,
+      last_actor_event_time: null,
+      death_time: null,
+      start_times: null,
+      last_screen_time: null,
+      screenshot_before: null,
+      screenshot_now: null,
+      screenshot_warn: null,
+      times: 0,
+      last_end_time: "",
+      group_id: null,
+      group_name: null,
+      plan_id: null,
+      plan_name: null,
+      name: `节点 ${nodeId}`,
+      automation_enabled: false,
+      runtime_windows: null,
+      current_reboot_count: 0,
+      last_reboot_time: null,
+      current_run_seconds: 0,
+      daily_metrics: {
+        day: "",
+        index: String(nodeId),
+        run_seconds: 0,
+        reboot_count: 0,
+        launch_count: 0,
+        quit_count: 0,
+        screenshot_count: 0,
+        success_count: 0,
+        timeout_count: 0,
+        last_screenshot_name: null,
+        last_event: null,
+        last_event_time: null,
+        last_outcome: null,
+        last_outcome_time: null,
+      },
+      current_plan: null,
+      attention_level: "warning",
+      attention_score: 0,
+      attention_reasons: ["等待人工登号接管"],
+    });
+  }, []);
+
+  const handleManualDecision = useCallback(async (jobId: string, itemId: string, action: ManualDecisionAction) => {
+    if (manualDecisionBusyItemId) return;
+    setManualDecisionBusyItemId(itemId);
+    try {
+      await sendOpsManualDecision(jobId, itemId, action);
+      if (!mountedRef.current) return;
+      const labels: Record<ManualDecisionAction, string> = {
+        resume: "已通知继续自动登号",
+        mark_succeeded: "已标记人工登号成功，等待优雅关机收尾",
+        cancel: "已下发取消指令，等待优雅关机退出",
+      };
+      setNotice({ tone: "success", text: labels[action] });
+      await Promise.all([
+        loadOverview({ silent: true }),
+        loadJobDetail(jobId, { silent: true }),
+      ]);
+      onOpsChanged?.();
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setNotice({ tone: "warning", text: err instanceof Error ? err.message : "下发人工接管指令失败" });
+    } finally {
+      if (mountedRef.current) setManualDecisionBusyItemId(null);
+    }
+  }, [loadJobDetail, loadOverview, manualDecisionBusyItemId, onOpsChanged]);
+
   const detailJob: OpsJob | null = selectedDetail ?? selectedFromLists;
 
   const pollModeLabel = pollIntervalMs <= OPS_QUEUE_ACTIVE_POLL_MS ? "4s 实时" : "12s 空载";
@@ -908,6 +1016,7 @@ export function TaskQueueTab({
                     selectedDetail.kind === "artifact_prefetch"
                     || selectedDetail.kind === "apk_install"
                     || selectedDetail.kind === "executor_script_push"
+                    || selectedDetail.kind === "account_login"
                     || selectedDetail.kind === "disk_audit"
                     || selectedDetail.kind === "disk_compact"
                     || selectedDetail.kind === "disk_backup_cleanup"
@@ -964,7 +1073,14 @@ export function TaskQueueTab({
                         </span>
                       </div>
                       {hasStructuredResult && (
-                        <OpsItemResultPanel kind={selectedDetail.kind} item={item} />
+                        <OpsItemResultPanel
+                          kind={selectedDetail.kind}
+                          item={item}
+                          jobId={selectedDetail.id}
+                          manualBusy={manualDecisionBusyItemId === item.id}
+                          onOpenManualLive={() => void handleOpenManualLive(item.target_key)}
+                          onManualDecision={(action) => void handleManualDecision(selectedDetail.id, item.id, action)}
+                        />
                       )}
                     </React.Fragment>
                   );
@@ -1292,6 +1408,13 @@ export function TaskQueueTab({
           </form>
         </ModalShell>
       )}
+      {manualLiveNode && (
+        <LivePreviewLightbox
+          node={manualLiveNode}
+          onClose={handleCloseManualLive}
+          onActiveChange={handleManualLiveActiveChange}
+        />
+      )}
     </div>
   );
 }
@@ -1396,7 +1519,111 @@ function OpsElapsedDuration({
   return <>{formatOpsDuration(startAt, endAt, nowMs)}</>;
 }
 
-const OpsItemResultPanel = React.memo(function OpsItemResultPanel({ kind, item }: { kind: string; item: OpsJobItem }) {
+const OpsItemResultPanel = React.memo(function OpsItemResultPanel({
+  kind,
+  item,
+  jobId,
+  manualBusy,
+  onOpenManualLive,
+  onManualDecision,
+}: {
+  kind: string;
+  item: OpsJobItem;
+  jobId?: string;
+  manualBusy?: boolean;
+  onOpenManualLive?: () => void;
+  onManualDecision?: (action: ManualDecisionAction) => void;
+}) {
+  if (kind === "account_login" && item.result && typeof item.result === "object") {
+    const detail = item.result as Record<string, unknown>;
+    const waitingManual = item.state === "running" && item.phase === "waiting_manual";
+    const templateName = typeof detail.template_name === "string" ? detail.template_name : String(detail.template_id ?? "—");
+    const stepName = typeof detail.step_name === "string" ? detail.step_name : "";
+    const matchedGuard = typeof detail.matched_guard === "string" ? detail.matched_guard : "";
+    const manualPrompt = typeof detail.manual_prompt === "string" ? detail.manual_prompt : "";
+    const gamePackage = typeof detail.game_package === "string" ? detail.game_package : "";
+    const completedSteps = Array.isArray(detail.completed_steps) ? detail.completed_steps.length : null;
+    const interventions = typeof detail.manual_interventions === "number" ? detail.manual_interventions : 0;
+
+    return (
+      <div
+        className={`ops-item-result-panel${waitingManual ? " lt-manual-takeover-panel" : ""}`}
+        aria-label={`${item.target_key} 自动登号详情`}
+        data-job-id={jobId}
+      >
+        {waitingManual && (
+          <div className="lt-manual-banner" role="alert">
+            <div className="lt-manual-banner-copy">
+              <strong>等待人工直播接管{matchedGuard ? ` · ${matchedGuard}` : ""}</strong>
+              <p>{manualPrompt || "自动登号检测到需要人工干预的画面，请打开实时直播窗完成操作。"}</p>
+            </div>
+            <div className="lt-manual-banner-actions">
+              <button
+                type="button"
+                className="primary-button sc-mini-btn"
+                onClick={onOpenManualLive}
+              >
+                <Radio size={13} aria-hidden="true" />
+                <span>打开实时直播接管</span>
+              </button>
+              <button
+                type="button"
+                className="secondary-button sc-mini-btn"
+                disabled={manualBusy}
+                onClick={() => onManualDecision?.("resume")}
+              >
+                <Play size={12} aria-hidden="true" />
+                <span>处理完成，继续执行</span>
+              </button>
+              <button
+                type="button"
+                className="secondary-button sc-mini-btn"
+                disabled={manualBusy}
+                onClick={() => onManualDecision?.("mark_succeeded")}
+              >
+                <CheckCircle2 size={12} aria-hidden="true" />
+                <span>已手动进游戏，标记成功</span>
+              </button>
+              <button
+                type="button"
+                className="danger-button sc-mini-btn"
+                disabled={manualBusy}
+                onClick={() => onManualDecision?.("cancel")}
+              >
+                <Square size={11} aria-hidden="true" />
+                <span>取消登号</span>
+              </button>
+            </div>
+          </div>
+        )}
+        <div className="ops-item-result-grid tabular-nums">
+          <div className="ops-item-result-kv">
+            <span>登号模板</span>
+            <span>{templateName}</span>
+          </div>
+          {stepName && (
+            <div className="ops-item-result-kv">
+              <span>当前步骤</span>
+              <span>{stepName}</span>
+            </div>
+          )}
+          {gamePackage && (
+            <div className="ops-item-result-kv">
+              <span>目标游戏包</span>
+              <span className="mono">{gamePackage}</span>
+            </div>
+          )}
+          {completedSteps !== null && (
+            <div className="ops-item-result-kv">
+              <span>已完成步骤 / 人工接管</span>
+              <span className="mono">{completedSteps} 步 · {interventions} 次人工接管</span>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   if (kind === "artifact_prefetch") {
     const parsed = parseArtifactPrefetchResult(item.result);
     if (!parsed) return null;

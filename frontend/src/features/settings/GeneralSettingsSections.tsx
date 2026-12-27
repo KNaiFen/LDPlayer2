@@ -640,12 +640,14 @@ export function EmulatorSettingsSection({
 
   return (
     <div className="settings-grid">
-      <SettingCard title="远程核心与模拟器路径">
-        <div className="settings-toolbar">
+      <SettingCard
+        title="远程核心与模拟器路径"
+        action={(
           <button className="secondary-button" type="button" onClick={addCore}>
-            <Plus size={16} />新增核心
+            <Plus size={16} aria-hidden="true" />新增核心
           </button>
-        </div>
+        )}
+      >
         <div className="settings-grid compact emulator-core-list">
           {cores.length > 0 ? cores.map((core, index) => {
             const rowKey = String(draftRowKey(core));
@@ -791,7 +793,7 @@ export function EmulatorSettingsSection({
                     </label>
                   </div>
                   <p className="emulator-memory-patrol-note">
-                    复用现有定时巡检末尾轻读 /proc 与 dmesg LMK 增量（零高频常驻轮询），建议试点调优期开启。
+                    在定时巡检末尾读取 /proc 与 dmesg LMK 增量。
                   </p>
 
                   {ops.vm_config_guard_enabled && (
@@ -1034,7 +1036,7 @@ export function ConsoleSettingsSection({
           <NumberField label="缩略图 JPG 质量" value={consoleSettings.preview_thumbnail_jpeg_quality ?? 52} min={1} max={100} onChange={(value) => onChange({ ...consoleSettings, preview_thumbnail_jpeg_quality: value })} />
           <NumberField label="直播图最长边（像素）" value={consoleSettings.preview_live_max_edge ?? 480} min={1} onChange={(value) => onChange({ ...consoleSettings, preview_live_max_edge: value })} />
           <NumberField label="直播图 JPG 质量" value={consoleSettings.preview_live_jpeg_quality ?? 65} min={1} max={100} onChange={(value) => onChange({ ...consoleSettings, preview_live_jpeg_quality: value })} />
-          <label className="field-line compact-field">
+          <label className="field-line compact-field console-compression-field">
             所有预览图压缩位置
             <select value={consoleSettings.preview_compression_mode ?? "core"} onChange={(event) => onChange({ ...consoleSettings, preview_compression_mode: event.target.value })}>
               <option value="core">Core 端压缩 JPG 后上传</option>
@@ -1065,7 +1067,7 @@ export function ConsoleSettingsSection({
                 onChange={(value) => onChange({ ...consoleSettings, script_trace_capture_max_kb: value })}
               />
               <span className="emulator-field-hint tabular-nums">
-                默认 1024 KB（1 MB），范围 64–4096 KB；每次异常或完结自动抓尾上限
+                默认 1024 KB，范围 64–4096 KB
               </span>
             </div>
             <div className="emulator-field-with-hint">
@@ -1077,7 +1079,7 @@ export function ConsoleSettingsSection({
                 onChange={(value) => onChange({ ...consoleSettings, script_trace_live_max_kb: value })}
               />
               <span className="emulator-field-hint tabular-nums">
-                默认 1024 KB（1 MB），范围 64–4096 KB；节点详情实时查看单次读取上限
+                默认 1024 KB，范围 64–4096 KB
               </span>
             </div>
           </div>
@@ -1158,14 +1160,14 @@ export function ConsoleSettingsSection({
         />
       </SettingCard>
       <SettingCard title="自动重启">
-        <div className="settings-form-grid two">
+        <div className="console-auto-restart-toggles">
           <label className="sequence-toggle">
             <input type="checkbox" checked={Boolean(consoleSettings.backend_auto_restart_enabled)} onChange={(event) => onChange({ ...consoleSettings, backend_auto_restart_enabled: event.target.checked })} />
-            后端自动重启
+            <span>后端自动重启</span>
           </label>
           <label className="sequence-toggle">
             <input type="checkbox" checked={Boolean(consoleSettings.core_auto_restart_enabled)} onChange={(event) => onChange({ ...consoleSettings, core_auto_restart_enabled: event.target.checked })} />
-            核心自动重启
+            <span>核心自动重启</span>
           </label>
           <label className="sequence-toggle">
             <input
@@ -1173,8 +1175,10 @@ export function ConsoleSettingsSection({
               checked={Boolean(consoleSettings.task_center_auto_run_on_backend_startup)}
               onChange={(event) => onChange({ ...consoleSettings, task_center_auto_run_on_backend_startup: event.target.checked })}
             />
-            后端启动时自动运行任务中心
+            <span>后端启动时自动运行任务中心</span>
           </label>
+        </div>
+        <div className="console-auto-restart-debounce">
           <NumberField label="防抖秒数" value={consoleSettings.auto_restart_debounce_seconds ?? 5} min={1} onChange={(value) => onChange({ ...consoleSettings, auto_restart_debounce_seconds: value })} />
         </div>
       </SettingCard>

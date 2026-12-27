@@ -162,14 +162,14 @@ function OperationalEventsModal({
       </form>
       {(eventRangeError || error) && <div className="form-error">{eventRangeError || error}</div>}
       <div className="operations-list events modal-events-list">
-        {loading && !data && <span>正在加载最近事件...</span>}
+        {loading && !data && <div className="runtime-dashboard-empty">正在加载最近事件...</div>}
         {modalEvents.map((event) => (
           <span className={`event-line ${event.severity}`} key={event.id}>
             <em className="mono">{formatDateTime(event.created_at)}</em>
             {operationalEventDisplayText(event, { privacyMode })}
           </span>
         ))}
-        {!loading && !error && modalEvents.length === 0 && <span>当前时间范围内暂无运维事件</span>}
+        {!loading && !error && modalEvents.length === 0 && <div className="runtime-dashboard-empty">当前时间范围内暂无运维事件</div>}
         {canLoadMore && !loading && (
           <button className="secondary-button" type="button" onClick={loadMore}>
             {error ? "重试加载更多" : "继续加载更多（+1,000）"}

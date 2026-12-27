@@ -1,15 +1,5 @@
 /* Nodes Page & NodeCard — Braun / Dieter Rams × Nothing OS Frameless Preview Wall */
 
-@keyframes status-pulse {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.42;
-  }
-}
-
 .nodes-page {
   width: 100%;
   display: flex;
@@ -29,7 +19,7 @@
   position: relative;
   z-index: 25;
   container-type: inline-size;
-  padding: 12px 28px;
+  padding: 12px var(--page-px);
   border: 0;
   border-bottom: 1px solid var(--line);
   border-radius: 0;
@@ -368,9 +358,11 @@
 .nodes-proxy-menu {
   position: absolute;
   top: calc(100% + 6px);
-  left: 0;
+  left: auto;
   right: 0;
-  max-width: calc(100vw - 32px);
+  min-width: 100%;
+  width: max-content;
+  max-width: min(360px, calc(100vw - 32px));
   max-height: min(340px, 60vh);
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -509,11 +501,18 @@
     flex: 1 1 100%;
     min-width: 0;
   }
+
+  .nodes-proxy-menu {
+    left: 0;
+    right: 0;
+    width: 100%;
+    max-width: none;
+  }
 }
 
 @container (max-width: 400px) {
   .nodes-toolbar {
-    padding: 12px 16px;
+    padding: 12px var(--page-px);
     gap: 10px;
   }
 
@@ -545,7 +544,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin: 18px 28px 0;
+  margin: 18px var(--page-px) 0;
   padding-bottom: 8px;
   border-bottom: 1px solid var(--line);
 }
@@ -626,9 +625,9 @@
 }
 
 .nodes-grid {
-  padding: 22px 28px 36px;
+  padding: 22px var(--page-px) 36px;
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 310px), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 296px), 1fr));
   gap: 24px 18px;
   align-content: start;
   overflow: visible;
@@ -1080,13 +1079,26 @@
   color: rgba(241, 240, 235, 0.80);
 }
 
-.attention-ribbon {
+.node-preview-hud-bottom {
   position: absolute;
   left: 8px;
+  right: 8px;
   bottom: 8px;
   z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+  pointer-events: none;
+}
+
+.attention-ribbon {
+  position: static;
   height: 22px;
-  max-width: calc(100% - 120px);
+  max-width: none;
+  flex: 0 1 auto;
+  min-width: 0;
   padding: 0 7px;
   border: 1px solid rgba(241, 240, 235, 0.20);
   border-radius: 2px;
@@ -1100,12 +1112,16 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
-  flex-shrink: 0;
   font-variant-numeric: tabular-nums;
   pointer-events: none;
+}
+
+.attention-ribbon > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .attention-ribbon::before {
@@ -1156,11 +1172,10 @@
 }
 
 .preview-status-row {
-  position: absolute;
-  right: 8px;
-  bottom: 8px;
-  z-index: 3;
-  max-width: calc(100% - 16px);
+  position: static;
+  max-width: none;
+  flex: 0 0 auto;
+  margin-left: auto;
   display: flex;
   align-items: center;
   justify-content: flex-end;
@@ -1361,60 +1376,18 @@
   text-align: right;
 }
 
-/* Shared global feedback & empty states */
-.empty-panel,
-.loading-state {
-  min-height: 180px;
-  display: grid;
-  place-items: center;
-  color: var(--muted);
-  font-size: 13.5px;
-}
-
 .nodes-empty {
-  margin: 22px 28px;
+  margin: 22px var(--page-px);
   padding: 40px 20px;
   border: 1px dashed var(--line);
   border-radius: var(--radius-sm);
   background: transparent;
-}
-
-.banner-error,
-.form-error {
-  color: var(--error-text);
-  background: var(--error-bg);
-  border: 1px solid var(--error-border);
-  border-radius: var(--radius-sm);
-}
-
-.banner-error {
-  margin: 16px 28px 0;
-  padding: 11px 14px;
-  font-size: 13px;
-}
-
-.form-error {
-  padding: 10px 12px;
-  margin-top: 12px;
-  margin-bottom: 12px;
   display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: 8px;
-  font-size: 13px;
-  line-height: 1.45;
-  overflow-wrap: anywhere;
-}
-
-.form-success {
-  padding: 10px 12px;
-  margin-top: 12px;
-  margin-bottom: 12px;
-  color: var(--success-text);
-  background: var(--success-bg);
-  border: 1px solid var(--success-border);
-  border-radius: var(--radius-sm);
-  font-size: 13px;
-  line-height: 1.45;
+  justify-content: center;
+  gap: 12px;
+  text-align: center;
 }
 
 /* Global Bottom-Right Async Node Operations Dock — 98% Solid Braun/Nothing Industrial Surface */
@@ -1459,7 +1432,7 @@
   animation: node-ops-dock-in 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-@media (min-width: 769px) {
+@media (min-width: 768px) {
   .app-shell:has(.settings-savebar) .node-ops-dock {
     bottom: 90px;
   }

@@ -218,71 +218,94 @@ export function NodesSettingsSection({
           ))}
         </div>
       </SettingCard>
-      {nodes.map((node, index) => (
-        <article
-          className={`config-card node-config-card ${dragIndex === index ? "dragging" : ""} ${dropIndex === index && dragIndex !== null ? "drop-target" : ""} ${recentlyAddedIndex === index ? "newly-added" : ""}`}
-          key={draftRowKey(node)}
-          ref={(element) => {
-            nodeItemRefs.current[index] = element;
-          }}
-        >
-          <div className="node-order-control">
-            <button
-              className="node-order-handle"
-              type="button"
-              title="拖动调整顺序"
-              onPointerDown={(event) => startDrag(event, index)}
-              onPointerMove={updateDrag}
-              onPointerUp={finishDrag}
-              onLostPointerCapture={clearDrag}
-            >
-              <GripVertical size={16} />
-            </button>
-            <input
-              aria-label={`节点 ${node.core_id ?? "default"}:${node.node_id ?? node.id} 当前顺序`}
-              type="text"
-              inputMode="numeric"
-              value={orderInputs[draftRowKey(node)] ?? String(index + 1)}
-              onFocus={(event) => event.currentTarget.select()}
-              onChange={(event) => setOrderInputs((current) => ({ ...current, [draftRowKey(node)]: event.target.value.replace(/\D/g, "") }))}
-              onBlur={(event) => commitOrderInput(draftRowKey(node), index, event.currentTarget.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") {
-                  event.preventDefault();
-                  commitOrderInput(draftRowKey(node), index, event.currentTarget.value);
-                }
-              }}
-            />
-          </div>
-          <div className="node-config-body">
-            <div className="config-card-header">
-              <div>
-                <strong>{node.core_id}:{node.node_id}</strong>
-                <span>{node.name || "未命名"} · {node.automation_enabled ? (plans.find((plan) => plan.id === node.plan_id)?.name ?? "未选择计划") : "未启用自动化"}</span>
-              </div>
-              <button className="icon-button" type="button" title="删除节点" onClick={() => deleteNode(index)}>
-                <Trash2 size={17} />
+      {nodes.map((node, index) => {
+        const currentCoreId = node.core_id?.trim() || "";
+        const coreMissing = Boolean(currentCoreId) && !coreOptions.includes(currentCoreId);
+        return (
+          <article
+            className={`config-card node-config-card ${dragIndex === index ? "dragging" : ""} ${dropIndex === index && dragIndex !== null ? "drop-target" : ""} ${recentlyAddedIndex === index ? "newly-added" : ""}`}
+            key={draftRowKey(node)}
+            ref={(element) => {
+              nodeItemRefs.current[index] = element;
+            }}
+          >
+            <div className="node-order-control">
+              <button
+                className="node-order-handle"
+                type="button"
+                title="拖动调整顺序"
+                aria-label={`拖动调整节点 ${node.core_id ?? "default"}:${node.node_id ?? node.id} 顺序`}
+                onPointerDown={(event) => startDrag(event, index)}
+                onPointerMove={updateDrag}
+                onPointerUp={finishDrag}
+                onLostPointerCapture={clearDrag}
+              >
+                <GripVertical size={16} aria-hidden="true" />
               </button>
+              <input
+                aria-label={`节点 ${node.core_id ?? "default"}:${node.node_id ?? node.id} 当前顺序`}
+                type="text"
+                inputMode="numeric"
+                value={orderInputs[draftRowKey(node)] ?? String(index + 1)}
+                onFocus={(event) => event.currentTarget.select()}
+                onChange={(event) => setOrderInputs((current) => ({ ...current, [draftRowKey(node)]: event.target.value.replace(/\D/g, "") }))}
+                onBlur={(event) => commitOrderInput(draftRowKey(node), index, event.currentTarget.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    commitOrderInput(draftRowKey(node), index, event.currentTarget.value);
+                  }
+                }}
+              />
             </div>
-            <div className="settings-form-grid node-config-fields-grid">
-              <TextField label="核心 ID" value={node.core_id ?? "default"} onChange={(value) => updateNode(index, { core_id: value.trim() || "default" })} />
-              <NumberField label="节点 ID" value={node.node_id ?? node.id} min={1} onChange={(value) => updateNode(index, { node_id: value, id: value, name: node.name || String(value) })} />
-              <TextField label="名称" value={node.name} onChange={(value) => updateNode(index, { name: value })} />
-              <label className="field-line compact-field">
-                运行计划
-                <select value={node.plan_id ?? ""} onChange={(event) => updateNode(index, { plan_id: event.target.value || null })}>
-                  <option value="">不分配计划</option>
-                  {planIds.map((planId) => <option key={planId} value={planId}>{plans.find((plan) => plan.id === planId)?.name ?? planId}</option>)}
-                </select>
-              </label>
-              <label className="switch-row node-automation-switch">
-                <input type="checkbox" checked={node.automation_enabled} onChange={(event) => updateNode(index, { automation_enabled: event.target.checked })} />
-                启用自动化运行
-              </label>
+            <div className="node-config-body">
+              <div className="config-card-header">
+                <div>
+                  <strong>{node.core_id}:{node.node_id}</strong>
+                  <span>
+                    {node.name || "未命名"} · {node.automation_enabled ? (plans.find((plan) => plan.id === node.plan_id)?.name ?? "未选择计划") : "未启用自动化"}
+                    {coreMissing ? ` · 核心「${currentCoreId}」已失效` : ""}
+                  </span>
+                </div>
+                <button className="icon-button danger" type="button" title="删除节点" aria-label="删除节点" onClick={() => deleteNode(index)}>
+                  <Trash2 size={17} aria-hidden="true" />
+                </button>
+              </div>
+              <div className="settings-form-grid node-config-fields-grid">
+                <label className="field-line compact-field">
+                  所属核心
+                  <select
+                    value={currentCoreId}
+                    aria-invalid={coreMissing || !currentCoreId ? true : undefined}
+                    onChange={(event) => updateNode(index, { core_id: event.target.value })}
+                  >
+                    {!currentCoreId && <option value="">请选择核心</option>}
+                    {coreMissing && (
+                      <option value={currentCoreId}>{currentCoreId}（已失效）</option>
+                    )}
+                    {coreOptions.map((coreId) => (
+                      <option key={coreId} value={coreId}>{coreId}</option>
+                    ))}
+                  </select>
+                </label>
+                <NumberField label="节点 ID" value={node.node_id ?? node.id} min={1} onChange={(value) => updateNode(index, { node_id: value, id: value, name: node.name || String(value) })} />
+                <TextField label="名称" value={node.name} onChange={(value) => updateNode(index, { name: value })} />
+                <label className="field-line compact-field">
+                  运行计划
+                  <select value={node.plan_id ?? ""} onChange={(event) => updateNode(index, { plan_id: event.target.value || null })}>
+                    <option value="">不分配计划</option>
+                    {planIds.map((planId) => <option key={planId} value={planId}>{plans.find((plan) => plan.id === planId)?.name ?? planId}</option>)}
+                  </select>
+                </label>
+                <label className="sequence-toggle node-automation-switch">
+                  <input type="checkbox" checked={node.automation_enabled} onChange={(event) => updateNode(index, { automation_enabled: event.target.checked })} />
+                  <span>启用自动化</span>
+                </label>
+              </div>
             </div>
-          </div>
-        </article>
-      ))}
+          </article>
+        );
+      })}
       {addDraft && (
         <AddNodeModal
           draft={addDraft}
@@ -380,9 +403,9 @@ function AddNodeModal({
           </select>
         </label>
         <TextField label="额外运行时间段限制" value={windowsText} placeholder="留空表示不额外限制，例如 14:03-18:03" onChange={onWindowsTextChange} />
-        <label className="switch-row add-node-switch">
+        <label className="sequence-toggle add-node-switch">
           <input type="checkbox" checked={draft.automation_enabled} onChange={(event) => onDraftChange({ ...draft, automation_enabled: event.target.checked })} />
-          启用自动化运行
+          <span>启用自动化运行</span>
         </label>
       </div>
       {error && <div className="form-error"><AlertTriangle size={16} />{error}</div>}

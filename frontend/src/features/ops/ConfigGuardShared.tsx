@@ -275,6 +275,7 @@ export function ConfigGuardEditModal({
   return (
     <ModalShell
       className="ops-cg-edit-modal"
+      backdropClassName="ops-creator-backdrop"
       onClose={() => {
         if (!busy) onCancel();
       }}

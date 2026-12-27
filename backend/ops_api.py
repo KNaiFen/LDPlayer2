@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import math
@@ -8,7 +9,9 @@ import re
 import sqlite3
 from typing import Annotated, Any, Callable, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+import cv2
+import numpy as np
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from starlette.websockets import WebSocketDisconnect
@@ -18,6 +21,15 @@ from ldplayer2_core.diagnostics import BATCH_LIMIT, DiagnosticStore, committed, 
 from ldplayer2_core.identity import validate_core_id
 from ldplayer2_core.ld5_runtime import validated_host_memory
 from ldplayer2_core.logger import log
+from ldplayer2_core.login_templates import (
+    MAX_DISPATCH_ASSETS_B64_BYTES,
+    LoginTemplateError,
+    build_official_starter_template,
+    normalize_locator,
+    validate_asset_id,
+    validate_template_for_unattended_relogin,
+    validate_template_id,
+)
 from ldplayer2_core.remote_commands import CoreConnection, RemoteCoreError, RemoteCoreRegistry
 from ldplayer2_core.script_config import (
     ScriptConfigError,
@@ -38,6 +50,7 @@ from ldplayer2_core.script_traces import (
 )
 from ldplayer2_core.vm_config_guard import CONFIG_GUARD_COUNTS
 from .artifacts import CORE_DOWNLOAD_ROUTE
+from .login_vault import LoginVaultError
 from .ops_service import JobStatus, OpsRequest, OpsService, RecoverRequest
 
 
@@ -95,6 +108,62 @@ class MemoryProbeRequest(BaseModel):
 
     class Config:
         extra = "forbid"
+
+
+class LoginTemplateAssetUploadRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    png_base64: str = Field(min_length=16, max_length=8_000_000)
+    asset_id: str | None = Field(default=None, max_length=48)
+    label: str | None = Field(default=None, max_length=64)
+    crop: list[int] | None = Field(default=None, min_length=4, max_length=4)
+
+
+class LoginTemplateDuplicateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str | None = Field(default=None, max_length=80)
+    id: str | None = Field(default=None, max_length=48)
+
+
+class LoginTemplateImportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    bundle: dict[str, Any]
+    overwrite: bool = False
+
+
+class LoginLocatorTestRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    locator: dict[str, Any]
+    template_id: str | None = Field(default=None, max_length=48)
+    base_width: int | None = Field(default=None, strict=True, ge=320, le=4096)
+    base_height: int | None = Field(default=None, strict=True, ge=320, le=4096)
+    image_png_base64: str | None = Field(default=None, max_length=4_000_000, repr=False)
+    crop: list[int] | None = Field(default=None, min_length=4, max_length=4)
+
+
+class LoginCredentialEntryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    core_id: str | None = Field(default=None, max_length=64)
+    node_id: int | None = Field(default=None, ge=0, le=29990)
+    profile_index: int | None = Field(default=None, ge=0, le=99)
+    username: str = Field(min_length=1, max_length=256)
+    password: str = Field(min_length=1, max_length=256)
+
+
+class LoginCredentialSessionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    entries: list[LoginCredentialEntryRequest] = Field(min_length=1, max_length=64)
+    ttl_seconds: int = Field(default=1800, ge=60, le=7200)
+
+
+class ManualDecisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["resume", "mark_succeeded", "cancel"]
+
+
+class UiSnapshotRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    include_screenshot: bool = True
+    include_ui_tree: bool = True
 
 
 class OpsRuntime:
@@ -303,14 +372,40 @@ class NodeScriptConfigWriteRequest(BaseModel):
     mode: Literal["replace", "merge"] = "replace"
     merge_ids: list[str] | None = Field(default=None, max_length=500)
     artifact_id: str | None = Field(default=None, max_length=128)
+    ui_sha256: str | None = Field(default=None, max_length=128)
     config_file: str | None = Field(default=None, max_length=160)
     restart_script: bool = False
+
+
+class LoginVaultNodeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    username: str | None = Field(None, min_length=1, max_length=128, repr=False)
+    password: str | None = Field(None, min_length=1, max_length=256, repr=False)
+    login_template_id: str | None = Field(None, max_length=48)
+    auto_relogin_enabled: bool = Field(False, strict=True)
+    reset_circuit: bool = Field(False, strict=True)
+
+
+class LoginVaultExportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    passphrase: str = Field(min_length=8, repr=False)
+
+
+class LoginVaultImportRequest(LoginVaultExportRequest):
+    bundle: dict[str, Any] = Field(repr=False)
+    overwrite: bool = Field(False, strict=True)
+
+
+class LoginVaultResetRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    confirm: Literal[True]
 
 
 def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable[[], RemoteCoreRegistry], auth: Callable,
                     *, config_guard_action_recorded: Callable[..., None] | None = None,
                     metrics: Callable[[], Any] | None = None,
-                    script_trace_store: Callable[[], ScriptTraceStore | None] | None = None):
+                    script_trace_store: Callable[[], ScriptTraceStore | None] | None = None,
+                    on_vault_changed: Callable[[str | None], None] | None = None):
     router = APIRouter(prefix="/ops", dependencies=[Depends(auth)])
 
     def active() -> OpsRuntime:
@@ -853,14 +948,13 @@ def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable
         if not reply.get("ok"):
             raise HTTPException(409, reply.get("error") or "读取客机脚本配置失败")
         exists = bool(reply.get("exists"))
-        raw_text = reply.get("raw_text") or ""
-        if exists and not raw_text.strip():
-            values = dict(schema["defaults"])
-            warnings = ["客机存档文件为空，已回退默认值"]
+        values, warnings, parse_ok = dict(schema["defaults"]), [], True
+        try:
+            if exists:
+                values, warnings = saved_dat_to_values(schema, reply.get("raw_text") or "")
+        except ScriptConfigError as error:
+            warnings = [f"{error.message}；当前显示默认值"]
             parse_ok = False
-        else:
-            values, warnings = saved_dat_to_values(schema, raw_text)
-            parse_ok = (not exists) or not any("无法解析" in w or "格式不是数组" in w for w in warnings)
         return {
             "core_id": core_id,
             "node_id": node_id,
@@ -893,6 +987,10 @@ def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable
             config_file = validate_config_filename(payload.config_file or schema["config_file"])
         except ScriptConfigError as error:
             raise HTTPException(error.status_code, error.message) from error
+        expected_sha = str(payload.ui_sha256 or "").strip().lower()
+        actual_sha = str(schema.get("ui_sha256") or "").strip().lower()
+        if expected_sha and actual_sha and expected_sha != actual_sha:
+            raise HTTPException(409, "脚本界面版本已变化（ui_sha256 不一致），请重新读取配置后再写入")
         connection = current.connections.get(core_id)
         if connection is not None and not current.is_current_connection(connection):
             connection = None
@@ -963,6 +1061,432 @@ def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable
     @router.post("/jobs/{job_id}/retry", status_code=202)
     async def retry_job(job_id: str) -> dict:
         return await jobs().retry(job_id)
+
+    @router.post("/jobs/{job_id}/items/{item_id}/manual-decision")
+    async def manual_decision(job_id: str, item_id: str, payload: ManualDecisionRequest) -> dict:
+        return await jobs().send_manual_decision(job_id, item_id, payload.action)
+
+    @router.get("/login-templates")
+    async def list_login_templates() -> dict:
+        items = await asyncio.to_thread(jobs().login_templates.list_templates)
+        return {"items": items}
+
+    @router.post("/login-templates/starter", status_code=201)
+    async def create_starter_login_template() -> dict:
+        store = jobs().login_templates
+        def _create():
+            existing = {item["id"] for item in store.list_templates()}
+            tid = "cjhwy_official"
+            if tid in existing:
+                tid = f"cjhwy_official_{len(existing) + 1}"
+            return store.create_template(build_official_starter_template(tid))
+        try:
+            return await asyncio.to_thread(_create)
+        except LoginTemplateError as error:
+            raise HTTPException(error.status_code, error.message) from error
+
+    @router.post("/login-templates/import", status_code=201)
+    async def import_login_template(payload: LoginTemplateImportRequest) -> dict:
+        try:
+            return await asyncio.to_thread(
+                jobs().login_templates.import_template_bundle,
+                payload.bundle,
+                overwrite=payload.overwrite,
+            )
+        except LoginTemplateError as error:
+            raise HTTPException(error.status_code, error.message) from error
+
+    @router.get("/login-templates/{template_id}")
+    async def get_login_template(template_id: str) -> dict:
+        try:
+            tid = validate_template_id(template_id)
+            tpl = await asyncio.to_thread(jobs().login_templates.get_template, tid)
+        except LoginTemplateError as error:
+            raise HTTPException(error.status_code, error.message) from error
+        if tpl is None:
+            raise HTTPException(404, "找不到登号模板")
+        return tpl
+
+    @router.post("/login-templates", status_code=201)
+    async def create_login_template(payload: dict[str, Any]) -> dict:
+        try:
+            return await asyncio.to_thread(jobs().login_templates.create_template, payload)
+        except LoginTemplateError as error:
+            raise HTTPException(error.status_code, error.message) from error
+
+    @router.put("/login-templates/{template_id}")
+    async def update_login_template(template_id: str, payload: dict[str, Any]) -> dict:
+        try:
+            return await asyncio.to_thread(jobs().login_templates.update_template, template_id, payload)
+        except LoginTemplateError as error:
+            raise HTTPException(error.status_code, error.message) from error
+
+    @router.delete("/login-templates/{template_id}", status_code=204)
+    async def delete_login_template(template_id: str) -> Response:
+        try:
+            deleted = await asyncio.to_thread(jobs().login_templates.delete_template, template_id)
+        except LoginTemplateError as error:
+            raise HTTPException(error.status_code, error.message) from error
+        if not deleted:
+            raise HTTPException(404, "找不到登号模板")
+        return Response(status_code=204)
+
+    @router.post("/login-templates/{template_id}/duplicate", status_code=201)
+    async def duplicate_login_template(template_id: str, payload: LoginTemplateDuplicateRequest = LoginTemplateDuplicateRequest()) -> dict:
+        try:
+            return await asyncio.to_thread(
+                jobs().login_templates.duplicate_template,
+                template_id,
+                new_name=payload.name,
+                new_id=payload.id,
+            )
+        except LoginTemplateError as error:
+            raise HTTPException(error.status_code, error.message) from error
+
+    @router.get("/login-templates/{template_id}/export")
+    async def export_login_template(template_id: str) -> dict:
+        try:
+            return await asyncio.to_thread(jobs().login_templates.export_template_bundle, template_id)
+        except LoginTemplateError as error:
+            raise HTTPException(error.status_code, error.message) from error
+
+    @router.post("/login-templates/{template_id}/assets", status_code=201)
+    async def upload_login_template_asset(template_id: str, payload: LoginTemplateAssetUploadRequest) -> dict:
+        raw_b64 = payload.png_base64.strip()
+        if raw_b64.startswith("data:image/png;base64,"):
+            raw_b64 = raw_b64.split(",", 1)[1]
+        try:
+            raw_bytes = base64.b64decode(raw_b64, validate=True)
+        except (ValueError, TypeError) as error:
+            raise HTTPException(422, "PNG Base64 数据无效") from error
+
+        def _crop_and_save() -> dict:
+            store = jobs().login_templates
+            tpl = store.get_template(template_id)
+            if tpl is None:
+                raise LoginTemplateError("template_not_found", f"找不到登号模板：{template_id}", 404)
+            png_bytes = raw_bytes
+            if payload.crop is not None:
+                arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+                decoded = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                if decoded is None:
+                    raise LoginTemplateError("invalid_asset", "无法解码待裁剪的 PNG 图片", 422)
+                h, w = decoded.shape[:2]
+                x1, y1, x2, y2 = payload.crop
+                x1 = max(0, min(w - 1, int(x1)))
+                y1 = max(0, min(h - 1, int(y1)))
+                x2 = max(x1 + 1, min(w, int(x2)))
+                y2 = max(y1 + 1, min(h, int(y2)))
+                if x2 - x1 < 4 or y2 - y1 < 4:
+                    raise LoginTemplateError("invalid_asset", "框选裁剪区域过小（至少 4×4 像素）", 422)
+                patch = decoded[y1:y2, x1:x2]
+                base_w = int(tpl.get("base_width") or w)
+                base_h = int(tpl.get("base_height") or h)
+                if w > 0 and h > 0 and (w != base_w or h != base_h):
+                    rw = max(4, int(round((x2 - x1) * (base_w / w))))
+                    rh = max(4, int(round((y2 - y1) * (base_h / h))))
+                    interp = cv2.INTER_AREA if rw < patch.shape[1] else cv2.INTER_LINEAR
+                    patch = cv2.resize(patch, (rw, rh), interpolation=interp)
+                ok, encoded = cv2.imencode(".png", patch)
+                if not ok:
+                    raise LoginTemplateError("invalid_asset", "裁剪参考图编码失败", 500)
+                png_bytes = encoded.tobytes()
+            return store.save_asset(
+                template_id,
+                png_bytes,
+                asset_id=payload.asset_id,
+                label=payload.label,
+            )
+
+        try:
+            return await asyncio.to_thread(_crop_and_save)
+        except LoginTemplateError as error:
+            raise HTTPException(error.status_code, error.message) from error
+
+    @router.get("/login-templates/{template_id}/assets/{asset_id}")
+    async def get_login_template_asset(template_id: str, asset_id: str) -> Response:
+        try:
+            tid = validate_template_id(template_id)
+            aid = validate_asset_id(asset_id)
+            raw = await asyncio.to_thread(jobs().login_templates.read_asset_bytes, tid, aid)
+        except LoginTemplateError as error:
+            raise HTTPException(error.status_code, error.message) from error
+        if raw is None:
+            raise HTTPException(404, "找不到参考图素材")
+        return Response(raw, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+    @router.delete("/login-templates/{template_id}/assets/{asset_id}", status_code=204)
+    async def delete_login_template_asset(template_id: str, asset_id: str) -> Response:
+        try:
+            deleted = await asyncio.to_thread(jobs().login_templates.delete_asset, template_id, asset_id)
+        except LoginTemplateError as error:
+            raise HTTPException(error.status_code, error.message) from error
+        if not deleted:
+            raise HTTPException(404, "找不到参考图素材")
+        return Response(status_code=204)
+
+    @router.post("/cores/{core_id}/nodes/{node_id}/login-templates/test-locator")
+    async def test_node_login_locator(
+        core_id: str,
+        node_id: Annotated[int, Path(ge=0, le=29990)],
+        payload: LoginLocatorTestRequest,
+    ) -> dict[str, Any]:
+        try:
+            core_id = validate_core_id(core_id)
+        except ValueError as error:
+            raise HTTPException(422, "Core ID 无效") from error
+        raw_loc = payload.locator
+        allowed_keys_by_type: dict[str, set[str]] = {
+            "coords": {"type", "x", "y"},
+            "ui": {"type", "resource_id", "text", "text_contains", "content_desc", "class_name", "index", "offset_x", "offset_y"},
+            "image": {"type", "asset_id", "threshold", "region", "offset_x", "offset_y"},
+            "activity": {"type", "activity_contains"},
+        }
+        loc_type = str(raw_loc.get("type") or "").strip() if isinstance(raw_loc, dict) else ""
+        allowed_keys = allowed_keys_by_type.get(loc_type)
+        if allowed_keys is None:
+            raise HTTPException(422, "实测定位器 type 必须是 coords / ui / image / activity")
+        extra_keys = sorted(set(raw_loc.keys()) - allowed_keys)
+        if extra_keys:
+            raise HTTPException(422, f"定位器包含未定义字段：{', '.join(extra_keys)}")
+        if loc_type == "coords" and (type(raw_loc.get("x")) is not int or type(raw_loc.get("y")) is not int):
+            raise HTTPException(422, "坐标定位的 x / y 必须是整数")
+        try:
+            locator = normalize_locator(raw_loc, allow_none=False)
+            template_id = validate_template_id(payload.template_id) if payload.template_id is not None else None
+        except LoginTemplateError as error:
+            raise HTTPException(error.status_code, error.message) from error
+        except OverflowError as error:
+            raise HTTPException(422, "定位器数值超出范围") from error
+
+        current = registry()
+        if not any(core.id == core_id for core in current.config.cores):
+            raise HTTPException(404, "找不到 Core")
+        connection = current.connections.get(core_id)
+        if connection is None or not current.is_current_connection(connection):
+            raise HTTPException(503, "Core 未在线")
+        if connection.capabilities.get("test_mode"):
+            raise HTTPException(409, "测试 Core 不支持实测登号定位器")
+        if connection.capabilities.get("login_locator_test") is not True:
+            raise HTTPException(409, "当前 Core 版本不支持实测登号定位器")
+
+        template = {"base_width": 1280, "base_height": 720}
+        assets_b64: dict[str, str] = {}
+        try:
+            if template_id is not None:
+                store = jobs().login_templates
+                template = await asyncio.to_thread(store.get_template, template_id)
+                if template is None:
+                    raise HTTPException(404, "找不到登号模板")
+            eff_w = payload.base_width or template["base_width"]
+            eff_h = payload.base_height or template["base_height"]
+            if locator["type"] == "image":
+                asset_id = locator["asset_id"]
+                if payload.image_png_base64 is not None:
+                    raw_b64 = payload.image_png_base64.strip()
+                    if raw_b64.startswith("data:image/png;base64,"):
+                        raw_b64 = raw_b64.split(",", 1)[1]
+                    try:
+                        raw_png = base64.b64decode(raw_b64, validate=True)
+                    except (ValueError, TypeError) as error:
+                        raise HTTPException(422, "待实测参考图 Base64 数据无效") from error
+                    def _prepare_inline_patch() -> bytes:
+                        from ldplayer2_core.login_templates import _validate_png_bytes
+                        patch_bytes = raw_png
+                        if payload.crop is not None:
+                            arr = np.frombuffer(raw_png, dtype=np.uint8)
+                            decoded = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                            if decoded is None:
+                                raise LoginTemplateError("invalid_asset", "无法解码待实测 PNG 图片", 422)
+                            h, w = decoded.shape[:2]
+                            x1, y1, x2, y2 = payload.crop
+                            x1 = max(0, min(w - 1, int(x1)))
+                            y1 = max(0, min(h - 1, int(y1)))
+                            x2 = max(x1 + 1, min(w, int(x2)))
+                            y2 = max(y1 + 1, min(h, int(y2)))
+                            if x2 - x1 < 4 or y2 - y1 < 4:
+                                raise LoginTemplateError("invalid_asset", "框选裁剪区域过小（至少 4×4 像素）", 422)
+                            patch = decoded[y1:y2, x1:x2]
+                            if w > 0 and h > 0 and (w != eff_w or h != eff_h):
+                                rw = max(4, int(round((x2 - x1) * (eff_w / w))))
+                                rh = max(4, int(round((y2 - y1) * (eff_h / h))))
+                                interp = cv2.INTER_AREA if rw < patch.shape[1] else cv2.INTER_LINEAR
+                                patch = cv2.resize(patch, (rw, rh), interpolation=interp)
+                            ok, encoded = cv2.imencode(".png", patch)
+                            if not ok:
+                                raise LoginTemplateError("invalid_asset", "裁剪参考图编码失败", 500)
+                            patch_bytes = encoded.tobytes()
+                        _validate_png_bytes(patch_bytes)
+                        return patch_bytes
+                    raw = await asyncio.to_thread(_prepare_inline_patch)
+                else:
+                    if template_id is None:
+                        raise HTTPException(409, "参考图定位需要指定登号模板或内联参考图数据")
+                    raw = await asyncio.to_thread(store.read_asset_bytes, template_id, asset_id)
+                    if raw is None:
+                        raise HTTPException(404, "找不到参考图素材")
+                if 4 * ((len(raw) + 2) // 3) > MAX_DISPATCH_ASSETS_B64_BYTES:
+                    raise HTTPException(409, "参考图编码体积超过派发上限，请裁剪后重试")
+                assets_b64[asset_id] = base64.b64encode(raw).decode("ascii")
+        except LoginTemplateError as error:
+            raise HTTPException(error.status_code, error.message) from error
+
+        try:
+            reply = await current.request(
+                core_id, "login_locator_test",
+                {
+                    "node_id": node_id,
+                    "locator": locator,
+                    "base_width": eff_w,
+                    "base_height": eff_h,
+                    "assets_b64": assets_b64,
+                },
+                timeout=18, expected_connection=connection,
+            )
+        except (RuntimeError, OSError, WebSocketDisconnect) as error:
+            raise HTTPException(503, "Core 未能完成登号定位器实测，请检查连接后重试") from error
+        if (error_code := reply.get("error_code")) is not None:
+            status = 409 if error_code in ("node_not_running", "template_assets_missing") else 503
+            raise HTTPException(status, reply["error"])
+        return reply
+
+    @router.post("/cores/{core_id}/nodes/{node_id}/ui-snapshot")
+    async def capture_node_ui_snapshot(
+        core_id: str,
+        node_id: int,
+        payload: UiSnapshotRequest = UiSnapshotRequest(),
+    ) -> dict:
+        current = registry()
+        core = next((item for item in current.config.cores if item.id == core_id), None)
+        if core is None:
+            raise HTTPException(404, "找不到 Core")
+        connection = current.connections.get(core_id)
+        if connection is not None and not current.is_current_connection(connection):
+            connection = None
+        if connection is None or connection.capabilities.get("test_mode"):
+            raise HTTPException(409, "Core 未在线")
+        if connection.capabilities.get("ui_snapshot") is not True:
+            raise HTTPException(409, "当前 Core 版本不支持在线抓屏与控件树采集")
+        try:
+            reply = await current.request(
+                core_id,
+                "ui_snapshot_capture",
+                {
+                    "node_id": node_id,
+                    "include_screenshot": payload.include_screenshot,
+                    "include_ui_tree": payload.include_ui_tree,
+                },
+                timeout=25,
+                expected_connection=connection,
+            )
+        except RemoteCoreError as error:
+            raise HTTPException(503, str(error)) from error
+        if not reply.get("node_running", True):
+            raise HTTPException(409, "目标节点未运行，请先启动该节点并打开游戏画面后再抓取")
+        if not reply.get("ok"):
+            raise HTTPException(409, reply.get("error") or "抓取节点画面与控件树失败")
+        return reply
+
+    @router.post("/login/sessions", status_code=201)
+    async def create_login_credential_session(payload: LoginCredentialSessionRequest) -> dict:
+        entries = []
+        for entry in payload.entries:
+            if entry.core_id is not None:
+                validate_core_id(entry.core_id)
+            entries.append(entry.model_dump())
+        try:
+            return jobs().login_credentials.create_session(entries, ttl_seconds=payload.ttl_seconds)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+
+    @router.delete("/login/sessions/{session_id}", status_code=204)
+    async def revoke_login_credential_session(session_id: str) -> Response:
+        jobs().login_credentials.revoke_session(session_id)
+        return Response(status_code=204)
+
+    @router.get("/login-vault/nodes")
+    async def list_vault_nodes(core_id: str | None = None) -> dict:
+        return {"nodes": jobs().login_vault.list_nodes(core_id), "vault_healthy": True}
+
+    @router.get("/login-vault/nodes/{core_id}/{node_id}")
+    async def get_vault_node(core_id: str, node_id: int) -> dict:
+        node = jobs().login_vault.get_node_summary(core_id, node_id)
+        if node is None:
+            raise LoginVaultError("login_vault_node_not_found", "找不到节点凭据记录", 404)
+        return node
+
+    @router.put("/login-vault/nodes/{core_id}/{node_id}")
+    async def update_vault_node(core_id: str, node_id: int, payload: LoginVaultNodeRequest) -> dict:
+        service = jobs()
+        current = service.login_vault.get_node_summary(core_id, node_id)
+        values = payload.model_dump(exclude_unset=True)
+        template_id = values.get("login_template_id", current["login_template_id"] if current else None)
+        enabled = values.get("auto_relogin_enabled", current["auto_relogin_enabled"] if current else False)
+        if template_id and ("login_template_id" in values or enabled):
+            try:
+                template = service.login_templates.get_template(template_id)
+                if template is None:
+                    raise LoginTemplateError("template_not_found", "找不到登号模板", 404)
+                if enabled:
+                    validate_template_for_unattended_relogin(template)
+                    service.login_templates.build_execution_bundle(template_id)
+            except LoginTemplateError as error:
+                raise LoginVaultError(error.code, error.message, error.status_code) from error
+        if ("username" in values or "password" in values) and not (payload.username and payload.password):
+            raise LoginVaultError("invalid_login_vault_credential", "须同时提供有效账号和密码")
+        node = service.login_vault.upsert_node(core_id, node_id, **values)
+        if not node["auto_relogin_enabled"] or payload.reset_circuit or payload.username is not None:
+            service.task_center.clear_boot_relogin_backoff(core_id, node_id)
+        service.task_center.request_replan("login vault node updated")
+        if on_vault_changed is not None:
+            on_vault_changed(core_id)
+        return node
+
+    @router.delete("/login-vault/nodes/{core_id}/{node_id}", status_code=204)
+    async def delete_vault_node(core_id: str, node_id: int) -> Response:
+        service = jobs()
+        if not service.login_vault.delete_node(core_id, node_id):
+            raise LoginVaultError("login_vault_node_not_found", "找不到节点凭据记录", 404)
+        service.task_center.clear_boot_relogin_backoff(core_id, node_id)
+        service.task_center.request_replan("login vault node deleted")
+        if on_vault_changed is not None:
+            on_vault_changed(core_id)
+        return Response(status_code=204)
+
+    @router.post("/login-vault/nodes/{core_id}/{node_id}/reset-circuit")
+    async def reset_vault_circuit(core_id: str, node_id: int) -> dict:
+        service = jobs()
+        node = service.login_vault.reset_circuit(core_id, node_id)
+        if node is None:
+            raise LoginVaultError("login_vault_node_not_found", "找不到节点凭据记录", 404)
+        service.task_center.clear_boot_relogin_backoff(core_id, node_id)
+        service.task_center.request_replan("boot relogin circuit reset")
+        if on_vault_changed is not None:
+            on_vault_changed(core_id)
+        return node
+
+    @router.post("/login-vault/export")
+    async def export_vault(payload: LoginVaultExportRequest) -> dict:
+        return await asyncio.to_thread(jobs().login_vault.export_encrypted_bundle, payload.passphrase)
+
+    @router.post("/login-vault/import")
+    async def import_vault(payload: LoginVaultImportRequest) -> dict:
+        service = jobs()
+        result = await asyncio.to_thread(service.login_vault.import_encrypted_bundle,
+                                         payload.bundle, payload.passphrase, overwrite=payload.overwrite)
+        service.task_center.request_replan("login vault imported")
+        if on_vault_changed is not None:
+            on_vault_changed(None)
+        return result
+
+    @router.post("/login-vault/reset", status_code=204)
+    async def reset_vault(payload: LoginVaultResetRequest) -> Response:
+        service = jobs()
+        service.login_vault.reset()
+        service.task_center.request_replan("login vault reset")
+        if on_vault_changed is not None:
+            on_vault_changed(None)
+        return Response(status_code=204)
 
     @router.get("/health")
     async def health(since_id: int | None = Query(None, ge=0, le=2**63 - 1)) -> dict:

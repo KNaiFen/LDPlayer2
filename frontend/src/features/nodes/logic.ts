@@ -803,12 +803,7 @@ export function nodeRuntimeMetricGroupsForNode(
     ));
 }
 
-export function formatMetricCount(value: number): string {
-  if (!Number.isFinite(value)) return "0";
-  const rounded = Math.round(value * 100) / 100;
-  if (Number.isInteger(rounded)) return String(rounded);
-  return rounded.toFixed(2).replace(/0+$/, "").replace(/\.$/, "");
-}
+export { formatMetricCount } from "../../runtimeMetrics";
 
 export function handleNodeLogScroll(event: UIEvent<HTMLDivElement>, onLoadMore: () => void) {
   const target = event.currentTarget;

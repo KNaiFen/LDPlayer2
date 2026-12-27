@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 from backend.ops_service import OpsRequest, OpsService
 from backend.ops_store import OpsStore
 from ldplayer2_core.cpu_affinity import LDPlayerProcessRecord
+from ldplayer2_core.script_config import resolve_script_ui_schema
 from ldplayer2_core.utils import CommandExecutionError
 from ldplayer2_core.vm_clone import (
     clone_instances_from_template,
@@ -219,6 +220,7 @@ class VmCloneOrchestrationTests(unittest.IsolatedAsyncioTestCase):
                 lambda **kw: events.append(kw),
                 register_cloned_nodes=fake_register,
             )
+            digest = resolve_script_ui_schema(service.artifacts)["ui_sha256"]
             job = {
                 "id": "job-clone-1",
                 "core_id": "Core_1",
@@ -227,6 +229,7 @@ class VmCloneOrchestrationTests(unittest.IsolatedAsyncioTestCase):
                     "auto_register_nodes": True,
                     "auto_push_script_config": True,
                     "push_concurrency": 2,
+                    "ui_sha256": digest,
                     "nodes": [
                         {"name": "A", "profile_index": 0, "script_ui": {"xmzr": "3"}},
                         {"name": "B", "profile_index": 1, "script_ui": {"xmzr": "3"}},
@@ -251,8 +254,19 @@ class VmCloneOrchestrationTests(unittest.IsolatedAsyncioTestCase):
             detail = store.get(pushed_jobs[0]["id"])
             self.assertEqual(len(detail["items"]), 2)
             self.assertEqual(sorted(it["target_key"] for it in detail["items"]), ["Core_1:11", "Core_1:12"])
+            self.assertEqual(detail["params"]["ui_sha256"], digest)
+            self.assertEqual(detail["params"]["executor_package"], "com.xxexecutor.app")
             self.assertEqual(events[-1]["action"], "vm_clone_provisioned")
             self.assertEqual(events[-1]["payload"]["config_push_job_ids"], [pushed_jobs[0]["id"]])
+            for mismatched_params in (
+                {"ui_sha256": "0" * 64, "nodes": [{"script_ui": {"xmzr": "3"}}]},
+                {"ui_sha256": digest, "nodes": [{"script_ui": {"xmzr": "3", "ui_sha256": "0" * 64}}]},
+            ):
+                with self.subTest(params=mismatched_params):
+                    await service._finalize_vm_clone_batch("Core_1", {**job, "params": mismatched_params},
+                        {"result": {"created": [{"node_id": 13, "profile_index": 0}]}})
+                    self.assertFalse(events[-1]["payload"]["config_push_job_ids"])
+                    self.assertEqual(len(store.list(kind="executor_config_push")["items"]), 1)
 
     async def test_remove_instances_rolls_back_vulkan_removes_unenrolls_and_restores(self):
         import asyncio

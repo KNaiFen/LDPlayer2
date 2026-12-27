@@ -26,8 +26,14 @@ import type {
 } from "../../types";
 import type { OpsHealthResponse } from "../ops/types";
 import { isDateInputValue } from "../shared/date";
+import type { SettingsTab } from "./constants";
 import { keepDraftRowKey } from "./draftRowKey";
 import { clearProxyCredentialDraftFields, normalizeProxySettings, validateProxySettings } from "./proxyLogic";
+
+export type SettingsValidationError = {
+  tab: SettingsTab;
+  message: string;
+};
 
 export const RUNTIME_DEFAULTS = {
   max_auto_reboots_per_run: 2,
@@ -1003,6 +1009,76 @@ export function parseRuntimeSwitchJobs(payload: unknown): string[] | null {
   return payload.runtime_switch_jobs.filter((id): id is string => typeof id === "string" && id.length > 0);
 }
 
+export function partitionPendingRuntimeSwitch<T extends Pick<PendingRuntimeSwitchItem, "core_id">>(
+  items: readonly T[],
+  queuedCores: Readonly<Record<string, readonly string[]>>,
+): { pending: T[]; alreadyQueued: T[] } {
+  const pending: T[] = [];
+  const alreadyQueued: T[] = [];
+  for (const item of items) {
+    if ((queuedCores[item.core_id]?.length ?? 0) > 0) {
+      alreadyQueued.push(item);
+    } else {
+      pending.push(item);
+    }
+  }
+  return { pending, alreadyQueued };
+}
+
+export function collectRecognitionReferences(
+  detection: AppSettingsConfig["screenshot_detection"],
+  cores: ReadonlyArray<Pick<CoreConfig, "id" | "ops">> = [],
+): {
+  hashes: Record<string, string[]>;
+  regions: Record<string, string[]>;
+  click_targets: Record<string, string[]>;
+} {
+  const references = {
+    hashes: {} as Record<string, string[]>,
+    regions: {} as Record<string, string[]>,
+    click_targets: {} as Record<string, string[]>,
+  };
+  const pushUnique = (map: Record<string, string[]>, key: string, label: string) => {
+    if (!key) return;
+    const list = map[key] ?? [];
+    if (!list.includes(label)) {
+      map[key] = [...list, label];
+    }
+  };
+  for (const rule of detection?.rules ?? []) {
+    const label = `规则 ${rule.id}`;
+    for (const condition of rule.conditions ?? []) {
+      if (condition.region) {
+        pushUnique(references.regions, condition.region, label);
+      }
+      if (condition.type === "hash_match") {
+        for (const hash of condition.hashes ?? []) {
+          pushUnique(references.hashes, hash, label);
+        }
+      }
+    }
+    if (rule.action.type === "click" && rule.action.target) {
+      pushUnique(references.click_targets, rule.action.target, label);
+    }
+  }
+  for (const core of cores) {
+    const bootFlow = core.ops?.boot_flow;
+    if (!bootFlow || bootFlow.mode !== "managed" || bootFlow.game_wait_mode !== "screen_match") continue;
+    const label = `Core ${core.id} 托管启动`;
+    const region = bootFlow.game_ready_region?.trim();
+    if (region) {
+      pushUnique(references.regions, region, label);
+    }
+    for (const hash of bootFlow.game_ready_hashes ?? []) {
+      const trimmed = hash.trim();
+      if (trimmed) {
+        pushUnique(references.hashes, trimmed, label);
+      }
+    }
+  }
+  return references;
+}
+
 export const PROXY_ANOMALY_CONDITION_OPTIONS: ReadonlyArray<{
   value: ProxyAnomalyCondition;
   label: string;
@@ -1333,32 +1409,33 @@ export function parseTokenList(value: string): string[] {
     .filter(Boolean);
 }
 
-export function validateSettingsDraft(
+export function validateSettingsDraftDetailed(
   config: AppSettingsConfig,
   priorities: string[],
   options?: {
     savedProxy?: ProxySettingsConfig | null;
     proxyReferences?: ProxyReferences | null;
   },
-): string[] {
-  const errors: string[] = [];
-  const requiredText: Array<[string, string]> = [
-    [config.paths.dnconsole, "dnconsole 路径不能为空"],
-    [config.paths.ldconsole, "ldconsole 路径不能为空"],
-    [config.paths.ldexe, "ld.exe 路径不能为空"],
-    [config.paths.adb, "adb 路径不能为空"],
-    [config.paths.temp_folder, "临时截图目录不能为空"],
-    [config.paths.output_folder, "输出目录不能为空"],
-    [config.paths.temp_screenshots, "共享截图目录不能为空"],
-    [config.console.auth_username, "登录用户名不能为空"],
-    [config.console.metrics_db, "metrics_db 不能为空"],
-    [config.console.frontend_dist, "frontend_dist 不能为空"],
+): SettingsValidationError[] {
+  const errors: SettingsValidationError[] = [];
+  const push = (tab: SettingsTab, message: string) => errors.push({ tab, message });
+  const requiredText: Array<[SettingsTab, string, string]> = [
+    ["emulator", config.paths.dnconsole, "dnconsole 路径不能为空"],
+    ["emulator", config.paths.ldconsole, "ldconsole 路径不能为空"],
+    ["emulator", config.paths.ldexe, "ld.exe 路径不能为空"],
+    ["emulator", config.paths.adb, "adb 路径不能为空"],
+    ["emulator", config.paths.temp_folder, "临时截图目录不能为空"],
+    ["emulator", config.paths.output_folder, "输出目录不能为空"],
+    ["emulator", config.paths.temp_screenshots, "共享截图目录不能为空"],
+    ["console", config.console.auth_username, "登录用户名不能为空"],
+    ["console", config.console.metrics_db, "metrics_db 不能为空"],
+    ["console", config.console.frontend_dist, "frontend_dist 不能为空"],
   ];
-  for (const [value, message] of requiredText) {
-    if (!value.trim()) errors.push(message);
+  for (const [tab, value, message] of requiredText) {
+    if (!value.trim()) push(tab, message);
   }
-  errors.push(...validatePreviewImageSettings(config.console));
-  errors.push(...validateScriptTraceSettings(config.console));
+  for (const msg of validatePreviewImageSettings(config.console)) push("console", msg);
+  for (const msg of validateScriptTraceSettings(config.console)) push("console", msg);
 
   for (const field of RUNTIME_FIELDS) {
     const value = config.runtime[field.key];
@@ -1369,7 +1446,8 @@ export function validateSettingsDraft(
       || value < field.min
       || (field.max !== undefined && value > field.max)
     ) {
-      errors.push(
+      push(
+        "runtime",
         field.max !== undefined
           ? `${field.label} 必须是 ${field.min} 到 ${field.max} 的整数`
           : `${field.label} 必须 >= ${field.min}`,
@@ -1378,54 +1456,54 @@ export function validateSettingsDraft(
   }
   for (const [key, value] of Object.entries(config.global_settings)) {
     if (!Number.isInteger(value) || (key === "fps" ? value < 1 : value < 0 || value > 1)) {
-      errors.push(`${key} 数值不合法`);
+      push("emulator", `${key} 数值不合法`);
     }
   }
   if (!Array.isArray(config.nodes) || config.nodes.length === 0) {
-    errors.push("nodes 不能为空");
+    push("nodes", "nodes 不能为空");
   }
   if (!Array.isArray(config.cores) || config.cores.length === 0) {
-    errors.push("cores 不能为空");
+    push("emulator", "cores 不能为空");
   }
   const coreIds = new Set<string>();
   for (const core of config.cores) {
-    if (!/^[A-Za-z][A-Za-z0-9_-]*$/.test(core.id)) errors.push(`core id 不合法：${core.id}`);
-    if (coreIds.has(core.id)) errors.push(`core id 不能重复：${core.id}`);
+    if (!/^[A-Za-z][A-Za-z0-9_-]*$/.test(core.id)) push("emulator", `core id 不合法：${core.id}`);
+    if (coreIds.has(core.id)) push("emulator", `core id 不能重复：${core.id}`);
     coreIds.add(core.id);
-    if (!core.name.trim()) errors.push(`core ${core.id} 名称不能为空`);
+    if (!core.name.trim()) push("emulator", `core ${core.id} 名称不能为空`);
     const token = (core.token ?? "").trim();
     if (!core.token_configured && !token) {
-      errors.push(`core ${core.id} token 不能为空`);
+      push("emulator", `core ${core.id} token 不能为空`);
     } else if (token && !CORE_TOKEN_PATTERN.test(token)) {
-      errors.push(`core ${core.id} token 必须由至少 32 字节随机数据生成`);
+      push("emulator", `core ${core.id} token 必须由至少 32 字节随机数据生成`);
     }
     for (const [key, value] of Object.entries(core.global_settings)) {
       if (!Number.isInteger(value) || (key === "fps" ? value < 1 : value < 0 || value > 1)) {
-        errors.push(`core ${core.id} ${key} 数值不合法`);
+        push("emulator", `core ${core.id} ${key} 数值不合法`);
       }
     }
     if (core.ops) {
       if (core.ops.launch_mode !== undefined && !VALID_LAUNCH_MODES.has(core.ops.launch_mode)) {
-        errors.push(`core ${core.id} 启动形态不合法`);
+        push("emulator", `core ${core.id} 启动形态不合法`);
       }
       const concurrency = core.ops.maintenance_concurrency;
       if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 12) {
-        errors.push(`core ${core.id} 维护并发上限必须是 1 到 12 的整数`);
+        push("emulator", `core ${core.id} 维护并发上限必须是 1 到 12 的整数`);
       }
       if (core.ops.performance_mode) {
         const perf = core.ops.performance_mode;
         if (!VALID_DOWNSAMPLE_FORMATS.has(perf.downsample_format)) {
-          errors.push(`core ${core.id} 降采样格式不合法`);
+          push("emulator", `core ${core.id} 降采样格式不合法`);
         }
         if (perf.affinity_mode !== undefined && !VALID_AFFINITY_MODES.has(perf.affinity_mode)) {
-          errors.push(`core ${core.id} 亲和模式不合法`);
+          push("emulator", `core ${core.id} 亲和模式不合法`);
         }
         for (const msg of validateHiddenFpsConfig({
           hidden_active_fps: perf.hidden_active_fps ?? 0,
           hidden_idle_fps: perf.hidden_idle_fps ?? 0,
           hidden_idle_delay_ms: perf.hidden_idle_delay_ms ?? 3000,
         })) {
-          errors.push(`core ${core.id} ${msg}`);
+          push("emulator", `core ${core.id} ${msg}`);
         }
       }
       if (core.ops.boot_flow) {
@@ -1434,24 +1512,29 @@ export function validateSettingsDraft(
           hashList: config.hash_list ?? {},
         });
         for (const msg of bootErrors) {
-          errors.push(`core ${core.id} ${msg}`);
+          push("emulator", `core ${core.id} ${msg}`);
         }
       }
     }
   }
   const nodeKeys = config.nodes.map((node) => `${node.core_id || "default"}:${node.node_id ?? node.id}`);
   if (new Set(nodeKeys).size !== nodeKeys.length) {
-    errors.push("节点核心 ID + 节点 ID 不能重复");
+    push("nodes", "节点核心 ID + 节点 ID 不能重复");
   }
   const planIds = new Set(config.scheduler.plans.map((plan) => plan.id));
-  if (planIds.size !== config.scheduler.plans.length) errors.push("运行计划 id 不能重复");
+  if (planIds.size !== config.scheduler.plans.length) push("scheduler", "运行计划 id 不能重复");
   for (const node of config.nodes) {
-    if (!node.core_id?.trim()) errors.push(`节点 ${node.id} 核心 ID 不能为空`);
-    if (!Number.isInteger(node.node_id) || node.node_id < 1) errors.push(`节点 ID 不合法：${node.node_id}`);
-    if (node.id !== node.node_id) errors.push(`节点 ${node.core_id}:${node.node_id} 的兼容 id 必须等于节点 ID`);
-    if (!node.name.trim()) errors.push(`节点 ${node.id} 名称不能为空`);
-    if (node.plan_id && !planIds.has(node.plan_id)) errors.push(`节点 ${node.id} 引用了不存在的运行计划 ${node.plan_id}`);
-    if (typeof node.automation_enabled !== "boolean") errors.push(`节点 ${node.id} automation_enabled 必须是布尔值`);
+    const trimmedCoreId = node.core_id?.trim() ?? "";
+    if (!trimmedCoreId) {
+      push("nodes", `节点 ${node.id} 核心 ID 不能为空`);
+    } else if (coreIds.size > 0 && !coreIds.has(trimmedCoreId)) {
+      push("nodes", `节点 ${node.id} 引用了不存在的核心 ${trimmedCoreId}`);
+    }
+    if (!Number.isInteger(node.node_id) || node.node_id < 1) push("nodes", `节点 ID 不合法：${node.node_id}`);
+    if (node.id !== node.node_id) push("nodes", `节点 ${node.core_id}:${node.node_id} 的兼容 id 必须等于节点 ID`);
+    if (!node.name.trim()) push("nodes", `节点 ${node.id} 名称不能为空`);
+    if (node.plan_id && !planIds.has(node.plan_id)) push("nodes", `节点 ${node.id} 引用了不存在的运行计划 ${node.plan_id}`);
+    if (typeof node.automation_enabled !== "boolean") push("nodes", `节点 ${node.id} automation_enabled 必须是布尔值`);
     for (const window of node.runtime_windows ?? []) {
       if (
         !Number.isInteger(window.start_hour)
@@ -1467,7 +1550,7 @@ export function validateSettingsDraft(
         || window.end_minute < 0
         || window.end_minute > 59
       ) {
-        errors.push(`节点 ${node.id} 额外运行时间段限制数值不合法`);
+        push("nodes", `节点 ${node.id} 额外运行时间段限制数值不合法`);
       }
       if (
         Number.isInteger(window.start_hour)
@@ -1476,114 +1559,131 @@ export function validateSettingsDraft(
         && Number.isInteger(window.end_minute)
         && window.end_hour * 60 + window.end_minute <= window.start_hour * 60 + window.start_minute
       ) {
-        errors.push(`节点 ${node.id} 额外运行时间段限制结束必须晚于开始`);
+        push("nodes", `节点 ${node.id} 额外运行时间段限制结束必须晚于开始`);
       }
       if (window.date != null && !isDateInputValue(window.date)) {
-        errors.push(`节点 ${node.id} 额外运行时间段限制日期不合法`);
+        push("nodes", `节点 ${node.id} 额外运行时间段限制日期不合法`);
       }
     }
   }
 
   const planNames = new Set<string>();
   for (const plan of config.scheduler.plans) {
-    if (!identifierOk(plan.id)) errors.push(`运行计划 id 不合法：${plan.id}`);
-    if (!plan.name.trim()) errors.push(`运行计划 ${plan.id} 名称不能为空`);
-    if (planNames.has(plan.name.trim())) errors.push(`运行计划名称不能重复：${plan.name}`);
+    if (!identifierOk(plan.id)) push("scheduler", `运行计划 id 不合法：${plan.id}`);
+    if (!plan.name.trim()) push("scheduler", `运行计划 ${plan.id} 名称不能为空`);
+    if (planNames.has(plan.name.trim())) push("scheduler", `运行计划名称不能重复：${plan.name}`);
     planNames.add(plan.name.trim());
     for (const window of plan.schedule) {
-      if (!hhmmOk(window.start) || !hhmmOk(window.end)) errors.push(`运行计划 ${plan.name} 的时间必须是 HH:MM`);
-      if (hhmmOk(window.start) && hhmmOk(window.end) && window.end <= window.start) errors.push(`运行计划 ${plan.name} 的结束时间必须晚于开始时间`);
-      if (!config.scheduler.modes.some((mode) => mode.id === window.mode_id)) errors.push(`运行计划 ${plan.name} 引用了不存在的模式 ${window.mode_id}`);
+      if (!hhmmOk(window.start) || !hhmmOk(window.end)) push("scheduler", `运行计划 ${plan.name} 的时间必须是 HH:MM`);
+      if (hhmmOk(window.start) && hhmmOk(window.end) && window.end <= window.start) push("scheduler", `运行计划 ${plan.name} 的结束时间必须晚于开始时间`);
+      if (!config.scheduler.modes.some((mode) => mode.id === window.mode_id)) push("scheduler", `运行计划 ${plan.name} 引用了不存在的模式 ${window.mode_id}`);
     }
   }
 
   const modeIds = new Set<string>();
   const modeNames = new Set<string>();
+  const activeTaskErrors: string[] = [];
   for (const mode of config.scheduler.modes) {
-    if (!identifierOk(mode.id)) errors.push(`模式 id 不合法：${mode.id}`);
-    if (modeIds.has(mode.id)) errors.push(`模式 id 不能重复：${mode.id}`);
+    if (!identifierOk(mode.id)) push("scheduler", `模式 id 不合法：${mode.id}`);
+    if (modeIds.has(mode.id)) push("scheduler", `模式 id 不能重复：${mode.id}`);
     modeIds.add(mode.id);
-    if (!mode.name.trim()) errors.push(`模式 ${mode.id} 名称不能为空`);
-    if (modeNames.has(mode.name.trim())) errors.push(`模式名称不能重复：${mode.name}`);
+    if (!mode.name.trim()) push("scheduler", `模式 ${mode.id} 名称不能为空`);
+    if (modeNames.has(mode.name.trim())) push("scheduler", `模式名称不能重复：${mode.name}`);
     modeNames.add(mode.name.trim());
-    if (!Array.isArray(mode.sequence) || mode.sequence.length === 0) errors.push(`模式 ${mode.id} 至少需要一个 cycle`);
+    if (!Array.isArray(mode.sequence) || mode.sequence.length === 0) push("scheduler", `模式 ${mode.id} 至少需要一个 cycle`);
     const cycles = new Set<number>();
     for (const step of mode.sequence) {
-      if (!Number.isInteger(step.cycle) || step.cycle < 1) errors.push(`模式 ${mode.id} 的 cycle 必须是正整数`);
-      if (cycles.has(step.cycle)) errors.push(`模式 ${mode.id} 有重复 cycle ${step.cycle}`);
+      if (!Number.isInteger(step.cycle) || step.cycle < 1) push("scheduler", `模式 ${mode.id} 的 cycle 必须是正整数`);
+      if (cycles.has(step.cycle)) push("scheduler", `模式 ${mode.id} 有重复 cycle ${step.cycle}`);
       cycles.add(step.cycle);
-      if (!priorities.includes(step.priority)) errors.push(`模式 ${mode.id} 的优先级不合法：${step.priority}`);
-      if (typeof step.require_success !== "boolean") errors.push(`模式 ${mode.id} 的 require_success 必须是布尔值`);
-      if (!Number.isInteger(step.death_minutes) || step.death_minutes < 1) errors.push(`模式 ${mode.id} 的运行分钟必须大于 0`);
-      runActiveTaskValidation(errors, mode.id, step);
+      if (!priorities.includes(step.priority)) push("scheduler", `模式 ${mode.id} 的优先级不合法：${step.priority}`);
+      if (typeof step.require_success !== "boolean") push("scheduler", `模式 ${mode.id} 的 require_success 必须是布尔值`);
+      if (!Number.isInteger(step.death_minutes) || step.death_minutes < 1) push("scheduler", `模式 ${mode.id} 的运行分钟必须大于 0`);
+      runActiveTaskValidation(activeTaskErrors, mode.id, step);
     }
   }
+  for (const msg of activeTaskErrors) push("scheduler", msg);
 
   for (const [key, value] of Object.entries(config.hash_list)) {
-    if (!identifierOk(key)) errors.push(`hash key 不合法：${key}`);
-    if (!/^[01]{64}$/.test(value)) errors.push(`${key} 必须是 64 位 0/1 hash`);
+    if (!identifierOk(key)) push("recognition", `hash key 不合法：${key}`);
+    if (!/^[01]{64}$/.test(value)) push("recognition", `${key} 必须是 64 位 0/1 hash`);
   }
   for (const [key, coords] of Object.entries(config.click_targets)) {
-    if (!identifierOk(key)) errors.push(`点击坐标 key 不合法：${key}`);
+    if (!identifierOk(key)) push("recognition", `点击坐标 key 不合法：${key}`);
     if (!Array.isArray(coords) || coords.length !== 2 || coords.some((item) => !Number.isInteger(item) || item < 0)) {
-      errors.push(`${key} 必须是 [x, y] 两个非负整数`);
+      push("recognition", `${key} 必须是 [x, y] 两个非负整数`);
     }
   }
-  if (!config.click_targets.tili_gift) errors.push("click_targets.tili_gift 必须保留");
+  if (!config.click_targets.tili_gift) push("recognition", "click_targets.tili_gift 必须保留");
   if (!config.screenshot_detection || typeof config.screenshot_detection !== "object") {
-    errors.push("screenshot_detection 配置缺失");
+    push("recognition", "screenshot_detection 配置缺失");
     return errors;
   }
   const regionIds = new Set(Object.keys(config.screenshot_detection.regions ?? {}));
   for (const [regionId, coords] of Object.entries(config.screenshot_detection.regions ?? {})) {
-    if (!identifierOk(regionId)) errors.push(`截图区域 id 不合法：${regionId}`);
+    if (!identifierOk(regionId)) push("recognition", `截图区域 id 不合法：${regionId}`);
     if (!Array.isArray(coords) || coords.length !== 4 || coords.some((item) => !Number.isInteger(item) || item < 0)) {
-      errors.push(`截图区域 ${regionId} 必须是 [x0,y0,x1,y1] 四个非负整数`);
+      push("recognition", `截图区域 ${regionId} 必须是 [x0,y0,x1,y1] 四个非负整数`);
     } else if (coords[2] <= coords[0] || coords[3] <= coords[1]) {
-      errors.push(`截图区域 ${regionId} 必须满足 x1>x0 且 y1>y0`);
+      push("recognition", `截图区域 ${regionId} 必须满足 x1>x0 且 y1>y0`);
     }
   }
   const ruleIds = new Set<string>();
   for (const rule of config.screenshot_detection.rules ?? []) {
-    if (!identifierOk(rule.id)) errors.push(`检测规则 id 不合法：${rule.id}`);
-    if (ruleIds.has(rule.id)) errors.push(`检测规则 id 重复：${rule.id}`);
+    if (!identifierOk(rule.id)) push("recognition", `检测规则 id 不合法：${rule.id}`);
+    if (ruleIds.has(rule.id)) push("recognition", `检测规则 id 重复：${rule.id}`);
     ruleIds.add(rule.id);
-    if (typeof rule.enabled !== "boolean") errors.push(`检测规则 ${rule.id} 的 enabled 必须是布尔值`);
-    if (typeof rule.stop_on_match !== "boolean") errors.push(`检测规则 ${rule.id} 的 stop_on_match 必须是布尔值`);
-    if (!Array.isArray(rule.conditions) || rule.conditions.length === 0) errors.push(`检测规则 ${rule.id} 至少需要一个条件`);
-    if (!DETECTION_ACTIONS.includes(rule.action.type)) errors.push(`检测规则 ${rule.id} 的动作不合法：${rule.action.type}`);
+    if (typeof rule.enabled !== "boolean") push("recognition", `检测规则 ${rule.id} 的 enabled 必须是布尔值`);
+    if (typeof rule.stop_on_match !== "boolean") push("recognition", `检测规则 ${rule.id} 的 stop_on_match 必须是布尔值`);
+    if (!Array.isArray(rule.conditions) || rule.conditions.length === 0) push("recognition", `检测规则 ${rule.id} 至少需要一个条件`);
+    if (!DETECTION_ACTIONS.includes(rule.action.type)) push("recognition", `检测规则 ${rule.id} 的动作不合法：${rule.action.type}`);
     if (rule.action.type === "click" && (!rule.action.target || !config.click_targets[rule.action.target])) {
-      errors.push(`检测规则 ${rule.id} 引用了不存在的点击坐标 ${rule.action.target ?? ""}`);
+      push("recognition", `检测规则 ${rule.id} 引用了不存在的点击坐标 ${rule.action.target ?? ""}`);
     }
     if (rule.action.type === "warn" && (!Number.isInteger(rule.action.amount) || (rule.action.amount ?? 0) < 1)) {
-      errors.push(`检测规则 ${rule.id} 的警告次数必须大于 0`);
+      push("recognition", `检测规则 ${rule.id} 的警告次数必须大于 0`);
     }
     for (const condition of rule.conditions ?? []) {
-      if (!["hash_match", "image_distance"].includes(condition.type)) errors.push(`检测规则 ${rule.id} 的条件类型不合法：${condition.type}`);
-      if (!condition.region || !regionIds.has(condition.region)) errors.push(`检测规则 ${rule.id} 引用了不存在的截图区域 ${condition.region}`);
-      if (condition.min_distance === undefined && condition.max_distance === undefined) errors.push(`检测规则 ${rule.id} 的条件至少要设置一个距离阈值`);
-      if (condition.min_distance !== undefined && (!Number.isInteger(condition.min_distance) || condition.min_distance < 0)) errors.push(`检测规则 ${rule.id} 的 min_distance 不合法`);
-      if (condition.max_distance !== undefined && (!Number.isInteger(condition.max_distance) || condition.max_distance < 0)) errors.push(`检测规则 ${rule.id} 的 max_distance 不合法`);
-      if (condition.min_distance !== undefined && condition.max_distance !== undefined && condition.min_distance > condition.max_distance) errors.push(`检测规则 ${rule.id} 的 min_distance 不能大于 max_distance`);
+      if (!["hash_match", "image_distance"].includes(condition.type)) push("recognition", `检测规则 ${rule.id} 的条件类型不合法：${condition.type}`);
+      if (!condition.region || !regionIds.has(condition.region)) push("recognition", `检测规则 ${rule.id} 引用了不存在的截图区域 ${condition.region}`);
+      if (condition.min_distance === undefined && condition.max_distance === undefined) push("recognition", `检测规则 ${rule.id} 的条件至少要设置一个距离阈值`);
+      if (condition.min_distance !== undefined && (!Number.isInteger(condition.min_distance) || condition.min_distance < 0)) push("recognition", `检测规则 ${rule.id} 的 min_distance 不合法`);
+      if (condition.max_distance !== undefined && (!Number.isInteger(condition.max_distance) || condition.max_distance < 0)) push("recognition", `检测规则 ${rule.id} 的 max_distance 不合法`);
+      if (condition.min_distance !== undefined && condition.max_distance !== undefined && condition.min_distance > condition.max_distance) push("recognition", `检测规则 ${rule.id} 的 min_distance 不能大于 max_distance`);
       if (condition.type === "hash_match") {
-        if (!["before", "now"].includes(condition.image ?? "")) errors.push(`检测规则 ${rule.id} 的 hash_match image 必须是 before 或 now`);
-        if (!Array.isArray(condition.hashes) || condition.hashes.length === 0) errors.push(`检测规则 ${rule.id} 的 hash_match 至少需要一个 Hash key`);
+        if (!["before", "now"].includes(condition.image ?? "")) push("recognition", `检测规则 ${rule.id} 的 hash_match image 必须是 before 或 now`);
+        if (!Array.isArray(condition.hashes) || condition.hashes.length === 0) push("recognition", `检测规则 ${rule.id} 的 hash_match 至少需要一个 Hash key`);
         for (const hashKey of condition.hashes ?? []) {
-          if (!config.hash_list[hashKey]) errors.push(`检测规则 ${rule.id} 引用了不存在的 Hash ${hashKey}`);
+          if (!config.hash_list[hashKey]) push("recognition", `检测规则 ${rule.id} 引用了不存在的 Hash ${hashKey}`);
         }
       }
     }
   }
-  validateNotificationSettings(errors, config);
+  const notificationErrors: string[] = [];
+  validateNotificationSettings(notificationErrors, config);
+  for (const msg of notificationErrors) push("notifications", msg);
   if (config.proxy) {
-    errors.push(...validateProxySettings(
+    for (const msg of validateProxySettings(
       normalizeProxySettings(config.proxy),
       config.cores,
       options?.savedProxy,
       options?.proxyReferences,
-    ));
+    )) {
+      push("proxy", msg);
+    }
   }
   return errors;
+}
+
+export function validateSettingsDraft(
+  config: AppSettingsConfig,
+  priorities: string[],
+  options?: {
+    savedProxy?: ProxySettingsConfig | null;
+    proxyReferences?: ProxyReferences | null;
+  },
+): string[] {
+  return validateSettingsDraftDetailed(config, priorities, options).map((item) => item.message);
 }
 
 export function validatePreviewImageSettings(consoleSettings: AppSettingsConfig["console"]): string[] {
@@ -1725,7 +1825,7 @@ function schedulerReferences(
   const modeRefs: SchedulerConfig["references"]["modes"] = {};
   const planRefs: Record<string, string[]> = {};
   for (const node of nodes) {
-    if (!node.automation_enabled || !node.plan_id) continue;
+    if (!node.plan_id) continue;
     planRefs[node.plan_id] = [...(planRefs[node.plan_id] ?? []), `${node.core_id || "default"}:${node.node_id ?? node.id}`];
   }
   for (const plan of scheduler.plans) {

@@ -27,6 +27,7 @@ from backend.proxy_service import (
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 NOTIFICATION_POLL_INTERVAL_SECONDS = 60
+GUARD_ALERT_COOLDOWN = timedelta(minutes=30)
 REBOOT_ACTIONS = ("reboot", "scheduler_reboot")
 SETTLED_DELIVERY_STATUSES = ("sent", "partial_failed")
 
@@ -137,7 +138,7 @@ class NotificationStateStore:
                     last_delivery_status = 'sending', last_error = NULL
                 WHERE notification_state.last_sent_at <= ?
                 """,
-                (scope_key, now.isoformat(), now.isoformat(), (now - timedelta(minutes=30)).isoformat()),
+                (scope_key, now.isoformat(), now.isoformat(), (now - GUARD_ALERT_COOLDOWN).isoformat()),
             ).rowcount == 1
 
         return self._sqlite.run(reserve, action="reserve config guard alert", write=True)
@@ -257,6 +258,7 @@ class NotificationService:
         self._wakeup: asyncio.Event | None = None
         self._stop = False
         self._context_version = 0
+        self._boot_relogin_alert_until: dict[str, datetime] = {}
         self._register_default_evaluators()
 
     def update_context(
@@ -348,6 +350,38 @@ class NotificationService:
         status = "partial_failed" if refusal else "sent"
         self._record_event(action=f"config_guard_alert_{status}", message=f"{core_id}:{node_id} {title}邮件：{status}",
                            severity="warning" if refusal else "info", payload=payload)
+        return {"status": status}
+
+    async def notify_boot_relogin_alert(self, *, core_id: str, node_id: int, reason: str) -> dict[str, Any]:
+        settings = self.config.notifications
+        if not settings.enabled or not settings.email.enabled:
+            return {"status": "disabled"}
+        recipients = settings.defaults.recipients or tuple(dict.fromkeys(
+            recipient for policy in settings.policies if policy.enabled and policy.channel == "email"
+            for recipient in policy.recipients
+        ))
+        if not recipients:
+            return {"status": "no_recipients"}
+        key, now = node_key(core_id, node_id), datetime.now()
+        for expired in [item for item, until in self._boot_relogin_alert_until.items() if until <= now]:
+            del self._boot_relogin_alert_until[expired]
+        if key in self._boot_relogin_alert_until:
+            return {"status": "cooldown"}
+        self._boot_relogin_alert_until[key] = now + GUARD_ALERT_COOLDOWN
+        email = self._email_message(
+            email_config=settings.email, recipients=recipients,
+            subject=self._prefixed_subject(settings.defaults.subject_prefix, "[LDPlayer2][告警] 节点自动重登熔断"),
+            body=f"核心：{core_id}\n实例：{node_id}\n原因：{reason}\n请在运维中心核对登号模板与凭据后再恢复自动重登。",
+        )
+        try:
+            result = await self.adapter_factory("email", settings.email).send(email)
+        except (OSError, smtplib.SMTPException, ValueError):
+            status = "failed"
+        else:
+            status = "partial_failed" if result.get("status") == "partial_failed" else "sent"
+        self._record_event(action=f"boot_relogin_alert_{status}", message=f"{key} 自动重登熔断邮件：{status}",
+                           severity="info" if status == "sent" else "warning",
+                           payload={"core_id": core_id, "node_id": node_id, "reason": reason})
         return {"status": status}
 
     async def send_test_email(

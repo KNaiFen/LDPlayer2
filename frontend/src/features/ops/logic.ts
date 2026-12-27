@@ -29,6 +29,11 @@ import type {
   HostResourcePoint,
   HostResourcePreset,
   JobBreakawayVerified,
+  LoginLocator,
+  LoginReloginDetection,
+  LoginReloginTimeoutPolicy,
+  LoginStep,
+  LoginTemplate,
   MemoryProbeNodeRow,
   MemoryProbeRating,
   NodeGuestTrimSummary,
@@ -116,16 +121,6 @@ export const OPS_SUBTABS: ReadonlyArray<{
     available: true,
   },
   {
-    id: "vm_manager",
-    label: "虚拟机管理",
-    available: true,
-  },
-  {
-    id: "script_config",
-    label: "脚本配置",
-    available: true,
-  },
-  {
     id: "disk",
     label: "硬盘瘦身",
     available: true,
@@ -148,6 +143,21 @@ export const OPS_SUBTABS: ReadonlyArray<{
   {
     id: "artifacts",
     label: "物料与分发",
+    available: true,
+  },
+  {
+    id: "vm_manager",
+    label: "虚拟机管理",
+    available: true,
+  },
+  {
+    id: "login_templates",
+    label: "登号模板",
+    available: true,
+  },
+  {
+    id: "script_config",
+    label: "脚本配置",
     available: true,
   },
 ];
@@ -466,7 +476,7 @@ export function buildOpsLogsSearchParams(query: OpsLogsQuery): URLSearchParams {
   return params;
 }
 
-function extractDetailString(error: HttpStatusError): string {
+export function extractDetailString(error: HttpStatusError): string {
   if (typeof error.detail === "string" && error.detail.trim()) return error.detail.trim();
   if (error.message && !error.message.startsWith("{")) return error.message.trim();
   return "";
@@ -595,6 +605,7 @@ export const OPS_KNOWN_JOB_KINDS: ReadonlyArray<string> = [
   "host_adblock",
   "vm_clone_batch",
   "vm_remove",
+  "account_login",
   "artifact_prefetch",
   "apk_install",
   "executor_script_push",
@@ -714,6 +725,7 @@ const OPS_KIND_LABELS: Record<string, string> = {
   host_adblock: "宿主机去广告",
   vm_clone_batch: "复制虚拟机",
   vm_remove: "删除虚拟机",
+  account_login: "自动登号",
   artifact_prefetch: "物料预拉缓存",
   apk_install: "APK 安装/更新",
   executor_script_push: "脚本推送（XX_Executor）",
@@ -767,6 +779,7 @@ const OPS_WAIT_REASON_LABELS: Record<string, string> = {
   disk_result_unconfirmed: "磁盘执行结果未确认（需恢复）",
   core_restarted: "Core 重启中断（需对账）",
   outcome_unconfirmed: "操作结果未确认",
+  manual_intervention_required: "等待人工在直播窗接管处理",
 };
 
 export function resolveOpsWaitReasonLabel(reason: string | null | undefined): string {
@@ -781,6 +794,11 @@ const OPS_PHASE_LABELS: Record<string, string> = {
   dispatching: "下发中",
   accepted: "已受理",
   executing: "执行中",
+  launching_game: "启动游戏",
+  waiting_manual: "等待人工接管",
+  resumed_after_manual: "人工处理完成，继续执行",
+  manual_confirmed: "人工确认已登成功",
+  settling: "等待登录态落盘",
   disk_cli: "磁盘工具执行",
   host_blocked: "宿主机阻塞等待",
   recovery: "待恢复",
@@ -794,6 +812,9 @@ export function resolveOpsPhaseLabel(phase: string | null | undefined): string {
   if (!phase) return "—";
   const trimmed = phase.trim();
   if (!trimmed) return "—";
+  if (trimmed.startsWith("step:")) {
+    return `执行步骤 ${trimmed.slice(5)}`;
+  }
   return OPS_PHASE_LABELS[trimmed] ?? trimmed;
 }
 
@@ -1517,6 +1538,44 @@ export const ARTIFACT_DISPLAY_NAME_MAX_LENGTH = 120;
 export const ARTIFACT_NOTE_MAX_LENGTH = 500;
 
 export const OPS_ERROR_CODE_LABELS: Record<string, string> = {
+  login_vault_unavailable: "节点凭据库不可用（损坏或异机 DPAPI 解封失败），请导入迁移包覆盖恢复或显式重置",
+  login_vault_node_not_found: "该节点尚未保存加密凭据",
+  invalid_login_vault_credential: "须同时提供有效的账号与密码",
+  invalid_login_vault_node: "节点编号或 Core ID 无效",
+  invalid_login_vault_template: "登号模板 ID 无效",
+  invalid_login_vault_passphrase: "迁移口令至少需要 8 个字符",
+  login_vault_binding_required: "开启自动重登须同时具备已保存账密与有效登号模板",
+  invalid_login_vault_bundle: "迁移口令错误或加密备份包已损坏",
+  template_relogin_not_executable: "所选模板不满足无人值守重登要求（须启用掉登检测并含不可跳过的成功校验）",
+  invalid_relogin_detection: "掉登录双态检测配置无效",
+  boot_relogin_circuit_open: "托管开机自动重登已触发熔断，请排查原因后重置熔断",
+  boot_relogin_not_eligible: "节点当前不满足自动重登条件",
+  boot_relogin_plan_stale: "自动重登检测计划已失效，等待下次启动重试",
+  boot_relogin_already_attempted: "本轮启动已执行过自动重登尝试",
+  pending_attempt_unconfirmed: "上次已发密重登结果未确认，已暂停自动重登",
+  pending_unconfirmed: "已发密重登结果未确认，待人工核对",
+  package_mismatch: "目标游戏包名与绑定模板不匹配",
+  unattended_missing_success_evidence: "无人值守重登缺少有效的成功界面校验步骤",
+  saved_credential_missing: "节点安全凭据库中不存在已保存的账号密码",
+  login_guard_triggered: "命中异常守卫（如验证码/密码错误）",
+  explicit_pause_step: "无人值守模式遇到人工暂停步骤",
+  step_timeout_manual: "无人值守模式步骤超时触发人工接管",
+  repeated_password_input: "检测到重复输入密码，已中止以防误锁账号",
+  login_step_no_point: "未找到可点击的目标坐标或控件",
+  relogin_timeout: "托管自动重登超时（90s）",
+  relogin_failed: "托管自动重登执行失败",
+  credential_session_missing_or_expired: "一次性内存登录凭据缺失或已过期，请重新输入账号密码",
+  credential_session_expired: "一次性内存登录凭据已过期或后端重启已清空，请重新发起自动登号",
+  manual_intervention_timeout: "等待人工直播接管超时，已安全关机退出",
+  manual_intervention_unavailable: "当前环境不支持人工接管交互",
+  template_not_found: "找不到指定的登号动作模板",
+  template_not_executable: "登号模板尚未配置任何有效点击/输入/校验步骤，请先完善模板",
+  template_assets_missing: "登号模板引用的参考图素材缺失，请先在「登号模板」补齐",
+  template_assets_payload_too_large: "模板引用的参考图总体积超过单次派发上限（600 KB），请裁剪更紧凑的按钮或图标小图",
+  game_package_not_found: "客机未找到匹配的游戏包名，请检查模板适用包名或客机安装状态",
+  login_step_timeout: "自动登号步骤超时未找到目标界面元素",
+  non_ascii_input_unsupported: "账号或密码包含非 ASCII 字符，请改用直播窗手工输入",
+  input_text_failed: "输入凭据文本失败（命令已脱敏）",
   apk_tools_missing: "缺少 Android SDK 工具（仅禁用 APK）",
   apk_unreadable: "APK 包结构不可读或超出 ZIP 安全限额",
   apk_signature_invalid_for_api: "APK 在目标 Android API 下验签失败",
@@ -1596,6 +1655,9 @@ export const OPS_ERROR_CODE_LABELS: Record<string, string> = {
   disk_error: "磁盘读取或处理异常",
   disk_operation_failed: "磁盘工具执行失败",
   disk_refused: "磁盘安全闸门已拒绝",
+  core_transport_insecure: "非本机回环 Core 必须使用 HTTPS/WSS 才能传输登录凭据",
+  screencap_timeout: "客机抓图超时",
+  screencap_failed: "客机抓图失败",
 };
 
 export const OPS_PREVIEW_WARNING_LABELS: Record<string, string> = {
@@ -3843,4 +3905,339 @@ export function formatHostResourceError(error: unknown): string {
   return error instanceof Error && error.message
     ? `性能曲线加载失败：${error.message}`
     : "性能曲线加载失败，请检查网络连接。";
+}
+
+/* -------------------------------------------------------------------------- */
+/* Login Vault & Unattended Boot Auto-Relogin Helpers                         */
+/* -------------------------------------------------------------------------- */
+
+export const MAX_RELOGIN_LOCATORS = 8;
+export const MAX_PRE_DETECT_TAPS = 6;
+export const MAX_STEPS_PER_TEMPLATE = 40;
+export const MAX_GUARDS_PER_TEMPLATE = 20;
+
+const BOOT_RELOGIN_STATUS_LABELS: Record<string, string> = {
+  logged_in: "已确认在游戏内",
+  detect_timeout: "检测超时（未领密）",
+  succeeded: "自动重登成功",
+  guard_triggered: "命中异常守卫已中止",
+  manual_required: "触发人工接管条件已中止",
+  failed: "自动重登失败",
+  pending_unconfirmed: "已发密待确认",
+};
+
+export function resolveBootReloginStatusLabel(status: string | null | undefined): string {
+  if (!status) return "暂无记录";
+  const trimmed = status.trim();
+  if (!trimmed) return "暂无记录";
+  return BOOT_RELOGIN_STATUS_LABELS[trimmed] ?? OPS_ERROR_CODE_LABELS[trimmed] ?? trimmed;
+}
+
+export function isLoginVaultUnavailableError(error: unknown): boolean {
+  if (!(error instanceof HttpStatusError)) return false;
+  if (error.status !== 503) return false;
+  const structured = extractOpsErrorCodeAndMessage(error);
+  return structured?.code === "login_vault_unavailable";
+}
+
+export function isLoginVaultNotFoundError(error: unknown): boolean {
+  if (!(error instanceof HttpStatusError)) return false;
+  if (error.status !== 404) return false;
+  const structured = extractOpsErrorCodeAndMessage(error);
+  return !structured || structured.code === "login_vault_node_not_found";
+}
+
+export function formatLoginVaultError(error: unknown, fallback = "凭据库操作失败"): string {
+  if (error instanceof HttpStatusError) {
+    if (error.status === 401) return "登录会话已失效，请重新登录。";
+    const structured = extractOpsErrorCodeAndMessage(error);
+    if (structured) {
+      return resolveOpsErrorCodeLabel(structured.code) !== structured.code
+        ? resolveOpsErrorCodeLabel(structured.code)
+        : (structured.message || `${fallback}（${structured.code}）`);
+    }
+    const detail = extractDetailString(error);
+    if (error.status === 503) return OPS_ERROR_CODE_LABELS.login_vault_unavailable;
+    return detail ? `${fallback}：${detail}` : `${fallback}（HTTP ${error.status}）`;
+  }
+  return error instanceof Error && error.message ? error.message : fallback;
+}
+
+function clampFinite(value: unknown, min: number, max: number, fallback: number): number {
+  const num = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(num * 1000) / 1000));
+}
+
+function isLocatorUsableForRelogin(locator: LoginLocator | null | undefined): boolean {
+  if (!locator) return false;
+  if (locator.type === "ui") {
+    return Boolean(
+      locator.resource_id?.trim()
+      || locator.text?.trim()
+      || locator.text_contains?.trim()
+      || locator.content_desc?.trim()
+      || locator.class_name?.trim(),
+    );
+  }
+  if (locator.type === "image") {
+    return Boolean(locator.asset_id?.trim());
+  }
+  if (locator.type === "activity") {
+    return Boolean(locator.activity_contains?.trim());
+  }
+  return false;
+}
+
+function isLocatorUsableForPreDetectTap(locator: LoginLocator | null | undefined): boolean {
+  if (!locator) return false;
+  if (locator.type === "coords") {
+    return Number.isFinite(locator.x) && Number.isFinite(locator.y);
+  }
+  if (locator.type === "activity" || locator.type === "none") return false;
+  return isLocatorUsableForRelogin(locator);
+}
+
+export function normalizeReloginDetection(
+  raw?: Partial<LoginReloginDetection> | null,
+): LoginReloginDetection {
+  const policy: LoginReloginTimeoutPolicy = raw?.on_detect_timeout === "reboot"
+    ? "reboot"
+    : "fallback_start";
+  const sanitizeList = (list: unknown): LoginLocator[] => {
+    if (!Array.isArray(list)) return [];
+    return list
+      .filter((loc): loc is LoginLocator => (
+        Boolean(loc)
+        && typeof loc === "object"
+        && (loc as LoginLocator).type !== "coords"
+        && (loc as LoginLocator).type !== "none"
+      ))
+      .slice(0, MAX_RELOGIN_LOCATORS)
+      .map((loc) => ({ ...loc }));
+  };
+  const sanitizePreTaps = (list: unknown): LoginLocator[] => {
+    if (!Array.isArray(list)) return [];
+    return list
+      .filter((loc): loc is LoginLocator => (
+        Boolean(loc)
+        && typeof loc === "object"
+        && (loc as LoginLocator).type !== "activity"
+        && (loc as LoginLocator).type !== "none"
+      ))
+      .slice(0, MAX_PRE_DETECT_TAPS)
+      .map((loc) => ({ ...loc }));
+  };
+  return {
+    enabled: Boolean(raw?.enabled),
+    detect_timeout_seconds: clampFinite(raw?.detect_timeout_seconds, 5, 120, 30),
+    poll_interval_seconds: clampFinite(raw?.poll_interval_seconds, 0.5, 5, 1.5),
+    on_detect_timeout: policy,
+    pre_detect_taps: sanitizePreTaps(raw?.pre_detect_taps),
+    logged_in_locators: sanitizeList(raw?.logged_in_locators),
+    logged_out_locators: sanitizeList(raw?.logged_out_locators),
+  };
+}
+
+export function hasUnattendedSuccessAssertion(
+  steps: ReadonlyArray<Pick<LoginStep, "enabled" | "action" | "on_timeout" | "locator">>,
+): boolean {
+  return steps.some((step) => (
+    step.enabled !== false
+    && step.action === "assert_success"
+    && step.on_timeout !== "skip"
+    && isLocatorUsableForRelogin(step.locator)
+  ));
+}
+
+export function validateReloginDetection(
+  template: Pick<LoginTemplate, "relogin_detection" | "steps"> & { manual_guards?: ReadonlyArray<unknown> },
+): string[] {
+  const issues: string[] = [];
+  const rawDetection = template.relogin_detection;
+  const detection = normalizeReloginDetection(rawDetection);
+  const rawPre = Array.isArray(rawDetection?.pre_detect_taps) ? rawDetection.pre_detect_taps : [];
+  const rawIn = Array.isArray(rawDetection?.logged_in_locators) ? rawDetection.logged_in_locators : [];
+  const rawOut = Array.isArray(rawDetection?.logged_out_locators) ? rawDetection.logged_out_locators : [];
+  if (template.steps.length > MAX_STEPS_PER_TEMPLATE) {
+    issues.push(`动作步骤最多 ${MAX_STEPS_PER_TEMPLATE} 步（当前 ${template.steps.length} 步）`);
+  }
+  if (Array.isArray(template.manual_guards) && template.manual_guards.length > MAX_GUARDS_PER_TEMPLATE) {
+    issues.push(`异常守卫最多 ${MAX_GUARDS_PER_TEMPLATE} 条（当前 ${template.manual_guards.length} 条）`);
+  }
+  if (rawPre.length > MAX_PRE_DETECT_TAPS) {
+    issues.push(`检测前自动点击最多 ${MAX_PRE_DETECT_TAPS} 条`);
+  }
+  if (rawPre.some((loc) => loc?.type === "activity" || loc?.type === "none")) {
+    issues.push("检测前自动点击仅支持参考图、控件或固定坐标");
+  }
+  if (rawIn.length > MAX_RELOGIN_LOCATORS || rawOut.length > MAX_RELOGIN_LOCATORS) {
+    issues.push(`已登录/掉登录特征各最多 ${MAX_RELOGIN_LOCATORS} 条`);
+  }
+  if ([...rawIn, ...rawOut].some((loc) => loc?.type === "coords" || loc?.type === "none")) {
+    issues.push("掉登录检测不支持固定坐标或空定位");
+  }
+  if (!detection.enabled) return issues;
+
+  if ((detection.pre_detect_taps ?? []).some((loc) => !isLocatorUsableForPreDetectTap(loc))) {
+    issues.push("部分检测前自动点击缺少有效坐标、匹配条件或参考图");
+  }
+
+  if (detection.logged_out_locators.length === 0) {
+    issues.push("启用检测时至少需配置 1 条掉登录特征");
+  } else if (detection.logged_out_locators.some((loc) => !isLocatorUsableForRelogin(loc))) {
+    issues.push("部分掉登录特征缺少有效匹配条件或参考图");
+  }
+  if (detection.on_detect_timeout === "reboot" && detection.logged_in_locators.length === 0) {
+    issues.push("选择「超时重启」时至少需配置 1 条已登录特征");
+  } else if (detection.logged_in_locators.some((loc) => !isLocatorUsableForRelogin(loc))) {
+    issues.push("部分已登录特征缺少有效匹配条件或参考图");
+  }
+  if (template.steps.some((step) => step.enabled !== false && step.action === "pause_manual")) {
+    issues.push("托管无人值守重登不能包含启用的「人工暂停」步骤，请禁用或移除后再启用");
+  }
+  if (!hasUnattendedSuccessAssertion(template.steps)) {
+    issues.push("托管无人值守重登须至少包含 1 条启用、不可跳过且带定位器的「校验登录成功」步骤");
+  }
+  return issues;
+}
+
+export function evaluateTemplateExecutable(
+  template: Pick<LoginTemplate, "steps"> & { manual_guards?: ReadonlyArray<unknown> },
+): { executable: boolean; issues: string[] } {
+  const issues: string[] = [];
+  if (template.steps.length === 0) {
+    issues.push("至少需要 1 个动作步骤");
+  } else if (template.steps.length > MAX_STEPS_PER_TEMPLATE) {
+    issues.push(`动作步骤最多 ${MAX_STEPS_PER_TEMPLATE} 步（当前 ${template.steps.length} 步）`);
+  }
+  if (Array.isArray(template.manual_guards) && template.manual_guards.length > MAX_GUARDS_PER_TEMPLATE) {
+    issues.push(`异常守卫最多 ${MAX_GUARDS_PER_TEMPLATE} 条（当前 ${template.manual_guards.length} 条）`);
+  }
+  const enabledSteps = template.steps.filter((step) => step.enabled !== false);
+  if (template.steps.length > 0 && enabledSteps.length === 0) {
+    issues.push("没有已启用的步骤");
+  }
+  let hasActionOrEvidence = false;
+  for (const step of enabledSteps) {
+    if (step.action === "assert_success") {
+      if (!step.locator || step.locator.type === "none" || !isLocatorUsableForRelogin(step.locator) || step.on_timeout === "skip") {
+        issues.push(`成功校验步骤「${step.name || step.id}」须配置有效定位条件且不可设为跳过`);
+      } else {
+        hasActionOrEvidence = true;
+      }
+    } else if (step.action === "pause_manual") {
+      hasActionOrEvidence = true;
+    } else if (
+      (step.action === "tap" || step.action === "input_text" || step.action === "wait_ui")
+      && step.on_timeout !== "skip"
+    ) {
+      hasActionOrEvidence = true;
+    }
+  }
+  if (enabledSteps.length > 0 && !hasActionOrEvidence) {
+    issues.push("须至少包含 1 个不可跳过的点击、输入、等待界面、成功校验或人工暂停步骤");
+  }
+  return { executable: issues.length === 0, issues };
+}
+
+export function isTemplateUnattendedReady(
+  template: (Pick<LoginTemplate, "relogin_detection" | "steps"> & { manual_guards?: ReadonlyArray<unknown> }) | null | undefined,
+): boolean {
+  if (!template) return false;
+  const detection = normalizeReloginDetection(template.relogin_detection);
+  return detection.enabled
+    && evaluateTemplateExecutable(template).executable
+    && validateReloginDetection(template).length === 0;
+}
+
+export function buildAccountLoginParams(input: {
+  templateId: string;
+  useSavedCredential: boolean;
+  credentialSessionId?: string | null;
+  saveCredentialsToVault?: boolean;
+  gamePackageOverride?: string;
+  concurrency?: number;
+}): Record<string, unknown> {
+  const templateId = input.templateId.trim();
+  const params: Record<string, unknown> = {
+    template_id: templateId,
+    concurrency: Math.max(1, Math.min(4, Math.trunc(input.concurrency ?? 1))),
+  };
+  const pkg = input.gamePackageOverride?.trim();
+  if (pkg) {
+    params.game_package_override = pkg;
+  }
+  if (input.useSavedCredential) {
+    params.use_saved_credential = true;
+  } else {
+    const sessionId = input.credentialSessionId?.trim();
+    if (!sessionId) {
+      throw new Error("缺少一次性内存登录凭据会话 ID");
+    }
+    params.credential_session_id = sessionId;
+    if (input.saveCredentialsToVault) {
+      params.save_credentials_to_vault = true;
+    }
+  }
+  return params;
+}
+
+export function attachVmCloneVaultAndLoginParams(
+  baseParams: Record<string, unknown>,
+  options: {
+    saveToVault: boolean;
+    autoLogin: boolean;
+    credentialSessionId?: string | null;
+    autoLoginTemplateId?: string | null;
+    autoLoginConcurrency?: number;
+    vaultTemplateId?: string | null;
+    autoReloginEnabled?: boolean;
+  },
+): Record<string, unknown> {
+  const next: Record<string, unknown> = { ...baseParams };
+  // Defensive guard: never allow plaintext credentials into ops job params.
+  delete next.username;
+  delete next.password;
+  delete next.credentials;
+  delete next.auto_login_template_id;
+  delete next.auto_login_credential_session_id;
+  delete next.auto_login_concurrency;
+  delete next.save_credentials_to_vault;
+  delete next.vault_template_id;
+  delete next.auto_relogin_enabled;
+
+  const needSession = options.saveToVault || options.autoLogin;
+  if (!needSession) return next;
+
+  const sessionId = options.credentialSessionId?.trim();
+  if (!sessionId) {
+    throw new Error("启用克隆后自动登号或保存到凭据库需要提供一次性内存凭据会话 ID");
+  }
+  next.auto_login_credential_session_id = sessionId;
+
+  const loginTpl = options.autoLogin ? (options.autoLoginTemplateId?.trim() || "") : "";
+  if (options.autoLogin) {
+    if (!loginTpl) {
+      throw new Error("请选择自动登号动作模板");
+    }
+    next.auto_login_template_id = loginTpl;
+    next.auto_login_concurrency = Math.max(1, Math.min(4, Math.trunc(options.autoLoginConcurrency ?? 1)));
+    next.auto_register_nodes = true;
+  }
+
+  if (options.saveToVault) {
+    next.save_credentials_to_vault = true;
+    const vaultTpl = options.vaultTemplateId?.trim() || "";
+    if (vaultTpl) {
+      next.vault_template_id = vaultTpl;
+    }
+    const effectiveTpl = vaultTpl || loginTpl;
+    if (options.autoReloginEnabled && effectiveTpl) {
+      next.auto_relogin_enabled = true;
+    } else if (options.autoReloginEnabled && !effectiveTpl) {
+      throw new Error("克隆后默认开启自动重登须选择绑定的登号模板");
+    }
+  }
+  return next;
 }

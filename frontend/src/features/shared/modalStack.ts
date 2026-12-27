@@ -5,6 +5,7 @@ type ModalLayer = {
   onEscape: () => void;
   initialFocus: () => HTMLElement | null | undefined;
   restoreFocus?: () => HTMLElement | null | undefined;
+  interceptKey?: (event: KeyboardEvent) => boolean;
 };
 
 const layers: ModalLayer[] = [];
@@ -32,7 +33,14 @@ function focusLayer(layer: ModalLayer) {
 
 function handleKeyDown(event: KeyboardEvent) {
   const top = layers.at(-1);
-  if (!top || (event.key !== "Escape" && event.key !== "Tab")) return;
+  if (!top) return;
+  if (event.isComposing || event.keyCode === 229) return;
+  if (top.interceptKey?.(event)) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    return;
+  }
+  if (event.key !== "Escape" && event.key !== "Tab") return;
   event.preventDefault();
   event.stopImmediatePropagation();
   if (event.key === "Escape") {
@@ -103,7 +111,12 @@ export function registerModalLayer(layer: ModalLayer): () => void {
 export function useModalLayer<T extends HTMLElement>(
   containerRef: RefObject<T | null>,
   onEscape: () => void,
-  options: { open?: boolean; initialFocus?: () => HTMLElement | null | undefined; restoreFocus?: () => HTMLElement | null | undefined } = {},
+  options: {
+    open?: boolean;
+    initialFocus?: () => HTMLElement | null | undefined;
+    restoreFocus?: () => HTMLElement | null | undefined;
+    interceptKey?: (event: KeyboardEvent) => boolean;
+  } = {},
 ) {
   const { open = true } = options;
   const latest = useRef({ onEscape, ...options });
@@ -115,6 +128,7 @@ export function useModalLayer<T extends HTMLElement>(
       onEscape: () => latest.current.onEscape(),
       initialFocus: () => latest.current.initialFocus?.(),
       restoreFocus: () => latest.current.restoreFocus?.(),
+      interceptKey: (event) => Boolean(latest.current.interceptKey?.(event)),
     });
   }, [containerRef, open]);
 }

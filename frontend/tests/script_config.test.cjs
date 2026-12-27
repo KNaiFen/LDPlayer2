@@ -139,6 +139,15 @@ test("partitionNodesForConfigPull prioritizes running nodes and selects running 
 
   const empty = mod.partitionNodesForConfigPull([]);
   assert.equal(empty.defaultKey, "");
+
+  // Real /nodes responses omit boolean `status` and report running via `state`
+  const byStateOnly = mod.partitionNodesForConfigPull([
+    { core_id: "Core_1", node_id: 1, index: 1, name: "001", state: "idle" },
+    { core_id: "Core_1", node_id: 73, index: 73, name: "073", state: "running" },
+  ]);
+  assert.deepEqual(byStateOnly.running.map((n) => n.node_id), [73]);
+  assert.deepEqual(byStateOnly.stopped.map((n) => n.node_id), [1]);
+  assert.equal(byStateOnly.defaultKey, "Core_1:73");
 });
 
 test("resolveNodeConfigPullResult protects active edits when node is offline, stopped, or unsaved", () => {
@@ -211,4 +220,248 @@ test("resolveNodeConfigPullResult protects active edits when node is offline, st
   assert.equal(okRes.modifiedCount, 2);
   assert.equal(okRes.values.xmzr, "4");
   assert.equal(okRes.values.sdnrui, "0");
+});
+
+test("parseStrictBoolean parses string/number/boolean automation_enabled strictly", () => {
+  const mod = loadTsModule("features/ops/scriptConfigLogic.ts");
+  assert.equal(mod.parseStrictBoolean(true), true);
+  assert.equal(mod.parseStrictBoolean(false), false);
+  assert.equal(mod.parseStrictBoolean("true"), true);
+  assert.equal(mod.parseStrictBoolean("TRUE"), true);
+  assert.equal(mod.parseStrictBoolean("1"), true);
+  assert.equal(mod.parseStrictBoolean("false"), false);
+  assert.equal(mod.parseStrictBoolean("FALSE"), false);
+  assert.equal(mod.parseStrictBoolean("0"), false);
+  assert.equal(mod.parseStrictBoolean(""), false);
+  assert.equal(mod.parseStrictBoolean(0), false);
+  assert.equal(mod.parseStrictBoolean(1), true);
+  assert.equal(mod.parseStrictBoolean("invalid", false), false);
+  assert.equal(mod.parseStrictBoolean("invalid", true), true);
+});
+
+test("parseImportedProfileBundle distinguishes content kinds, rejects empty/unknown-only, and summarizes schema drift", () => {
+  const mod = loadTsModule("features/ops/scriptConfigLogic.ts");
+  const schema = sampleSchema();
+
+  // Reject empty records {"profiles":[{}]}
+  assert.throws(
+    () => mod.parseImportedProfileBundle(JSON.stringify({ profiles: [{}] }), schema),
+    /空/,
+  );
+
+  // Reject arrays containing only unknown fields
+  assert.throws(
+    () => mod.parseImportedProfileBundle(JSON.stringify([{ id: "unknown_a", value: "1" }]), schema),
+    /未知字段/,
+  );
+
+  // Reject profiles whose script_ui only has unknown keys and no account
+  assert.throws(
+    () => mod.parseImportedProfileBundle(JSON.stringify({ profiles: [{ script_ui: { unknown_x: "1" } }] }), schema),
+    /未知字段/,
+  );
+
+  // Mixed bundle: valid script + account-only (with string "false") + empty record
+  const mixed = {
+    schema_version: 1,
+    script: { config_file: schema.config_file, version: "old", ui_sha256: "old_sha" },
+    profiles: [
+      {
+        node_name: "完整号",
+        automation_enabled: "false",
+        account: { username: "u1", password: "p1" },
+        script_ui: { xmzr: "3", unknown_k: "99" },
+      },
+      {
+        node_name: "仅账号",
+        automation_enabled: "1",
+        account: { username: "u2", password: "p2" },
+      },
+      {},
+    ],
+  };
+  const result = mod.parseImportedProfileBundle(JSON.stringify(mixed), schema);
+  assert.equal(result.profiles.length, 2);
+  assert.deepEqual(result.rowKinds, ["script", "account_only"]);
+  assert.equal(result.profiles[0].automation_enabled, false);
+  assert.equal(result.profiles[1].automation_enabled, true);
+  assert.equal(result.summary.with_script_count, 1);
+  assert.equal(result.summary.account_only_count, 1);
+  assert.equal(result.summary.ignored_empty_count, 1);
+  assert.equal(result.summary.schema_mismatch, true);
+  assert.equal(result.summary.matched_fields, 1);
+  assert.equal(result.summary.dropped_fields, 1);
+  assert.equal(result.summary.defaulted_fields, schema.controls.length - 1);
+  assert.equal(result.warnings.some((w) => w.includes("匹配 1 项") && w.includes("丢弃未知 1 项")), true);
+});
+
+test("resolveNodeConfigPullResult rejects ui_sha256 mismatch and diffScriptSchemas summarizes changes", () => {
+  const mod = loadTsModule("features/ops/scriptConfigLogic.ts");
+  const schema = sampleSchema();
+  const mismatchedSchema = { ...schema, ui_sha256: "different_sha_999" };
+
+  const mismatch = mod.resolveNodeConfigPullResult(
+    {
+      core_id: "Core_1",
+      node_id: 1,
+      online: true,
+      node_running: true,
+      exists: true,
+      values: schema.defaults,
+      warnings: [],
+      schema: mismatchedSchema,
+    },
+    schema,
+    "方案 A",
+    "Core_1:1",
+  );
+  assert.equal(mismatch.ok, false);
+  assert.match(mismatch.message, /版本/);
+
+  const nextSchema = {
+    ...schema,
+    ui_sha256: "new_sha",
+    controls: [
+      ...schema.controls.filter((c) => c.id !== "sdnrui").map((c) => (
+        c.id === "xmzr" ? { ...c, options: [...c.options, "六号阵"] } : c
+      )),
+      { id: "new_ctrl", type: "Edit", label: "新增项", page_index: 3, page_title: "阵容分配", options: [], default_value: "" },
+    ],
+  };
+  const diff = mod.diffScriptSchemas(schema, nextSchema);
+  assert.equal(diff.changed, true);
+  assert.equal(diff.added, 1);
+  assert.equal(diff.removed, 1);
+  assert.equal(diff.optionsChanged, 1);
+});
+
+test("resolveCloneSourceNodeId picks 0 when available, first valid when 0 missing, and null when empty", () => {
+  const mod = loadTsModule("features/ops/scriptConfigLogic.ts");
+  assert.equal(mod.resolveCloneSourceNodeId([{ node_id: 2 }, { node_id: 0 }, { node_id: 5 }]), 0);
+  assert.equal(mod.resolveCloneSourceNodeId([{ node_id: 0, config_exists: false }, { node_id: 3 }, { node_id: 5 }]), 3);
+  assert.equal(mod.resolveCloneSourceNodeId([{ node_id: 3, status: "missing" }, { node_id: 7 }]), 7);
+  assert.equal(mod.resolveCloneSourceNodeId([{ node_id: 3 }, { node_id: 7 }], 7), 7);
+  assert.equal(mod.resolveCloneSourceNodeId([{ node_id: 0, status: "missing" }]), null);
+  assert.equal(mod.resolveCloneSourceNodeId([]), null);
+});
+
+test("resolveEffectiveVmCloneAutoRelogin ignores stale true when effective template is not ready", () => {
+  const mod = loadTsModule("features/ops/scriptConfigLogic.ts");
+  assert.equal(
+    mod.resolveEffectiveVmCloneAutoRelogin({
+      saveToVaultEnabled: true,
+      canVaultAutoRelogin: false,
+      vaultAutoReloginEnabled: true,
+    }),
+    false,
+  );
+  assert.equal(
+    mod.resolveEffectiveVmCloneAutoRelogin({
+      saveToVaultEnabled: true,
+      canVaultAutoRelogin: true,
+      vaultAutoReloginEnabled: true,
+    }),
+    true,
+  );
+  assert.equal(
+    mod.resolveEffectiveVmCloneAutoRelogin({
+      saveToVaultEnabled: false,
+      canVaultAutoRelogin: true,
+      vaultAutoReloginEnabled: true,
+    }),
+    false,
+  );
+});
+
+test("partitionScriptPageControls keeps unconsumed controls and CheckBoxGroup + strict numeric normalization work", () => {
+  const mod = loadTsModule("features/ops/scriptConfigLogic.ts");
+  const taskOptions = ["0.标准起源", "1.啥也不干", "2.心魔"];
+  const shortTaskControls = [
+    { id: "dygrw", type: "ComboBox", label: "任务1", page_index: 2, page_title: "任务", options: taskOptions, default_value: "0" },
+    { id: "degrw", type: "ComboBox", label: "任务2", page_index: 2, page_title: "任务", options: taskOptions, default_value: "1" },
+    { id: "note", type: "Edit", label: "备注", page_index: 2, page_title: "任务", options: [], default_value: "" },
+  ];
+  const shortPart = mod.partitionScriptPageControls(shortTaskControls);
+  assert.equal(shortPart.isTaskPage, false);
+  assert.equal(shortPart.otherControls.length, 3);
+
+  const fullTaskControls = [
+    ...mod.SCRIPT_TASK_SLOT_IDS.slice(0, 10).map((id) => ({
+      id,
+      type: "ComboBox",
+      label: id,
+      page_index: 2,
+      page_title: "任务",
+      options: taskOptions,
+      default_value: "1",
+    })),
+    { id: "extra_cb", type: "CheckBoxGroup", label: "多选项", page_index: 2, page_title: "任务", options: ["甲", "乙", "丙"], default_value: "0@2" },
+    { id: "extra_sw", type: "ComboBox", label: "无限开关", page_index: 2, page_title: "任务", options: ["开启", "关闭"], default_value: "1" },
+  ];
+  const fullPart = mod.partitionScriptPageControls(fullTaskControls);
+  assert.equal(fullPart.isTaskPage, true);
+  assert.equal(fullPart.taskControls.length, 10);
+  assert.deepEqual(fullPart.otherControls.map((c) => c.id), ["extra_cb"]);
+  assert.deepEqual(fullPart.switchControls.map((c) => c.id), ["extra_sw"]);
+
+  // CheckBoxGroup parsing & toggling
+  assert.deepEqual(mod.parseCheckBoxGroupSelection("2@0@2abc@9@-1@0@", 3), [0, 2]);
+  assert.equal(mod.toggleCheckBoxGroupOption("0@2", 1, 3), "0@1@2");
+  assert.equal(mod.toggleCheckBoxGroupOption("0@1@2", 0, 3), "1@2");
+
+  // Strict option index rejects partial digits like "2abc" or "1.5"
+  assert.equal(mod.parseStrictOptionIndex("2", 5), 2);
+  assert.equal(mod.parseStrictOptionIndex(" 0 ", 5), 0);
+  assert.equal(mod.parseStrictOptionIndex("2abc", 5), null);
+  assert.equal(mod.parseStrictOptionIndex("1.5", 5), null);
+  assert.equal(mod.parseStrictOptionIndex("-1", 5), null);
+  assert.equal(mod.parseStrictOptionIndex("5", 5), null);
+
+  const strictSchema = {
+    ...sampleSchema(),
+    controls: [
+      ...sampleSchema().controls,
+      { id: "cbg", type: "CheckBoxGroup", label: "多选", page_index: 3, page_title: "阵容分配", options: ["甲", "乙", "丙"], default_value: "0" },
+    ],
+  };
+  const normalized = mod.normalizeValuesForSchema(strictSchema, { xmzr: "4abc", sdnrui: "0.5", cbg: "2@1x@0@2@" });
+  assert.equal(normalized.xmzr, "2");
+  assert.equal(normalized.sdnrui, "1");
+  assert.equal(normalized.cbg, "0@2");
+});
+
+test("local script presets enforce 20-item cap on load/save, report evictions, and surface storage errors", () => {
+  const mod = loadTsModule("features/ops/scriptConfigLogic.ts");
+  const over20 = Array.from({ length: 23 }, (_, idx) => ({
+    name: `预设${idx + 1}`,
+    values: { xmzr: String(idx % 5) },
+    updated_at: "2026-12-28T00:00:00.000Z",
+  }));
+
+  const store = new Map();
+  const okStorage = {
+    getItem: (k) => store.get(k) ?? null,
+    setItem: (k, v) => store.set(k, v),
+  };
+
+  // Load caps pre-existing >20 items to 20
+  okStorage.setItem(mod.SCRIPT_PRESETS_STORAGE_KEY, JSON.stringify(over20));
+  assert.equal(mod.loadLocalScriptPresets(okStorage).length, mod.MAX_LOCAL_SCRIPT_PRESETS);
+
+  // Save caps to 20 and reports evicted names
+  const saved = mod.saveLocalScriptPresets(over20, okStorage);
+  assert.equal(saved.ok, true);
+  assert.equal(saved.presets.length, 20);
+  assert.deepEqual(saved.evictedNames, ["预设21", "预设22", "预设23"]);
+  assert.equal(saved.error, null);
+
+  // Save failure returns ok=false with error message instead of silently succeeding
+  const fullStorage = {
+    setItem: () => {
+      throw new Error("QuotaExceededError: storage is full");
+    },
+  };
+  const failed = mod.saveLocalScriptPresets(over20.slice(0, 2), fullStorage);
+  assert.equal(failed.ok, false);
+  assert.match(failed.error, /QuotaExceededError/);
 });

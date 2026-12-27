@@ -3,6 +3,7 @@ import { X } from "lucide-react";
 import type { RuntimeMetricsGroup, RuntimeMetricsRange, RuntimeMetricsResponse } from "../../types";
 import { formatDuration } from "../../utils";
 import { ModalShell } from "../shared/ui";
+import { runtimeMetricsMatchesRange } from "./logic";
 
 const RUNTIME_METRICS_RANGES: Array<{ value: RuntimeMetricsRange; label: string }> = [
   { value: "day", label: "今天" },
@@ -21,16 +22,25 @@ export function RuntimeMetricsPanel({
   range: RuntimeMetricsRange;
   onRangeChange: (range: RuntimeMetricsRange) => void;
 }) {
-  const groups = metrics?.groups ?? [];
+  const matchedMetrics = runtimeMetricsMatchesRange(metrics, range) ? metrics : null;
+  const isRangeSwitching = Boolean(metrics && !matchedMetrics);
+  const groups = matchedMetrics?.groups ?? [];
   const ranked = groups.filter((group) => group.require_success).sort((left, right) => (
     (right.avg_daily_error_count + right.avg_daily_timeout_count) - (left.avg_daily_error_count + left.avg_daily_timeout_count)
       || (right.avg_success_seconds ?? 0) - (left.avg_success_seconds ?? 0)
       || right.success_count - left.success_count
   ));
   const top = ranked[0] ?? null;
-  const summary = metrics?.summary ?? null;
+  const summary = matchedMetrics?.summary ?? null;
+  const hasAnySamples = Boolean(
+    summary && (summary.success_count > 0 || summary.timeout_count > 0 || summary.error_count > 0 || ranked.length > 0),
+  );
   const [expandedRuntimeMetricsOpen, setExpandedRuntimeMetricsOpen] = useState(false);
-  const rangeLabel = metrics ? `${metrics.start_day ?? "开始"} / ${metrics.end_day ?? "当前"}` : "暂无数据";
+  const rangeLabel = matchedMetrics
+    ? `${matchedMetrics.start_day ?? "开始"} / ${matchedMetrics.end_day ?? "当前"}`
+    : isRangeSwitching
+      ? "加载中…"
+      : "暂无数据";
 
   return (
     <>
@@ -57,7 +67,7 @@ export function RuntimeMetricsPanel({
                 </button>
               ))}
             </div>
-            {metrics && (
+            {matchedMetrics && (
               <button className="inline-link-button" type="button" onClick={() => setExpandedRuntimeMetricsOpen(true)}>
                 详情 →
               </button>
@@ -65,46 +75,51 @@ export function RuntimeMetricsPanel({
           </div>
         </div>
 
-        <div className="runtime-hero-summary">
-          <div className="runtime-hero-lead">
-            <span className="mono">成功平均</span>
-            <strong className="mono">{top?.avg_success_seconds != null ? formatDuration(top.avg_success_seconds) : "无成功样本"}</strong>
-            <em>{top ? `${top.plan_name} · ${top.mode_id} 第 ${top.cycle} 轮` : "等待调度样本"}</em>
-          </div>
-          <div className="runtime-hero-stats mono">
-            <div className="runtime-stat-col">
-              <em>日均成功</em>
-              <strong>{summary ? formatMetricCount(summary.avg_daily_success_count) : "0"}</strong>
+        {hasAnySamples && summary ? (
+          <>
+            <div className="runtime-hero-summary">
+              <div className="runtime-hero-lead">
+                <span className="mono">成功平均</span>
+                <strong className="mono">{top?.avg_success_seconds != null ? formatDuration(top.avg_success_seconds) : "—"}</strong>
+                <em>{top ? `${top.plan_name} · ${top.mode_id} 第 ${top.cycle} 轮` : "暂无成功时长样本"}</em>
+              </div>
+              <div className="runtime-hero-stats mono">
+                <div className="runtime-stat-col">
+                  <em>日均成功</em>
+                  <strong>{formatMetricCount(summary.avg_daily_success_count)}</strong>
+                </div>
+                <div className="runtime-stat-col">
+                  <em>日均超时</em>
+                  <strong>{formatMetricCount(summary.avg_daily_timeout_count)}</strong>
+                </div>
+                <div className="runtime-stat-col">
+                  <em>日均错误</em>
+                  <strong>{formatMetricCount(summary.avg_daily_error_count)}</strong>
+                </div>
+              </div>
             </div>
-            <div className="runtime-stat-col">
-              <em>日均超时</em>
-              <strong>{summary ? formatMetricCount(summary.avg_daily_timeout_count) : "0"}</strong>
-            </div>
-            <div className="runtime-stat-col">
-              <em>日均错误</em>
-              <strong>{summary ? formatMetricCount(summary.avg_daily_error_count) : "0"}</strong>
-            </div>
-          </div>
-        </div>
 
-        <div className="runtime-cycle-list">
-          {ranked.slice(0, 4).map((group) => (
-            <RuntimeCycleRow group={group} key={`${group.plan_id}:${group.mode_id}:${group.cycle}`} />
-          ))}
-          {ranked.length === 0 && (
-            <div className="section-empty-inline">暂无要求成功的自动调度运行样本</div>
-          )}
-        </div>
+            <div className="runtime-cycle-list">
+              {ranked.slice(0, 4).map((group) => (
+                <RuntimeCycleRow group={group} key={`${group.plan_id}:${group.mode_id}:${group.cycle}`} />
+              ))}
+            </div>
+          </>
+        ) : (
+          <div className="section-empty-inline">
+            {isRangeSwitching ? "正在加载该区间运行样本…" : "当前区间暂无成功运行样本"}
+          </div>
+        )}
 
         <small className="runtime-panel-footer mono">
           {summary
             ? `总计 成功 ${summary.success_count} · 超时 ${summary.timeout_count} · 错误 ${summary.error_count} · 样本 ${summary.sample_days} 日`
-            : "总计 成功 0 · 超时 0 · 错误 0 · 样本 0 日"}
+            : (isRangeSwitching ? "切换统计区间中…" : "暂无统计汇总")}
         </small>
       </section>
 
-      {expandedRuntimeMetricsOpen && metrics && (
-        <RuntimeMetricsModal metrics={metrics} groups={ranked} onClose={() => setExpandedRuntimeMetricsOpen(false)} />
+      {expandedRuntimeMetricsOpen && matchedMetrics && (
+        <RuntimeMetricsModal metrics={matchedMetrics} groups={ranked} onClose={() => setExpandedRuntimeMetricsOpen(false)} />
       )}
     </>
   );

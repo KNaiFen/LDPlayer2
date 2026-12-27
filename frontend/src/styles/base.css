@@ -1,4 +1,5 @@
 :root {
+  color-scheme: light;
   /* Braun Alabaster — Light Industrial Canvas */
   --bg: #f1f0eb;
   --background: var(--bg);
@@ -72,6 +73,18 @@
   --shadow-float: 0 18px 44px -12px rgba(20, 20, 19, 0.18), 0 2px 10px -2px rgba(20, 20, 19, 0.06);
   --interactive-shadow: 0 10px 24px -8px rgba(20, 20, 19, 0.12);
 
+  /* Layout & Layering Tokens */
+  --page-px: 28px;
+  --z-modal: 500;
+  --z-drawer: 520;
+  --z-route-switch: 560;
+  --z-submodal: 580;
+  --z-confirm: 600;
+  --z-expanded-timeline: 620;
+  --z-precision: 650;
+  --z-lightbox: 700;
+  --z-trace: 760;
+
   /* Typography, Geometry & Motion */
   --font-sans: "PingFang SC", "Microsoft YaHei UI", "Inter", system-ui, -apple-system, sans-serif;
   --font-mono: ui-monospace, "Cascadia Mono", "SFMono-Regular", Consolas, "PingFang SC", "Microsoft YaHei UI", monospace;
@@ -89,7 +102,20 @@
   --ease-spring: var(--ease-smooth);
 }
 
+@media (max-width: 1120px) {
+  :root {
+    --page-px: 20px;
+  }
+}
+
+@media (max-width: 767px) {
+  :root {
+    --page-px: 16px;
+  }
+}
+
 :root[data-theme="dark"] {
+  color-scheme: dark;
   /* Braun Matte Graphite — Dark Industrial Canvas */
   --bg: #111110;
   --background: var(--bg);
@@ -173,6 +199,7 @@ body {
   margin: 0;
   min-width: 0;
   min-height: 100vh;
+  min-height: 100dvh;
   color: var(--foreground);
   background: var(--bg);
   font-family: var(--font-sans);
@@ -281,9 +308,75 @@ button:disabled {
   }
 }
 
+@keyframes status-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.42;
+  }
+}
+
+/* Shared global feedback & empty primitives */
+.empty-panel {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+}
+
+.empty-panel,
+.loading-state {
+  min-height: 180px;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+  font-size: 13.5px;
+}
+
+.banner-error,
+.form-error {
+  color: var(--error-text);
+  background: var(--error-bg);
+  border: 1px solid var(--error-border);
+  border-radius: var(--radius-sm);
+}
+
+.banner-error {
+  margin: 16px var(--page-px) 0;
+  padding: 11px 14px;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.form-error {
+  padding: 10px 12px;
+  margin-top: 12px;
+  margin-bottom: 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.form-success {
+  padding: 10px 12px;
+  margin-top: 12px;
+  margin-bottom: 12px;
+  color: var(--success-text);
+  background: var(--success-bg);
+  border: 1px solid var(--success-border);
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
 /* Login page — Frameless Industrial Card on Pure Alabaster / Matte Graphite */
 .login-page {
   min-height: 100vh;
+  min-height: 100dvh;
   padding: 24px 16px;
   display: grid;
   place-items: center;
@@ -398,9 +491,16 @@ button:disabled {
   }
 }
 
+input[type="checkbox"] {
+  accent-color: var(--accent);
+}
+
 .switch-row input {
-  width: 18px;
-  height: 18px;
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  flex-shrink: 0;
+  accent-color: var(--accent);
 }
 
 /* Unified Button Family (3px Industrial Micro-Radius) */
@@ -426,7 +526,8 @@ button:disabled {
     background-color var(--motion-fast) var(--ease-smooth),
     border-color var(--motion-fast) var(--ease-smooth),
     color var(--motion-fast) var(--ease-smooth),
-    opacity var(--motion-fast) var(--ease-smooth);
+    opacity var(--motion-fast) var(--ease-smooth),
+    transform 120ms var(--ease-out);
 }
 
 .primary-button {
@@ -435,18 +536,10 @@ button:disabled {
   border-color: transparent;
 }
 
-.primary-button:not(:disabled):hover {
-  background: var(--accent-hover);
-}
-
 .dark-button {
   background: var(--dark);
   color: var(--dark-fg);
   border-color: transparent;
-}
-
-.dark-button:not(:disabled):hover {
-  background: var(--dark-hover);
 }
 
 .secondary-button {
@@ -455,20 +548,10 @@ button:disabled {
   border-color: var(--line-strong);
 }
 
-.secondary-button:not(:disabled):hover {
-  background: var(--hover-tint);
-  border-color: var(--foreground);
-}
-
 .ghost-button {
   background: transparent;
   color: var(--muted);
   border-color: transparent;
-}
-
-.ghost-button:not(:disabled):hover {
-  background: var(--hover-tint);
-  color: var(--foreground);
 }
 
 .danger-button {
@@ -477,9 +560,29 @@ button:disabled {
   border-color: var(--error-border);
 }
 
-.danger-button:not(:disabled):hover {
-  background: var(--error-bg);
-  border-color: var(--red);
+@media (hover: hover) and (pointer: fine) {
+  .primary-button:not(:disabled):hover {
+    background: var(--accent-hover);
+  }
+
+  .dark-button:not(:disabled):hover {
+    background: var(--dark-hover);
+  }
+
+  .secondary-button:not(:disabled):hover {
+    background: var(--hover-tint);
+    border-color: var(--foreground);
+  }
+
+  .ghost-button:not(:disabled):hover {
+    background: var(--hover-tint);
+    color: var(--foreground);
+  }
+
+  .danger-button:not(:disabled):hover {
+    background: var(--error-bg);
+    border-color: var(--red);
+  }
 }
 
 .primary-button:not(:disabled):active,
@@ -488,6 +591,7 @@ button:disabled {
 .ghost-button:not(:disabled):active,
 .danger-button:not(:disabled):active {
   opacity: 0.86;
+  transform: scale(0.98);
 }
 
 .primary-button:disabled,

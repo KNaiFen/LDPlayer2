@@ -125,6 +125,7 @@ export type OpsSubTab =
   | "health"
   | "jobs"
   | "vm_manager"
+  | "login_templates"
   | "script_config"
   | "disk"
   | "tuning"
@@ -987,4 +988,250 @@ export interface HostResourceHistoryQuery {
   start?: string;
   end?: string;
   max_points?: number;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Automated Login Action Templates, UI Snapshot & Manual Takeover            */
+/* -------------------------------------------------------------------------- */
+
+export type LoginStepAction =
+  | "wait"
+  | "wait_ui"
+  | "tap"
+  | "input_text"
+  | "keyevent"
+  | "pause_manual"
+  | "assert_success";
+
+export type LoginLocatorType = "none" | "coords" | "ui" | "image" | "activity";
+export type LoginInputSource = "username" | "password" | "literal";
+export type LoginTimeoutPolicy = "fail" | "skip" | "manual";
+export type ManualDecisionAction = "resume" | "mark_succeeded" | "cancel";
+
+export interface LoginLocator {
+  type: LoginLocatorType;
+  x?: number;
+  y?: number;
+  resource_id?: string;
+  text?: string;
+  text_contains?: string;
+  content_desc?: string;
+  class_name?: string;
+  index?: number;
+  asset_id?: string;
+  threshold?: number;
+  region?: [number, number, number, number];
+  offset_x?: number;
+  offset_y?: number;
+  activity_contains?: string;
+}
+
+export interface LoginStep {
+  id: string;
+  name: string;
+  action: LoginStepAction;
+  enabled: boolean;
+  optional?: boolean;
+  on_timeout: LoginTimeoutPolicy;
+  timeout_seconds?: number;
+  after_delay_seconds: number;
+  duration_seconds?: number;
+  locator?: LoginLocator;
+  input_source?: LoginInputSource;
+  literal_value?: string;
+  clear_first?: boolean;
+  hide_keyboard?: boolean;
+  key?: string;
+  manual_prompt?: string;
+}
+
+export interface LoginManualGuard {
+  id: string;
+  name: string;
+  enabled: boolean;
+  prompt: string;
+  locator: LoginLocator;
+}
+
+export interface LoginTemplateAsset {
+  asset_id: string;
+  label: string;
+  width?: number | null;
+  height?: number | null;
+  size_bytes: number;
+  sha256?: string | null;
+  created_at?: string | null;
+}
+
+export interface LoginTemplate {
+  schema_version: number;
+  id: string;
+  name: string;
+  description: string;
+  game_packages: string[];
+  base_width: number;
+  base_height: number;
+  launch_game: boolean;
+  force_stop_before_launch: boolean;
+  step_timeout_seconds: number;
+  manual_timeout_seconds: number;
+  settle_seconds: number;
+  steps: LoginStep[];
+  manual_guards: LoginManualGuard[];
+  relogin_detection?: LoginReloginDetection;
+  created_at?: string;
+  updated_at?: string;
+  assets: LoginTemplateAsset[];
+}
+
+export interface LoginTemplatesListResponse {
+  items: LoginTemplate[];
+}
+
+export interface UiSnapshotNode {
+  resource_id: string;
+  text: string;
+  content_desc: string;
+  class_name: string;
+  clickable: boolean;
+  focusable: boolean;
+  enabled: boolean;
+  bounds: [number, number, number, number];
+  center: [number, number];
+}
+
+export interface UiSnapshotResponse {
+  ok: boolean;
+  node_running: boolean;
+  width: number;
+  height: number;
+  top_activity: string;
+  installed_game_packages: string[];
+  ui_nodes: UiSnapshotNode[];
+  screenshot_png_base64: string | null;
+}
+
+export interface LoginLocatorTestRequest {
+  locator: LoginLocator;
+  template_id?: string | null;
+  base_width?: number;
+  base_height?: number;
+  image_png_base64?: string | null;
+  crop?: [number, number, number, number] | null;
+}
+
+export interface LoginLocatorTestMatchedNode {
+  text: string;
+  resource_id: string;
+  content_desc: string;
+  class_name: string;
+  bounds: [number, number, number, number];
+}
+
+export interface LoginLocatorTestResponse {
+  matched: boolean;
+  locator_type: string;
+  score: number | null;
+  point: [number, number] | null;
+  base_point: [number, number] | null;
+  screen_width: number;
+  screen_height: number;
+  activity: string | null;
+  matched_node: LoginLocatorTestMatchedNode | null;
+  duration_ms: number;
+  message: string;
+}
+
+export interface LoginCredentialEntryPayload {
+  core_id?: string;
+  node_id?: number;
+  profile_index?: number;
+  username: string;
+  password: string;
+}
+
+export interface LoginCredentialSessionResponse {
+  session_id: string;
+  count: number;
+  expires_at: string;
+  ttl_seconds: number;
+  masked_by_target: Record<string, string>;
+  masked_by_profile: Record<string, string>;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Login Vault (Encrypted Node Credentials) & Boot Auto-Relogin Detection     */
+/* -------------------------------------------------------------------------- */
+
+export type LoginReloginTimeoutPolicy = "fallback_start" | "reboot";
+
+export interface LoginReloginDetection {
+  enabled: boolean;
+  detect_timeout_seconds: number; // 5..120, default 30
+  poll_interval_seconds: number;  // 0.5..5, default 1.5
+  on_detect_timeout: LoginReloginTimeoutPolicy;
+  pre_detect_taps?: LoginLocator[];    // max 6, coords/ui/image (no activity/none)
+  logged_in_locators: LoginLocator[];  // max 8, no coords/none
+  logged_out_locators: LoginLocator[]; // max 8, no coords/none
+}
+
+export interface LoginVaultPendingAttempt {
+  attempt_id: string;
+  run_epoch: string;
+  credential_version: number;
+  template_updated_at: string;
+  issued_at: string;
+}
+
+export interface LoginVaultNodeSummary {
+  core_id: string;
+  node_id: number;
+  username_hint: string;
+  has_credential: boolean;
+  credential_version: number;
+  login_template_id: string | null;
+  auto_relogin_enabled: boolean;
+  vault_healthy: boolean;
+  updated_at: string;
+  circuit_open: boolean;
+  circuit_reason: string | null;
+  consecutive_failures: number;
+  last_status: string | null;
+  last_error: string | null;
+  last_guard: string | null;
+  last_relogin_at: string | null;
+  pending_attempt: LoginVaultPendingAttempt | null;
+}
+
+export interface LoginVaultNodesResponse {
+  nodes: LoginVaultNodeSummary[];
+  vault_healthy: boolean;
+}
+
+export interface LoginVaultNodeUpdatePayload {
+  username?: string;
+  password?: string;
+  login_template_id?: string | null;
+  auto_relogin_enabled?: boolean;
+  reset_circuit?: boolean;
+}
+
+export interface LoginVaultExportBundle {
+  schema_version: number;
+  kdf: {
+    name: string;
+    iterations: number;
+  };
+  salt_b64: string;
+  nonce_b64: string;
+  ciphertext_b64: string;
+  node_count: number;
+  exported_at: string;
+  [key: string]: unknown;
+}
+
+export interface LoginVaultImportResponse {
+  imported: number;
+  skipped: number;
+  total: number;
 }

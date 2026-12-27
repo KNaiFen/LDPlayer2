@@ -329,6 +329,7 @@ async def async_run_exec(
     *,
     log_output: bool = True,
     log_error: bool = True,
+    command_label: str | None = None,
     enforce_kill_on_close_job: bool = False,
     breakaway_from_job: bool = False,
     detach_stdio: bool = False,
@@ -342,7 +343,7 @@ async def async_run_exec(
         if not isinstance(item, str) or (index == 0 and not item.strip()):
             raise ValueError("command argv must contain text values and a non-empty executable")
         normalized.append(item)
-    command_label = repr(tuple(normalized))
+    resolved_label = command_label if command_label is not None else repr(tuple(normalized))
     if enforce_kill_on_close_job and os.name == "nt":
         spawn = lambda: _spawn_short_tool(None, subprocess.list2cmdline(normalized))
     else:
@@ -353,9 +354,9 @@ async def async_run_exec(
         if enforce_kill_on_close_job or breakaway_from_job or not detach_stdio:
             raise ValueError("inherited job runs must use detached stdio without other Job options")
         # Reap only the launcher, leaving the inherited supervisor Job unchanged.
-        return await _async_run_process(spawn, command_label, timeout, encoding, log_output,
+        return await _async_run_process(spawn, resolved_label, timeout, encoding, log_output,
                                         log_error=log_error, breakaway_from_job=True)
-    return await _run_track(spawn, command_label, timeout, encoding, log_output,
+    return await _run_track(spawn, resolved_label, timeout, encoding, log_output,
                             enforce_kill_on_close_job, breakaway_from_job, detach_stdio,
                             log_error=log_error)
 

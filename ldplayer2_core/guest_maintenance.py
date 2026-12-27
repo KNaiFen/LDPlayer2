@@ -47,6 +47,18 @@ BASIC_PERMISSIONS = {
 }
 
 
+def validate_core_transport(url: str, *, secure: str, local: str) -> None:
+    parsed = urlsplit(url)
+    if not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("Core 后端地址无效")
+    try:
+        loopback = ipaddress.ip_address(parsed.hostname).is_loopback
+    except ValueError:
+        loopback = parsed.hostname == "localhost"
+    if parsed.scheme != secure and not (parsed.scheme == local and loopback):
+        raise PermissionError(f"非回环 Core 后端地址必须使用 {secure.upper()}")
+
+
 class ArtifactCache:
     def __init__(self, root, connection, *, capacity=2 * 1024**3):
         self.root, self.connection, self.capacity = root, connection, capacity
@@ -101,15 +113,12 @@ class ArtifactCache:
                     raise ArtifactError("artifact_cache_invalid", "正在使用的缓存未通过核验")
                 path.unlink()
             url, token, tls = self.connection()
-            parsed = urlsplit(url)
             try:
-                loopback = ipaddress.ip_address(parsed.hostname).is_loopback
+                validate_core_transport(url, secure="https", local="http")
+            except PermissionError:
+                raise ArtifactError("artifact_https_required", "非回环物料下载必须使用 HTTPS") from None
             except ValueError:
-                loopback = parsed.hostname == "localhost"
-            if parsed.scheme != "https" and not (parsed.scheme == "http" and loopback):
-                raise ArtifactError("artifact_https_required", "非回环物料下载必须使用 HTTPS")
-            if parsed.username or parsed.password or parsed.query or parsed.fragment:
-                raise ArtifactError("artifact_backend_url_invalid", "Core 物料后端地址无效")
+                raise ArtifactError("artifact_backend_url_invalid", "Core 物料后端地址无效") from None
             endpoint = f"{url.rstrip('/')}/cores/{quote(core_id, safe='')}/ops/artifacts/{quote(artifact_id, safe='')}"
             entries = [(entry, self._size(entry)) for entry in self.root.iterdir() if DIGEST.fullmatch(entry.name)]
             used = sum(length for _, length in entries)

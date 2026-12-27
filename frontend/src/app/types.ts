@@ -11,6 +11,8 @@ export type SettingsDiscardAction =
     proxyCoreId?: string;
     opsTab?: OpsSubTab;
     settingsTab?: SettingsTab;
+    settingsProxyTab?: "egresses" | "receivers" | "cores";
+    settingsCoreId?: string;
   }
   | { type: "logout" };
 export type RefreshOptions = { force?: boolean };

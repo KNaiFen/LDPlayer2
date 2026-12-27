@@ -261,24 +261,28 @@ def normalize_control_value(control: dict[str, Any], raw_value: Any) -> str:
     return text
 
 
+class _SavedDatValues(dict[str, str]):
+    """Normalized editor values carrying the original entries for merge writes."""
+
+    def __init__(self, defaults: dict[str, str], entries: list[Any]):
+        super().__init__(defaults)
+        self.entries = entries
+
+
 def saved_dat_to_values(schema: dict[str, Any], raw_bytes: bytes | str) -> tuple[dict[str, str], list[str]]:
     controls = schema["controls"]
     by_id = {c["id"]: c for c in controls}
-    values = {c["id"]: c["default_value"] for c in controls}
-    warnings: list[str] = []
-    if not raw_bytes:
-        return values, warnings
-    text = raw_bytes.decode("utf-8-sig", errors="replace") if isinstance(raw_bytes, (bytes, bytearray)) else str(raw_bytes)
-    if not text.strip():
-        return values, warnings
     try:
+        text = raw_bytes.decode("utf-8-sig") if isinstance(raw_bytes, (bytes, bytearray)) else raw_bytes.removeprefix("\ufeff")
+        if not text.strip():
+            raise ScriptConfigError("script_config_unreadable", "客机存档文件为空，无法局部合并", 409)
         parsed = json.loads(text)
-    except ValueError:
-        warnings.append("客机存档 JSON 无法解析，已回退默认值")
-        return values, warnings
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ScriptConfigError("script_config_unreadable", "客机存档 JSON 无法解析，无法局部合并", 409) from error
     if not isinstance(parsed, list):
-        warnings.append("客机存档格式不是数组，已回退默认值")
-        return values, warnings
+        raise ScriptConfigError("script_config_unreadable", "客机存档格式不是数组，无法局部合并", 409)
+    values = _SavedDatValues({c["id"]: c["default_value"] for c in controls}, parsed)
+    has_valid_entry = False
     for entry in parsed:
         if not isinstance(entry, dict):
             continue
@@ -290,7 +294,10 @@ def saved_dat_to_values(schema: dict[str, Any], raw_bytes: bytes | str) -> tuple
         if control is None:
             continue
         values[wid] = normalize_control_value(control, val)
-    return values, warnings
+        has_valid_entry = True
+    if not has_valid_entry:
+        raise ScriptConfigError("script_config_unreadable", "客机存档没有有效字段，无法局部合并", 409)
+    return values, []
 
 
 def serialize_saved_dat(
@@ -303,26 +310,22 @@ def serialize_saved_dat(
     """Serialize UI values into XX_Executor save_*.dat JSON bytes (UiResultCollector compatible)."""
     merge_set = set(merge_ids) if merge_ids is not None else None
     merged: dict[str, str] = {}
-    entries: list[dict[str, Any]] = []
+    entries: list[Any] = []
     updated_count = 0
 
     for control in controls:
         wid = control["id"]
         wtype = control["type"]
         fallback = (base_values or {}).get(wid, control["default_value"])
-        if merge_set is not None:
-            if wid in merge_set and wid in values:
-                normalized = normalize_control_value(control, values[wid])
-                updated_count += 1
-            else:
-                normalized = normalize_control_value(control, fallback)
+        update = wid in values and (merge_set is None or wid in merge_set)
+        if update:
+            normalized = normalize_control_value(control, values[wid])
+            updated_count += 1
         else:
-            if wid in values:
-                normalized = normalize_control_value(control, values[wid])
-                updated_count += 1
-            else:
-                normalized = normalize_control_value(control, fallback)
+            normalized = normalize_control_value(control, fallback)
         merged[wid] = normalized
+        if merge_set is not None and isinstance(base_values, _SavedDatValues) and not update:
+            continue
         if wtype == "ComboBox":
             stored: Any = int(normalized) if normalized.isdigit() else 0
         elif wtype == "CheckBoxGroup":
@@ -330,6 +333,20 @@ def serialize_saved_dat(
         else:
             stored = normalized
         entries.append({"id": wid, "value": stored})
+
+    if merge_set is not None and isinstance(base_values, _SavedDatValues):
+        updates = {entry["id"]: entry for entry in entries}
+        replaced = set()
+        entries = []
+        for entry in base_values.entries:
+            wid = entry.get("id") if isinstance(entry, dict) else None
+            if isinstance(wid, str) and wid in updates:
+                if wid not in replaced:
+                    entries.append({**entry, "value": updates[wid]["value"]})
+                    replaced.add(wid)
+            else:
+                entries.append(entry)
+        entries.extend(entry for wid, entry in updates.items() if wid not in replaced)
 
     payload = json.dumps(entries, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return payload, merged, updated_count

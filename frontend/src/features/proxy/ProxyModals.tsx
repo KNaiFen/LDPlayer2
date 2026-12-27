@@ -55,7 +55,7 @@ export function RestartGatewayConfirmModal({
           <X size={18} />
         </button>
       </div>
-      <div className="modal-warning">
+      <div className="modal-warning proxy-impact-neutral">
         <div className="action-impact-body">
           <p>重启网关会短暂中断当前 Shadowsocks 转发连接，并切换到最新期望配置与代码版本。</p>
           <div className="action-impact-panel">
@@ -335,7 +335,7 @@ export function ExportReceiverConfirmModal({
           <X size={18} />
         </button>
       </div>
-      <div className="modal-warning">
+      <div className="modal-warning proxy-impact-neutral">
         <div className="action-impact-body">
           <p>导出的 JSON 文件包含该 Receiver 的明文 DDNS Token，仅限直接拷贝至对应 VPS 部署，前端不会缓存或展示该凭据。</p>
           <div className="action-impact-panel">
@@ -396,7 +396,7 @@ export function RevokeSourceConfirmModal({
           <X size={18} />
         </button>
       </div>
-      <div className="modal-warning">
+      <div className="modal-warning proxy-impact-neutral">
         <div className="action-impact-body">
           <p>
             将向该 v2 Receiver 提交 <code className="mono">remove</code> 指令移除来源登记；若其他来源仍使用相同公网 IP，对应放行规则会继续保留。
@@ -420,7 +420,7 @@ export function RevokeSourceConfirmModal({
         <button className="secondary-button" type="button" data-modal-focus onClick={onCancel} disabled={busy}>
           取消
         </button>
-        <button className="primary-button" type="button" onClick={onConfirm} disabled={busy}>
+        <button className="dark-button" type="button" onClick={onConfirm} disabled={busy}>
           {busy ? "撤销中..." : "确认撤销"}
         </button>
       </div>

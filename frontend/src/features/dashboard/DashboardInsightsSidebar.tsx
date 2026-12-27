@@ -11,12 +11,18 @@ export function DashboardInsightsSidebar({
   burstAlerts = [],
   nodes,
   privacyMode,
+  unavailable = false,
+  error,
+  onRetry,
   onOpenNode,
 }: {
   ranking: DashboardStatus["anomaly_ranking"];
   burstAlerts?: DashboardBurstAlert[];
   nodes: NodeInfo[];
   privacyMode: boolean;
+  unavailable?: boolean;
+  error?: string;
+  onRetry?: () => void;
   onOpenNode: (node: NodeInfo) => void;
 }) {
   const [expandedOpen, setExpandedOpen] = useState(false);
@@ -38,17 +44,17 @@ export function DashboardInsightsSidebar({
             <span className="section-kicker mono">ANOMALY RANKING</span>
             <div className="section-title-row">
               <h2>异常排行</h2>
-              <span className="section-count mono">{ranking.length}</span>
+              <span className="section-count mono">{unavailable ? "—" : ranking.length}</span>
             </div>
           </div>
-          {ranking.length > 0 && (
+          {!unavailable && ranking.length > 0 && (
             <button className="inline-link-button" type="button" onClick={() => setExpandedOpen(true)}>
               全部 →
             </button>
           )}
         </div>
 
-        {burstAlerts.length > 0 && (
+        {!unavailable && burstAlerts.length > 0 && (
           <div className="burst-alert-panel" role="status" aria-label="集体异常聚合提示">
             <div className="burst-alert-header">
               <span className="burst-alert-kicker">
@@ -81,7 +87,19 @@ export function DashboardInsightsSidebar({
         )}
 
         <div className="anomaly-list">
-          {ranking.length > 0 ? ranking.slice(0, 6).map((item, index) => (
+          {unavailable ? (
+            <div className="anomaly-empty" role="status">
+              <span className="anomaly-empty-lead">
+                <span className={`sq ${error ? "red" : "gray"}`} aria-hidden="true" />
+                <span>{error ? "状态未知 · 异常排行加载失败" : "状态未知 · 暂未获取异常排行"}</span>
+              </span>
+              {onRetry && (
+                <button className="inline-link-button" type="button" onClick={onRetry}>
+                  重试
+                </button>
+              )}
+            </div>
+          ) : ranking.length > 0 ? ranking.slice(0, 6).map((item, index) => (
             <AnomalyRankingRow
               item={item}
               index={index}
@@ -92,8 +110,10 @@ export function DashboardInsightsSidebar({
             />
           )) : burstAlerts.length === 0 && (
             <div className="anomaly-empty">
-              <span className="sq green" aria-hidden="true" />
-              <span>当前没有值得注意的异常</span>
+              <span className="anomaly-empty-lead">
+                <span className="sq green" aria-hidden="true" />
+                <span>当前没有异常节点</span>
+              </span>
             </div>
           )}
         </div>

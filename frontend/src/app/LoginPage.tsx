@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { login } from "../api";
+import { formatLoginError } from "../features/shared/auth";
 import { BrandMark } from "../features/shared/ui";
 
 export function LoginPage({ onLogin }: { onLogin: (token: string) => void }) {
@@ -15,8 +16,8 @@ export function LoginPage({ onLogin }: { onLogin: (token: string) => void }) {
       setError("");
       const result = await login(username, password);
       onLogin(result.token);
-    } catch {
-      setError("账号或密码不正确");
+    } catch (err) {
+      setError(formatLoginError(err));
     } finally {
       setBusy(false);
     }

@@ -214,6 +214,7 @@ class EmulatorNode:
                 "timeout": "timeout",
                 "auto_reboot_fused": "auto-reboot fused stop",
                 "maintenance_yield": "maintenance yield stop",
+                "boot_relogin_abort": "boot relogin abort stop",
             }.get(reason, "manual stop")
             log.info(f"client {self.label()}[{get_time_interval(self.start_times)}]: {label}, quit")
         elif mode == Mode.Quit_Patch:

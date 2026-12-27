@@ -26,6 +26,19 @@ import type {
   CoreMemoryRunsResponse,
   HostResourceHistoryQuery,
   HostResourceHistoryResponse,
+  LoginCredentialEntryPayload,
+  LoginCredentialSessionResponse,
+  LoginLocatorTestRequest,
+  LoginLocatorTestResponse,
+  LoginTemplate,
+  LoginTemplateAsset,
+  LoginTemplatesListResponse,
+  LoginVaultExportBundle,
+  LoginVaultImportResponse,
+  LoginVaultNodesResponse,
+  LoginVaultNodeSummary,
+  LoginVaultNodeUpdatePayload,
+  ManualDecisionAction,
   MemoryProbeRequest,
   MemoryRunDays,
   OpsAdblockAuditResponse,
@@ -47,6 +60,7 @@ import type {
   OpsRequest,
   OpsRestartResponse,
   OpsSummaryResponse,
+  UiSnapshotResponse,
   VmConfigGuardAction,
   VmConfigGuardActionResponse,
   VmConfigGuardInspectResponse,
@@ -466,6 +480,7 @@ export function writeNodeScriptConfig(
     mode?: "replace" | "merge";
     merge_ids?: string[] | null;
     artifact_id?: string | null;
+    ui_sha256?: string | null;
     config_file?: string | null;
     restart_script?: boolean;
   },
@@ -479,10 +494,305 @@ export function writeNodeScriptConfig(
         mode: payload.mode ?? "replace",
         ...(payload.merge_ids ? { merge_ids: payload.merge_ids } : {}),
         ...(payload.artifact_id ? { artifact_id: payload.artifact_id } : {}),
+        ...(payload.ui_sha256 ? { ui_sha256: payload.ui_sha256 } : {}),
         ...(payload.config_file ? { config_file: payload.config_file } : {}),
         restart_script: Boolean(payload.restart_script),
       }),
     },
     OPS_CONFIG_GUARD_TIMEOUT_MS,
   );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Automated Login Templates, UI Snapshot, Credential Sessions & Takeover API */
+/* -------------------------------------------------------------------------- */
+
+export function fetchLoginTemplates(signal?: AbortSignal): Promise<LoginTemplatesListResponse> {
+  return request<LoginTemplatesListResponse>("/ops/login-templates", { signal }, OPS_QUEUE_TIMEOUT_MS);
+}
+
+export function createStarterLoginTemplate(): Promise<LoginTemplate> {
+  return request<LoginTemplate>("/ops/login-templates/starter", { method: "POST" }, OPS_ACTION_TIMEOUT_MS);
+}
+
+export function createLoginTemplate(payload: Partial<LoginTemplate>): Promise<LoginTemplate> {
+  return request<LoginTemplate>(
+    "/ops/login-templates",
+    { method: "POST", body: JSON.stringify(payload) },
+    OPS_ACTION_TIMEOUT_MS,
+  );
+}
+
+export function updateLoginTemplate(templateId: string, payload: Partial<LoginTemplate>): Promise<LoginTemplate> {
+  return request<LoginTemplate>(
+    `/ops/login-templates/${encodeURIComponent(templateId)}`,
+    { method: "PUT", body: JSON.stringify(payload) },
+    OPS_ACTION_TIMEOUT_MS,
+  );
+}
+
+export function deleteLoginTemplate(templateId: string): Promise<void> {
+  return request<void>(
+    `/ops/login-templates/${encodeURIComponent(templateId)}`,
+    { method: "DELETE" },
+    OPS_ACTION_TIMEOUT_MS,
+  );
+}
+
+export function duplicateLoginTemplate(
+  templateId: string,
+  payload: { name?: string; id?: string } = {},
+): Promise<LoginTemplate> {
+  return request<LoginTemplate>(
+    `/ops/login-templates/${encodeURIComponent(templateId)}/duplicate`,
+    { method: "POST", body: JSON.stringify(payload) },
+    OPS_ACTION_TIMEOUT_MS,
+  );
+}
+
+export function exportLoginTemplateBundle(templateId: string): Promise<Record<string, unknown>> {
+  return request<Record<string, unknown>>(
+    `/ops/login-templates/${encodeURIComponent(templateId)}/export`,
+    { method: "GET" },
+    OPS_ACTION_TIMEOUT_MS,
+  );
+}
+
+export function importLoginTemplateBundle(
+  bundle: Record<string, unknown>,
+  overwrite = false,
+): Promise<LoginTemplate> {
+  return request<LoginTemplate>(
+    "/ops/login-templates/import",
+    { method: "POST", body: JSON.stringify({ bundle, overwrite }) },
+    OPS_ACTION_TIMEOUT_MS,
+  );
+}
+
+export function uploadLoginTemplateAsset(
+  templateId: string,
+  payload: {
+    png_base64: string;
+    asset_id?: string;
+    label?: string;
+    crop?: [number, number, number, number];
+  },
+): Promise<LoginTemplateAsset> {
+  return request<LoginTemplateAsset>(
+    `/ops/login-templates/${encodeURIComponent(templateId)}/assets`,
+    { method: "POST", body: JSON.stringify(payload) },
+    OPS_CONFIG_GUARD_TIMEOUT_MS,
+  );
+}
+
+export function deleteLoginTemplateAsset(templateId: string, assetId: string): Promise<void> {
+  return request<void>(
+    `/ops/login-templates/${encodeURIComponent(templateId)}/assets/${encodeURIComponent(assetId)}`,
+    { method: "DELETE" },
+    OPS_ACTION_TIMEOUT_MS,
+  );
+}
+
+export async function fetchLoginTemplateAssetBlobUrl(
+  templateId: string,
+  assetId: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  const response = await authedFetch(
+    `/ops/login-templates/${encodeURIComponent(templateId)}/assets/${encodeURIComponent(assetId)}`,
+    { method: "GET", cache: "no-store", signal },
+  );
+  if (!response.ok) {
+    throw new HttpStatusError(response.status, `加载参考图失败（HTTP ${response.status}）`);
+  }
+  const blob = await response.blob();
+  return URL.createObjectURL(blob);
+}
+
+export function captureNodeUiSnapshot(
+  coreId: string,
+  nodeId: number,
+  options: { include_screenshot?: boolean; include_ui_tree?: boolean } = {},
+  signal?: AbortSignal,
+): Promise<UiSnapshotResponse> {
+  return request<UiSnapshotResponse>(
+    `/ops/cores/${encodeURIComponent(coreId)}/nodes/${encodeURIComponent(String(nodeId))}/ui-snapshot`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        include_screenshot: options.include_screenshot ?? true,
+        include_ui_tree: options.include_ui_tree ?? true,
+      }),
+      signal,
+    },
+    OPS_CONFIG_GUARD_TIMEOUT_MS,
+  );
+}
+
+export function testLoginTemplateLocator(
+  coreId: string,
+  nodeId: number,
+  payload: LoginLocatorTestRequest,
+  signal?: AbortSignal,
+): Promise<LoginLocatorTestResponse> {
+  const body: LoginLocatorTestRequest = {
+    locator: payload.locator,
+    ...(payload.template_id !== undefined ? { template_id: payload.template_id } : {}),
+    ...(payload.base_width !== undefined ? { base_width: payload.base_width } : {}),
+    ...(payload.base_height !== undefined ? { base_height: payload.base_height } : {}),
+  };
+  return request<LoginLocatorTestResponse>(
+    `/ops/cores/${encodeURIComponent(coreId)}/nodes/${encodeURIComponent(String(nodeId))}/login-templates/test-locator`,
+    {
+      method: "POST",
+      cache: "no-store",
+      body: JSON.stringify(body),
+      signal,
+    },
+    OPS_CONFIG_GUARD_TIMEOUT_MS,
+  );
+}
+
+export function createLoginCredentialSession(
+  entries: LoginCredentialEntryPayload[],
+  ttlSeconds = 1800,
+): Promise<LoginCredentialSessionResponse> {
+  return request<LoginCredentialSessionResponse>(
+    "/ops/login/sessions",
+    {
+      method: "POST",
+      body: JSON.stringify({ entries, ttl_seconds: ttlSeconds }),
+    },
+    OPS_ACTION_TIMEOUT_MS,
+  );
+}
+
+export function revokeLoginCredentialSession(sessionId: string): Promise<void> {
+  return request<void>(
+    `/ops/login/sessions/${encodeURIComponent(sessionId)}`,
+    { method: "DELETE" },
+    OPS_ACTION_TIMEOUT_MS,
+  );
+}
+
+export function sendOpsManualDecision(
+  jobId: string,
+  itemId: string,
+  action: ManualDecisionAction,
+): Promise<{ ok: boolean; job_id: string; item_id: string; action: ManualDecisionAction }> {
+  return request<{ ok: boolean; job_id: string; item_id: string; action: ManualDecisionAction }>(
+    `/ops/jobs/${encodeURIComponent(jobId)}/items/${encodeURIComponent(itemId)}/manual-decision`,
+    {
+      method: "POST",
+      body: JSON.stringify({ action }),
+    },
+    OPS_ACTION_TIMEOUT_MS,
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Login Vault (Encrypted Node Credentials) APIs                              */
+/* -------------------------------------------------------------------------- */
+
+export function fetchLoginVaultNodes(
+  coreId?: string,
+  signal?: AbortSignal,
+): Promise<LoginVaultNodesResponse> {
+  const trimmed = coreId?.trim();
+  const suffix = trimmed ? `?core_id=${encodeURIComponent(trimmed)}` : "";
+  return request<LoginVaultNodesResponse>(`/ops/login-vault/nodes${suffix}`, { signal }, OPS_QUEUE_TIMEOUT_MS);
+}
+
+export function fetchLoginVaultNode(
+  coreId: string,
+  nodeId: number,
+  signal?: AbortSignal,
+): Promise<LoginVaultNodeSummary> {
+  return request<LoginVaultNodeSummary>(
+    `/ops/login-vault/nodes/${encodeURIComponent(coreId)}/${encodeURIComponent(String(nodeId))}`,
+    { signal },
+    OPS_QUEUE_TIMEOUT_MS,
+  );
+}
+
+export function updateLoginVaultNode(
+  coreId: string,
+  nodeId: number,
+  payload: LoginVaultNodeUpdatePayload,
+): Promise<LoginVaultNodeSummary> {
+  return request<LoginVaultNodeSummary>(
+    `/ops/login-vault/nodes/${encodeURIComponent(coreId)}/${encodeURIComponent(String(nodeId))}`,
+    {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    },
+    OPS_ACTION_TIMEOUT_MS,
+  );
+}
+
+export async function deleteLoginVaultNode(coreId: string, nodeId: number): Promise<void> {
+  return withRequestTimeout(OPS_ACTION_TIMEOUT_MS, undefined, async (signal) => {
+    const response = await authedFetch(
+      `/ops/login-vault/nodes/${encodeURIComponent(coreId)}/${encodeURIComponent(String(nodeId))}`,
+      { method: "DELETE", signal },
+    );
+    if (response.status === 204) return;
+    if (!response.ok) {
+      const text = await response.text();
+      throw new HttpStatusError(response.status, text || `HTTP ${response.status}`);
+    }
+  });
+}
+
+export function resetLoginVaultCircuit(coreId: string, nodeId: number): Promise<LoginVaultNodeSummary> {
+  return request<LoginVaultNodeSummary>(
+    `/ops/login-vault/nodes/${encodeURIComponent(coreId)}/${encodeURIComponent(String(nodeId))}/reset-circuit`,
+    { method: "POST" },
+    OPS_ACTION_TIMEOUT_MS,
+  );
+}
+
+export function exportLoginVaultBundle(passphrase: string): Promise<LoginVaultExportBundle> {
+  return request<LoginVaultExportBundle>(
+    "/ops/login-vault/export",
+    {
+      method: "POST",
+      body: JSON.stringify({ passphrase }),
+    },
+    OPS_EXPORT_TIMEOUT_MS,
+  );
+}
+
+export function importLoginVaultBundle(payload: {
+  bundle: Record<string, unknown>;
+  passphrase: string;
+  overwrite?: boolean;
+}): Promise<LoginVaultImportResponse> {
+  return request<LoginVaultImportResponse>(
+    "/ops/login-vault/import",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        bundle: payload.bundle,
+        passphrase: payload.passphrase,
+        overwrite: Boolean(payload.overwrite),
+      }),
+    },
+    OPS_EXPORT_TIMEOUT_MS,
+  );
+}
+
+export async function resetLoginVault(): Promise<void> {
+  return withRequestTimeout(OPS_ACTION_TIMEOUT_MS, undefined, async (signal) => {
+    const response = await authedFetch("/ops/login-vault/reset", {
+      method: "POST",
+      body: JSON.stringify({ confirm: true }),
+      signal,
+    });
+    if (response.status === 204) return;
+    if (!response.ok) {
+      const text = await response.text();
+      throw new HttpStatusError(response.status, text || `HTTP ${response.status}`);
+    }
+  });
 }

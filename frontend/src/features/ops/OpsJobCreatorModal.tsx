@@ -716,7 +716,11 @@ export function OpsPreviewConfirmModal({
   }
 
   return (
-    <ModalShell className="ops-creator-modal" onClose={() => { if (!submitBusy) onClose(); }}>
+    <ModalShell
+      className="ops-creator-modal"
+      backdropClassName="confirm-modal-backdrop"
+      onClose={() => { if (!submitBusy) onClose(); }}
+    >
       <div className="modal-header">
         <div>
           <h2>{title}</h2>

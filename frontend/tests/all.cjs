@@ -22,3 +22,6 @@ require("./batch5b_6b_regressions.test.cjs");
 require("./ui_upgrades.test.cjs");
 require("./script_config.test.cjs");
 require("./script_trace.test.cjs");
+require("./login_vault.test.cjs");
+require("./login_recorder.test.cjs");
+require("./dashboard_wave1d.test.cjs");

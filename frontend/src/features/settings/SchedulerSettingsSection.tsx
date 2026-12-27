@@ -110,11 +110,11 @@ function ModesEditor({
           )}
           <div className="settings-form-grid two compact-identity-grid">
             <TextField label="名称" value={mode.name} onChange={(value) => updateMode(mode.id, { name: value })} />
-            <TextField label="ID" value={mode.id} onChange={() => undefined} />
+            <TextField label="ID" value={mode.id} readOnly onChange={() => undefined} />
           </div>
-          <label className="switch-row">
+          <label className="sequence-toggle">
             <input type="checkbox" checked={mode.repeat_last_cycle} onChange={(event) => updateMode(mode.id, { repeat_last_cycle: event.target.checked })} />
-            循环运行最后一轮
+            <span>循环运行最后一轮</span>
           </label>
           <SequenceEditor
             mode={mode}
@@ -308,7 +308,7 @@ function PlansEditor({
   function deletePlan(plan: SchedulePlanConfig) {
     const refs = config.references.plans?.[plan.id] ?? config.references.groups?.[plan.id] ?? [];
     if (refs.length > 0) {
-      onError(`运行计划 ${plan.name} 仍被 ${refs.length} 个节点引用，先在节点配置中移除后才能删除。`);
+      onError(`运行计划 ${plan.name} 仍被 ${refs.length} 个节点引用（含未启用自动化节点），请先在节点配置中解除引用。`);
       return;
     }
     onChange({ modes: config.modes, plans: config.plans.filter((item) => item.id !== plan.id) });
@@ -322,7 +322,7 @@ function PlansEditor({
       {config.plans.map((plan) => {
         const refs = config.references.plans?.[plan.id] ?? config.references.groups?.[plan.id] ?? [];
         return (
-          <article className="config-card" key={plan.id}>
+          <article className="config-card plan-card" key={plan.id}>
             <div className="config-card-header">
               <div>
                 <strong>{plan.name}</strong>
@@ -340,7 +340,7 @@ function PlansEditor({
             </div>
             <div className="settings-form-grid two compact-identity-grid">
               <TextField label="名称" value={plan.name} onChange={(value) => updatePlan(plan.id, { name: value })} />
-              <TextField label="ID" value={plan.id} onChange={() => undefined} />
+              <TextField label="ID" value={plan.id} readOnly onChange={() => undefined} />
             </div>
             <ScheduleEditor plan={plan} modes={config.modes} onChange={(schedule) => updatePlan(plan.id, { schedule })} />
           </article>

@@ -30,12 +30,13 @@ import {
   isSettingsDraftDirty,
   parsePendingRuntimeSwitch,
   parseRuntimeSwitchJobs,
+  partitionPendingRuntimeSwitch,
   rebaseSettingsDraftAfterSave,
   RUNTIME_SWITCH_MIXED_CHANGES_NOTICE,
   schedulerConfigFromDraft,
   settingsDraftFromResponse,
   stripTransientSettings,
-  validateSettingsDraft,
+  validateSettingsDraftDetailed,
 } from "./logic";
 import {
   SETTINGS_TABS,
@@ -49,17 +50,20 @@ export function useSettingsPageState({
   onChanged,
   onDirtyChange,
   requestedTab,
+  onConsumeRequestedTab,
 }: {
   onChanged: () => void;
   onDirtyChange: (dirty: boolean) => void;
-  requestedTab?: { tab: SettingsTab; nonce: number } | null;
+  requestedTab?: { tab: SettingsTab; proxyTab?: ProxySettingsTab; coreId?: string; nonce: number } | null;
+  onConsumeRequestedTab?: () => void;
 }) {
   const [response, setResponse] = useState<SettingsConfigResponse | null>(null);
   const [draft, setDraft] = useState<AppSettingsConfig | null>(null);
   const [tab, setTab] = useState<SettingsTab>(() => requestedTab?.tab ?? "runtime");
   const [schedulerTab, setSchedulerTab] = useState<SchedulerSettingsTab>("modes");
   const [recognitionTab, setRecognitionTab] = useState<RecognitionSettingsTab>("rules");
-  const [proxyTab, setProxyTab] = useState<ProxySettingsTab>("egresses");
+  const [proxyTab, setProxyTab] = useState<ProxySettingsTab>(() => requestedTab?.proxyTab ?? "egresses");
+  const [proxySelectedCoreId, setProxySelectedCoreId] = useState<string>(() => requestedTab?.coreId ?? "");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [restoring, setRestoring] = useState(false);
@@ -68,6 +72,7 @@ export function useSettingsPageState({
   const [notice, setNotice] = useState("");
   const [pendingReloadDiscard, setPendingReloadDiscard] = useState(false);
   const [backupPage, setBackupPage] = useState<ConfigBackupsResponse | null>(null);
+  const [backupsLoading, setBackupsLoading] = useState(true);
   const [backupsLoadingMore, setBackupsLoadingMore] = useState(false);
   const backupRequestRef = useRef<AbortController | null>(null);
   const [backupError, setBackupError] = useState("");
@@ -75,6 +80,7 @@ export function useSettingsPageState({
   const [diffOpen, setDiffOpen] = useState(false);
   const [pendingRestoreBackup, setPendingRestoreBackup] = useState<ConfigBackup | null>(null);
   const [restoreDiff, setRestoreDiff] = useState<ConfigDiffResponse | null>(null);
+  const [restoreError, setRestoreError] = useState("");
   const [testEmailBusy, setTestEmailBusy] = useState(false);
   const [testEmailError, setTestEmailError] = useState("");
   const [testEmailNotice, setTestEmailNotice] = useState("");
@@ -83,13 +89,20 @@ export function useSettingsPageState({
   const [pendingSwitchBusy, setPendingSwitchBusy] = useState(false);
   const [pendingSwitchError, setPendingSwitchError] = useState("");
   const [runtimeSwitchJobIds, setRuntimeSwitchJobIds] = useState<string[]>([]);
+  const [queuedRuntimeSwitchCores, setQueuedRuntimeSwitchCores] = useState<Record<string, string[]>>({});
+  const onConsumeRequestedTabRef = useRef(onConsumeRequestedTab);
+  onConsumeRequestedTabRef.current = onConsumeRequestedTab;
 
   async function loadConfigBackups(cursor?: string): Promise<boolean> {
     if (cursor && backupRequestRef.current) return false;
     backupRequestRef.current?.abort();
     const controller = new AbortController();
     backupRequestRef.current = controller;
-    setBackupsLoadingMore(Boolean(cursor));
+    if (cursor) {
+      setBackupsLoadingMore(true);
+    } else {
+      setBackupsLoading(true);
+    }
     try {
       const backupData = await fetchConfigBackups({ cursor }, controller.signal);
       if (backupRequestRef.current !== controller) return false;
@@ -106,6 +119,7 @@ export function useSettingsPageState({
     } finally {
       if (backupRequestRef.current === controller) {
         backupRequestRef.current = null;
+        setBackupsLoading(false);
         setBackupsLoadingMore(false);
       }
     }
@@ -120,6 +134,9 @@ export function useSettingsPageState({
       setPendingReloadDiscard(true);
       return;
     }
+    if (options.force) {
+      setPendingReloadDiscard(false);
+    }
     void loadConfigBackups();
     try {
       setLoading(true);
@@ -130,6 +147,8 @@ export function useSettingsPageState({
       setNotice("");
       setTestEmailError("");
       setTestEmailNotice("");
+      setQueuedRuntimeSwitchCores({});
+      setRuntimeSwitchJobIds([]);
       setPendingReloadDiscard(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : "加载设置失败");
@@ -143,20 +162,19 @@ export function useSettingsPageState({
       return;
     }
     const submittedDraft = clonePlain(draft);
-    const localErrors = validateSettingsDraft(
+    const localErrorItems = validateSettingsDraftDetailed(
       draft,
       response?.available_priorities ?? ["quick", "normal"],
       { savedProxy: response?.config.proxy, proxyReferences: response?.proxy_references },
     );
-    if (localErrors.length > 0) {
-      setError(localErrors[0]);
+    if (localErrorItems.length > 0) {
+      setError(localErrorItems[0].message);
       return;
     }
     try {
       setBusy(true);
       setError("");
       setNotice("");
-      setRuntimeSwitchJobIds([]);
       const saved = await saveSettingsConfig(stripTransientSettings(draft));
       const pendingSwitch = parsePendingRuntimeSwitch(saved);
       if (pendingSwitch && pendingSwitch.length > 0) {
@@ -165,11 +183,21 @@ export function useSettingsPageState({
           submittedDraft,
           response?.config ?? null,
         );
+        const { pending, alreadyQueued } = partitionPendingRuntimeSwitch(enrichedSwitch, queuedRuntimeSwitchCores);
+        if (pending.length === 0 && alreadyQueued.length > 0) {
+          const queuedIds = Array.from(
+            new Set(alreadyQueued.flatMap((item) => queuedRuntimeSwitchCores[item.core_id] ?? [])),
+          );
+          setNotice(
+            `目标 Core（${alreadyQueued.map((item) => item.core_id).join("、")}）切换任务已排队等待生效（${queuedIds.join("、")}），请勿重复提交。`,
+          );
+          return;
+        }
         setPendingRuntimeSwitchHasOtherChanges(
           hasNonPerformanceSwitchChanges(submittedDraft, response?.config ?? null, enrichedSwitch),
         );
         setPendingSwitchError("");
-        setPendingRuntimeSwitch(enrichedSwitch);
+        setPendingRuntimeSwitch(pending);
         return;
       }
       const queuedSwitchJobs = parseRuntimeSwitchJobs(saved);
@@ -190,6 +218,8 @@ export function useSettingsPageState({
       setResponse(savedResponse);
       const savedDraft = settingsDraftFromResponse(savedResponse.config);
       setDraft((current) => rebaseSettingsDraftAfterSave(savedDraft, submittedDraft, current ?? submittedDraft));
+      setQueuedRuntimeSwitchCores({});
+      setRuntimeSwitchJobIds([]);
       setTestEmailError("");
       setTestEmailNotice("");
       if (savedResponse.auth_session_invalidated) {
@@ -247,6 +277,7 @@ export function useSettingsPageState({
     try {
       setBusy(true);
       setError("");
+      setRestoreError("");
       const result = await diffConfigBackup(backup.id);
       setRestoreDiff(result);
       setPendingRestoreBackup(backup);
@@ -264,9 +295,12 @@ export function useSettingsPageState({
     try {
       setBusy(true);
       setError("");
+      setRestoreError("");
       const saved = await restoreConfigBackup(backup.id);
       setResponse(saved);
       setDraft(settingsDraftFromResponse(saved.config));
+      setQueuedRuntimeSwitchCores({});
+      setRuntimeSwitchJobIds([]);
       setTestEmailError("");
       setTestEmailNotice("");
       if (saved.auth_session_invalidated) {
@@ -279,7 +313,9 @@ export function useSettingsPageState({
       onChanged();
       return true;
     } catch (err) {
-      setError(extractErrorMessage(err));
+      const message = extractErrorMessage(err);
+      setRestoreError(message);
+      setError(message);
       return false;
     } finally {
       restoringRef.current = false;
@@ -296,6 +332,7 @@ export function useSettingsPageState({
     if (restored) {
       setPendingRestoreBackup(null);
       setRestoreDiff(null);
+      setRestoreError("");
     }
   }
 
@@ -310,28 +347,39 @@ export function useSettingsPageState({
   const dirty = isSettingsDraftDirty(draft, response);
 
   useEffect(() => {
-    if (requestedTab?.tab) {
-      setTab(requestedTab.tab);
-      window.scrollTo({ top: 0, left: 0 });
+    if (!requestedTab?.tab) return;
+    setTab(requestedTab.tab);
+    if (requestedTab.proxyTab) {
+      setProxyTab(requestedTab.proxyTab);
     }
-  }, [requestedTab?.nonce, requestedTab?.tab]);
+    if (requestedTab.coreId) {
+      setProxySelectedCoreId(requestedTab.coreId);
+    }
+    window.scrollTo({ top: 0, left: 0 });
+    onConsumeRequestedTabRef.current?.();
+  }, [requestedTab?.nonce, requestedTab?.tab, requestedTab?.proxyTab, requestedTab?.coreId]);
 
   useEffect(() => {
     onDirtyChange(dirty);
   }, [dirty, onDirtyChange]);
 
   const schedulerConfig = draft && response ? schedulerConfigFromDraft(draft, response) : null;
-  const localErrors = draft && response
-    ? validateSettingsDraft(draft, response.available_priorities, {
+  const localErrorItems = draft && response
+    ? validateSettingsDraftDetailed(draft, response.available_priorities, {
       savedProxy: response.config.proxy,
       proxyReferences: response.proxy_references,
     })
     : [];
+  const localErrors = localErrorItems.map((item) => item.message);
   const activeMeta = SETTINGS_TABS.find((item) => item.id === tab) ?? SETTINGS_TABS[0];
 
   function updateDraft(patch: Partial<AppSettingsConfig>) {
     if (restoringRef.current) return;
     setDraft((current) => current ? { ...current, ...patch } : current);
+    if ("cores" in patch) {
+      setQueuedRuntimeSwitchCores({});
+    }
+    setError("");
     setNotice("");
     setTestEmailError("");
     setTestEmailNotice("");
@@ -372,11 +420,15 @@ export function useSettingsPageState({
     if (!busy) {
       setPendingRestoreBackup(null);
       setRestoreDiff(null);
+      setRestoreError("");
     }
   }
 
   function cancelPendingRuntimeSwitch() {
     if (!pendingSwitchBusy) {
+      if (runtimeSwitchJobIds.length > 0 && !notice) {
+        setNotice(`已提交部分性能模式切换任务（${runtimeSwitchJobIds.join("、")}），等待生效后再继续保存。`);
+      }
       setPendingRuntimeSwitch(null);
       setPendingRuntimeSwitchHasOtherChanges(false);
       setPendingSwitchError("");
@@ -386,27 +438,40 @@ export function useSettingsPageState({
   async function confirmPendingRuntimeSwitch() {
     if (!pendingRuntimeSwitch || pendingSwitchBusy) return;
     const hadOtherChanges = pendingRuntimeSwitchHasOtherChanges;
+    const itemsToDispatch = [...pendingRuntimeSwitch];
     setPendingSwitchBusy(true);
     setPendingSwitchError("");
-    const createdIds: string[] = [];
+    let accumulatedIds = [...runtimeSwitchJobIds];
+    const newlyCreatedIds: string[] = [];
     try {
-      for (const item of pendingRuntimeSwitch) {
+      for (const item of itemsToDispatch) {
         const created = await createOpsJobs(buildPerformanceModeSwitchPayload(item));
-        for (const job of created.jobs) {
-          createdIds.push(job.id);
-        }
+        const itemJobIds = created.jobs.map((job) => job.id);
+        newlyCreatedIds.push(...itemJobIds);
+        accumulatedIds = Array.from(new Set([...accumulatedIds, ...itemJobIds]));
+        setRuntimeSwitchJobIds(accumulatedIds);
+        setQueuedRuntimeSwitchCores((prev) => ({
+          ...prev,
+          [item.core_id]: Array.from(new Set([...(prev[item.core_id] ?? []), ...itemJobIds])),
+        }));
+        setPendingRuntimeSwitch((prev) => {
+          if (!prev) return null;
+          const remaining = prev.filter((entry) => entry.core_id !== item.core_id);
+          return remaining.length > 0 ? remaining : null;
+        });
       }
       setPendingRuntimeSwitch(null);
       setPendingRuntimeSwitchHasOtherChanges(false);
-      setRuntimeSwitchJobIds(createdIds);
       setNotice(
-        `已提交性能模式切换任务（${createdIds.join("、")}），验证生效后将自动持久化并广播配置。${
+        `已提交性能模式切换任务（${accumulatedIds.join("、")}），验证生效后将自动持久化并广播配置。${
           hadOtherChanges ? RUNTIME_SWITCH_MIXED_CHANGES_NOTICE : ""
         }`,
       );
       onChanged();
     } catch (err) {
-      const partial = createdIds.length > 0 ? `（此前已提交：${createdIds.join("、")}）` : "";
+      const partial = newlyCreatedIds.length > 0
+        ? `（本次已排队并移出重试：${newlyCreatedIds.join("、")}，请勿重复提交）`
+        : "";
       setPendingSwitchError(`${formatOpsQueueError(err, "create")}${partial}`);
     } finally {
       setPendingSwitchBusy(false);
@@ -420,6 +485,7 @@ export function useSettingsPageState({
     schedulerTab,
     recognitionTab,
     proxyTab,
+    proxySelectedCoreId,
     loading,
     busy,
     restoring,
@@ -429,12 +495,14 @@ export function useSettingsPageState({
     backups: backupPage?.backups ?? [],
     backupsTotalCount: backupPage?.total_count ?? 0,
     backupsHasMore: backupPage?.has_more ?? false,
+    backupsLoading,
     backupsLoadingMore,
     backupError,
     diffResult,
     diffOpen,
     pendingRestoreBackup,
     restoreDiff,
+    restoreError,
     testEmailBusy,
     testEmailError,
     testEmailNotice,
@@ -443,15 +511,21 @@ export function useSettingsPageState({
     pendingSwitchBusy,
     pendingSwitchError,
     runtimeSwitchJobIds,
+    queuedRuntimeSwitchCores,
     dirty,
     schedulerConfig,
     localErrors,
+    localErrorItems,
     activeMeta,
     setSchedulerTab,
     setRecognitionTab,
     setProxyTab,
+    setProxySelectedCoreId,
     setError,
     load,
+    retryBackups: () => {
+      void loadConfigBackups();
+    },
     loadMoreBackups,
     save,
     showCurrentDiff,

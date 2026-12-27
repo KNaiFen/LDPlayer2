@@ -154,6 +154,8 @@ class TaskCenter:
         proxy_route_resolver: Callable[[str, int], dict[str, str] | None] | None = None,
         admission: UnifiedAdmission | None = None,
         script_trace_store: ScriptTraceStore | None = None,
+        is_node_relogin_blocked: Callable[[str], bool] | None = None,
+        pending_relogin_run_epoch: Callable[[str], str | None] | None = None,
     ) -> None:
         self.config = config or (commands.config if commands else load_config())
         self.commands = commands or LDPlayerCommandAPI(config=self.config)
@@ -161,6 +163,10 @@ class TaskCenter:
         self.proxy_route_resolver = proxy_route_resolver
         self.admission = admission if admission is not None else UnifiedAdmission()
         self.script_trace_store = script_trace_store
+        self.is_node_relogin_blocked = is_node_relogin_blocked
+        self.pending_relogin_run_epoch = pending_relogin_run_epoch
+        self._boot_relogin_guard: dict[str, tuple[str, datetime]] = {}
+        self._boot_relogin_backoff_until: dict[str, datetime] = {}
         self._script_trace_last_captured: dict[tuple[str, int, str], float] = {}
         self.admission.bind(
             lambda: self.runtime.max_running_nodes, self._admission_sources, self._admission_connections,
@@ -1403,11 +1409,18 @@ class TaskCenter:
             return
         elif node.status and node.core_auto_reboot_fused and node.core_auto_reboot_backoff_until is not None:
             await self._settle_scheduled_quit(node, progress_window, expected_state_version, "auto_reboot_fused")
-        elif self._has_pre_deadline_need_quit(node):
+        elif not self._boot_relogin_guarded(node) and self._has_pre_deadline_need_quit(node):
             await self._settle_scheduled_quit(node, progress_window, expected_state_version, "detection_quit_success")
         elif node.status and node.death_time and datetime.now() >= node.death_time:
             if self._timeout_quit_retry_after.get(node.key, datetime.min) <= datetime.now():
                 await self._settle_scheduled_quit(node, progress_window, expected_state_version, "timeout")
+        elif self._boot_relogin_guarded(node):
+            return
+        elif (node.status and node.run_source in {"scheduler", "config_reset"} and self.pending_relogin_run_epoch
+                and (pending_epoch := self.pending_relogin_run_epoch(node.key)) is not None
+                and pending_epoch == self.boot_relogin_run_epoch(node.core_id, node.node_id)):
+            await self.handle_boot_relogin_abort(node.core_id, node.node_id, reason="pending_unconfirmed",
+                                                 circuit_opened=True, run_epoch=pending_epoch)
         elif handle_detection_actions and node.need_quit:
             if node.run_require_success:
                 await self._settle_scheduled_quit(node, progress_window, expected_state_version, "detection_quit_success")
@@ -1486,7 +1499,8 @@ class TaskCenter:
         for node in list(self.nodes.values()):
             if node.key in self.node_tombstones or self.is_maintenance_target(node.key):
                 continue
-            if not node.status or not node.run_action_epoch_started_at or not node.run_active_tasks:
+            if (not node.status or not node.run_action_epoch_started_at or not node.run_active_tasks
+                    or self._boot_relogin_guarded(node)):
                 continue
             if node.need_quit or node.need_reboot or node.key in self._pending_window_exit_stops:
                 continue
@@ -1545,7 +1559,7 @@ class TaskCenter:
         elapsed_seconds: int,
         action_epoch: datetime,
     ) -> None:
-        if (self.nodes.get(node.key) is not node or node.key in self.node_tombstones
+        if (self.nodes.get(node.key) is not node or node.key in self.node_tombstones or self._boot_relogin_guarded(node)
                 or not node.status or node.run_action_epoch_started_at != action_epoch):
             return
         action = due_action["action"]
@@ -1573,7 +1587,10 @@ class TaskCenter:
         try:
             if action.get("type") == "invalid":
                 raise ValueError(str(action.get("error") or "invalid active task action"))
-            result = await self._actor_for(node.key).ask(NodeEventType.ACTIVE_TASK_ACTION_REQUESTED, action=action)
+            result = await self._actor_for(node.key).ask(
+                NodeEventType.ACTIVE_TASK_ACTION_REQUESTED, action=action,
+                can_dispatch=lambda: not self._boot_relogin_guarded(node),
+            )
             if (self.nodes.get(node.key) is not node or node.key in self.node_tombstones
                     or not node.status or node.run_action_epoch_started_at != action_epoch):
                 return
@@ -1712,6 +1729,13 @@ class TaskCenter:
             backoff_until = node.core_auto_reboot_backoff_until
             if not node.status and backoff_until is not None and self.admission.regular_slots(node.core_id) > 0:
                 short_due = min(short_due, (backoff_until - now).total_seconds() + 0.5)
+            if guard := self._boot_relogin_guard.get(node.key):
+                short_due = min(short_due, (guard[1] - now).total_seconds())
+            if not node.status and (relogin_backoff := self._boot_relogin_backoff_until.get(node.key)) is not None:
+                if relogin_backoff <= now:
+                    self._boot_relogin_backoff_until.pop(node.key)
+                elif self.admission.regular_slots(node.core_id) > 0:
+                    short_due = min(short_due, (relogin_backoff - now).total_seconds() + 0.5)
             if (due_at := self._screenshot_due_at(node)) is not None:
                 inspect_due = min(inspect_due, (due_at - now).total_seconds())
         return min(loop_interval, max(short_floor, short_due), max(inspect_floor, inspect_due))
@@ -1724,12 +1748,99 @@ class TaskCenter:
         if (not node.status or node.last_screen_time is None or node.run_require_success is False
                 or node.need_quit or node.need_reboot or node.key in self.node_tombstones
                 or node.key in self._pending_window_exit_stops or self.is_maintenance_target(node.key)
-                or not self._core_available(node.core_id)):
+                or not self._core_available(node.core_id) or self._boot_relogin_guarded(node)):
             return None
         return max(
             node.last_screen_time + timedelta(seconds=self.runtime.screenshot_interval_seconds),
             self._screenshot_retry_after.get(node.key, datetime.min),
         )
+
+    @staticmethod
+    def _boot_relogin_epoch(node: EmulatorNode) -> str:
+        last_reboot = node.last_reboot_time
+        return f"{node.start_times!r}:{last_reboot.isoformat() if last_reboot else ''}"
+
+    def boot_relogin_run_epoch(self, core_id: str, node_id: int) -> str | None:
+        key = node_key(core_id, node_id)
+        node = self.nodes.get(key)
+        if (node is None or not node.status or node.start_times is None or self.stop_requested
+                or key in self.node_tombstones or key in self._pending_window_exit_stops
+                or self.is_maintenance_target(key) or self.actors[key].state in {NodeState.STARTING, NodeState.STOPPING, NodeState.REBOOTING}
+                or (node.death_time is not None and datetime.now() >= node.death_time)):
+            return None
+        return self._boot_relogin_epoch(node)
+
+    def set_boot_relogin_guard(self, core_id: str, node_id: int, ttl_seconds: float) -> None:
+        key = node_key(core_id, node_id)
+        epoch = self.boot_relogin_run_epoch(core_id, node_id)
+        if epoch is not None:
+            self._boot_relogin_guard[key] = (epoch, datetime.now() + timedelta(seconds=ttl_seconds))
+            self.request_replan("boot relogin guard")
+
+    def clear_boot_relogin_guard(self, core_id: str, node_id: int | None = None, *, run_epoch: str | None = None) -> None:
+        if node_id is None:
+            for key in tuple(self._boot_relogin_guard):
+                if key.startswith(f"{core_id}:"):
+                    self._boot_relogin_guard.pop(key)
+        else:
+            key = node_key(core_id, node_id)
+            guard = self._boot_relogin_guard.get(key)
+            if guard is not None and (run_epoch is None or guard[0] == run_epoch):
+                self._boot_relogin_guard.pop(key)
+
+    def _boot_relogin_guarded(self, node: EmulatorNode) -> bool:
+        guard = self._boot_relogin_guard.get(node.key)
+        if guard is None:
+            return False
+        if node.status and guard[0] == self._boot_relogin_epoch(node) and guard[1] > datetime.now():
+            return True
+        self._boot_relogin_guard.pop(node.key)
+        return False
+
+    def _boot_relogin_block_reason(self, key: str, now: datetime | None = None) -> str | None:
+        if self.is_node_relogin_blocked and self.is_node_relogin_blocked(key):
+            return "boot_relogin_circuit_open"
+        until = self._boot_relogin_backoff_until.get(key)
+        if until is not None:
+            if until > (now or datetime.now()):
+                return "boot_relogin_backoff"
+            self._boot_relogin_backoff_until.pop(key)
+        return None
+
+    def clear_boot_relogin_backoff(self, core_id: str, node_id: int) -> None:
+        self._boot_relogin_backoff_until.pop(node_key(core_id, node_id), None)
+
+    async def handle_boot_relogin_abort(
+        self, core_id: str, node_id: int, *, reason: str, circuit_opened: bool, run_epoch: str | None = None,
+    ) -> bool:
+        key = node_key(core_id, node_id)
+        epoch = run_epoch or self.boot_relogin_run_epoch(core_id, node_id)
+        if epoch is None:
+            return False
+        decision_lock = self._node_decision_locks.setdefault(key, asyncio.Lock())
+        async with decision_lock:
+            def current() -> bool:
+                return self.boot_relogin_run_epoch(core_id, node_id) == epoch
+
+            try:
+                if not current():
+                    return False
+                node = self.nodes[key]
+                if node.run_source not in {"scheduler", "config_reset"}:
+                    return False
+                if not circuit_opened:
+                    self._boot_relogin_backoff_until[key] = datetime.now() + timedelta(seconds=300)
+                window = self._active_window_for_node(key, self.get_active_windows())
+                await self._settle_scheduled_quit(
+                    node, window, self.actors[key].state_version, "boot_relogin_abort",
+                    can_dispatch=current, decision_lock_held=True, extra_payload={"trigger_reason": reason},
+                )
+                if node.status:
+                    return False
+            finally:
+                self.clear_boot_relogin_guard(core_id, node_id, run_epoch=epoch)
+        samples = await self._running_indexes_by_core()
+        return core_id in samples and node_id not in samples[core_id] and self.admission.confirm_sampled_idle(key)
 
     def _should_request_status_screenshot(self, node: EmulatorNode) -> bool:
         due_at = self._screenshot_due_at(node)
@@ -1806,6 +1917,8 @@ class TaskCenter:
     async def _capture_and_inspect_screen(
         self, node: EmulatorNode, screenshot_name: str, *, defer_snapshot: bool = False,
     ) -> bool:
+        if self._boot_relogin_guarded(node):
+            return False
         previous_screenshot_name = node.screenshot_before
         node.screenshot_now = screenshot_name
         warning_before = node.screenshot_warn
@@ -1820,6 +1933,8 @@ class TaskCenter:
             min_screenshot_bytes=self.runtime.min_screenshot_bytes,
             core_id=node.core_id,
         )
+        if self._boot_relogin_guarded(node):
+            return False
         moved = bool(result.get("moved_to_host") or result.get("moved"))
         if moved:
             self.metrics.record_screenshot(node.key, node.screenshot_now)
@@ -2460,6 +2575,7 @@ class TaskCenter:
             node.reset_core_auto_reboot_backoff()
         self._pending_window_exit_stops.clear()
         self._screenshot_retry_after.clear()
+        self._boot_relogin_guard.clear()
         self._screenshot_retry_connections.clear()
         self._timeout_quit_retry_after.clear()
         self._window_metric_recovery_blocked.clear()
@@ -2774,6 +2890,9 @@ class TaskCenter:
                 if node.status:
                     blocked_nodes.append(self._preview_blocked_node(node, active_window, "already_running", "节点已经在运行"))
                     continue
+                if reason := self._boot_relogin_block_reason(key, now):
+                    blocked_nodes.append(self._preview_blocked_node(node, active_window, reason, self._node_block_reason(node, active_window, now=now)))
+                    continue
                 if not self._core_available(node.core_id):
                     blocked_nodes.append(self._preview_blocked_node(node, active_window, "core_offline", "核心离线"))
                     continue
@@ -2965,7 +3084,7 @@ class TaskCenter:
         now: datetime | None = None,
     ) -> RunPlan | None:
         now = now or datetime.now()
-        if not node.can_run_now(now):
+        if not node.can_run_now(now) or self._boot_relogin_block_reason(node.key, now):
             return None
         if node.core_auto_reboot_backoff_until is not None and now < node.core_auto_reboot_backoff_until:
             return None
@@ -3028,6 +3147,7 @@ class TaskCenter:
 
     def _mark_running_list_stop_grace(self, node: EmulatorNode) -> None:
         self._clear_screenshot_retry(node.key)
+        self.clear_boot_relogin_guard(node.core_id, node.node_id)
         self._timeout_quit_retry_after.pop(node.key, None)
         self._running_list_stop_grace_until[node.key] = datetime.now() + timedelta(
             seconds=RUNNING_LIST_SYNC_GRACE_SECONDS
@@ -3047,6 +3167,8 @@ class TaskCenter:
         self, node: EmulatorNode, active_window: ActiveWindow | None, *, now: datetime | None = None,
     ) -> str:
         now = now or datetime.now()
+        if relogin_reason := self._boot_relogin_block_reason(node.key, now):
+            return "自动重登熔断或等待确认" if relogin_reason == "boot_relogin_circuit_open" else "自动重登失败退避中"
         until = node.core_auto_reboot_backoff_until
         if until is not None and until > now:
             return f"自动重启熔断退避中，至 {until:%H:%M:%S} 后优先补位"
@@ -3307,6 +3429,7 @@ class TaskCenter:
                     (can_dispatch is None or can_dispatch())
                     and (window_is_current is None or window_is_current())
                     and not node.status and node.can_run_now()
+                    and not self._boot_relogin_block_reason(node.key)
                 )
 
             def before_launch() -> None:
@@ -3373,6 +3496,10 @@ class TaskCenter:
         if limit_reached:
             await self._release_unexpected_idle_slot(node, active_window, expected_state_version,
                                                     reason="relaunch_limit")
+            return False
+        if node.run_source != "manual" and self._boot_relogin_block_reason(node.key):
+            await self._release_unexpected_idle_slot(node, active_window, expected_state_version,
+                                                    reason="boot_relogin_circuit_open")
             return False
         plan = self._running_run_plan_for_node(node)
         preserved_death_time = node.death_time
@@ -3617,6 +3744,10 @@ class TaskCenter:
                 action = "scheduler_maintenance_yield_stop"
                 severity = "info"
                 label = "maintenance yield stop requested"
+            elif reason == "boot_relogin_abort":
+                action = "scheduler_boot_relogin_abort_stop"
+                severity = "warning"
+                label = "boot relogin abort stop requested"
             elif mode == Mode.Quit:
                 action = "scheduler_policy_stop" if reason == "policy_stop" else "scheduler_timeout_stop"
                 severity = "warning"
@@ -3641,6 +3772,8 @@ class TaskCenter:
                 self.request_replan(f"node {node.key} auto-reboot fused stop")
             elif reason == "maintenance_yield":
                 self.request_replan(f"node {node.key} yielded to maintenance")
+            elif reason == "boot_relogin_abort":
+                self.request_replan(f"node {node.key} boot relogin aborted")
 
         try:
             result = await self._ask_actor_if_current(
@@ -3753,6 +3886,7 @@ class TaskCenter:
                                       )))
                 and self.nodes.get(key) is node and key not in self.node_tombstones
                 and not self.is_maintenance_target(key)
+                and not self._boot_relogin_guarded(node)
                 and node.status and node.start_times == start_times
                 and not node.need_quit and node.need_quit_detected_at is None
                 and key not in self._pending_window_exit_stops
@@ -3971,6 +4105,7 @@ class TaskCenter:
 
         def confirmed() -> None:
             self._clear_screenshot_retry(node.key)
+            self.clear_boot_relogin_guard(node.core_id, node.node_id)
             self._timeout_quit_retry_after.pop(node.key, None)
             if on_confirmed is not None:
                 on_confirmed()
@@ -4163,6 +4298,7 @@ class TaskCenter:
         data["plan_id"] = plan_id
         data["plan_name"] = plan_config.name if plan_config else None
         data["automation_enabled"] = config.automation_enabled if config else False
+        data["boot_relogin_block_reason"] = self._boot_relogin_block_reason(node.key, now)
         tombstone = self.node_tombstones.get(node.key)
         data["config_tombstone"] = tombstone is not None
         data["config_tombstone_error"] = tombstone.last_error if tombstone else None

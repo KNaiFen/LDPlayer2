@@ -10,28 +10,29 @@ from pathlib import Path
 import xml.etree.ElementTree as ET
 
 from .android_sdk import AndroidSDK, ArtifactError
-from .config import parse_performance_mode
+from .config import parse_game_package_patterns, parse_performance_mode
 from .config_recovery import atomic_write_bytes, serialize_json
 from .cpu_affinity import is_non_idle, read_list2
 from .disk_maintenance import DISK_JOBS, DISK_OPTIONS, UNSAFE_DISK, DiskMaintenance, inventory
 from .guest_maintenance import ArtifactCache, GuestMaintenance
 from .ld5_runtime import call_fresh_list2
 from .logger import log
+from .login_automation import LoginAutomationError, LoginAutomationRunner, ManualGate
 from .operation_records import GateBudget, LaunchGate, OperationRecords, RecordError
 from .ops_kit import ADBLOCK, GUEST, supports_disk_transactions
-from .script_config import saved_dat_to_values, serialize_saved_dat
+from .script_config import ScriptConfigError, saved_dat_to_values, serialize_saved_dat
 from .utils import CommandExecutionError, async_run_exec
 from .vm_clone import clone_instances_from_template, remove_instances
 from .vm_config_guard import ConfigGuardError
 
 
-OPS_COMMANDS = frozenset({"ops_inspect", "ops_begin", "ops_snapshot", "ops_cancel", "ops_recover"})
+OPS_COMMANDS = frozenset({"ops_inspect", "ops_begin", "ops_snapshot", "ops_cancel", "ops_recover", "ops_manual_decision"})
 KIND_MODES = {"proxy_bind": "node_online", "noop": "slotless", "noop_host": "host_exclusive",
               "noop_node": "node_online", "guest_trim": "node_online",
               "performance_mode_switch": "host_exclusive", "host_adblock": "host_exclusive",
               "vm_clone_batch": "host_exclusive", "vm_remove": "host_exclusive",
               "artifact_prefetch": "slotless", "apk_install": "node_online", "executor_script_push": "node_online",
-              "executor_config_push": "node_online",
+              "executor_config_push": "node_online", "account_login": "node_online",
               "disk_audit": "host_exclusive", "disk_compact": "host_exclusive", "disk_backup_cleanup": "slotless"}
 DONE = frozenset({"succeeded", "failed", "cancelled"})
 
@@ -48,6 +49,8 @@ class OpsExecutor:
         self.toolkit_probe = None
         self._gates = {}
         self._active = set()
+        self._transient_credentials: dict[str, dict[str, str]] = {}
+        self._manual_gates: dict[str, ManualGate] = {}
         self.changed = asyncio.Event()
         self.handlers = {kind: self._noop for kind in ("noop", "noop_host", "noop_node")}
         if bridge is not None:
@@ -59,7 +62,8 @@ class OpsExecutor:
             self.handlers.update(performance_mode_switch=self._performance_switch,
                                  guest_trim=self._guest_trim, host_adblock=self._host_adblock,
                                  vm_clone_batch=self._vm_clone_batch, vm_remove=self._vm_remove,
-                                 executor_config_push=self._executor_config_push)
+                                 executor_config_push=self._executor_config_push,
+                                 account_login=self._account_login)
             if artifact_connection is not None:
                 self.artifact_cache = ArtifactCache(data_dir / "artifact_cache", artifact_connection)
                 self.handlers.update(artifact_prefetch=self._artifact_prefetch, apk_install=self._guest_artifact,
@@ -227,11 +231,35 @@ class OpsExecutor:
             for entry in entries:
                 if entry["state"] not in DONE:
                     entry["cancel_requested"] = True
+                    manual_gate = self._manual_gates.get(entry["item_id"])
+                    if manual_gate is not None:
+                        manual_gate.action = "cancel"
+                        manual_gate.event.set()
             if entries:
                 self._save()
             return {"accepted": bool(entries), "deferred_critical_section": any(
                 entry["state"] == "running" and (entry.get("kind") not in DISK_JOBS
                                                   or entry["event"]["phase"] == "disk_cli") for entry in entries)}
+        if command == "ops_manual_decision":
+            job_id = str(payload.get("job_id") or "")
+            item_id = str(payload.get("item_id") or "")
+            action = str(payload.get("action") or "")
+            if action not in {"resume", "mark_succeeded", "cancel"}:
+                raise ValueError("invalid manual decision action")
+            entry = self.entries.get(item_id)
+            if entry is None or entry.get("job_id") != job_id:
+                return {"accepted": False, "error": "找不到对应的登号任务项"}
+            if entry.get("state") != "running" or (entry.get("event") or {}).get("phase") != "waiting_manual":
+                return {"accepted": False, "error": "该任务项当前未处于等待人工接管状态"}
+            manual_gate = self._manual_gates.get(item_id)
+            if manual_gate is None:
+                return {"accepted": False, "error": "人工接管句柄已失效"}
+            if action == "cancel":
+                entry["cancel_requested"] = True
+                self._save()
+            manual_gate.action = action
+            manual_gate.event.set()
+            return {"accepted": True, "action": action}
         scope = payload["scope"]
         if scope not in ("records", "instances", "all"):
             raise ValueError("invalid recovery scope")
@@ -375,6 +403,7 @@ class OpsExecutor:
         if kind not in self.handlers or KIND_MODES[kind] != mode:
             raise ValueError("unsupported maintenance kind or mode")
         params = payload["params"].copy()
+        transient_credentials = params.pop("_transient_credentials", None)
         if kind in DISK_JOBS | {"disk_backup_cleanup"}:
             disk = params["_backup" if kind == "disk_backup_cleanup" else "_disk"]
             for other in self.entries.values():
@@ -411,6 +440,14 @@ class OpsExecutor:
             accepted[item["item_id"]] = entry
         atomic_write_bytes(self.path, serialize_json({**self.entries, **accepted}))
         self.entries.update(accepted)
+        if isinstance(transient_credentials, dict):
+            for item in group:
+                cred = transient_credentials.get(item["item_id"])
+                if isinstance(cred, dict):
+                    self._transient_credentials[item["item_id"]] = {
+                        "username": str(cred.get("username") or ""),
+                        "password": str(cred.get("password") or ""),
+                    }
         self.changed.set()
         task = asyncio.create_task(self._execute(kind, mode, params, group, gate))
         self._active.add(task)
@@ -428,7 +465,12 @@ class OpsExecutor:
         cleanup = None
         try:
             if mode == "node_online":
-                await gate.enter(entries[0]["job_id"], tuple(entry["target"] for entry in entries))
+                group_budget = None
+                if kind == "account_login":
+                    tpl = params.get("template") if isinstance(params.get("template"), dict) else {}
+                    manual_timeout = float(tpl.get("manual_timeout_seconds") or 900)
+                    group_budget = min(4200.0, gate.budget.boot + gate.budget.operation + manual_timeout + gate.budget.quit + 60.0)
+                await gate.enter(entries[0]["job_id"], tuple(entry["target"] for entry in entries), group_budget=group_budget)
                 entered = True
             elif mode == "host_exclusive" and self.runtime and kind in {"performance_mode_switch", "host_adblock", "vm_clone_batch", "vm_remove"}:
                 async with asyncio.timeout(gate.budget.drain):
@@ -450,6 +492,16 @@ class OpsExecutor:
                         "recovery_required": gate.state == "conflict" or entry["kind"] in DISK_JOBS}
                        for entry in entries]
         finally:
+            transient_creds = getattr(self, "_transient_credentials", None)
+            manual_gates = getattr(self, "_manual_gates", None)
+            for entry in entries:
+                if transient_creds is not None:
+                    transient_creds.pop(entry["item_id"], None)
+                if manual_gates is not None:
+                    manual_gate = manual_gates.pop(entry["item_id"], None)
+                    if manual_gate is not None:
+                        manual_gate.action = manual_gate.action or "cancel"
+                        manual_gate.event.set()
             if entered:
                 task = asyncio.create_task(gate.recover(finishing=True))
                 try:
@@ -489,6 +541,8 @@ class OpsExecutor:
                 return await self.handlers[entry["kind"]](entry, params, gate)
             async with asyncio.timeout(gate.budget.operation):
                 return await self.handlers[entry["kind"]](entry, params, gate)
+        except (LoginAutomationError, ScriptConfigError) as error:
+            return {"ok": False, "error_code": error.code, "error": error.message}
         except ConfigGuardError as error:
             return {"ok": False, "error_code": error.error_code, "error": error.message}
         except ArtifactError as error:
@@ -550,6 +604,100 @@ class OpsExecutor:
                                             cancelled=lambda: entry["cancel_requested"],
                                             deadline=min(deadline, gate.deadline - gate.budget.quit - 1))
             return result
+
+    async def _account_login(self, entry, params, gate):
+        node = entry["target"]
+        item_id = entry["item_id"]
+        try:
+            creds = self._transient_credentials.get(item_id)
+            if not creds or not creds.get("username") or not creds.get("password"):
+                raise LoginAutomationError("credential_session_expired", "一次性内存登录凭据缺失或已过期，请重新提交登号任务")
+            template = params.get("template")
+            if not isinstance(template, dict):
+                raise LoginAutomationError("template_missing", "登号模板数据缺失")
+            assets_b64 = params.get("assets_b64") if isinstance(params.get("assets_b64"), dict) else {}
+            paths = next(paths for candidate, paths in self._gates.values() if candidate is gate)
+            guest = GuestMaintenance(paths.adb, node, self.run)
+            gate.mark_launch(node)
+            async with asyncio.timeout(gate.budget.boot):
+                await self.runtime.launch(node, hidden=True)
+                sample_list2 = self.runtime.list2 if self.runtime is not None else gate.list2
+                while not (row := (await sample_list2()).get(node)) or not row.android_started:
+                    await asyncio.sleep(1)
+                await guest.connect()
+                while await guest.shell("getprop", "sys.boot_completed") != "1":
+                    await asyncio.sleep(1)
+                self.disks.record_boot(node)
+            if entry["cancel_requested"]:
+                return {"ok": False}
+
+            game_pkg_override = str(params.get("game_package_override") or "").strip() or None
+            game_pkg_raw = str(
+                (self.runtime.ops().boot_flow.game_package if self.runtime is not None else "") or ""
+            ).strip()
+            try:
+                fallback_packages = parse_game_package_patterns(game_pkg_raw) if game_pkg_raw else ()
+            except ValueError:
+                fallback_packages = ()
+
+            manual_timeout = float(template.get("manual_timeout_seconds") or 900.0)
+
+            def on_progress(phase: str, detail: dict):
+                if entry["state"] == "running" and not entry["cancel_requested"]:
+                    self._event(entry, "running", phase, result=detail)
+
+            async def on_waiting_manual(info: dict) -> str:
+                if entry["cancel_requested"]:
+                    return "cancel"
+                manual_gate = ManualGate(asyncio.Event())
+                self._manual_gates[item_id] = manual_gate
+                self._event(
+                    entry,
+                    "running",
+                    "waiting_manual",
+                    result=info,
+                    wait_reason="manual_intervention_required",
+                )
+                deadline = asyncio.get_running_loop().time() + manual_timeout
+                try:
+                    while not manual_gate.event.is_set():
+                        if entry["cancel_requested"]:
+                            return "cancel"
+                        remaining = deadline - asyncio.get_running_loop().time()
+                        if remaining <= 0:
+                            raise LoginAutomationError(
+                                "manual_intervention_timeout",
+                                f"等待人工直播接管超时（{int(manual_timeout)} 秒），已优雅关机退出",
+                            )
+                        try:
+                            await asyncio.wait_for(manual_gate.event.wait(), timeout=min(1.0, remaining))
+                        except TimeoutError:
+                            continue
+                    decision = manual_gate.action or "cancel"
+                    if decision == "resume":
+                        self._event(entry, "running", "resumed_after_manual", result={**info, "decision": "resume"})
+                    elif decision == "mark_succeeded":
+                        self._event(entry, "running", "manual_confirmed", result={**info, "decision": "mark_succeeded"})
+                    return decision
+                finally:
+                    self._manual_gates.pop(item_id, None)
+
+            runner = LoginAutomationRunner(
+                paths.adb,
+                node,
+                template,
+                assets_b64,
+                creds,
+                game_packages=fallback_packages,
+                game_package_override=game_pkg_override,
+                run=self.run,
+                cancelled=lambda: entry["cancel_requested"],
+                on_progress=on_progress,
+                on_waiting_manual=on_waiting_manual,
+            )
+            return await runner.run_flow()
+        finally:
+            self._transient_credentials.pop(item_id, None)
 
     async def _executor_config_push(self, entry, params, gate):
         node = entry["target"]

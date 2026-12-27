@@ -112,6 +112,12 @@ export const PROXY_SUBTABS: Array<{ id: ProxySubTab; label: string }> = [
   { id: "ddns", label: "DDNS 与 Receiver" },
 ];
 
+export type OpenProxySettingsTarget = {
+  coreId?: string;
+  tab?: "emulator" | "proxy";
+  proxyTab?: "egresses" | "receivers" | "cores";
+};
+
 export function ProxyPage({
   privacyMode,
   syncKey,
@@ -120,6 +126,7 @@ export function ProxyPage({
   onOpenNode,
   onNodesChanged,
   onOpenProxySettings,
+  onConsumeRequestedCore,
 }: {
   privacyMode: boolean;
   syncKey: number;
@@ -127,7 +134,8 @@ export function ProxyPage({
   nodes?: NodeInfo[];
   onOpenNode?: (node: NodeInfo) => void;
   onNodesChanged?: () => void;
-  onOpenProxySettings: () => void;
+  onOpenProxySettings: (target?: OpenProxySettingsTarget) => void;
+  onConsumeRequestedCore?: () => void;
 }) {
   const [cores, setCores] = useState<ProxyCoreOverview[]>([]);
   const [receivers, setReceivers] = useState<ProxyReceiverOverview[]>([]);
@@ -161,7 +169,9 @@ export function ProxyPage({
   selectedCoreIdRef.current = selectedCoreId;
   const loadRequestIdRef = useRef(0);
   const loadAbortRef = useRef<AbortController | null>(null);
+  const inFlightLoadRef = useRef<{ coreId: string } | null>(null);
   const lastSelfRefreshAtRef = useRef(0);
+  const prevSyncKeyRef = useRef(syncKey);
   const actionRequestIdRef = useRef(0);
   const bindingPollRequestIdRef = useRef(0);
   const followUpTimerRef = useRef<number | null>(null);
@@ -171,6 +181,8 @@ export function ProxyPage({
   const mountedRef = useRef(true);
   const hasLoadedRef = useRef(false);
   const handledRequestedCoreNonceRef = useRef<number | null>(null);
+  const onConsumeRequestedCoreRef = useRef(onConsumeRequestedCore);
+  onConsumeRequestedCoreRef.current = onConsumeRequestedCore;
   const prevBindingJobRef = useRef<ProxyBindingJob | null>(null);
 
   const clearFollowUpTimer = useCallback(() => {
@@ -215,11 +227,17 @@ export function ProxyPage({
   }, [clearFollowUpTimer, clearProbePolling]);
 
   const loadProxyState = useCallback(async (preferredCoreId?: string, options: { silent?: boolean } = {}) => {
+    const requestedTargetCoreId = preferredCoreId ?? selectedCoreIdRef.current;
+    if (options.silent && inFlightLoadRef.current && inFlightLoadRef.current.coreId === requestedTargetCoreId) {
+      return;
+    }
     loadAbortRef.current?.abort();
     const controller = new AbortController();
     loadAbortRef.current = controller;
+    inFlightLoadRef.current = { coreId: requestedTargetCoreId };
     const requestId = ++loadRequestIdRef.current;
     if (!options.silent) {
+      if (!hasLoadedRef.current) setLoading(true);
       setDetailLoading(true);
     }
     try {
@@ -229,6 +247,7 @@ export function ProxyPage({
       setReceivers(overview.receivers ?? []);
       const prevCoreId = selectedCoreIdRef.current;
       const nextCoreId = pickCoreId(overview.cores, preferredCoreId ?? prevCoreId);
+      inFlightLoadRef.current = { coreId: nextCoreId };
       if (nextCoreId !== prevCoreId) {
         if (prevCoreId) {
           clearFollowUpTimer();
@@ -275,6 +294,9 @@ export function ProxyPage({
       if (controller.signal.aborted || !mountedRef.current || requestId !== loadRequestIdRef.current) return;
       setError(extractProxyErrorMessage(err));
     } finally {
+      if (requestId === loadRequestIdRef.current) {
+        inFlightLoadRef.current = null;
+      }
       if (!controller.signal.aborted && mountedRef.current && requestId === loadRequestIdRef.current) {
         setLoading(false);
         setDetailLoading(false);
@@ -283,11 +305,17 @@ export function ProxyPage({
   }, [clearFollowUpTimer, clearProbePolling, closeAllModals]);
 
   useEffect(() => {
+    const syncKeyChanged = syncKey !== prevSyncKeyRef.current;
+    prevSyncKeyRef.current = syncKey;
     const preferredCoreId = requestedCore && requestedCore.nonce !== handledRequestedCoreNonceRef.current
       ? requestedCore.coreId
       : undefined;
-    if (requestedCore) {
+    if (requestedCore && requestedCore.nonce !== handledRequestedCoreNonceRef.current) {
       handledRequestedCoreNonceRef.current = requestedCore.nonce;
+      onConsumeRequestedCoreRef.current?.();
+    }
+    if (!preferredCoreId && hasLoadedRef.current && !syncKeyChanged) {
+      return;
     }
     if (preferredCoreId && preferredCoreId !== selectedCoreIdRef.current) {
       clearFollowUpTimer();
@@ -350,6 +378,15 @@ export function ProxyPage({
     if (!shouldPollBindingJob || !selectedCoreId) return undefined;
     const coreId = selectedCoreId;
     let cancelled = false;
+    let timer: number | null = null;
+
+    const scheduleNext = () => {
+      if (cancelled || !mountedRef.current || selectedCoreIdRef.current !== coreId) return;
+      timer = window.setTimeout(() => {
+        timer = null;
+        void pollJob();
+      }, 2000);
+    };
 
     const pollJob = async () => {
       const pollId = ++bindingPollRequestIdRef.current;
@@ -375,13 +412,17 @@ export function ProxyPage({
         }
       } catch {
         // Transient poll errors do not interrupt live progress modal; main refresh handles persistent outages.
+      } finally {
+        if (!cancelled && mountedRef.current && selectedCoreIdRef.current === coreId) {
+          scheduleNext();
+        }
       }
     };
 
-    const timer = window.setInterval(() => void pollJob(), 2000);
+    scheduleNext();
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      if (timer !== null) window.clearTimeout(timer);
     };
   }, [loadProxyState, onNodesChanged, selectedCoreId, shouldPollBindingJob]);
 
@@ -746,6 +787,7 @@ export function ProxyPage({
             className="secondary-button"
             type="button"
             onClick={() => {
+              setLoading(true);
               setError("");
               void loadProxyState();
             }}
@@ -765,7 +807,7 @@ export function ProxyPage({
           <span className="mono tabular-nums">{v2Receivers.length} 个共享节点</span>
         </div>
         <span className="proxy-section-note mono">
-          按 source_id 独立登记与撤销，撤销仅移除指定来源
+          按 source_id 独立登记与撤销
         </span>
       </div>
       <div className="proxy-v2-list">
@@ -787,8 +829,12 @@ export function ProxyPage({
                   <span className={`sq ${capability.canRevoke ? "green" : "yellow"}`} aria-hidden="true" />
                   <strong>{maskedName}</strong>
                   <span className="proxy-core-tab-id mono">{receiver.id}</span>
-                  <span className="proxy-type-tag mono">v2</span>
-                  <span className={`proxy-type-tag mono ${transport === "tcp" ? "is-yellow" : ""}`.trim()}>{transportTag}</span>
+                  <span className="proxy-receiver-inline-meta mono">v2</span>
+                  {transport === "tcp" ? (
+                    <span className="proxy-type-tag mono is-yellow">{transportTag}</span>
+                  ) : (
+                    <span className="proxy-receiver-inline-meta mono">{transportTag}</span>
+                  )}
                 </div>
                 <div className="proxy-receiver-meta mono tabular-nums">
                   <span>WAN {wanAddress}</span>
@@ -909,12 +955,16 @@ export function ProxyPage({
             <span>{maskIpsInText(actionNotice, privacyMode)}</span>
           </div>
         )}
-        <div className="proxy-empty-state">
+        <div className={`proxy-empty-state ${v2Receivers.length > 0 ? "is-compact" : ""}`.trim()}>
           <div className="proxy-empty-box">
             <strong>暂无可管理的 Core</strong>
-            <p>请先在设置中配置 Core 节点与代理网络绑定。</p>
-            <button className="primary-button" type="button" onClick={onOpenProxySettings}>
-              <Settings size={15} aria-hidden="true" /> 前往设置 → 代理网络
+            <p>请先在设置中添加 Core 节点。</p>
+            <button
+              className="primary-button"
+              type="button"
+              onClick={() => onOpenProxySettings({ tab: "emulator" })}
+            >
+              <Settings size={15} aria-hidden="true" /> 前往设置 → 核心与模拟器
             </button>
           </div>
         </div>
@@ -991,6 +1041,9 @@ export function ProxyPage({
     matchedDetail?.configured
     && (matchedDetail.ddns?.state === "error" || receiverRows.some((row) => row.status === "error")),
   );
+  const showSubnav = matchedDetail
+    ? matchedDetail.configured
+    : Boolean(selectedCoreOverview?.configured);
 
   return (
     <div className="proxy-page">
@@ -1029,30 +1082,32 @@ export function ProxyPage({
         </div>
       )}
 
-      <nav className="proxy-subnav" aria-label="代理功能页签">
-        {PROXY_SUBTABS.map((item) => {
-          const active = subTab === item.id;
-          const dotTone = item.id === "overview" && overviewHasAlert
-            ? "red"
-            : item.id === "nodes" && nodesHasActiveJob
-              ? "orange"
-              : item.id === "ddns" && ddnsHasIssue
-                ? "red"
-                : "";
-          return (
-            <button
-              key={item.id}
-              type="button"
-              className={`proxy-subnav-tab ${active ? "active" : ""}`.trim()}
-              aria-current={active ? "page" : undefined}
-              onClick={() => setSubTab(item.id)}
-            >
-              <span>{item.label}</span>
-              {dotTone && <span className={`sq ${dotTone}`} aria-hidden="true" />}
-            </button>
-          );
-        })}
-      </nav>
+      {showSubnav && (
+        <nav className="proxy-subnav" aria-label="代理功能页签">
+          {PROXY_SUBTABS.map((item) => {
+            const active = subTab === item.id;
+            const dotTone = item.id === "overview" && overviewHasAlert
+              ? "red"
+              : item.id === "nodes" && nodesHasActiveJob
+                ? "orange"
+                : item.id === "ddns" && ddnsHasIssue
+                  ? "red"
+                  : "";
+            return (
+              <button
+                key={item.id}
+                type="button"
+                className={`proxy-subnav-tab ${active ? "active" : ""}`.trim()}
+                aria-current={active ? "page" : undefined}
+                onClick={() => setSubTab(item.id)}
+              >
+                <span>{item.label}</span>
+                {dotTone && <span className={`sq ${dotTone}`} aria-hidden="true" />}
+              </button>
+            );
+          })}
+        </nav>
+      )}
 
       {matchedDetail && error && (
         <div className="proxy-banner is-error" role="alert">
@@ -1098,20 +1153,24 @@ export function ProxyPage({
         )
       ) : !matchedDetail.configured ? (
         <>
-          <div className="proxy-empty-state">
+          <div className={`proxy-empty-state ${v2Receivers.length > 0 ? "is-compact" : ""}`.trim()}>
             <div className="proxy-empty-box">
               <strong>{maskIpsInText(matchedDetail.name || matchedDetail.core_id, privacyMode)} 尚未配置代理网络</strong>
-              <p>为该 Core 初始化 Shadowsocks 监听端口、共享出口槽位与监控参数后即可在此集中运维。</p>
-              <button className="primary-button" type="button" onClick={onOpenProxySettings}>
+              <p>请在设置中初始化监听端口与出口槽位。</p>
+              <button
+                className="primary-button"
+                type="button"
+                onClick={() => onOpenProxySettings({ coreId: matchedDetail.core_id, tab: "proxy", proxyTab: "cores" })}
+              >
                 <Settings size={15} aria-hidden="true" /> 前往设置 → 代理网络
               </button>
             </div>
           </div>
-          {subTab === "ddns" && globalV2Section}
+          {globalV2Section}
         </>
       ) : (
         <>
-          {(matchedDetail.restart_required || matchedDetail.code_update_pending) && (
+          {matchedDetail.core_online && (matchedDetail.restart_required || matchedDetail.code_update_pending) && (
             <div className="proxy-banner is-warning" role="status">
               <div className="proxy-banner-content">
                 <AlertTriangle size={15} aria-hidden="true" />
@@ -1153,8 +1212,8 @@ export function ProxyPage({
             <div className="proxy-banner is-stale" role="status">
               <AlertTriangle size={15} aria-hidden="true" />
               <span>
-                Core 当前离线，页面展示为最近缓存快照（上次状态：{proxySnapshotGatewayLabel(matchedDetail.gateway_state)} · 最后上报{" "}
-                {formatProxyIsoTime(matchedDetail.last_seen_at)}），在线写操作已禁用。
+                Core 当前离线，当前为缓存快照（上次：{proxySnapshotGatewayLabel(matchedDetail.gateway_state)} ·{" "}
+                {formatProxyIsoTime(matchedDetail.last_seen_at)}），写操作已禁用。
               </span>
             </div>
           )}
@@ -1203,7 +1262,7 @@ export function ProxyPage({
                 {busyAction === "ddns" ? "同步中..." : "立即同步 DDNS"}
               </button>
               <button
-                className={matchedDetail.restart_required ? "primary-button" : "secondary-button"}
+                className="secondary-button"
                 type="button"
                 disabled={Boolean(restartDisabledReason) || Boolean(busyAction)}
                 title={restartDisabledReason || "热重启代理网关进程"}
@@ -1286,7 +1345,7 @@ export function ProxyPage({
                 <span className="mono tabular-nums">{matchedDetail.egresses.length} 个出口</span>
               </div>
               <span className="proxy-section-note mono">
-                10m P50 · 1h P95 · 24h/7d 均延迟（TCP 口径），含近 10m 真实建连统计
+                10m P50 · 1h P95 · 24h/7d 均值
                 {detailLoading ? " · 刷新中" : ""}
               </span>
             </div>
@@ -1586,7 +1645,7 @@ export function ProxyPage({
                   </div>
                   <div className="proxy-ddns-header-right">
                     <span className="proxy-section-note mono tabular-nums">
-                      公网 IP {maskProxyIp(matchedDetail.ddns.current_public_ip, privacyMode)} · {ddnsMeta.label} · 导出含明文 Token，前端不缓存
+                      公网 IP {maskProxyIp(matchedDetail.ddns.current_public_ip, privacyMode)} · {ddnsMeta.label} · 导出含明文 Token
                     </span>
                     <button
                       className="secondary-button proxy-compact-action"
@@ -1631,11 +1690,23 @@ export function ProxyPage({
                           <span className={`sq ${statusTone}`} aria-hidden="true" />
                           <strong>{maskIpsInText(row.name, privacyMode)}</strong>
                           <span className="proxy-core-tab-id mono">{row.id}</span>
-                          <span className="proxy-type-tag mono">v{row.protocolVersion}</span>
-                          <span className={`proxy-type-tag mono ${row.transport === "tcp" ? "is-yellow" : ""}`.trim()}>
-                            {formatReceiverTransportTag(row.transport)}
+                          <span className="proxy-receiver-inline-meta mono">v{row.protocolVersion}</span>
+                          {row.transport === "tcp" ? (
+                            <span className="proxy-type-tag mono is-yellow">
+                              {formatReceiverTransportTag(row.transport)}
+                            </span>
+                          ) : (
+                            <span className="proxy-receiver-inline-meta mono">
+                              {formatReceiverTransportTag(row.transport)}
+                            </span>
+                          )}
+                          <span
+                            className={`proxy-receiver-inline-meta mono ${
+                              row.status === "error" ? "is-error" : row.status === "pending" ? "is-warn" : ""
+                            }`.trim()}
+                          >
+                            {statusLabel}
                           </span>
-                          <span className="proxy-type-tag mono">{statusLabel}</span>
                         </div>
                         <div className="proxy-receiver-meta mono tabular-nums">
                           <span>LAN 端口 {row.config?.ddns_api_port_lan ?? "—"}</span>

@@ -451,3 +451,134 @@ test("node status filter, optional run-state grouping, and card ribbon helpers d
   assert.match(nodesCss, /\.node-run-indicator\.is-running/);
   assert.match(nodesCss, /\.node-run-indicator\.is-stopped/);
 });
+
+test("Wave 1-B helpers analyze multi-Core selection tokens, login errors, and shared date/metric formatters", () => {
+  const utils = loadTsModule("utils.ts");
+  const auth = loadTsModule("features/shared/auth.ts");
+  const runtimeMetrics = loadTsModule("runtimeMetrics.ts");
+  const nodesLogic = loadTsModule("features/nodes/logic.ts");
+  const { HttpStatusError } = loadTsModule("api.ts");
+
+  const nodes = [
+    { core_id: "default", node_id: 1, node_key: "default:1", index: 1 },
+    { core_id: "Core_1", node_id: 1, node_key: "Core_1:1", index: 1 },
+    { core_id: "Core_1", node_id: 2, node_key: "Core_1:2", index: 2 },
+  ];
+  const analysis = utils.analyzeNodeSelectionTokens(nodes, "1, missing_9, Core_1:2, 1");
+  assert.deepStrictEqual(analysis.matched.map((n) => n.node_key), ["default:1", "Core_1:2"]);
+  assert.deepStrictEqual(analysis.unmatched, ["missing_9"]);
+  assert.equal(analysis.ambiguous.length, 1);
+  assert.match(analysis.ambiguous[0], /default:1/);
+  assert.match(analysis.ambiguous[0], /Core_1:1/);
+  assert.deepStrictEqual(utils.resolveNodeSelectionTokens(nodes, "1, Core_1:2").map((n) => n.node_key), ["default:1", "Core_1:2"]);
+
+  assert.equal(utils.parseWindows("14:03-18:03")[0].start_hour, 14);
+  assert.throws(() => utils.parseWindows("2026-02-30 14:03-18:03"), /YYYY-MM-DD/);
+
+  assert.equal(auth.formatLoginError(new HttpStatusError(401, "Unauthorized")), "账号或密码不正确");
+  const timeoutErr = Object.assign(new Error("timeout"), { name: "TimeoutError" });
+  assert.match(auth.formatLoginError(timeoutErr), /超时/);
+  assert.match(auth.formatLoginError(new HttpStatusError(503, "Unavailable")), /暂不可用/);
+  assert.match(auth.formatLoginError(new Error("Failed to fetch")), /Failed to fetch/);
+
+  assert.equal(runtimeMetrics.formatMetricCount, nodesLogic.formatMetricCount);
+  assert.equal(runtimeMetrics.formatMetricCount(12.345), "12.35");
+  assert.equal(runtimeMetrics.formatMetricCount(4), "4");
+  assert.equal(runtimeMetrics.formatMetricCount(Number.NaN), "0");
+  assert.equal(runtimeMetrics.runtimeMetricsRequestParams("yesterday").range, "day");
+  assert.match(runtimeMetrics.runtimeMetricsRequestParams("yesterday").day, /^\d{4}-\d{2}-\d{2}$/);
+});
+
+test("Wave 1-B CSS tokens, locked UI contracts, node cards, modals, lightbox, and shell invariants", () => {
+  const baseCss = readSrc("styles/base.css");
+  assert.match(baseCss, /color-scheme:\s*light;/);
+  assert.match(baseCss, /color-scheme:\s*dark;/);
+  for (const token of ["--page-px", "--z-modal", "--z-drawer", "--z-submodal", "--z-confirm", "--z-lightbox", "--z-trace"]) {
+    assert.ok(baseCss.includes(`${token}:`), `missing ${token} in base.css`);
+  }
+  assert.match(baseCss, /@keyframes status-pulse/);
+  assert.match(baseCss, /accent-color:\s*var\(--accent\)/);
+  assert.match(baseCss, /min-height:\s*100dvh;/);
+  assert.match(baseCss, /\.empty-panel[\s\S]*?\.loading-state/);
+  assert.match(baseCss, /\.banner-error/);
+  assert.match(baseCss, /\.form-error/);
+  assert.match(baseCss, /\.form-success/);
+
+  const modalsCss = readSrc("styles/modals.css");
+  for (const selector of [".modal-subtitle", ".modal-footer", ".ops-modal-copy", ".modal-notice", ".modal-backdrop.ops-creator-backdrop"]) {
+    assert.ok(modalsCss.includes(selector), `missing ${selector} in modals.css`);
+  }
+  assert.match(modalsCss, /\.node-modal-body\.is-logs-active/);
+  assert.doesNotMatch(modalsCss, /calc\(100dvh - 350px\)/);
+  assert.doesNotMatch(modalsCss, /calc\(100dvh - 460px\)/);
+
+  const nodesCss = readSrc("styles/nodes.css");
+  assert.doesNotMatch(nodesCss, /@keyframes status-pulse/);
+  assert.match(nodesCss, /minmax\(min\(100%, 296px\), 1fr\)/);
+  assert.match(nodesCss, /\.node-preview-hud-bottom/);
+  assert.match(nodesCss, /@media \(min-width: 768px\)[\s\S]*?\.settings-savebar/);
+  assert.match(nodesCss, /padding:\s*12px var\(--page-px\);/);
+
+  const uiSrc = readSrc("features/shared/ui.tsx");
+  assert.match(uiSrc, /tone\?:\s*"default" \| "warning" \| "danger"/);
+  assert.match(uiSrc, /error\?:\s*string \| null/);
+  assert.match(uiSrc, /if \(!busy\) onCancel\(\)/);
+  assert.match(uiSrc, /action\?:\s*React\.ReactNode/);
+  assert.match(uiSrc, /readOnly\?:\s*boolean/);
+  assert.match(uiSrc, /ariaLabel\?:\s*string/);
+  assert.match(uiSrc, /ariaLabelledBy\?:\s*string/);
+  assert.match(uiSrc, /const \[draft, setDraft\] = useState/);
+
+  const nodeCardSrc = readSrc("features/nodes/NodeCard.tsx");
+  assert.match(nodeCardSrc, /activeNode \|\| previewHealth\.state !== "not_running"/);
+  assert.match(nodeCardSrc, /node-preview-hud-bottom/);
+  assert.match(nodeCardSrc, /<span>\{ribbonText\}<\/span>/);
+
+  const nodesPageSrc = readSrc("features/nodes/NodesPage.tsx");
+  assert.match(nodesPageSrc, /清空筛选/);
+
+  const batchSrc = readSrc("features/nodes/BatchModal.tsx");
+  assert.match(batchSrc, /useState\(""\)/);
+  assert.match(batchSrc, /填入当前筛选结果/);
+  assert.match(batchSrc, /analyzeNodeSelectionTokens/);
+  assert.match(batchSrc, /将清空所选节点的全部额外时间段限制/);
+  assert.match(batchSrc, /confirm-actions/);
+
+  const vaultSrc = readSrc("features/nodes/NodeLoginVaultSection.tsx");
+  assert.match(vaultSrc, /refreshNonce\s*=\s*0/);
+  assert.match(vaultSrc, /templatesError/);
+  assert.match(vaultSrc, /login_template_id:\s*templateId \|\| null/);
+  assert.match(vaultSrc, /disabledAll = busy \|\| mutating \|\| loading/);
+  assert.match(vaultSrc, /node-vault-empty-bar/);
+  assert.match(vaultSrc, /tone="danger"/);
+
+  const scModalSrc = readSrc("features/nodes/NodeScriptConfigModal.tsx");
+  assert.match(scModalSrc, /backdropClassName="ops-creator-backdrop"/);
+  assert.match(scModalSrc, /disabled=\{busyAny \|\| loadFailed\}/);
+  assert.match(scModalSrc, /setBaselineValues\(submittedValues\)/);
+  assert.match(scModalSrc, /onOpsSubmitted\?\.\(\)/);
+  assert.match(scModalSrc, /<div className="loading-state">/);
+
+  const liveSrc = readSrc("features/nodes/LivePreviewLightbox.tsx");
+  assert.match(liveSrc, /tabIndex=\{-1\}/);
+  assert.doesNotMatch(liveSrc, /tabIndex=\{directTypingEnabled \? -1 : undefined\}/);
+  assert.match(liveSrc, /className=\{`sq \$\{canInteract \? "orange" : "gray"\}`\}/);
+
+  const consoleAppSrc = readSrc("app/ConsoleApp.tsx");
+  assert.match(consoleAppSrc, /onConsumeRequestedTab=\{handleConsumeRequestedTab\}/);
+  assert.match(consoleAppSrc, /onConsumeRequestedCore=\{handleConsumeRequestedCore\}/);
+  assert.match(consoleAppSrc, /onOpenProxySettings=\{handleOpenProxySettings\}/);
+  assert.match(consoleAppSrc, /详情查看中，同步已暂停/);
+  assert.match(consoleAppSrc, /lifecycleError/);
+  assert.match(consoleAppSrc, /actionError/);
+  assert.match(consoleAppSrc, /role="status"/);
+
+  const consoleDataSrc = readSrc("app/useConsoleData.ts");
+  assert.match(consoleDataSrc, /nodesLoaded/);
+  assert.match(consoleDataSrc, /dashboardError/);
+  assert.match(consoleDataSrc, /nodesError/);
+  assert.match(consoleDataSrc, /pollIntervalSeconds/);
+
+  const runtimeSectionSrc = readSrc("features/nodes/NodeRuntimeMetricsSection.tsx");
+  assert.match(runtimeSectionSrc, /aria-pressed=\{range === item\.value\}/);
+});

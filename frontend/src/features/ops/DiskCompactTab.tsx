@@ -462,7 +462,7 @@ export function DiskCompactTab({
               className={`secondary-button ops-compact-btn ${refreshing ? "is-refreshing" : ""}`.trim()}
               type="button"
               disabled={!selectedCoreId || refreshing}
-              title="仅在线 stat 扫描逻辑文件大小，不占 VM 槽，不更新离线审计估算"
+              title="仅在线扫描文件逻辑大小，不占 VM 槽"
               onClick={() => void loadCoreDisks(selectedCoreId)}
             >
               <RefreshCw size={14} aria-hidden="true" />
@@ -552,7 +552,7 @@ export function DiskCompactTab({
           <div className="ops-disk-kpi-cell">
             <span className="ops-disk-kpi-label">总占盘（在线逻辑大小）</span>
             <strong className="ops-disk-kpi-value mono">{formatDiskBytes(data?.kpi.total_disk_bytes)}</strong>
-            <span className="ops-disk-kpi-sub">仅在线 stat 扫描 · 不占 VM 槽</span>
+            <span className="ops-disk-kpi-sub">在线文件大小扫描 · 不占 VM 槽</span>
           </div>
 
           <div className="ops-disk-kpi-cell">
@@ -937,7 +937,7 @@ export function DiskCompactTab({
                 />
               </span>
               <span>实例 / 运行态</span>
-              <span>在线文件大小（stat）</span>
+              <span>在线文件大小</span>
               <span>上次离线审计（只读快照）</span>
             </div>
 
@@ -1462,7 +1462,7 @@ function DiskBackupCleanupModal({
           <h2 data-modal-focus tabIndex={-1}>
             {step === "done" ? "备份清理已提交" : step === "preview" ? "预检受控备份清理" : "一键受控清理备份"}
           </h2>
-          <p className="mono">{coreId} · slotless（不占 VM 槽，仅与同盘发布互斥）</p>
+          <p className="mono">{coreId} · 不占 VM 槽，仅与同盘发布互斥</p>
         </div>
         <button className="icon-button" type="button" aria-label="关闭" disabled={submitBusy} onClick={handleClose}>
           <X size={18} />

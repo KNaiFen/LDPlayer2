@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from contextlib import aclosing, asynccontextmanager, suppress
+from contextvars import ContextVar
 import hashlib
 import inspect
 import json
@@ -51,6 +52,7 @@ from ldplayer2_core.detection import inspect_screenshot_images_detailed
 from ldplayer2_core.h264_fmp4 import LDMP_DELTA, LDMP_INIT, LDMP_KEYFRAME, Fmp4Muxer, pack_ldmp_packet
 from ldplayer2_core.identity import validate_core_id
 from ldplayer2_core.image_hash import read_screenshot_image
+from ldplayer2_core.guest_maintenance import validate_core_transport
 from ldplayer2_core.logger import diagnostic_logging
 from ldplayer2_core.live_capture import (
     AdbH264CaptureError,
@@ -67,6 +69,7 @@ from ldplayer2_core.live_capture import (
     encode_bgr_frame,
     h264_target_bitrate,
     is_frame_static,
+    is_valid_live_input_text,
     normalized_to_pixel,
     raw_view_to_bgr,
     resolve_live_input_dimensions,
@@ -98,6 +101,11 @@ from ldplayer2_core.vm_config_guard import ConfigGuardError, VMConfigGuard, norm
 READ_ONLY_TEST_COMMANDS = ("get_running_list",)
 CONFIG_GUARD_COMMANDS = frozenset({"config_guard_inspect", "config_guard_mutate"})
 SCRIPT_CONFIG_COMMANDS = frozenset({"script_config_read", "script_config_write"})
+UI_QUERY_COMMANDS = frozenset({"ui_snapshot_capture", "login_locator_test"})
+QUERY_COMMANDS = frozenset({
+    "get_running_list", "config_guard_inspect", "diagnostic_ping", "script_config_read", "script_trace_read",
+    *UI_QUERY_COMMANDS,
+})
 SKIPPED_TEST_COMMANDS = {
     *PROXY_COMMANDS,
     *OPS_COMMANDS,
@@ -146,7 +154,7 @@ HEARTBEAT_INTERVAL_SECONDS = 30
 T = TypeVar("T")
 COMMAND_NAME_PATTERN = re.compile(r"[a-z][a-z0-9_]{0,63}")
 CONTROL_WS_LOGGER = logging.getLogger("ldplayer2.core_agent.control_transport")
-CONTROL_WS_LOGGER.setLevel(logging.INFO)  # DEBUG transport frames can contain Core and gateway credentials.
+CONTROL_WS_LOGGER.setLevel(logging.INFO)  # DEBUG transport frames can contain credentials and keyboard input.
 
 
 class _AsyncSharedExclusiveGate:
@@ -563,6 +571,97 @@ class PendingCommand:
             self.channel = "proxy" if self.channel else "command"
 
 
+class BootReloginRejectedError(ValueError):
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = int(status_code)
+
+
+class BootReloginClient:
+    def __init__(self, agent: CoreAgent) -> None:
+        self.agent = agent
+        self.connection_token: str | None = None
+        self.enabled_node_ids: set[int] | None = None
+        self.active_nodes: set[int] = set()
+        self._plan: ContextVar[tuple[str, str] | None] = ContextVar("boot_relogin_plan", default=None)
+
+    def set_enabled_nodes(self, raw: Any) -> None:
+        if isinstance(raw, list):
+            self.enabled_node_ids = {int(item) for item in raw if type(item) is int and item >= 0}
+
+    def finish_node(self, node_id: int) -> None:
+        self.active_nodes.discard(int(node_id))
+
+    async def _post(
+        self, node_id: int, action: str, body: dict[str, Any], *, connection_token: str, retries: int = 0,
+    ) -> dict[str, Any]:
+        config = self.agent.config
+        validate_core_transport(config.backend_http_url, secure="https", local="http")
+        validate_core_transport(config.backend_ws_url, secure="wss", local="ws")
+        url = f"{config.backend_http_url.rstrip('/')}/cores/{config.core_id}/nodes/{node_id}/boot-relogin/{action}"
+        async with httpx.AsyncClient(trust_env=False, verify=self.agent._ssl_context("http") or True, timeout=4) as client:
+            for attempt in range(retries + 1):
+                if self.connection_token != connection_token:
+                    raise OSError("Core 控制连接已变更")
+                try:
+                    async with asyncio.timeout(4):
+                        response = await client.post(url, json=body, headers={
+                            "X-Core-Token": config.token, "X-Core-Connection-Token": connection_token,
+                        })
+                    if response.is_success:
+                        result = response.json()
+                        if not isinstance(result, dict):
+                            raise ValueError("自动重登响应格式无效")
+                        return result
+                    if response.status_code not in {502, 503, 504}:
+                        raise BootReloginRejectedError(
+                            response.status_code,
+                            f"自动重登 {action} 被拒绝（HTTP {response.status_code}）",
+                        )
+                except (httpx.TransportError, TimeoutError):
+                    pass
+                if attempt < retries:
+                    await asyncio.sleep(0.25 * (attempt + 1))
+        raise OSError(f"自动重登 {action} 请求未确认")
+
+    async def fetch_detect_plan(self, node_id: int, resolved_game_package: str) -> dict[str, Any]:
+        self._plan.set(None)
+        connection_token = self.connection_token
+        if connection_token is None:
+            return {"eligible": False}
+        if self.enabled_node_ids is not None and int(node_id) not in self.enabled_node_ids:
+            return {"eligible": False}
+        result = await self._post(node_id, "detect-plan", {"resolved_game_package": resolved_game_package},
+                                  connection_token=connection_token)
+        if type(result.get("eligible")) is not bool:
+            raise ValueError("自动重登检测计划响应无效")
+        if result["eligible"]:
+            if (not isinstance(result.get("plan_id"), str) or not isinstance(result.get("relogin_detection"), dict)
+                    or not isinstance(result.get("assets_b64"), dict)):
+                raise ValueError("自动重登检测计划不完整")
+            self._plan.set((connection_token, result["plan_id"]))
+            self.active_nodes.add(int(node_id))
+        return result
+
+    async def acquire(self, node_id: int, resolved_game_package: str) -> dict[str, Any]:
+        connection_token, plan_id = self._plan.get()
+        result = await self._post(node_id, "acquire", {"plan_id": plan_id, "resolved_game_package": resolved_game_package},
+                                  connection_token=connection_token)
+        credential = result.get("credentials")
+        if (not isinstance(credential, dict) or not all(isinstance(credential.get(key), str) for key in ("username", "password"))
+                or not isinstance(result.get("attempt_id"), str) or not isinstance(result.get("template"), dict)
+                or not isinstance(result.get("assets_b64"), dict)):
+            if isinstance(credential, dict):
+                credential.clear()
+            raise ValueError("自动重登领密响应无效")
+        return result
+
+    async def report(self, node_id: int, *, outcome: str, **details: Any) -> dict[str, Any]:
+        connection_token, plan_id = self._plan.get()
+        return await self._post(node_id, "report", {"plan_id": plan_id, "outcome": outcome, **details},
+                                connection_token=connection_token, retries=2)
+
+
 class CoreAgent:
     MEMORY_RUN_RETRY_WAIT_SECONDS = 4.0
     MEMORY_RUN_RETRY_POLL_INTERVAL_SECONDS = 0.4
@@ -682,8 +781,10 @@ class CoreAgent:
         self.last_boot_flow_status: dict[str, Any] | None = None
         self._active_websocket: Any | None = None
         self._node_reboot_request_tasks: set[asyncio.Task] = set()
+        self.boot_relogin = BootReloginClient(self)
         self.boot_flow_runner = BootFlowRunner(lambda: self.config.paths.adb, run=self.runtime.run,
-                                               capture_frame=self._capture_boot_flow_frame)
+                                               capture_frame=self._capture_boot_flow_frame,
+                                               boot_relogin_hook=None if test_mode else self.boot_relogin)
         self.config_applied = True
         self.config_updated_at: str | None = None
         self.last_config_error: str | None = None
@@ -798,7 +899,10 @@ class CoreAgent:
         if not self.test_mode and self.config.ops.toolkit_dir and self.ops.toolkit_probe is None:
             self.ops.toolkit_probe = await self.runtime.kit().probe()
         async with websockets.connect(
-            self.config.backend_ws_url, ssl=self._ssl_context("ws"), logger=CONTROL_WS_LOGGER,
+            self.config.backend_ws_url,
+            ssl=self._ssl_context("ws"),
+            logger=CONTROL_WS_LOGGER,
+            max_size=4 * 1024 * 1024,
         ) as websocket:
             self._send_lock = asyncio.Lock()
             self._active_websocket = websocket
@@ -815,6 +919,9 @@ class CoreAgent:
                 raise RuntimeError("unexpected backend hello")
             self.logger.info("backend hello accepted")
             await self._apply_config_message(websocket, hello)
+            hello_payload = hello.get("payload") if isinstance(hello.get("payload"), dict) else {}
+            self.boot_relogin.connection_token = hello_payload.get("boot_relogin_token")
+            self.boot_relogin.set_enabled_nodes(hello_payload.get("boot_relogin_enabled_nodes"))
             self._schedule_memory_run_flush(websocket)
             self.logger.info("core connected to backend")
             self._status("核心已连接后端，正在等待后端命令")
@@ -873,6 +980,13 @@ class CoreAgent:
                     raise RuntimeError("core heartbeat loop exited unexpectedly")
             finally:
                 self.logger.info("core websocket loop ending")
+                self.boot_relogin.connection_token = None
+                self.boot_relogin.enabled_node_ids = None
+                for active_nid in tuple(self.boot_relogin.active_nodes):
+                    boot_task = self._boot_flow_tasks.get(active_nid)
+                    if boot_task is not None:
+                        boot_task.cancel()
+                self.boot_relogin.active_nodes.clear()
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
@@ -889,6 +1003,10 @@ class CoreAgent:
                 if managed is not None:
                     await managed.close(wait_for_exit=True)
                     self._connection_supervisor = None
+                boot_tasks = tuple(self._boot_flow_tasks.values())
+                for boot_task in boot_tasks:
+                    boot_task.cancel()
+                await asyncio.gather(*boot_tasks, return_exceptions=True)
                 patrol_tasks = self._cancel_memory_patrol()
                 if patrol_tasks:
                     await asyncio.gather(*patrol_tasks, return_exceptions=True)
@@ -944,7 +1062,7 @@ class CoreAgent:
                         queue = proxy_queue or command_queue
                     elif command in {"screenshot", "screenshot_inspect", "capture_preview", "capture_live_preview", "publish_screenshot_preview"}:
                         queue = capture_queue or command_queue
-                    elif command in {"get_running_list", "config_guard_inspect", "diagnostic_ping", "script_config_read", "script_trace_read"}:
+                    elif command in QUERY_COMMANDS:
                         queue = query_queue or command_queue
                     else:
                         queue = command_queue
@@ -964,6 +1082,10 @@ class CoreAgent:
             elif message_type == "core.config.update":
                 self.logger.info("core config update message received")
                 await self._apply_config_message(websocket, message)
+            elif message_type == "core.boot_relogin.hint" and not self.test_mode:
+                payload = message.get("payload")
+                if isinstance(payload, dict):
+                    self.boot_relogin.set_enabled_nodes(payload.get("enabled_node_ids"))
             elif message_type == "core.proxy.config.update" and self.proxy_bridge is not None:
                 payload = message.get("payload")
                 self._redact.add_config(payload)
@@ -1061,6 +1183,7 @@ class CoreAgent:
             async with websockets.connect(
                 stream_url,
                 ssl=self._ssl_context("ws"),
+                logger=CONTROL_WS_LOGGER,
                 max_size=1024 * 1024,
                 close_timeout=1.0,
                 compression=None,
@@ -1136,8 +1259,12 @@ class CoreAgent:
                             if ack["ok"]:
                                 force_next_frame.set()
                         except Exception as error:
-                            self.logger.warning("live input failed node_id=%s: %s", node_id, error)
-                            ack = self._live_input_ack(payload, ok=False, error=str(error)[:256])
+                            if payload.get("action") == "text":
+                                self.logger.warning("live keyboard input failed node_id=%s", node_id)
+                                ack = self._live_input_ack(payload, ok=False, error="客机键盘文本输入失败")
+                            else:
+                                self.logger.warning("live input failed node_id=%s: %s", node_id, error)
+                                ack = self._live_input_ack(payload, ok=False, error=str(error)[:256])
                         await send_ack(ack)
 
                 async def send_frames() -> None:
@@ -1242,7 +1369,7 @@ class CoreAgent:
         self, node_id: int, payload: dict[str, Any], display_state: dict[str, tuple[int, int] | None],
     ) -> dict[str, Any]:
         action = payload.get("action")
-        if action not in ("tap", "swipe", "key", "switch_app", "script"):
+        if action not in ("tap", "swipe", "key", "switch_app", "script", "text"):
             return self._live_input_ack(payload, ok=False, error="invalid input payload")
         if self.test_mode:
             return self._live_input_ack(payload, ok=False, error="当前连接不支持实时操控")
@@ -1251,6 +1378,7 @@ class CoreAgent:
             "tap": "input_tap",
             "swipe": "input_swipe",
             "key": "input_keyevent",
+            "text": "input_text",
             "switch_app": "switch_app",
             "script": "control_script",
         }[action]
@@ -1258,6 +1386,11 @@ class CoreAgent:
         if not callable(method):
             return self._live_input_ack(payload, ok=False, error="当前连接不支持实时操控")
         try:
+            if action == "text":
+                if not is_valid_live_input_text(payload.get("text")):
+                    return self._live_input_ack(payload, ok=False, error="键盘文本必须为 1–256 个可打印 ASCII 字符")
+                await method(node_id, payload["text"])
+                return self._live_input_ack(payload, ok=True)
             if action == "key":
                 key = payload["key"]
                 await method(node_id, key)
@@ -1306,6 +1439,9 @@ class CoreAgent:
                 await method(node_id, x1, y1, x, y, payload.get("duration_ms", 200))
             return self._live_input_ack(payload, ok=True, x=x, y=y)
         except (AdbRawCaptureError, OSError, ValueError, KeyError, TypeError) as error:
+            if action == "text":
+                self.logger.warning("live keyboard input failed node_id=%s", node_id)
+                return self._live_input_ack(payload, ok=False, error="客机键盘文本输入失败")
             self.logger.warning("live input failed node_id=%s: %s", node_id, error)
             return self._live_input_ack(payload, ok=False, error=str(error)[:256])
 
@@ -1816,7 +1952,7 @@ class CoreAgent:
             return "proxy"
         if command in {"screenshot", "screenshot_inspect", "capture_preview", "capture_live_preview", "publish_screenshot_preview"}:
             return "capture"
-        if command in {"get_running_list", "config_guard_inspect", "diagnostic_ping", "script_config_read", "script_trace_read"}:
+        if command in QUERY_COMMANDS:
             return "query"
         return "command"
 
@@ -2004,6 +2140,7 @@ class CoreAgent:
             request_id,
             command,
             "[maintenance or proxy operation]" if command in PROXY_COMMANDS or command in OPS_COMMANDS
+            else {"node_id": payload.get("node_id")} if command == "login_locator_test"
             else _summarize_command_payload(payload),
         )
 
@@ -2051,7 +2188,7 @@ class CoreAgent:
                     request_id,
                     command,
                     duration_ms,
-                    "[maintenance result]" if command in OPS_COMMANDS or command in CONFIG_GUARD_COMMANDS
+                    "[maintenance result]" if command in OPS_COMMANDS or command in CONFIG_GUARD_COMMANDS or command in UI_QUERY_COMMANDS
                     else _safe_log_value(result),
                 )
         except Exception as error:
@@ -2404,10 +2541,15 @@ class CoreAgent:
             "guest_memory_monitor": True,
             "script_config": True,
             "script_trace": True,
+            "ui_snapshot": True,
+            "login_locator_test": True,
+            "boot_relogin": True,
+            "ops_manual_decision": True,
             "preview_upload": "http",
             "local_detection": True,
             "live_stream": "ws",
             "live_input": True,
+            "live_input_text": True,
             "live_stream_codecs": ["h264", "jpeg"] if (
                 self.raw_live_capturer is not None and self._active_h264_capturer() is not None
             ) else ["jpeg"],
@@ -3064,6 +3206,14 @@ class CoreAgent:
             if self.test_mode:
                 raise ValueError("测试 Core 不允许读写客机脚本配置")
             return await self._handle_script_config_command(command, payload)
+        if command == "ui_snapshot_capture":
+            if self.test_mode:
+                raise ValueError("测试 Core 不允许抓取客机界面快照")
+            return await self._handle_ui_snapshot_command(payload)
+        if command == "login_locator_test":
+            if self.test_mode:
+                raise ValueError("测试 Core 不允许实测登号定位器")
+            return await self._handle_login_locator_test_command(payload)
         if command == "script_trace_read":
             if self.test_mode:
                 raise ValueError("测试 Core 不允许读取客机脚本日志")
@@ -3108,6 +3258,66 @@ class CoreAgent:
             return {"ok": False, "node_running": True, "error_code": "script_trace_timeout", "error": "读取脚本日志超时"}
         except Exception as error:
             return {"ok": False, "node_running": True, "error_code": "script_trace_read_failed", "error": str(error)}
+
+    async def _handle_ui_snapshot_command(self, payload: dict[str, Any]) -> dict[str, Any]:
+        from ldplayer2_core.login_automation import LoginAutomationError, capture_ui_snapshot
+
+        node_id = payload.get("node_id")
+        if type(node_id) is not int or node_id < 0:
+            raise ValueError("node_id 必须为非负整数")
+        rows = await self.runtime.list2()
+        row = rows.get(node_id)
+        if row is None or not is_non_idle(row):
+            return {"ok": False, "node_running": False, "error_code": "node_not_running", "error": "节点未运行"}
+        try:
+            async with asyncio.timeout(22):
+                return await capture_ui_snapshot(
+                    self.config.paths.adb,
+                    node_id,
+                    run=async_run_exec,
+                    include_screenshot=bool(payload.get("include_screenshot", True)),
+                    include_ui_tree=bool(payload.get("include_ui_tree", True)),
+                    configured_game_packages=str(self.config.ops.boot_flow.game_package or ""),
+                )
+        except LoginAutomationError as error:
+            return {"ok": False, "node_running": True, "error_code": error.code, "error": error.message}
+        except (CommandExecutionError, OSError, TimeoutError, ValueError) as error:
+            return {"ok": False, "node_running": True, "error_code": "ui_snapshot_failed", "error": str(error) or type(error).__name__}
+
+    async def _handle_login_locator_test_command(self, payload: dict[str, Any]) -> dict[str, Any]:
+        from ldplayer2_core.login_automation import LoginAutomationError, test_locator_on_device
+        from ldplayer2_core.login_templates import MAX_DISPATCH_ASSETS_B64_BYTES, normalize_locator
+
+        node_id = payload.get("node_id")
+        if type(node_id) is not int or not 0 <= node_id <= 29990:
+            raise ValueError("node_id 必须为 0–29990 的整数")
+        locator = normalize_locator(payload.get("locator"), allow_none=False)
+        width, height = payload.get("base_width", 1280), payload.get("base_height", 720)
+        if not all(type(value) is int and 320 <= value <= 4096 for value in (width, height)):
+            raise ValueError("模板基准尺寸必须为 320–4096 的整数")
+        assets_b64 = payload.get("assets_b64", {})
+        expected_assets = {locator["asset_id"]} if locator["type"] == "image" else set()
+        if (
+            not isinstance(assets_b64, dict) or assets_b64.keys() != expected_assets
+            or not all(isinstance(asset, str) and 0 < len(asset) <= MAX_DISPATCH_ASSETS_B64_BYTES
+                       for asset in assets_b64.values())
+        ):
+            raise ValueError("参考图素材参数无效")
+
+        rows = await self.runtime.list2()
+        if (row := rows.get(node_id)) is None or not is_non_idle(row):
+            return {"error_code": "node_not_running", "error": "目标节点未运行"}
+        try:
+            return await test_locator_on_device(
+                self.config.paths.adb, node_id, locator=locator, base_width=width, base_height=height,
+                assets_b64=assets_b64, run=async_run_exec,
+            )
+        except LoginAutomationError as error:
+            if error.code == "template_assets_missing":
+                return {"error_code": error.code, "error": "参考图无法读取"}
+            return {"error_code": error.code, "error": "无法读取客机画面或尺寸"}
+        except (CommandExecutionError, OSError, ValueError, cv2.error):
+            return {"error_code": "login_locator_test_failed", "error": "无法在客机上实测登号定位器"}
 
     async def _handle_script_config_command(self, command: str, payload: dict[str, Any]) -> dict[str, Any]:
         from hashlib import sha256

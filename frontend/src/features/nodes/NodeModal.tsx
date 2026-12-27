@@ -6,6 +6,7 @@ import {
   FileCode2,
   GitBranch,
   HardDrive,
+  KeyRound,
   PackagePlus,
   Play,
   Power,
@@ -13,6 +14,7 @@ import {
   RotateCw,
   Scissors,
   SlidersHorizontal,
+  Video,
   X,
 } from "lucide-react";
 import {
@@ -54,6 +56,7 @@ import {
   stateText,
 } from "../../utils";
 import { mergeDetectionEvents } from "../events/formatters";
+import { runtimeMetricsMatchesRange } from "../dashboard/logic";
 import { previewHealthText } from "../shared/previewHealth";
 import { maskIpsInText } from "../shared/privacy";
 import { ConfirmModal, ModalShell } from "../shared/ui";
@@ -65,6 +68,7 @@ import {
   formatAutoRebootBackoff,
   formatNodeProxyDetailHealth,
   formatPlan,
+  isNodeRunningForDisplay,
   nodeRuntimeMetricGroupsForNode,
   NODE_ACTION_CONFIRMATION,
   NODE_EVENTS_PAGE_SIZE,
@@ -85,6 +89,9 @@ import { NodeRuntimeMetricsSection } from "./NodeRuntimeMetricsSection";
 import { ScreenshotHistoryPanel } from "./ScreenshotHistoryPanel";
 import { LivePreviewLightbox } from "./LivePreviewLightbox";
 import { NodeScriptConfigModal } from "./NodeScriptConfigModal";
+import { NodeLoginVaultSection } from "./NodeLoginVaultSection";
+import { AccountLoginModal } from "../ops/AccountLoginModal";
+import { LoginActionRecorderModal } from "../ops/LoginActionRecorderModal";
 import { OpsJobCreatorModal } from "../ops/OpsJobCreatorModal";
 import { fetchConfigGuard, mutateConfigGuard } from "../ops/api";
 import {
@@ -147,6 +154,7 @@ export function NodeModal({
   onChanged,
   onOpenProxyCore,
   onOpenOpsQueue,
+  onOpenOpsLoginTemplates,
 }: {
   node: NodeInfo;
   previewHealth: NodePreviewHealth | null;
@@ -162,6 +170,7 @@ export function NodeModal({
   onChanged: () => void;
   onOpenProxyCore?: (coreId: string) => void;
   onOpenOpsQueue?: () => void;
+  onOpenOpsLoginTemplates?: () => void;
 }) {
   const [nodeState, setNodeState] = useState(node);
   const [previewHealthState, setPreviewHealthState] = useState<NodePreviewHealth | null>(previewHealth);
@@ -170,7 +179,12 @@ export function NodeModal({
   const [nodeRuntimeMetricsLoading, setNodeRuntimeMetricsLoading] = useState(runtimeMetrics == null);
   const [nodeRuntimeMetricsError, setNodeRuntimeMetricsError] = useState("");
   const [windows, setWindows] = useState(syncWindowsFromNode(node));
-  const [windowsDirty, setWindowsDirty] = useState(false);
+  const windowsBaseRef = useRef(syncWindowsFromNode(node));
+  const windowsRef = useRef(windows);
+  windowsRef.current = windows;
+  const windowsDirty = windows.trim() !== windowsBaseRef.current.trim();
+  const [pendingLeaveAction, setPendingLeaveAction] = useState<{ run: () => void } | null>(null);
+  const [loginVaultRefreshNonce, setLoginVaultRefreshNonce] = useState(0);
   const [busy, setBusy] = useState("");
   const [submittingAction, setSubmittingAction] = useState<NodeOperationAction | "">("");
   const [operationNowMs, setOperationNowMs] = useState(() => Date.now());
@@ -203,6 +217,9 @@ export function NodeModal({
   const [coreAvailableSlots, setCoreAvailableSlots] = useState<ProxySlotBindingConfig[]>([]);
   const [routeSwitchOpen, setRouteSwitchOpen] = useState(false);
   const [scriptConfigOpen, setScriptConfigOpen] = useState(false);
+  const [accountLoginOpen, setAccountLoginOpen] = useState(false);
+  const [recorderOpen, setRecorderOpen] = useState(false);
+  const [recorderHint, setRecorderHint] = useState("");
   const [opsCreatorMode, setOpsCreatorMode] = useState<OpsCreatorMode | null>(null);
   const [proxyNotice, setProxyNotice] = useState("");
   const nodeStateRef = useRef(nodeState);
@@ -225,8 +242,12 @@ export function NodeModal({
       ? "正在提交操作…"
       : undefined;
   const nodeLabel = nodeIdentity(nodeState);
+  const nodeRunning = isNodeRunningForDisplay(nodeState);
   const autoRebootBackoffText = formatAutoRebootBackoff(nodeState);
-  const nodeRuntimeMetricGroups = nodeRuntimeMetricGroupsForNode(nodeRuntimeMetricsData, nodeState);
+  const matchedNodeRuntimeMetrics = runtimeMetricsMatchesRange(nodeRuntimeMetricsData, nodeRuntimeMetricsRange)
+    ? nodeRuntimeMetricsData
+    : null;
+  const nodeRuntimeMetricGroups = nodeRuntimeMetricGroupsForNode(matchedNodeRuntimeMetrics, nodeState);
   const pendingActionCopy = pendingAction ? NODE_ACTION_CONFIRMATION[pendingAction] : null;
   const subtitleParts = [
     nodeState.plan_name ?? "未分配计划",
@@ -234,6 +255,7 @@ export function NodeModal({
     `状态：${stateText(nodeState.state)}`,
     nodeState.health !== "idle" ? `健康：${healthText(nodeState.health)}` : "",
   ].filter(Boolean);
+  const subtitleText = subtitleParts.join(" · ");
   const attentionToneClass = nodeState.attention_level === "critical" ? "critical" : "";
   const nodeEvents = nodeEventFeed.events;
   const totalLogCount = nodeEvents.length + detectionEvents.length;
@@ -274,8 +296,12 @@ export function NodeModal({
   }, [previewHealth]);
 
   useEffect(() => {
-    if (!windowsDirty) setWindows(syncWindowsFromNode(nodeState));
-  }, [nodeState.runtime_windows, windowsDirty]);
+    const nextSynced = syncWindowsFromNode(nodeState);
+    if (windowsRef.current.trim() === windowsBaseRef.current.trim()) {
+      windowsBaseRef.current = nextSynced;
+      setWindows(nextSynced);
+    }
+  }, [nodeState.runtime_windows]);
 
   useEffect(() => {
     if (!statusBarOpActive) return undefined;
@@ -652,9 +678,26 @@ export function NodeModal({
     }
   }
 
+  useEffect(() => {
+    if (nodeRunning && recorderHint) {
+      setRecorderHint("");
+    }
+  }, [nodeRunning, recorderHint]);
+
+  function requestLeave(action: () => void) {
+    if (windowsDirty) {
+      setPendingLeaveAction({ run: action });
+      return;
+    }
+    action();
+  }
+
   function closeNodeModal() {
     if (livePreviewOpen) {
       setLivePreviewOpen(false);
+      return;
+    }
+    if (recorderOpen) {
       return;
     }
     if (opsCreatorMode !== null) {
@@ -665,7 +708,11 @@ export function NodeModal({
       setRouteSwitchOpen(false);
       return;
     }
-    if (!pendingAction && !busyFlag) onClose();
+    if (pendingLeaveAction) {
+      setPendingLeaveAction(null);
+      return;
+    }
+    if (!pendingAction && !busyFlag) requestLeave(onClose);
   }
 
   async function runAction(label: string, action: () => Promise<unknown>) {
@@ -731,8 +778,12 @@ export function NodeModal({
       const savedNode = await setNodeWindows(nodeState, parseWindows(windows));
       // Invalidate reads started before the PUT completed, including reads started during the PUT.
       detailRequestGenerationRef.current += 1;
+      const nextSynced = syncWindowsFromNode(savedNode);
+      windowsBaseRef.current = nextSynced;
       setNodeState(savedNode);
-      if (editVersion === windowsEditVersionRef.current) setWindowsDirty(false);
+      if (editVersion === windowsEditVersionRef.current) {
+        setWindows(nextSynced);
+      }
     });
   }
 
@@ -748,7 +799,7 @@ export function NodeModal({
               <span className="node-modal-id mono">ID {nodeState.index}</span>
               <span className={`node-modal-name ${privacyMode ? "privacy-node-name" : ""}`}>{nodeState.name || `节点 ${nodeState.index}`}</span>
             </h2>
-            <p className="node-modal-subtitle">{subtitleParts.join(" · ")}</p>
+            <p className="node-modal-subtitle" title={subtitleText}>{subtitleText}</p>
           </div>
           <button
             className="icon-button node-modal-close"
@@ -901,17 +952,19 @@ export function NodeModal({
         )}
       </div>
 
-      <div className="node-modal-body">
+      <div className={`node-modal-body ${activeTab === "logs" ? "is-logs-active" : ""}`.trim()}>
         <div className="node-modal-tab-panel" hidden={activeTab !== "overview"}>
             <div className="node-runtime-window-inline">
               <label>
-                <span>额外运行时间段限制</span>
+                <span className="node-runtime-window-head">
+                  <span>额外运行时间段限制</span>
+                  {windowsDirty && <span className="node-runtime-dirty-tag">未保存</span>}
+                </span>
                 <input
                   value={windows}
                   placeholder="留空表示不额外限制，例如 14:03-18:03"
                   onChange={(event) => {
                     windowsEditVersionRef.current += 1;
-                    setWindowsDirty(true);
                     setWindows(event.target.value);
                   }}
                 />
@@ -975,7 +1028,7 @@ export function NodeModal({
                   setProxyNotice("");
                   setRouteSwitchOpen(true);
                 }}
-                onOpenProxyCore={onOpenProxyCore}
+                onOpenProxyCore={onOpenProxyCore ? (coreId) => requestLeave(() => onOpenProxyCore(coreId)) : undefined}
               />
             ) : coreProxyEnabled ? (
               <section className="detail-kv-group detail-kv-group-full" aria-label="代理端口状态">
@@ -985,7 +1038,7 @@ export function NodeModal({
                     <button
                       className="inline-link-button"
                       type="button"
-                      onClick={() => onOpenProxyCore(nodeCoreId)}
+                      onClick={() => requestLeave(() => onOpenProxyCore(nodeCoreId))}
                     >
                       前往代理页绑定 →
                     </button>
@@ -997,9 +1050,18 @@ export function NodeModal({
             <NodeConfigGuardSection
               coreId={nodeCoreId}
               nodeId={targetNodeId}
-              nodeRunning={nodeState.status}
+              nodeRunning={nodeRunning}
               busy={busyFlag}
               onChanged={onChanged}
+            />
+
+            <NodeLoginVaultSection
+              coreId={nodeCoreId}
+              nodeId={targetNodeId}
+              busy={busyFlag}
+              refreshNonce={loginVaultRefreshNonce}
+              onChanged={onChanged}
+              onOpenOpsLoginTemplates={onOpenOpsLoginTemplates ? () => requestLeave(onOpenOpsLoginTemplates) : undefined}
             />
 
             <section className="detail-kv-group detail-kv-group-full" aria-label="快捷维护">
@@ -1016,6 +1078,33 @@ export function NodeModal({
                 >
                   <SlidersHorizontal size={14} aria-hidden="true" />
                   <span>脚本配置</span>
+                </button>
+                <button
+                  className="secondary-button node-quick-ops-btn"
+                  type="button"
+                  disabled={busyFlag}
+                  onClick={() => setAccountLoginOpen(true)}
+                >
+                  <KeyRound size={14} aria-hidden="true" />
+                  <span>自动登号</span>
+                </button>
+                <button
+                  className={`secondary-button node-quick-ops-btn${!nodeRunning ? " is-muted-action" : ""}`}
+                  type="button"
+                  disabled={busyFlag}
+                  aria-disabled={!nodeRunning}
+                  title={nodeRunning ? "打开直播录制登号动作工作台" : "需先启动节点"}
+                  onClick={() => {
+                    if (!nodeRunning) {
+                      setRecorderHint("需先启动节点后再录制登号动作");
+                      return;
+                    }
+                    setRecorderHint("");
+                    setRecorderOpen(true);
+                  }}
+                >
+                  <Video size={14} aria-hidden="true" />
+                  <span>录制登号</span>
                 </button>
                 <button
                   className="secondary-button node-quick-ops-btn"
@@ -1054,6 +1143,9 @@ export function NodeModal({
                   <span>硬盘瘦身</span>
                 </button>
               </div>
+              {recorderHint && (
+                <p className="node-quick-ops-hint" role="status">{recorderHint}</p>
+              )}
             </section>
           </div>
 
@@ -1063,7 +1155,7 @@ export function NodeModal({
               key={`${nodeIdentity(node)}:${nodeRuntimeMetricsRange}`}
               groups={nodeRuntimeMetricGroups}
               range={nodeRuntimeMetricsRange}
-              rangeLabel={nodeRuntimeMetricsData ? `${nodeRuntimeMetricsData.start_day ?? "开始"} / ${nodeRuntimeMetricsData.end_day ?? "当前"}` : "—"}
+              rangeLabel={matchedNodeRuntimeMetrics ? `${matchedNodeRuntimeMetrics.start_day ?? "开始"} / ${matchedNodeRuntimeMetrics.end_day ?? "当前"}` : "—"}
               loading={nodeRuntimeMetricsLoading}
               error={nodeRuntimeMetricsError}
               onRangeChange={(range) => void changeNodeRuntimeMetricsRange(range)}
@@ -1163,7 +1255,7 @@ export function NodeModal({
             }
             onChanged();
           }}
-          onOpenProxyCore={onOpenProxyCore}
+          onOpenProxyCore={onOpenProxyCore ? (coreId) => requestLeave(() => onOpenProxyCore(coreId)) : undefined}
           onClose={() => setRouteSwitchOpen(false)}
         />,
         document.body,
@@ -1175,6 +1267,32 @@ export function NodeModal({
           onOpsSubmitted={() => onChanged()}
         />
       )}
+      {accountLoginOpen && (
+        <AccountLoginModal
+          target={{ core_id: nodeCoreId, node_id: targetNodeId, name: nodeState.name }}
+          onClose={() => setAccountLoginOpen(false)}
+          onSubmitted={() => {
+            onChanged();
+            if (onOpenOpsQueue) requestLeave(onOpenOpsQueue);
+          }}
+        />
+      )}
+      {recorderOpen && (
+        <LoginActionRecorderModal
+          initialNode={{
+            core_id: nodeCoreId,
+            node_id: targetNodeId,
+            name: nodeState.name,
+            status: nodeRunning,
+          }}
+          onLivePreviewActiveChange={onLivePreviewActiveChange}
+          onSaved={() => {
+            setLoginVaultRefreshNonce((nonce) => nonce + 1);
+            onChanged();
+          }}
+          onClose={() => setRecorderOpen(false)}
+        />
+      )}
       {opsCreatorMode !== null && createPortal(
         <OpsJobCreatorModal
           initialMode={opsCreatorMode}
@@ -1184,7 +1302,7 @@ export function NodeModal({
           onSubmitted={() => onChanged()}
           onOpenQueue={onOpenOpsQueue ? () => {
             setOpsCreatorMode(null);
-            onOpenOpsQueue();
+            requestLeave(onOpenOpsQueue);
           } : undefined}
         />,
         document.body,
@@ -1195,11 +1313,28 @@ export function NodeModal({
           description={`节点 ${nodeLabel}`}
           body={<NodeActionImpactBody body={pendingActionCopy.body} impact={actionImpact} error={actionImpactError} />}
           confirmText={pendingActionCopy.confirmText}
+          tone={pendingAction === "quit" ? "danger" : pendingAction === "reboot" ? "warning" : "default"}
           busy={Boolean(submittingAction)}
           onCancel={() => {
             if (!submittingAction) setPendingAction(null);
           }}
           onConfirm={() => void executePendingAction()}
+        />,
+        document.body,
+      )}
+      {pendingLeaveAction && createPortal(
+        <ConfirmModal
+          title="放弃未保存的运行时间段修改？"
+          description={`节点 ${nodeLabel}`}
+          body={<p className="ops-modal-copy">当前额外运行时间段限制尚未保存，继续将丢弃修改。</p>}
+          confirmText="放弃修改"
+          tone="warning"
+          onCancel={() => setPendingLeaveAction(null)}
+          onConfirm={() => {
+            const action = pendingLeaveAction;
+            setPendingLeaveAction(null);
+            action.run();
+          }}
         />,
         document.body,
       )}
@@ -2046,6 +2181,7 @@ function NodeRouteSwitchModal({
             </div>
           )}
           confirmText={isLegacyModuloWarning ? "保存线路配置" : "热切换生效"}
+          tone={isLegacyModuloWarning ? "warning" : "default"}
           busy={busy}
           onCancel={() => { if (!busy) setConfirmOpen(false); }}
           onConfirm={() => void confirmSwitch()}

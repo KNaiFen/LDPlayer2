@@ -34,21 +34,39 @@ export function ProxyLineMetricsSection({
   const [sortKey, setSortKey] = useState<ProxyLineMetricsSortKey>("total");
   const [metrics, setMetrics] = useState<ProxyLineMetricsResponse | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
+  const [errorObj, setErrorObj] = useState<unknown>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
   const requestIdRef = useRef(0);
+  const inFlightRef = useRef<{ coreId: string; days: number; controller: AbortController } | null>(null);
+  const prevTargetRef = useRef<{ coreId: string; days: number; reloadNonce: number } | null>(null);
+
+  useEffect(() => () => {
+    inFlightRef.current?.controller.abort();
+    inFlightRef.current = null;
+  }, []);
 
   useEffect(() => {
-    setMetrics(null);
-    setError("");
-    setLoading(true);
-  }, [coreId]);
+    const prevTarget = prevTargetRef.current;
+    const targetChanged = !prevTarget
+      || prevTarget.coreId !== coreId
+      || prevTarget.days !== days
+      || prevTarget.reloadNonce !== reloadNonce;
+    prevTargetRef.current = { coreId, days, reloadNonce };
 
-  useEffect(() => {
+    if (!targetChanged && inFlightRef.current && inFlightRef.current.coreId === coreId && inFlightRef.current.days === days) {
+      return;
+    }
+
+    if (prevTarget && prevTarget.coreId !== coreId) {
+      setMetrics(null);
+    }
+
+    inFlightRef.current?.controller.abort();
     const controller = new AbortController();
+    inFlightRef.current = { coreId, days, controller };
     const requestId = ++requestIdRef.current;
     setLoading(true);
-    setError("");
+    setErrorObj(null);
 
     void fetchProxyLineMetrics(coreId, days, controller.signal)
       .then((res) => {
@@ -57,18 +75,17 @@ export function ProxyLineMetricsSection({
       })
       .catch((err) => {
         if (controller.signal.aborted || requestId !== requestIdRef.current) return;
-        setError(formatBindingErrorMessage(err, privacyMode));
+        setErrorObj(err);
       })
       .finally(() => {
+        if (inFlightRef.current?.controller === controller) {
+          inFlightRef.current = null;
+        }
         if (!controller.signal.aborted && requestId === requestIdRef.current) {
           setLoading(false);
         }
       });
-
-    return () => {
-      controller.abort();
-    };
-  }, [coreId, days, privacyMode, reloadNonce, syncKey]);
+  }, [coreId, days, reloadNonce, syncKey]);
 
   function selectDays(nextDays: number) {
     const bounded = clampLineMetricsDays(nextDays);
@@ -91,7 +108,8 @@ export function ProxyLineMetricsSection({
     selectDays(parsed);
   }
 
-  const matchedMetrics = metrics && metrics.core_id === coreId ? metrics : null;
+  const matchedMetrics = metrics && metrics.core_id === coreId && metrics.days === days ? metrics : null;
+  const error = errorObj ? formatBindingErrorMessage(errorObj, privacyMode) : "";
   const sortedLines = matchedMetrics ? sortProxyLineMetrics(matchedMetrics.lines, sortKey) : [];
 
   return (

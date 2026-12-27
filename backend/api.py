@@ -23,6 +23,7 @@ import time
 from typing import Any, AsyncIterator, Awaitable, Callable, Literal, TypeVar
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -94,6 +95,13 @@ from backend.live_stream import (
 )
 from backend.notifications import NotificationService
 from backend.artifacts import CORE_DOWNLOAD_PATH
+from backend.boot_relogin_api import (
+    ACQUIRE_GUARD_SECONDS,
+    CORE_BOOT_RELOGIN_PATH,
+    is_loopback_client_host,
+    make_boot_relogin_router,
+)
+from backend.login_vault import LoginVaultError
 from backend.ops_api import (
     OpsRuntime, _validated_cpu_percent, make_artifact_download_router, make_ops_router,
 )
@@ -498,6 +506,11 @@ def _cancel_preview_captures(
             future.set_exception(TransientPreviewError(reason))
 
 
+def _allows_manual_login_live_preview(core_id: str, node_id: int) -> bool:
+    jobs = ops_runtime.jobs if ops_runtime is not None else None
+    return bool(jobs is not None and jobs.has_waiting_manual_login(core_id, node_id))
+
+
 async def _capture_transient_preview(
     *,
     kind: str,
@@ -507,7 +520,8 @@ async def _capture_transient_preview(
     deadline_monotonic: float | None = None,
     live_settings: tuple[str, int, int] | None = None,
 ) -> bytes:
-    task_center.require_no_maintenance(node_key=node_key(core_id, node_id))
+    if not (kind == "live" and _allows_manual_login_live_preview(core_id, node_id)):
+        task_center.require_no_maintenance(node_key=node_key(core_id, node_id))
     now = time.monotonic()
     timeout_seconds = LIVE_PREVIEW_COMMAND_TIMEOUT_SECONDS if kind == "live" else CARD_PREVIEW_COMMAND_TIMEOUT_SECONDS
     deadline = deadline_monotonic if deadline_monotonic is not None else now + timeout_seconds
@@ -818,6 +832,8 @@ def _requires_auth(path: str, method: str) -> bool:
         return True
     if _is_core_preview_upload(path, method) or (method.upper() == "GET" and CORE_DOWNLOAD_PATH.fullmatch(path)):
         return False
+    if method.upper() == "POST" and CORE_BOOT_RELOGIN_PATH.fullmatch(path):
+        return False
     protected_prefixes = (
         "/commands",
         "/cores",
@@ -1003,6 +1019,91 @@ def _handle_config_guard_event(core_id: str, event: dict[str, Any]) -> None:
         task.add_done_callback(config_guard_alert_tasks.discard)
 
 
+def _boot_relogin_enabled_nodes(core_id: str) -> list[int]:
+    jobs = ops_runtime.jobs if ops_runtime is not None else None
+    if jobs is None or jobs.login_vault.vault_error:
+        return []
+    try:
+        rows = jobs.login_vault.list_nodes(core_id)
+    except LoginVaultError:
+        return []
+    return sorted(
+        int(row["node_id"])
+        for row in rows
+        if row.get("auto_relogin_enabled")
+        and row.get("has_credential")
+        and row.get("login_template_id")
+        and not row.get("circuit_open")
+        and not row.get("pending_attempt")
+    )
+
+
+def _broadcast_boot_relogin_hint(core_id: str | None = None) -> None:
+    targets = [core_id] if core_id is not None else list(core_registry.connections.keys())
+    for cid in targets:
+        conn = core_registry.connections.get(cid)
+        if (conn is None or not core_registry.is_current_connection(conn)
+                or conn.capabilities.get("boot_relogin") is not True
+                or conn.capabilities.get("test_mode")):
+            continue
+        enabled_nodes = _boot_relogin_enabled_nodes(cid)
+
+        async def _push(target_conn=conn, nodes=enabled_nodes) -> None:
+            try:
+                async with asyncio.timeout(3.0), target_conn.send_lock:
+                    if not core_registry.is_current_connection(target_conn):
+                        return
+                    await target_conn.websocket.send_json({
+                        "type": "core.boot_relogin.hint",
+                        "payload": {"enabled_node_ids": nodes},
+                    })
+            except Exception:
+                pass
+
+        try:
+            task = asyncio.create_task(_push(), name=f"boot-relogin-hint-{cid}")
+            core_connect_tasks.add(task)
+            task.add_done_callback(core_connect_tasks.discard)
+        except RuntimeError:
+            pass
+
+
+def _finish_boot_relogin_abort(core_id: str, node_id: int, reason: str, opened: bool, epoch: str, *,
+                               pending_attempt_id: str | None = None) -> None:
+    service, center = ops_runtime.jobs, task_center
+
+    async def finish() -> None:
+        if pending_attempt_id is not None:
+            await asyncio.sleep(ACQUIRE_GUARD_SECONDS)
+            try:
+                node = service.login_vault.get_node_summary(core_id, node_id)
+            except LoginVaultError:
+                return
+            if (node is None or not node["auto_relogin_enabled"]
+                    or (node["pending_attempt"] or {}).get("attempt_id") != pending_attempt_id):
+                return
+            _record_event(category="ops", action="boot_relogin_pending_unconfirmed", severity="critical",
+                          core_id=core_id, node_id=node_id, message="自动重登已发密，结果未确认；暂停该节点的自动重登")
+        for attempt in range(3):
+            try:
+                await center.handle_boot_relogin_abort(
+                    core_id, node_id, reason=reason, circuit_opened=opened, run_epoch=epoch,
+                )
+                break
+            except (OSError, RuntimeError, ValueError) as error:
+                log.bind(subsystem="task_center", core_id=core_id, node_id=node_id).warning(
+                    "自动重登中止后的停机未确认（第 {} 次）：{}", attempt + 1, type(error).__name__,
+                )
+                if attempt < 2:
+                    await asyncio.sleep(5)
+        if opened:
+            await notification_service.notify_boot_relogin_alert(core_id=core_id, node_id=node_id, reason=reason)
+
+    task = asyncio.create_task(finish(), name=f"boot-relogin-abort-{core_id}-{node_id}")
+    core_connect_tasks.add(task)
+    task.add_done_callback(core_connect_tasks.discard)
+
+
 def _record_config_guard_action(
     core_id: str,
     action: str,
@@ -1127,6 +1228,8 @@ def _initialize_backend_runtime() -> None:
         task_center = next_task_center
         script_trace_store = next_script_trace_store
         proxy_bindings = _new_proxy_binding_service(binding_state)
+        task_center.is_node_relogin_blocked = proxy_bindings.ops.login_vault.is_node_relogin_blocked
+        task_center.pending_relogin_run_epoch = proxy_bindings.ops.login_vault.pending_relogin_run_epoch
         operational_events = next_operational_events
         notification_service = next_notification_service
         config_backups = next_config_backups
@@ -1382,12 +1485,18 @@ async def _apply_normalized_settings_config_locked(
 
 
 async def require_management_auth(request: Request, call_next: Any) -> Any:
-    if _requires_auth(request.url.path, request.method):
+    path = request.url.path
+    locator_test = re.fullmatch(r"/ops/cores/[^/]+/nodes/[^/]+/login-templates/test-locator", path) is not None
+    if _requires_auth(path, request.method):
         try:
             _validate_auth_headers(request.headers)
         except HTTPException as error:
-            return JSONResponse(status_code=error.status_code, content={"detail": error.detail})
-    return await call_next(request)
+            return JSONResponse(status_code=error.status_code, content={"detail": error.detail},
+                                headers={"Cache-Control": "no-store"} if locator_test else None)
+    response = await call_next(request)
+    if locator_test or CORE_BOOT_RELOGIN_PATH.fullmatch(path) or path.startswith("/ops/login-vault/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 class LoginRequest(BaseModel):
@@ -1602,6 +1711,9 @@ def _live_stop_condition_still_applies(reason: str, session: dict[str, Any]) -> 
     if reason == "node_stopped":
         key = str(session["node_key"])
         node = task_center.nodes.get(key)
+        manual_takeover = _allows_manual_login_live_preview(str(session["core_id"]), int(session["node_id"]))
+        if manual_takeover:
+            return node is None or _node_is_config_tombstone(key)
         return node is None or _node_is_config_tombstone(key) or task_center.is_maintenance_target(key) or not node.status
     if reason == "frame_timeout":
         now = datetime.now()
@@ -1619,7 +1731,7 @@ def _live_stop_condition_still_applies(reason: str, session: dict[str, Any]) -> 
 async def _send_live_control(connection: CoreConnection, message_type: str, payload: dict[str, Any]) -> None:
     async with asyncio.timeout(1.0):
         async with connection.send_lock:
-            if message_type == "live.start":
+            if message_type == "live.start" and not _allows_manual_login_live_preview(connection.core_id, int(payload["node_id"])):
                 task_center.require_no_maintenance(node_key=node_key(connection.core_id, payload["node_id"]))
             await connection.websocket.send_json({"type": message_type, "payload": payload})
 
@@ -2167,7 +2279,15 @@ async def core_ws(websocket: WebSocket) -> None:
             await websocket.close(code=1008, reason="invalid core token")
             return
         capabilities = payload.get("capabilities")
-        connection = CoreConnection(core_id, websocket, capabilities=capabilities if isinstance(capabilities, dict) else {})
+        ws_host = websocket.client.host if websocket.client else None
+        connection = CoreConnection(
+            core_id,
+            websocket,
+            capabilities=capabilities if isinstance(capabilities, dict) else {},
+            is_secure_or_loopback=(websocket.url.scheme == "wss" or is_loopback_client_host(ws_host)),
+        )
+        if connection.capabilities.get("boot_relogin") is True and not connection.capabilities.get("test_mode"):
+            connection.boot_relogin_token = token_urlsafe(32)
         async with connection.send_lock:
             await websocket.send_json({
                 "type": "core.hello.ok",
@@ -2175,13 +2295,24 @@ async def core_ws(websocket: WebSocket) -> None:
                     "core_id": core_id,
                     "preview_jpeg_quality": config.console.preview_jpeg_quality,
                     "config": core_registry.core_config_payload(core_id, capabilities=connection.capabilities),
+                    **(
+                        {
+                            "boot_relogin_token": connection.boot_relogin_token,
+                            "boot_relogin_enabled_nodes": _boot_relogin_enabled_nodes(core_id),
+                        }
+                        if connection.boot_relogin_token
+                        else {}
+                    ),
                 },
             })
+        previous_connection = core_registry.connections.get(core_id)
         try:
             await core_registry.register(core_id, websocket, token=token, connection=connection)
         except RemoteCoreError as error:
             await websocket.close(code=1008, reason=str(error))
             return
+        if previous_connection is not None and previous_connection.boot_relogin_token:
+            task_center.clear_boot_relogin_guard(core_id)
         _invalidate_read_snapshot_cache()
         _record_event(
             category="core",
@@ -2284,6 +2415,9 @@ async def _handle_core_disconnect(core_id: str, connection: Any) -> bool:
     disconnected = await core_registry.unregister(core_id, connection)
     if not disconnected:
         return False
+    if getattr(connection, "boot_relogin_token", None):
+        task_center.clear_boot_relogin_guard(core_id)
+        task_center.request_replan("Core disconnected during boot relogin")
     if ops_runtime is not None:
         ops_runtime.jobs.disconnected(connection)
     _cancel_card_preview_tasks(core_id=core_id)
@@ -2487,9 +2621,11 @@ async def start_live_preview(
         or not core_registry.has_configured_node(core_id, node_id)
     ):
         raise HTTPException(status_code=404, detail="node not found")
-    task_center.require_no_maintenance(node_key=node_key_value)
-    if not bool(node.status):
-        raise HTTPException(status_code=409, detail="node is not running")
+    manual_takeover = _allows_manual_login_live_preview(core_id, node_id)
+    if not manual_takeover:
+        task_center.require_no_maintenance(node_key=node_key_value)
+        if not bool(node.status):
+            raise HTTPException(status_code=409, detail="node is not running")
     if core_id not in _connected_non_test_core_ids():
         raise HTTPException(status_code=409, detail="core is not connected")
     stale_session = live_session
@@ -2506,17 +2642,20 @@ async def start_live_preview(
         if (node is None or _node_is_config_tombstone(node_key_value)
                 or not core_registry.has_configured_node(core_id, node_id)):
             raise HTTPException(status_code=404, detail="node not found")
-        if not bool(node.status):
+        manual_takeover = _allows_manual_login_live_preview(core_id, node_id)
+        if not manual_takeover and not bool(node.status):
             raise HTTPException(status_code=409, detail="node is not running")
         if (connection is None or connection.revoked_reason is not None or connection.capabilities.get("test_mode")
                 or core_id not in _connected_non_test_core_ids()):
             raise HTTPException(status_code=409, detail="core is not connected")
-        task_center.require_no_maintenance(node_key=node_key_value)
+        if not manual_takeover:
+            task_center.require_no_maintenance(node_key=node_key_value)
         if live_session is not None:
             raise HTTPException(status_code=409, detail="another live preview session is active")
         capabilities = connection.capabilities
         stream_mode = "ws" if not capabilities.get("test_mode") and capabilities.get("live_stream") == "ws" else "poll"
         input_supported = stream_mode == "ws" and capabilities.get("live_input") is True
+        input_text_supported = input_supported and capabilities.get("live_input_text") is True
         codecs = capabilities.get("live_stream_codecs")
         codec = "h264" if (
             stream_mode == "ws" and payload.preferred_codec == "h264" and isinstance(codecs, list) and "h264" in codecs
@@ -2541,6 +2680,7 @@ async def start_live_preview(
             "quality": quality,
             "stream_mode": stream_mode,
             "input_supported": input_supported,
+            "input_text_supported": input_text_supported,
             "codec": codec,
             "codec_mime": None,
             "fmp4_init": None,
@@ -3037,6 +3177,8 @@ async def _receive_live_viewer(websocket: WebSocket, session: dict[str, Any], to
                     timestamps.append(now)
                     if not session["input_supported"]:
                         error = "当前连接不支持实时操控"
+                    elif command["action"] == "text" and not session["input_text_supported"]:
+                        error = "当前连接不支持键盘文本输入"
                     elif core_ws is None or not session["core_ws_ready"] or not _live_core_ws_is_current(session, core_ws):
                         error = "发送操控指令失败"
                     else:
@@ -3053,12 +3195,16 @@ async def _receive_live_viewer(websocket: WebSocket, session: dict[str, Any], to
                 ):
                     return False
                 if (session["core_ws_ready"] and _live_core_ws_is_current(session, core_ws)
-                        and not task_center.is_maintenance_target(session["node_key"])):
+                        and (not task_center.is_maintenance_target(session["node_key"])
+                             or _allows_manual_login_live_preview(str(session["core_id"]), int(session["node_id"])))):
                     async with asyncio.timeout(1.0):
                         await core_ws.send_json({"type": "live.input", "viewer_gen": viewer_gen, **command})
                     continue
         except (TimeoutError, OSError, RuntimeError, WebSocketDisconnect) as error:
-            log.warning(f"live input forwarding failed for {session['node_key']}: {error}")
+            if command["action"] == "text":
+                log.warning(f"live keyboard input forwarding failed for {session['node_key']}")
+            else:
+                log.warning(f"live input forwarding failed for {session['node_key']}: {error}")
         async with live_session_lock:
             if (
                 live_session is session and session["viewer_ws"] is websocket and session["viewer_ws_gen"] == viewer_gen
@@ -6515,12 +6661,27 @@ def create_app() -> FastAPI:
     async def artifact_error(_request: Request, error: ArtifactError) -> JSONResponse:
         return JSONResponse(status_code=error.status, content={"detail": error.detail})
 
+    @application.exception_handler(LoginVaultError)
+    async def login_vault_error(_request: Request, error: LoginVaultError) -> JSONResponse:
+        return JSONResponse(status_code=error.status, content={"detail": {"code": error.code, "message": str(error)}})
+
+    @application.exception_handler(RequestValidationError)
+    async def validation_error(_request: Request, error: RequestValidationError) -> JSONResponse:
+        # Model-level errors can retain the entire nested request as input.
+        safe = [{key: item[key] for key in ("type", "loc", "msg")} for item in error.errors()]
+        return JSONResponse(status_code=422, content={"detail": safe})
+
     application.include_router(router)
     application.include_router(make_ops_router(lambda: ops_runtime, lambda: core_registry, _require_auth,
                                                config_guard_action_recorded=_record_config_guard_action,
                                                metrics=lambda: task_center.metrics,
-                                               script_trace_store=lambda: script_trace_store))
+                                               script_trace_store=lambda: script_trace_store,
+                                               on_vault_changed=_broadcast_boot_relogin_hint))
     application.include_router(make_artifact_download_router(lambda: ops_runtime, lambda: core_registry))
+    application.include_router(make_boot_relogin_router(
+        lambda: ops_runtime, lambda: core_registry, lambda **kw: _record_event(**kw), _finish_boot_relogin_abort,
+        on_vault_changed=_broadcast_boot_relogin_hint,
+    ))
     application.include_router(make_proxy_router(
         lambda: config, lambda: core_registry, _record_event, revocations=proxy_receiver_revocations,
         binding_summary=lambda core_id: proxy_bindings.summary(core_id),

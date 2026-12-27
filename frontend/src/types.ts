@@ -1140,7 +1140,8 @@ export type NodeInfo = {
   node_id: number;
   node_key: string;
   index: number;
-  status: boolean;
+  /** 后端 /nodes 主字段为 state，status 为兼容可选字段；判断运行中请统一使用 isNodeRunningForDisplay */
+  status?: boolean;
   state: "idle" | "starting" | "running" | "screenshotting" | "rebooting" | "stopping" | "cooldown" | "disabled" | "error" | string;
   health: "healthy" | "warning" | "critical" | "idle" | string;
   current_action: string | null;
@@ -1219,7 +1220,7 @@ export type LiveStreamStats = {
 
 type LiveInputFrameSize = { frame_width?: number; frame_height?: number };
 
-export type LiveInputKey = "back" | "home" | "app_switch";
+export type LiveInputKey = "back" | "home" | "app_switch" | "enter" | "del" | "tab";
 export type LiveInputAppTarget = "game" | "executor" | "proxy";
 export type LiveInputScriptCommand = "stop" | "start" | "start_ui";
 
@@ -1227,6 +1228,7 @@ export type LiveInputCommand =
   | ({ action: "tap"; x: number; y: number } & LiveInputFrameSize)
   | ({ action: "swipe"; x1: number; y1: number; x2: number; y2: number; duration_ms: number } & LiveInputFrameSize)
   | { action: "key"; key: LiveInputKey }
+  | { action: "text"; text: string }
   | { action: "switch_app"; target: LiveInputAppTarget }
   | { action: "script"; command: LiveInputScriptCommand };
 
@@ -1243,6 +1245,7 @@ export type LivePreviewStatus = {
   lease_expires_at: string;
   transport?: "ws" | "poll" | string;
   input_supported?: boolean;
+  input_text_supported?: boolean;
   codec?: "h264" | "jpeg" | string;
   codec_mime?: string | null;
   capture_mode?: "raw" | "fallback_png" | "h264" | string | null;

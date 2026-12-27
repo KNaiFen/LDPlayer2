@@ -95,9 +95,21 @@ export function NotificationSettingsSection({
 
   return (
     <div className="settings-grid">
-      <SettingCard title="SMTP 配置">
+      <SettingCard
+        title="SMTP 配置"
+        action={(
+          <div className="config-card-actions">
+            {notifications.defaults.recipients.length > 0 && (
+              <span className="mono config-card-action-meta">默认收件人 {notifications.defaults.recipients.length}</span>
+            )}
+            <button className="secondary-button" type="button" disabled={busy || testing} onClick={onSendTestEmail}>
+              <Send size={14} aria-hidden="true" />{testing ? "发送中" : "发送测试邮件"}
+            </button>
+          </div>
+        )}
+      >
         <div className="settings-form-grid three">
-          <label className="inline-check">
+          <label className="sequence-toggle">
             <input
               type="checkbox"
               checked={notifications.email.enabled}
@@ -105,7 +117,7 @@ export function NotificationSettingsSection({
                 email: { ...notifications.email, enabled: event.target.checked },
               })}
             />
-            启用邮件发送
+            <span>启用邮件发送</span>
           </label>
           <TextField
             label="SMTP Host"
@@ -158,14 +170,6 @@ export function NotificationSettingsSection({
             onChange={(value) => updateNotifications({ email: { ...notifications.email, timeout_seconds: value } })}
           />
         </div>
-        <div className="settings-toolbar">
-          <button className="secondary-button" type="button" disabled={busy || testing} onClick={onSendTestEmail}>
-            <Send size={16} />{testing ? "发送中" : "发送测试邮件"}
-          </button>
-          {notifications.defaults.recipients.length > 0 && (
-            <span className="mono">默认收件人 {notifications.defaults.recipients.length}</span>
-          )}
-        </div>
         {testError && <div className="form-error">{testError}</div>}
         {testNotice && <div className="form-success">{testNotice}</div>}
       </SettingCard>
@@ -198,12 +202,14 @@ export function NotificationSettingsSection({
         </div>
       </SettingCard>
 
-      <SettingCard title="告警规则">
-        <div className="settings-toolbar">
+      <SettingCard
+        title="告警规则"
+        action={(
           <button className="dark-button" type="button" onClick={addAlertPolicy}>
-            <Plus size={16} />新增告警规则
+            <Plus size={16} aria-hidden="true" />新增告警规则
           </button>
-        </div>
+        )}
+      >
         <div className="settings-grid compact">
           {alertPolicies.length > 0 ? alertPolicies.map(({ policy, index }) => (
             <AlertPolicyEditor
@@ -218,12 +224,14 @@ export function NotificationSettingsSection({
         </div>
       </SettingCard>
 
-      <SettingCard title="日报任务">
-        <div className="settings-toolbar">
+      <SettingCard
+        title="日报任务"
+        action={(
           <button className="dark-button" type="button" onClick={addReportPolicy}>
-            <Plus size={16} />新增日报任务
+            <Plus size={16} aria-hidden="true" />新增日报任务
           </button>
-        </div>
+        )}
+      >
         <div className="settings-grid compact">
           {reportPolicies.length > 0 ? reportPolicies.map(({ policy, index }) => (
             <ReportPolicyEditor
@@ -271,9 +279,9 @@ function AlertPolicyEditor({
       <div className="settings-form-grid three">
         <TextField label="规则 ID" value={policy.id} onChange={(value) => onChange({ ...policy, id: value.trim() })} />
         <TextField label="名称" value={policy.name} onChange={(value) => onChange({ ...policy, name: value })} />
-        <label className="inline-check">
+        <label className="sequence-toggle">
           <input type="checkbox" checked={policy.enabled} onChange={(event) => onChange({ ...policy, enabled: event.target.checked })} />
-          启用规则
+          <span>启用规则</span>
         </label>
         <label className="field-line compact-field">
           触发器
@@ -298,6 +306,13 @@ function AlertPolicyEditor({
           value={policy.cooldown_minutes}
           min={0}
           onChange={(value) => onChange({ ...policy, cooldown_minutes: value })}
+        />
+        <ScopeFields
+          scope={policy.scope}
+          cores={cores}
+          nodes={nodes}
+          allowNodeScope={nodeScoped}
+          onChange={(scope) => onChange({ ...policy, scope })}
         />
         {trigger.type !== "proxy_anomaly" && (
           <>
@@ -372,13 +387,6 @@ function AlertPolicyEditor({
           </div>
         </div>
       )}
-      <ScopeFields
-        scope={policy.scope}
-        cores={cores}
-        nodes={nodes}
-        allowNodeScope={nodeScoped}
-        onChange={(scope) => onChange({ ...policy, scope })}
-      />
       <PolicyRecipientsField recipients={policy.recipients} onChange={(recipients) => onChange({ ...policy, recipients })} />
     </article>
   );
@@ -409,9 +417,9 @@ function ReportPolicyEditor({
       <div className="settings-form-grid three">
         <TextField label="规则 ID" value={policy.id} onChange={(value) => onChange({ ...policy, id: value.trim() })} />
         <TextField label="名称" value={policy.name} onChange={(value) => onChange({ ...policy, name: value })} />
-        <label className="inline-check">
+        <label className="sequence-toggle">
           <input type="checkbox" checked={policy.enabled} onChange={(event) => onChange({ ...policy, enabled: event.target.checked })} />
-          启用日报
+          <span>启用日报</span>
         </label>
         <label className="field-line compact-field">
           作用域
@@ -467,7 +475,7 @@ function ScopeFields({
   const selectableNodes = nodes.length > 0 ? nodes : [];
 
   return (
-    <div className="settings-form-grid three">
+    <>
       <label className="field-line compact-field">
         核心
         <select
@@ -498,7 +506,7 @@ function ScopeFields({
           </select>
         </label>
       )}
-    </div>
+    </>
   );
 }
 

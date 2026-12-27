@@ -4,8 +4,13 @@ from hashlib import md5, sha256
 import io
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
+from unittest.mock import AsyncMock, patch
 import zipfile
+
+from fastapi import HTTPException
 
 from ldplayer2_core.guest_maintenance import GuestMaintenance
 from ldplayer2_core.script_config import (
@@ -80,20 +85,34 @@ class ScriptConfigSchemaTests(unittest.TestCase):
         self.assertEqual(restored["sdnrui"], "0")
         self.assertEqual(restored["dsqdxsui"], "8")
 
-        # Partial merge: only touch sdnrui, keep xmzr=4 and dsqdxsui=8 intact.
+        original = [{"id": "xmzr", "value": "4", "legacy_meta": [1, False]},
+                    {"id": "oldTab", "value": {"old_fields": [2, True]}},
+                    {"id": "dsqdxsui", "value": 8}]
+        base_values, _ = saved_dat_to_values(schema, json.dumps(original))
         partial_bytes, merged_partial, count_partial = serialize_saved_dat(
             schema["controls"],
             {"sdnrui": "1", "xmzr": "0"},
-            base_values=restored,
+            base_values=base_values,
             merge_ids=["sdnrui"],
         )
         self.assertEqual(count_partial, 1)
         self.assertEqual(merged_partial["sdnrui"], "1")
         self.assertEqual(merged_partial["xmzr"], "4")
         self.assertEqual(merged_partial["dsqdxsui"], "8")
+        self.assertEqual(json.loads(partial_bytes), [*original, {"id": "sdnrui", "value": 1}])
         restored2, _ = saved_dat_to_values(schema, partial_bytes)
         self.assertEqual(restored2["xmzr"], "4")
         self.assertEqual(restored2["sdnrui"], "1")
+
+        # Updating an existing entry preserves extra legacy keys on that entry.
+        updated_existing_bytes, _, _ = serialize_saved_dat(
+            schema["controls"],
+            {"xmzr": "2"},
+            base_values=base_values,
+            merge_ids=["xmzr"],
+        )
+        updated_entries = json.loads(updated_existing_bytes)
+        self.assertEqual(updated_entries[0], {"id": "xmzr", "value": 2, "legacy_meta": [1, False]})
 
     def test_standalone_html_is_offline_self_contained_and_prompt_free(self):
         schema = resolve_script_ui_schema()
@@ -113,6 +132,34 @@ class ScriptConfigSchemaTests(unittest.TestCase):
 
 
 class GuestScriptConfigAdbTests(unittest.IsolatedAsyncioTestCase):
+    async def test_config_push_never_writes_a_corrupt_save_and_initializes_a_missing_save(self):
+        from ldplayer2_core.operation_records import GateBudget
+        from ldplayer2_core.ops_executor import OpsExecutor
+
+        controls = [{"id": "known", "type": "Edit", "default_value": "0", "options": []}]
+        with TemporaryDirectory() as tmp:
+            runtime = SimpleNamespace(launch=AsyncMock(), list2=AsyncMock(return_value={1: SimpleNamespace(android_started=True)}))
+            executor = OpsExecutor("Core_1", Path(tmp), None, runtime=runtime)
+            executor.disks.record_boot = lambda _node: None
+            gate = SimpleNamespace(mark_launch=lambda _node: None, budget=GateBudget())
+            executor._gates["fake"] = gate, SimpleNamespace(adb="adb")
+            entry = {"target": 1, "cancel_requested": False}
+            params = {"controls": controls, "values": {"known": "new"}, "config_file": "save_test.dat",
+                      "mode": "merge", "merge_ids": ["known"]}
+            with patch("ldplayer2_core.ops_executor.GuestMaintenance", autospec=True) as guest_cls:
+                guest = guest_cls.return_value
+                guest.shell.return_value = "1"
+                for raw in ("", "{oops", "{}", "[]", '[{"id":"known","value":null}]'):
+                    with self.subTest(raw=raw):
+                        guest.read_script_config.return_value = {"exists": True, "raw_text": raw}
+                        with self.assertRaisesRegex(ScriptConfigError, "无法局部合并"):
+                            await executor._executor_config_push(entry, params, gate)
+                guest.write_script_config.assert_not_awaited()
+                guest.read_script_config.return_value = {"exists": False, "raw_text": ""}
+                guest.write_script_config.return_value = {"ok": True}
+                self.assertTrue((await executor._executor_config_push(entry, params, gate))["ok"])
+                self.assertEqual(json.loads(guest.write_script_config.await_args.args[1]), [{"id": "known", "value": "new"}])
+
     async def test_read_and_write_script_config_derives_md5_and_verifies_sha256(self):
         script_path = "/data/user/0/com.xxexecutor.app/files/scripts/super_evo.xsp"
         expected_md5 = md5(script_path.encode("utf-8")).hexdigest()
@@ -233,6 +280,30 @@ class ScriptConfigOpsAndApiTests(unittest.TestCase):
             self.assertIn("attachment; filename=", html_resp.headers["content-disposition"])
             self.assertIn("save_超进化物语.dat", html_resp.text)
 
+    def test_read_node_script_config_reports_missing_and_unparseable_saves_separately(self):
+        from backend import api
+        from tests.helpers import auth_headers
+
+        with seeded_backend_client(preset="smoke", multi_core=False, runtime_state="paused") as client:
+            headers = auth_headers(client)
+            registry = api.core_registry
+            core_id = registry.config.cores[0].id
+            conn = SimpleNamespace(capabilities={"script_config": True})
+            path = f"/ops/cores/{core_id}/nodes/1/script-config"
+            with (patch.object(api, "ops_runtime", SimpleNamespace(jobs=api.proxy_bindings.ops)),
+                  patch.dict(registry.connections, {core_id: conn}),
+                  patch.object(registry, "is_current_connection", return_value=True),
+                  patch.object(registry, "request", new_callable=AsyncMock) as request):
+                for exists, raw, parse_ok in ((False, "", True), (True, "", False), (True, "[]", False),
+                                              (True, '[{"id":"xmzr","value":[]}]', False),
+                                              (True, '[{"id":"xmzr","value":2}]', True)):
+                    with self.subTest(raw=raw, exists=exists):
+                        request.return_value = {"ok": True, "exists": exists, "raw_text": raw}
+                        reply = client.get(path, headers=headers)
+                        self.assertEqual(reply.status_code, 200, reply.text)
+                        self.assertIs(reply.json()["parse_ok"], parse_ok)
+                        self.assertIs(bool(reply.json()["warnings"]), not parse_ok)
+
 
 class ExecutorConfigPushDispatchTests(unittest.IsolatedAsyncioTestCase):
     async def test_ops_begin_forwards_controls_and_executor_package_for_config_push(self):
@@ -257,12 +328,14 @@ class ExecutorConfigPushDispatchTests(unittest.IsolatedAsyncioTestCase):
                     boot_flow=SimpleNamespace(executor_package="com.xxexecutor.app"),
                 ),
             )
-            conn = SimpleNamespace(core_id="Core_1", generation=1, capabilities={"ops_v1": True})
+            second_cfg = SimpleNamespace(id="Core_2", ops=SimpleNamespace(boot_flow=SimpleNamespace(executor_package=" com.example.other ")))
+            connections = {core_id: SimpleNamespace(core_id=core_id, generation=1, capabilities={"ops_v1": True})
+                           for core_id in ("Core_1", "Core_2")}
             registry = SimpleNamespace(
-                config=SimpleNamespace(cores=[core_cfg]),
-                connections={"Core_1": conn},
+                config=SimpleNamespace(cores=[core_cfg, second_cfg]),
+                connections=connections,
                 request=AsyncMock(side_effect=fake_request),
-                is_current_connection=lambda c: c is conn,
+                is_current_connection=lambda c: connections[c.core_id] is c,
             )
             admission = SimpleNamespace(
                 changed=SimpleNamespace(set=lambda: None),
@@ -275,20 +348,33 @@ class ExecutorConfigPushDispatchTests(unittest.IsolatedAsyncioTestCase):
                 check_maintenance_admission=lambda: None,
             )
             service = OpsService(store, registry, task_center, lambda **kw: None)
+            targets = {"Core_1": ["Core_1:7"], "Core_2": ["Core_2:7"]}
+            base_params = {"values": {"xmzr": "2"}, "mode": "replace", "concurrency": 1}
+            for mismatch in ({"ui_sha256": "0" * 64}, {"script_ui": {"ui_sha256": "0" * 64}}):
+                with self.subTest(mismatch=mismatch), self.assertRaises(HTTPException) as rejected:
+                    service.enqueue("executor_config_push", targets, {**base_params, **mismatch})
+                self.assertEqual(rejected.exception.status_code, 409)
+                self.assertIn("与所选物料不一致", rejected.exception.detail)
+            self.assertFalse(store.list(kind="executor_config_push")["items"])
+            digest = resolve_script_ui_schema(service.artifacts)["ui_sha256"]
             enqueued = service.enqueue(
                 "executor_config_push",
-                {"Core_1": ["Core_1:7"]},
-                {"values": {"xmzr": "2"}, "mode": "replace", "concurrency": 1},
+                targets,
+                {**base_params, "ui_sha256": digest, "script_ui": {"ui_sha256": digest}},
             )
-            job = store.get(enqueued["jobs"][0]["id"])
-            item = job["items"][0]
-            item_with_meta = {**item, "kind": job["kind"], "mode": job["mode"], "params": job["params"]}
-            await service._begin(conn, [item_with_meta], {item["id"]: 1})
-            self.assertEqual(len(sent), 1)
-            params = sent[0]["payload"]["params"]
-            self.assertEqual(params["executor_package"], "com.xxexecutor.app")
-            self.assertEqual(len(params["controls"]), 94)
-            self.assertEqual(params["values"], {"xmzr": "2"})
+            for queued in enqueued["jobs"]:
+                job = store.get(queued["id"])
+                item = job["items"][0]
+                item_with_meta = {**item, "kind": job["kind"], "mode": job["mode"], "params": job["params"]}
+                await service._begin(connections[job["core_id"]], [item_with_meta], {item["id"]: 1})
+            self.assertEqual(len(sent), 2)
+            self.assertEqual({row["core_id"]: row["payload"]["params"]["executor_package"] for row in sent},
+                             {"Core_1": "com.xxexecutor.app", "Core_2": "com.example.other"})
+            for row in sent:
+                params = row["payload"]["params"]
+                self.assertEqual(len(params["controls"]), 94)
+                self.assertEqual(params["values"], {"xmzr": "2"})
+                self.assertEqual(params["ui_sha256"], digest)
 
 
 if __name__ == "__main__":

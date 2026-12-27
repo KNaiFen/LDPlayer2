@@ -17,6 +17,19 @@ export function formatSessionVerifyError(error: unknown): string {
   return `${message}，本地登录态已保留。`;
 }
 
+export function formatLoginError(error: unknown): string {
+  if (isHttpStatusError(error, 401)) {
+    return "账号或密码不正确";
+  }
+  if (typeof error === "object" && error !== null && (error as { name?: unknown }).name === "TimeoutError") {
+    return "登录请求超时，请检查网络连接或后端服务状态。";
+  }
+  if (isHttpStatusError(error, 502) || isHttpStatusError(error, 503) || isHttpStatusError(error, 504)) {
+    return "后端服务暂不可用，请稍后重试。";
+  }
+  return formatHttpErrorMessage(error, "登录失败，请检查网络连接或稍后重试");
+}
+
 export function getStoredAuthToken(): string {
   return localStorage.getItem(AUTH_KEY) ?? localStorage.getItem(LEGACY_AUTH_KEY) ?? "";
 }

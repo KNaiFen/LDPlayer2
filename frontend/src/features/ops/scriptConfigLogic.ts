@@ -118,6 +118,84 @@ export const SCRIPT_TASK_SLOT_IDS: readonly string[] = [
 const TASK_SLOT_SET = new Set<string>(SCRIPT_TASK_SLOT_IDS);
 export const SCRIPT_PRESETS_STORAGE_KEY = "ldplayer2.script_config.presets.v1";
 
+export const MAX_LOCAL_SCRIPT_PRESETS = 20;
+
+export type ScriptProfileContentKind = "script" | "account_only";
+
+export type ScriptProfileImportSummary = {
+  format: "bundle" | "profile" | "dat_array" | "plain_map";
+  total_rows: number;
+  with_script_count: number;
+  account_only_count: number;
+  ignored_empty_count: number;
+  schema_mismatch: boolean;
+  matched_fields: number;
+  dropped_fields: number;
+  defaulted_fields: number;
+  dropped_keys: string[];
+};
+
+export type SaveLocalScriptPresetsResult = {
+  ok: boolean;
+  presets: ScriptConfigPreset[];
+  evictedNames: string[];
+  error: string | null;
+};
+
+export type ScriptSchemaDiffSummary = {
+  added: number;
+  removed: number;
+  optionsChanged: number;
+  unchanged: number;
+  changed: boolean;
+};
+
+export function parseStrictBoolean(value: unknown, fallback = false): boolean {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "number") {
+    if (value === 1) return true;
+    if (value === 0) return false;
+    return fallback;
+  }
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === "true" || normalized === "1" || normalized === "yes" || normalized === "on") {
+      return true;
+    }
+    if (normalized === "false" || normalized === "0" || normalized === "no" || normalized === "off" || normalized === "") {
+      return false;
+    }
+  }
+  return fallback;
+}
+
+export function parseStrictOptionIndex(raw: string, optionCount: number): number | null {
+  const trimmed = raw.trim();
+  if (!/^-?\d+$/.test(trimmed)) return null;
+  const idx = Number(trimmed);
+  if (!Number.isSafeInteger(idx) || idx < 0 || idx >= optionCount) return null;
+  return idx;
+}
+
+export function parseCheckBoxGroupSelection(raw: string, optionCount: number): number[] {
+  if (!raw.trim() || optionCount <= 0) return [];
+  return Array.from(new Set(
+    raw.split("@")
+      .map((part) => parseStrictOptionIndex(part, optionCount))
+      .filter((idx): idx is number => idx !== null),
+  )).sort((a, b) => a - b);
+}
+
+export function toggleCheckBoxGroupOption(raw: string, optionIndex: number, optionCount: number): string {
+  if (!Number.isInteger(optionIndex) || optionIndex < 0 || optionIndex >= optionCount) {
+    return parseCheckBoxGroupSelection(raw, optionCount).join("@");
+  }
+  const current = new Set(parseCheckBoxGroupSelection(raw, optionCount));
+  if (current.has(optionIndex)) current.delete(optionIndex);
+  else current.add(optionIndex);
+  return Array.from(current).sort((a, b) => a - b).join("@");
+}
+
 export function isTaskSlotControl(control: ScriptUiControl): boolean {
   return TASK_SLOT_SET.has(control.id);
 }
@@ -215,27 +293,106 @@ export function normalizeValuesForSchema(
       : control.default_value;
     const text = raw === null || raw === undefined ? control.default_value : String(raw);
     if (control.type === "ComboBox") {
-      const idx = Number.parseInt(text.trim(), 10);
-      normalized[control.id] = Number.isInteger(idx) && idx >= 0 && idx < control.options.length
-        ? String(idx)
-        : control.default_value;
+      const idx = parseStrictOptionIndex(text, control.options.length);
+      if (idx !== null) {
+        normalized[control.id] = String(idx);
+      } else {
+        const defIdx = parseStrictOptionIndex(String(control.default_value), control.options.length);
+        normalized[control.id] = defIdx !== null ? String(defIdx) : (control.options.length > 0 ? "0" : "");
+      }
     } else if (control.type === "RadioGroup") {
-      const idx = Number.parseInt(text.trim(), 10);
-      normalized[control.id] = Number.isInteger(idx) && idx >= 0 && idx < control.options.length
-        ? String(idx)
-        : control.default_value;
+      const idx = parseStrictOptionIndex(text, control.options.length);
+      if (idx !== null) {
+        normalized[control.id] = String(idx);
+      } else {
+        const defIdx = parseStrictOptionIndex(String(control.default_value), control.options.length);
+        normalized[control.id] = defIdx !== null ? String(defIdx) : "";
+      }
     } else if (control.type === "CheckBoxGroup") {
-      const unique = Array.from(new Set(
-        text.split("@")
-          .map((part) => Number.parseInt(part.trim(), 10))
-          .filter((idx) => Number.isInteger(idx) && idx >= 0 && idx < control.options.length),
-      )).sort((a, b) => a - b);
-      normalized[control.id] = unique.join("@");
+      normalized[control.id] = parseCheckBoxGroupSelection(text, control.options.length).join("@");
     } else {
       normalized[control.id] = text;
     }
   }
   return normalized;
+}
+
+export function partitionScriptPageControls(pageControls: readonly ScriptUiControl[]): {
+  taskControls: ScriptUiControl[];
+  isTaskPage: boolean;
+  formations: ScriptUiControl[];
+  reinforces: ScriptUiControl[];
+  spirits: ScriptUiControl[];
+  switchControls: ScriptUiControl[];
+  otherControls: ScriptUiControl[];
+} {
+  const taskControls = pageControls.filter(isTaskSlotControl);
+  const isTaskPage = taskControls.length >= 10;
+  const formations = isTaskPage ? [] : pageControls.filter(isFormationControl);
+  const reinforces = isTaskPage ? [] : pageControls.filter(isReinforcementControl);
+  const spirits = isTaskPage ? [] : pageControls.filter(isSpiritSlotControl);
+
+  const consumedIds = new Set<string>([
+    ...(isTaskPage ? taskControls.map((c) => c.id) : []),
+    ...formations.map((c) => c.id),
+    ...reinforces.map((c) => c.id),
+    ...spirits.map((c) => c.id),
+  ]);
+  const restControls = pageControls.filter((c) => !consumedIds.has(c.id));
+  const switchControls = restControls.filter((c) => resolveBinaryPositiveIndex(c.options) !== null);
+  const otherControls = restControls.filter((c) => resolveBinaryPositiveIndex(c.options) === null);
+  return {
+    taskControls,
+    isTaskPage,
+    formations,
+    reinforces,
+    spirits,
+    switchControls,
+    otherControls,
+  };
+}
+
+export function diffScriptSchemas(
+  prev: ScriptUiSchema | null,
+  next: ScriptUiSchema,
+): ScriptSchemaDiffSummary {
+  if (!prev) {
+    return {
+      added: next.controls.length,
+      removed: 0,
+      optionsChanged: 0,
+      unchanged: 0,
+      changed: false,
+    };
+  }
+  const prevById = new Map(prev.controls.map((c) => [c.id, c]));
+  const nextById = new Map(next.controls.map((c) => [c.id, c]));
+  let added = 0;
+  let removed = 0;
+  let optionsChanged = 0;
+  let unchanged = 0;
+  for (const [id, ctrl] of nextById) {
+    const old = prevById.get(id);
+    if (!old) {
+      added += 1;
+      continue;
+    }
+    const sameType = old.type === ctrl.type;
+    const sameOptions = old.options.length === ctrl.options.length
+      && old.options.every((opt, idx) => opt === ctrl.options[idx]);
+    if (sameType && sameOptions) unchanged += 1;
+    else optionsChanged += 1;
+  }
+  for (const id of prevById.keys()) {
+    if (!nextById.has(id)) removed += 1;
+  }
+  return {
+    added,
+    removed,
+    optionsChanged,
+    unchanged,
+    changed: added > 0 || removed > 0 || optionsChanged > 0 || prev.ui_sha256 !== next.ui_sha256,
+  };
 }
 
 export function createScriptProfile(
@@ -285,10 +442,19 @@ export function buildScriptProfileBundle(
   };
 }
 
+function isUsableUiValue(value: unknown): boolean {
+  return value !== null && value !== undefined && typeof value !== "object";
+}
+
 export function parseImportedProfileBundle(
   rawText: string,
   schema: ScriptUiSchema,
-): { profiles: ScriptProfileEntry[]; warnings: string[] } {
+): {
+  profiles: ScriptProfileEntry[];
+  rowKinds: ScriptProfileContentKind[];
+  warnings: string[];
+  summary: ScriptProfileImportSummary;
+} {
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawText);
@@ -296,35 +462,67 @@ export function parseImportedProfileBundle(
     throw new Error("文件内容不是合法的 JSON");
   }
   const warnings: string[] = [];
+  const knownIds = new Set(schema.controls.map((c) => c.id));
+  let format: ScriptProfileImportSummary["format"] = "bundle";
+  let schemaMismatch = false;
+  let totalRawRows = 0;
   let rawRows: Array<Record<string, unknown>> = [];
 
+  const matchedKeys = new Set<string>();
+  const droppedKeys = new Set<string>();
+  const defaultedKeys = new Set<string>();
+
   if (Array.isArray(parsed)) {
-    // Direct save_*.dat array format: [{"id":"...","value":...}]
+    format = "dat_array";
+    totalRawRows = 1;
     const entries: Record<string, unknown> = {};
+    let recognizedCount = 0;
     for (const item of parsed) {
-      if (item && typeof item === "object" && typeof (item as { id?: unknown }).id === "string") {
-        entries[(item as { id: string }).id] = (item as { value?: unknown }).value;
+      if (item && typeof item === "object" && !Array.isArray(item)) {
+        const id = (item as { id?: unknown }).id;
+        const val = (item as { value?: unknown }).value;
+        if (typeof id === "string" && id.trim() && isUsableUiValue(val)) {
+          const cleanId = id.trim();
+          entries[cleanId] = val;
+          recognizedCount += 1;
+          if (knownIds.has(cleanId)) matchedKeys.add(cleanId);
+          else droppedKeys.add(cleanId);
+        }
       }
     }
-    if (Object.keys(entries).length === 0) {
+    if (recognizedCount === 0) {
       throw new Error("未在 JSON 数组中识别到有效配置条目");
+    }
+    if (matchedKeys.size === 0) {
+      throw new Error("JSON 数组中全部为未知字段，与当前脚本 Schema 无匹配项，已拒绝导入");
     }
     rawRows = [{ node_name: "导入配置", script_ui: entries }];
   } else if (parsed && typeof parsed === "object") {
     const obj = parsed as Record<string, unknown>;
-    const scriptMeta = obj.script as Record<string, unknown> | undefined;
+    const scriptMeta = obj.script && typeof obj.script === "object" && !Array.isArray(obj.script)
+      ? (obj.script as Record<string, unknown>)
+      : undefined;
     if (scriptMeta && typeof scriptMeta.ui_sha256 === "string" && scriptMeta.ui_sha256 !== schema.ui_sha256) {
-      warnings.push("导入文件来自不同版本的脚本 Schema，已自动对齐可用字段并保留默认值");
+      schemaMismatch = true;
     }
     if (Array.isArray(obj.profiles)) {
-      rawRows = obj.profiles.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"));
-    } else if (obj.script_ui && typeof obj.script_ui === "object") {
+      format = "bundle";
+      totalRawRows = obj.profiles.length;
+      if (totalRawRows === 0) {
+        throw new Error("导入文件中的 profiles 列表为空");
+      }
+      rawRows = obj.profiles.filter(
+        (item): item is Record<string, unknown> => Boolean(item && typeof item === "object" && !Array.isArray(item)),
+      );
+    } else if (obj.script_ui && typeof obj.script_ui === "object" && !Array.isArray(obj.script_ui)) {
+      format = "profile";
+      totalRawRows = 1;
       rawRows = [obj];
     } else {
-      // Plain key -> value map
-      const knownIds = new Set(schema.controls.map((c) => c.id));
-      const matchedKeys = Object.keys(obj).filter((k) => knownIds.has(k));
-      if (matchedKeys.length > 0) {
+      format = "plain_map";
+      totalRawRows = 1;
+      const objMatched = Object.keys(obj).filter((k) => knownIds.has(k) && isUsableUiValue(obj[k]));
+      if (objMatched.length > 0) {
         rawRows = [{ node_name: "导入配置", script_ui: obj }];
       }
     }
@@ -334,27 +532,102 @@ export function parseImportedProfileBundle(
     throw new Error("未识别到 profiles、script_ui 或 save_*.dat 配置内容");
   }
 
-  const profiles = rawRows.map((row, idx) => {
-    const account = row.account && typeof row.account === "object"
+  const profiles: ScriptProfileEntry[] = [];
+  const rowKinds: ScriptProfileContentKind[] = [];
+  let withScriptCount = 0;
+  let accountOnlyCount = 0;
+  let ignoredEmptyCount = Math.max(0, totalRawRows - rawRows.length);
+
+  rawRows.forEach((row, idx) => {
+    const account = row.account && typeof row.account === "object" && !Array.isArray(row.account)
       ? (row.account as Record<string, unknown>)
       : {};
-    const uiMap = row.script_ui && typeof row.script_ui === "object"
+    const username = typeof account.username === "string" ? account.username.trim() : "";
+    const password = typeof account.password === "string" ? account.password : "";
+    const hasAccount = Boolean(username || password);
+
+    const uiMap = row.script_ui && typeof row.script_ui === "object" && !Array.isArray(row.script_ui)
       ? (row.script_ui as Record<string, unknown>)
       : {};
-    return createScriptProfile(schema, idx + 1, {
+    const rowMatchedKeys: string[] = [];
+    for (const [key, value] of Object.entries(uiMap)) {
+      if (!isUsableUiValue(value)) continue;
+      if (knownIds.has(key)) {
+        rowMatchedKeys.push(key);
+        matchedKeys.add(key);
+      } else {
+        droppedKeys.add(key);
+      }
+    }
+    const hasValidScript = rowMatchedKeys.length > 0;
+
+    if (!hasValidScript && !hasAccount) {
+      ignoredEmptyCount += 1;
+      return;
+    }
+
+    if (hasValidScript) {
+      withScriptCount += 1;
+      const rowMatchedSet = new Set(rowMatchedKeys);
+      for (const control of schema.controls) {
+        if (!rowMatchedSet.has(control.id)) {
+          defaultedKeys.add(control.id);
+        }
+      }
+      rowKinds.push("script");
+    } else {
+      accountOnlyCount += 1;
+      rowKinds.push("account_only");
+    }
+
+    profiles.push(createScriptProfile(schema, profiles.length + 1, {
       id: `imported_${Date.now()}_${idx}`,
-      node_name: String(row.node_name ?? row.label ?? `节点 ${idx + 1}`),
+      node_name: String(row.node_name ?? row.label ?? `节点 ${profiles.length + 1}`),
       plan_id: typeof row.plan_id === "string" ? row.plan_id : "",
-      automation_enabled: Boolean(row.automation_enabled),
+      automation_enabled: parseStrictBoolean(row.automation_enabled, false),
       account: {
-        username: typeof account.username === "string" ? account.username : "",
-        password: typeof account.password === "string" ? account.password : "",
+        username,
+        password,
       },
       script_ui: normalizeValuesForSchema(schema, uiMap),
-    });
+    }));
   });
 
-  return { profiles, warnings };
+  if (profiles.length === 0) {
+    if (droppedKeys.size > 0) {
+      throw new Error(`导入记录仅含未知字段（丢弃 ${droppedKeys.size} 项），无有效脚本配置或账号信息，已拒绝导入`);
+    }
+    throw new Error("导入记录为空（无有效脚本配置或账号信息），已拒绝导入");
+  }
+
+  const droppedList = Array.from(droppedKeys);
+  const summary: ScriptProfileImportSummary = {
+    format,
+    total_rows: totalRawRows,
+    with_script_count: withScriptCount,
+    account_only_count: accountOnlyCount,
+    ignored_empty_count: ignoredEmptyCount,
+    schema_mismatch: schemaMismatch,
+    matched_fields: matchedKeys.size,
+    dropped_fields: droppedList.length,
+    defaulted_fields: defaultedKeys.size,
+    dropped_keys: droppedList,
+  };
+
+  if (ignoredEmptyCount > 0) {
+    warnings.push(`已跳过 ${ignoredEmptyCount} 条无有效内容的空记录`);
+  }
+  if (accountOnlyCount > 0) {
+    warnings.push(`其中 ${accountOnlyCount} 条仅含账号信息（脚本参数已按默认值补全）`);
+  }
+  if (schemaMismatch || droppedList.length > 0 || (withScriptCount > 0 && defaultedKeys.size > 0)) {
+    const prefix = schemaMismatch ? "导入文件来自不同版本的脚本 Schema；" : "";
+    warnings.push(
+      `${prefix}字段对齐：匹配 ${summary.matched_fields} 项 / 丢弃未知 ${summary.dropped_fields} 项 / 补默认 ${summary.defaulted_fields} 项`,
+    );
+  }
+
+  return { profiles, rowKinds, warnings, summary };
 }
 
 export function loadLocalScriptPresets(storage?: Pick<Storage, "getItem"> | null): ScriptConfigPreset[] {
@@ -362,11 +635,13 @@ export function loadLocalScriptPresets(storage?: Pick<Storage, "getItem"> | null
     const target = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
     const raw = JSON.parse(target?.getItem(SCRIPT_PRESETS_STORAGE_KEY) || "[]");
     if (!Array.isArray(raw)) return [];
-    return raw.filter(
-      (item): item is ScriptConfigPreset => Boolean(
-        item && typeof item === "object" && typeof item.name === "string" && item.values && typeof item.values === "object",
-      ),
-    );
+    return raw
+      .filter(
+        (item): item is ScriptConfigPreset => Boolean(
+          item && typeof item === "object" && typeof item.name === "string" && item.values && typeof item.values === "object",
+        ),
+      )
+      .slice(0, MAX_LOCAL_SCRIPT_PRESETS);
   } catch {
     return [];
   }
@@ -375,13 +650,57 @@ export function loadLocalScriptPresets(storage?: Pick<Storage, "getItem"> | null
 export function saveLocalScriptPresets(
   presets: readonly ScriptConfigPreset[],
   storage?: Pick<Storage, "setItem"> | null,
-): void {
+): SaveLocalScriptPresetsResult {
+  const kept = presets.slice(0, MAX_LOCAL_SCRIPT_PRESETS);
+  const evictedNames = presets.slice(MAX_LOCAL_SCRIPT_PRESETS).map((item) => item.name);
   try {
     const target = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
-    target?.setItem(SCRIPT_PRESETS_STORAGE_KEY, JSON.stringify(presets.slice(0, 20)));
-  } catch {
-    // Ignore storage failures in restricted contexts.
+    if (!target) {
+      return {
+        ok: false,
+        presets: [],
+        evictedNames: [],
+        error: "当前环境不支持本地存储（localStorage 不可用）",
+      };
+    }
+    target.setItem(SCRIPT_PRESETS_STORAGE_KEY, JSON.stringify(kept));
+    return {
+      ok: true,
+      presets: kept,
+      evictedNames,
+      error: null,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      presets: [],
+      evictedNames: [],
+      error: err instanceof Error && err.message ? err.message : "写入浏览器本地存储失败（可能空间已满）",
+    };
   }
+}
+
+export function resolveCloneSourceNodeId<T extends { node_id: number; config_exists?: boolean | null; status?: string | null }>(
+  items: readonly T[],
+  preferredNodeId: number | null = null,
+): number | null {
+  const cloneable = items.filter((item) => item.config_exists !== false && item.status !== "missing");
+  if (cloneable.length === 0) return null;
+  if (preferredNodeId !== null && cloneable.some((item) => item.node_id === preferredNodeId)) {
+    return preferredNodeId;
+  }
+  if (cloneable.some((item) => item.node_id === 0)) {
+    return 0;
+  }
+  return cloneable[0].node_id;
+}
+
+export function resolveEffectiveVmCloneAutoRelogin(params: {
+  saveToVaultEnabled: boolean;
+  canVaultAutoRelogin: boolean;
+  vaultAutoReloginEnabled: boolean;
+}): boolean {
+  return Boolean(params.saveToVaultEnabled && params.canVaultAutoRelogin && params.vaultAutoReloginEnabled);
 }
 
 export function buildVmCloneBatchPayload(params: {
@@ -426,13 +745,20 @@ export function buildVmCloneBatchPayload(params: {
   };
 }
 
+const PULLABLE_ACTIVE_STATES = new Set(["starting", "running", "screenshotting", "rebooting", "stopping"]);
+
 export type PullableNodeSummary = {
   core_id?: string | null;
   node_id?: number | null;
   index: number;
   name?: string | null;
   status?: boolean | null;
+  state?: string | null;
 };
+
+export function isPullableNodeRunning(node: Pick<PullableNodeSummary, "status" | "state">): boolean {
+  return node.status === true || (typeof node.state === "string" && PULLABLE_ACTIVE_STATES.has(node.state));
+}
 
 export function formatPullNodeKey(node: Pick<PullableNodeSummary, "core_id" | "node_id" | "index">): string {
   return `${node.core_id ?? "default"}:${node.node_id ?? node.index}`;
@@ -444,7 +770,7 @@ export function partitionNodesForConfigPull<T extends PullableNodeSummary>(
   const running: T[] = [];
   const stopped: T[] = [];
   for (const node of nodes) {
-    if (node.status) running.push(node);
+    if (isPullableNodeRunning(node)) running.push(node);
     else stopped.push(node);
   }
   const first = running[0] ?? stopped[0] ?? null;
@@ -506,6 +832,13 @@ export function resolveNodeConfigPullResult(
       ok: false,
       tone: "warning",
       message: `${nodeLabel} 客机存档不可用（${detail}），已保留当前方案未覆盖`,
+    };
+  }
+  if (response.schema?.ui_sha256 && schema.ui_sha256 && response.schema.ui_sha256 !== schema.ui_sha256) {
+    return {
+      ok: false,
+      tone: "warning",
+      message: `${nodeLabel} 返回的脚本 Schema 版本（${response.schema.ui_sha256.slice(0, 8)}）与当前编辑版本（${schema.ui_sha256.slice(0, 8)}）不一致，已保留当前方案未覆盖`,
     };
   }
   const normalized = normalizeValuesForSchema(schema, response.values);

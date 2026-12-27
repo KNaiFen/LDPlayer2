@@ -46,6 +46,7 @@ export function NodesPage({
   privacyMode,
   cardPreviewPaused,
   cardPreviewIntervalSeconds,
+  loadError = "",
   onQuery,
   onSortModeChange,
   onStatusFilterChange,
@@ -66,6 +67,7 @@ export function NodesPage({
   privacyMode: boolean;
   cardPreviewPaused: boolean;
   cardPreviewIntervalSeconds: number;
+  loadError?: string;
   onQuery: (value: string) => void;
   onSortModeChange: (value: NodeSortMode) => void;
   onStatusFilterChange?: (value: NodeStatusFilter) => void;
@@ -402,7 +404,26 @@ export function NodesPage({
         )
       ) : (
         <div className="empty-panel nodes-empty">
-          {hasFilter ? "没有匹配的节点" : EMPTY_STATUS_MESSAGES[statusFilter]}
+          <span>
+            {hasFilter
+              ? "没有匹配的节点"
+              : loadError && nodes.length === 0
+                ? `节点列表加载失败：${loadError}`
+                : EMPTY_STATUS_MESSAGES[statusFilter]}
+          </span>
+          {(hasFilter || statusFilter !== "all") && (
+            <button
+              className="secondary-button"
+              type="button"
+              onClick={() => {
+                onQuery("");
+                onProxyFilterChange("all");
+                onStatusFilterChange?.("all");
+              }}
+            >
+              清空筛选
+            </button>
+          )}
         </div>
       )}
     </div>

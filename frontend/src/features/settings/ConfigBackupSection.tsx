@@ -9,9 +9,11 @@ export function ConfigBackupSection({
   backups,
   totalCount,
   hasMore,
+  loading = false,
   loadingMore,
   backupError,
   busy,
+  onRetry,
   onLoadMore,
   onDiff,
   onRequestRestore,
@@ -19,9 +21,11 @@ export function ConfigBackupSection({
   backups: ConfigBackup[];
   totalCount: number;
   hasMore: boolean;
+  loading?: boolean;
   loadingMore: boolean;
   backupError: string;
   busy: boolean;
+  onRetry?: () => void;
   onLoadMore: () => void;
   onDiff: (backup: ConfigBackup) => void;
   onRequestRestore: (backup: ConfigBackup) => void;
@@ -30,43 +34,59 @@ export function ConfigBackupSection({
   const visibleBackups = expanded ? backups : backups.slice(0, 5);
   return (
     <section className="config-backup-panel">
-      <div className="section-heading compact">
-        <div>
-          <h2>配置备份</h2>
-        </div>
-      </div>
-      {backupError && <div className="backup-error">{backupError}</div>}
-      <div className="backup-list">
-        {visibleBackups.map((backup) => (
-          <div className="backup-row" key={backup.id}>
-            <div>
-              <strong>{formatDateTime(backup.created_at)}</strong>
-              <span>{backup.reason} · {backup.changed_fields.length} 项变化</span>
-            </div>
-            <div className="button-row">
-              <button className="secondary-button" type="button" disabled={busy} onClick={() => onDiff(backup)}>
-                差异
-              </button>
-              <button className="secondary-button danger" type="button" disabled={busy} onClick={() => onRequestRestore(backup)}>
-                回滚
-              </button>
-            </div>
+      <div className="config-backup-inner">
+        <div className="section-heading compact">
+          <div>
+            <h2>配置备份</h2>
           </div>
-        ))}
-        {backups.length === 0 && <div className="empty-inline">暂无配置备份</div>}
-      </div>
-      {(backups.length > 5 || hasMore) && (
-        <div className="button-row backup-list-actions">
-          <button className="secondary-button" type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
-            {expanded ? "收起" : `展开全部已加载（当前 ${visibleBackups.length} / 已加载 ${backups.length} 条）`}
-          </button>
-          {expanded && hasMore && (
-            <button className="secondary-button" type="button" disabled={busy || loadingMore} onClick={onLoadMore}>
-              {loadingMore ? "加载中…" : `加载更多备份（已加载 ${backups.length} / 共 ${totalCount} 条）`}
-            </button>
-          )}
         </div>
-      )}
+        {backupError && (
+          <div className="backup-error" role="alert">
+            <span>{backupError}</span>
+            {onRetry && (
+              <button className="secondary-button backup-retry-btn" type="button" disabled={busy || loading} onClick={onRetry}>
+                重试
+              </button>
+            )}
+          </div>
+        )}
+        {loading && backups.length === 0 ? (
+          <div className="empty-inline">加载配置备份…</div>
+        ) : backups.length === 0 ? (
+          !backupError && <div className="empty-inline">暂无配置备份</div>
+        ) : (
+          <div className="backup-list">
+            {visibleBackups.map((backup) => (
+              <div className="backup-row" key={backup.id}>
+                <div>
+                  <strong>{formatDateTime(backup.created_at)}</strong>
+                  <span>{backup.reason} · {backup.changed_fields.length} 项变化</span>
+                </div>
+                <div className="button-row">
+                  <button className="secondary-button" type="button" disabled={busy} onClick={() => onDiff(backup)}>
+                    差异
+                  </button>
+                  <button className="secondary-button danger" type="button" disabled={busy} onClick={() => onRequestRestore(backup)}>
+                    回滚
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+        {(backups.length > 5 || hasMore) && (
+          <div className="button-row backup-list-actions">
+            <button className="secondary-button" type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+              {expanded ? "收起" : `展开全部已加载（当前 ${visibleBackups.length} / 已加载 ${backups.length} 条）`}
+            </button>
+            {expanded && hasMore && (
+              <button className="secondary-button" type="button" disabled={busy || loadingMore} onClick={onLoadMore}>
+                {loadingMore ? "加载中…" : `加载更多备份（已加载 ${backups.length} / 共 ${totalCount} 条）`}
+              </button>
+            )}
+          </div>
+        )}
+      </div>
     </section>
   );
 }
@@ -107,7 +127,7 @@ export function SettingsDiffModal({
 }) {
   const entries = formatSettingsDiffEntries(diff.changes);
   return (
-    <ModalShell className="small settings-diff-modal" onClose={onClose}>
+    <ModalShell className="settings-diff-modal" onClose={onClose}>
       <div className="modal-header">
         <div>
           <h2>配置变更摘要</h2>

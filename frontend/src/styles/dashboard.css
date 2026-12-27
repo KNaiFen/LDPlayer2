@@ -12,8 +12,10 @@
 .dashboard-operations-notice {
   display: flex;
   align-items: center;
-  gap: 9px;
-  padding: 10px 28px;
+  justify-content: space-between;
+  gap: 10px 16px;
+  flex-wrap: wrap;
+  padding: 10px var(--page-px);
   border-bottom: 1px solid var(--warning-border);
   background: var(--warning-bg);
   color: var(--warning-text);
@@ -21,9 +23,31 @@
   font-weight: 500;
 }
 
+.dashboard-operations-notice.is-error {
+  border-bottom-color: var(--error-border);
+  background: var(--error-bg);
+  color: var(--error-text);
+}
+
+.dashboard-notice-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.dashboard-notice-copy > svg {
+  flex-shrink: 0;
+}
+
+.dashboard-notice-copy > span {
+  overflow-wrap: anywhere;
+}
+
 /* 1. Top Command Strip */
 .command-strip {
-  padding: 16px 28px;
+  padding: 16px var(--page-px);
   border-bottom: 1px solid var(--line);
   display: flex;
   flex-wrap: wrap;
@@ -52,7 +76,8 @@
   flex-shrink: 0;
 }
 
-.command-status.stopped {
+.command-status.stopped,
+.command-status.unknown {
   color: var(--muted);
 }
 
@@ -93,8 +118,8 @@
   min-width: 0;
   padding: 22px 28px;
   border-right: 1px solid var(--line);
-  display: grid;
-  align-content: start;
+  display: flex;
+  flex-direction: column;
   gap: 8px;
 }
 
@@ -122,22 +147,26 @@
 }
 
 .kpi-value.critical {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .kpi-value.warning {
-  color: var(--yellow);
+  color: var(--warning-text);
+}
+
+.kpi-value.unknown {
+  color: var(--muted);
 }
 
 .kpi-inline-count {
   font-size: 12px;
   font-weight: 700;
-  color: var(--accent);
+  color: var(--accent-text);
   letter-spacing: 0.04em;
 }
 
 .kpi-value.warning .kpi-inline-count {
-  color: var(--yellow);
+  color: var(--warning-text);
 }
 
 .kpi-inline-unit {
@@ -148,6 +177,7 @@
 }
 
 .kpi-sub {
+  margin-top: auto;
   color: var(--muted);
   font-size: 11.5px;
   line-height: 1.4;
@@ -1026,12 +1056,12 @@
 }
 
 .anomaly-row.critical .anomaly-reason {
-  color: var(--accent);
+  color: var(--accent-text);
   font-weight: 700;
 }
 
 .anomaly-row.warning .anomaly-reason {
-  color: var(--yellow);
+  color: var(--warning-text);
   font-weight: 600;
 }
 
@@ -1039,10 +1069,18 @@
   padding: 16px 0 4px;
   display: flex;
   align-items: center;
-  gap: 8px;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
   color: var(--muted);
   font-size: 13px;
   font-weight: 500;
+}
+
+.anomaly-empty-lead {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
 }
 
 /* Stuck Preview Section */
@@ -1128,7 +1166,7 @@
 }
 
 .pulse-worker-status.critical {
-  color: var(--accent);
+  color: var(--accent-text);
   border-color: var(--blue-border);
 }
 
@@ -1155,6 +1193,10 @@
   display: grid;
   gap: 0;
   border-top: 1px solid var(--line);
+}
+
+.pulse-events-list > .section-empty-caption {
+  padding: 16px 0 4px;
 }
 
 .pulse-event-item {
@@ -1208,20 +1250,27 @@
 .dashboard-page .modal .stuck-preview-range-tabs,
 .dashboard-page .modal .stuck-preview-range-tabs button,
 .dashboard-page .modal .stuck-preview-event-filter button,
-.dashboard-page .modal .stuck-preview-event-filter em,
-.dashboard-page .modal .stuck-preview-node-card,
-.dashboard-page .modal .stuck-preview-tile {
+.dashboard-page .modal .stuck-preview-event-filter em {
   border-radius: var(--radius-sm);
 }
 
 .dashboard-page .modal .stuck-preview-node-card {
-  background: var(--bg-secondary);
-  border: 1px solid var(--line);
+  padding: 14px 0 18px;
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
 }
 
-.dashboard-page .modal .stuck-preview-tile {
-  background: var(--panel-solid);
-  border: 1px solid var(--line);
+.dashboard-page .modal .stuck-preview-node-card:first-child {
+  padding-top: 4px;
+  border-top: 0;
+}
+
+.dashboard-page .modal .stuck-preview-node-list > .runtime-dashboard-empty {
+  min-height: 180px;
+  display: grid;
+  place-items: center;
 }
 
 .dashboard-page .modal .preview-health-row.warning {
@@ -1357,5 +1406,11 @@
 
   .burst-alert-stat {
     text-align: left;
+  }
+}
+
+@media (max-width: 480px) {
+  .command-controls {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }

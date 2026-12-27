@@ -1,20 +1,26 @@
-import React, { useCallback, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   ArrowLeft,
+  CornerDownLeft,
+  Delete,
+  Eye,
+  EyeOff,
   Gamepad2,
   Hand,
   Home,
+  Keyboard,
   Layers,
   Play,
   Radio,
   RefreshCw,
+  Send,
   Shield,
   Square,
   Terminal,
   X,
 } from "lucide-react";
-import type { LiveInputCommand, NodeInfo } from "../../types";
+import type { LiveInputCommand, LiveInputKey, NodeInfo } from "../../types";
 import { formatDateTime } from "../../utils";
 import { useLightboxCloseButton } from "../shared/useLightboxCloseButton";
 import {
@@ -31,10 +37,9 @@ import {
   type LiveInputAck,
   type LiveQualityPresetId,
 } from "./livePreviewLogic";
+import { useLiveDirectKeyboard } from "./useLiveDirectKeyboard";
 import { useLivePreviewSession } from "./useLivePreviewSession";
 import { nodeIdentity } from "./utils";
-
-const LIVE_INPUT_ACK_TIMEOUT_MS = 4000;
 
 export function LivePreviewLightbox({
   node,
@@ -45,10 +50,13 @@ export function LivePreviewLightbox({
   onClose: () => void;
   onActiveChange: (active: boolean) => void;
 }) {
-  const { dialog, closeButton } = useLightboxCloseButton(onClose);
   const [attempt, setAttempt] = useState(0);
   const [qualityPresetId, setQualityPresetId] = useState<LiveQualityPresetId>(() => loadLiveQualityPreset());
   const [interactiveIntent, setInteractiveIntent] = useState(false);
+  const [keyboardOpen, setKeyboardOpen] = useState(false);
+  const [directTypingEnabled, setDirectTypingEnabled] = useState(false);
+  const [textInput, setTextInput] = useState("");
+  const [maskText, setMaskText] = useState(false);
   const [inputFeedback, setInputFeedback] = useState<{ coords: string | null; error: string }>({
     coords: null,
     error: "",
@@ -56,13 +64,10 @@ export function LivePreviewLightbox({
   const [ripples, setRipples] = useState<Array<{ id: number; x: number; y: number }>>([]);
   const [dragTrail, setDragTrail] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
-  const inputSeqRef = useRef(0);
-  const interactiveEpochRef = useRef(0);
-  const latestInputFeedbackSeqRef = useRef(0);
-  const pendingInputsRef = useRef(new Map<number, { epoch: number; seq: number; timer: number }>());
   const rippleSeqRef = useRef(0);
   const rippleTimersRef = useRef<Set<number>>(new Set());
   const inputErrorTimerRef = useRef<number | null>(null);
+  const interceptKeyRef = useRef<(event: KeyboardEvent) => boolean>(() => false);
   const activePointerRef = useRef<{
     pointerId: number;
     startClientX: number;
@@ -75,6 +80,9 @@ export function LivePreviewLightbox({
     moved: boolean;
   } | null>(null);
   const activePreset = getLiveQualityPreset(qualityPresetId);
+  const { dialog, closeButton } = useLightboxCloseButton(onClose, {
+    interceptKey: (event) => interceptKeyRef.current(event),
+  });
 
   const clearTransientGesture = useCallback(() => {
     activePointerRef.current = null;
@@ -90,9 +98,6 @@ export function LivePreviewLightbox({
   }, []);
 
   const clearInputFeedback = useCallback(() => {
-    interactiveEpochRef.current += 1;
-    for (const { timer } of pendingInputsRef.current.values()) window.clearTimeout(timer);
-    pendingInputsRef.current.clear();
     if (inputErrorTimerRef.current !== null) {
       window.clearTimeout(inputErrorTimerRef.current);
       inputErrorTimerRef.current = null;
@@ -123,13 +128,6 @@ export function LivePreviewLightbox({
   }, []);
 
   const handleInputAck = useCallback((message: Partial<LiveInputAck>) => {
-    if (typeof message.id !== "number") return;
-    const pending = pendingInputsRef.current.get(message.id);
-    if (!pending || pending.epoch !== interactiveEpochRef.current) return;
-    window.clearTimeout(pending.timer);
-    pendingInputsRef.current.delete(message.id);
-    if (pending.seq < latestInputFeedbackSeqRef.current) return;
-    latestInputFeedbackSeqRef.current = pending.seq;
     if (message.ok) {
       if (inputErrorTimerRef.current !== null) {
         window.clearTimeout(inputErrorTimerRef.current);
@@ -156,8 +154,10 @@ export function LivePreviewLightbox({
     frameError,
     canvasRef,
     videoRef,
-    activeWsRef,
     readyFrameRef,
+    sendLiveCommand,
+    sendLiveKey,
+    sendLiveText,
   } = useLivePreviewSession({
     node,
     preset: activePreset,
@@ -165,7 +165,10 @@ export function LivePreviewLightbox({
     onActiveChange,
     controlCallbacks: {
       onInputAck: handleInputAck,
-      clearInteractiveIntent: () => setInteractiveIntent(false),
+      clearInteractiveIntent: () => {
+        setInteractiveIntent(false);
+        setDirectTypingEnabled(false);
+      },
       clearInputFeedback,
       clearTransientGesture,
       clearAllRipples,
@@ -180,37 +183,76 @@ export function LivePreviewLightbox({
   }
 
   const inputSupported = transportMode === "ws" && status?.input_supported === true;
+  const inputTextSupported = inputSupported && status?.input_text_supported === true;
   const canToggleInteractive = interactiveIntent || (phase === "active" && hasFrame && inputSupported);
   const canInteract = interactiveIntent && phase === "active" && hasFrame && inputSupported;
+  const canSendText = canInteract && inputTextSupported;
+
+  useEffect(() => {
+    if (!canSendText && directTypingEnabled) {
+      setDirectTypingEnabled(false);
+    }
+  }, [canSendText, directTypingEnabled]);
+
+  useEffect(() => {
+    if (!interactiveIntent) {
+      setKeyboardOpen(false);
+      setDirectTypingEnabled(false);
+      setTextInput("");
+    }
+  }, [interactiveIntent]);
+
+  const directKeyboard = useLiveDirectKeyboard({
+    enabled: directTypingEnabled && canSendText,
+    onSendKey: sendLiveKey,
+    onSendText: sendLiveText,
+    onError: showInputError,
+  });
+  interceptKeyRef.current = directKeyboard.interceptModalKey;
 
   const sendLiveInput = useCallback((command: LiveInputCommand) => {
-    const socket = activeWsRef.current;
-    const frame = readyFrameRef.current;
-    if (!canInteract || !frame || !socket || socket.readyState !== WebSocket.OPEN) {
+    if (!canInteract) return;
+    const result = sendLiveCommand(command);
+    if (!result.ok && result.error) {
+      showInputError(result.error);
+    }
+  }, [canInteract, sendLiveCommand, showInputError]);
+
+  const triggerLiveKey = useCallback((key: LiveInputKey) => {
+    if (!canInteract) return;
+    directKeyboard.flush();
+    const result = sendLiveKey(key);
+    if (!result.ok && result.error) {
+      showInputError(result.error);
+    }
+  }, [canInteract, directKeyboard, sendLiveKey, showInputError]);
+
+  function handleSubmitText(event: React.FormEvent) {
+    event.preventDefault();
+    if (!canSendText) return;
+    const payload = textInput;
+    // Clear input state immediately so text never lingers in component state.
+    setTextInput("");
+    if (!payload) {
+      showInputError("请输入至少 1 个 ASCII 字符");
       return;
     }
-    if (command.action === "tap" || command.action === "swipe") {
-      if (frame.width < 1 || frame.height < 1 || frame.width > 4096 || frame.height > 4096) return;
-      command = { ...command, frame_width: frame.width, frame_height: frame.height };
+    directKeyboard.flush();
+    const result = sendLiveText(payload);
+    if (!result.ok && result.error) {
+      showInputError(result.error);
     }
-    const seq = ++inputSeqRef.current;
-    const id = ((seq - 1) % 2_147_483_647) + 1;
-    const epoch = interactiveEpochRef.current;
-    try {
-      socket.send(JSON.stringify({ type: "input", id, ...command }));
-    } catch {
-      latestInputFeedbackSeqRef.current = seq;
-      showInputError("发送操控指令失败");
-      return;
+  }
+
+  function handleToggleDirectTyping() {
+    if (!canSendText) return;
+    const next = !directTypingEnabled;
+    if (!next) directKeyboard.flush();
+    setDirectTypingEnabled(next);
+    if (next) {
+      stageRef.current?.focus({ preventScroll: true });
     }
-    const timer = window.setTimeout(() => {
-      pendingInputsRef.current.delete(id);
-      if (epoch !== interactiveEpochRef.current || seq < latestInputFeedbackSeqRef.current) return;
-      latestInputFeedbackSeqRef.current = seq;
-      showInputError("操控结果未确认");
-    }, LIVE_INPUT_ACK_TIMEOUT_MS);
-    pendingInputsRef.current.set(id, { epoch, seq, timer });
-  }, [activeWsRef, canInteract, readyFrameRef, showInputError]);
+  }
 
   const mapPointerEvent = useCallback((event: React.PointerEvent<HTMLDivElement>, clampToBounds: boolean) => {
     const stageEl = stageRef.current;
@@ -235,6 +277,9 @@ export function LivePreviewLightbox({
     const mapped = mapPointerEvent(event, false);
     if (!mapped) return;
     event.preventDefault();
+    if (directTypingEnabled && canSendText) {
+      stageRef.current?.focus({ preventScroll: true });
+    }
     try {
       event.currentTarget.setPointerCapture(event.pointerId);
     } catch {
@@ -311,7 +356,12 @@ export function LivePreviewLightbox({
   function handleToggleInteractive() {
     if (!canToggleInteractive) return;
     clearTransientGesture();
-    if (interactiveIntent) clearInputFeedback();
+    if (interactiveIntent) {
+      clearInputFeedback();
+      setKeyboardOpen(false);
+      setDirectTypingEnabled(false);
+      setTextInput("");
+    }
     setInteractiveIntent(!interactiveIntent);
   }
 
@@ -352,7 +402,7 @@ export function LivePreviewLightbox({
     <div className="history-lightbox-backdrop" onMouseDown={onClose}>
       <section
         ref={dialog}
-        className={`history-lightbox live-preview-lightbox${interactiveIntent ? " has-controls" : ""}`}
+        className={`history-lightbox live-preview-lightbox${interactiveIntent ? " has-controls" : ""}${interactiveIntent && keyboardOpen ? " has-keyboard" : ""}`}
         role="dialog"
         aria-modal="true"
         tabIndex={-1}
@@ -396,7 +446,8 @@ export function LivePreviewLightbox({
         </div>
         <div
           ref={stageRef}
-          className={`history-lightbox-stage live-preview-stage ${canInteract ? "is-interactive" : ""}`.trim()}
+          tabIndex={-1}
+          className={`history-lightbox-stage live-preview-stage ${canInteract ? "is-interactive" : ""} ${directTypingEnabled && canSendText ? "is-direct-typing" : ""}`.trim()}
           onPointerDown={handleStagePointerDown}
           onPointerMove={handleStagePointerMove}
           onPointerUp={handleStagePointerUp}
@@ -449,7 +500,7 @@ export function LivePreviewLightbox({
         {interactiveIntent && (
           <div className="live-control-bar" role="toolbar" aria-label="模拟器快捷操控">
             <div className="live-control-status">
-              <span className={`live-control-dot ${canInteract ? "ready" : "waiting"}`} aria-hidden="true" />
+              <span className={`sq ${canInteract ? "orange" : "gray"}`} aria-hidden="true" />
               <span className="live-control-label">{canInteract ? "操控中" : "等待画面"}</span>
               {inputFeedback.coords && (
                 <span className="live-control-coords mono tabular-nums">{inputFeedback.coords}</span>
@@ -541,7 +592,112 @@ export function LivePreviewLightbox({
                 <Play size={12} aria-hidden="true" />
                 <span>启脚本</span>
               </button>
+              <span className="live-control-divider" aria-hidden="true" />
+              <button
+                type="button"
+                className={`live-control-key ${keyboardOpen ? "is-active" : ""}`.trim()}
+                aria-expanded={keyboardOpen}
+                aria-pressed={keyboardOpen}
+                disabled={!canInteract}
+                title={inputTextSupported ? "展开键盘输入与编辑键" : "当前 Core 版本暂不支持键盘文本输入"}
+                onClick={() => setKeyboardOpen((open) => {
+                  const next = !open;
+                  if (!next) setDirectTypingEnabled(false);
+                  return next;
+                })}
+              >
+                <Keyboard size={13} aria-hidden="true" />
+                <span>键盘</span>
+              </button>
             </div>
+          </div>
+        )}
+        {interactiveIntent && keyboardOpen && (
+          <div className="live-keyboard-bar" role="region" aria-label="直播键盘输入">
+            <form className="live-keyboard-form" onSubmit={handleSubmitText}>
+              <div className="live-keyboard-input-wrap">
+                <input
+                  type={maskText ? "password" : "text"}
+                  className="live-keyboard-input mono"
+                  value={textInput}
+                  disabled={!canSendText}
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="off"
+                  spellCheck={false}
+                  placeholder={inputTextSupported ? "输入可打印 ASCII 文本…" : "当前 Core 暂不支持文本输入"}
+                  aria-label="发送至安卓焦点输入框的 ASCII 文本"
+                  onChange={(event) => setTextInput(event.target.value)}
+                />
+                <button
+                  type="button"
+                  className="live-keyboard-mask-btn"
+                  disabled={!canSendText}
+                  title={maskText ? "显示输入内容" : "掩码隐藏输入内容"}
+                  aria-label={maskText ? "显示输入内容" : "掩码隐藏输入内容"}
+                  aria-pressed={maskText}
+                  onClick={() => setMaskText((prev) => !prev)}
+                >
+                  {maskText ? <EyeOff size={13} aria-hidden="true" /> : <Eye size={13} aria-hidden="true" />}
+                </button>
+              </div>
+              <button
+                type="submit"
+                className="live-control-key live-keyboard-send"
+                disabled={!canSendText}
+                title={inputTextSupported ? "发送文本到手机焦点框并清空" : "当前 Core 版本暂不支持键盘文本输入"}
+              >
+                <Send size={12} aria-hidden="true" />
+                <span>发送</span>
+              </button>
+            </form>
+            <div className="live-keyboard-actions">
+              <button
+                type="button"
+                className="live-control-key"
+                disabled={!canSendText}
+                title={inputTextSupported ? "发送回车键 (Enter)" : "当前 Core 版本暂不支持扩展编辑键"}
+                onClick={() => triggerLiveKey("enter")}
+              >
+                <CornerDownLeft size={12} aria-hidden="true" />
+                <span>回车</span>
+              </button>
+              <button
+                type="button"
+                className="live-control-key"
+                disabled={!canSendText}
+                title={inputTextSupported ? "发送退格键 (Backspace)" : "当前 Core 版本暂不支持扩展编辑键"}
+                onClick={() => triggerLiveKey("del")}
+              >
+                <Delete size={12} aria-hidden="true" />
+                <span>退格</span>
+              </button>
+              <button
+                type="button"
+                className="live-control-key"
+                disabled={!canSendText}
+                title={inputTextSupported ? "发送 Tab 键" : "当前 Core 版本暂不支持扩展编辑键"}
+                onClick={() => triggerLiveKey("tab")}
+              >
+                <span>Tab</span>
+              </button>
+              <span className="live-control-divider" aria-hidden="true" />
+              <button
+                type="button"
+                className={`live-control-key ${directTypingEnabled ? "is-active" : ""}`.trim()}
+                aria-pressed={directTypingEnabled}
+                disabled={!canSendText}
+                title={inputTextSupported ? "开启后直接敲键盘即可打进手机焦点框（Esc=返回）" : "当前 Core 版本暂不支持键盘文本输入"}
+                onClick={handleToggleDirectTyping}
+              >
+                <span>键盘直输</span>
+              </button>
+            </div>
+            {!inputTextSupported ? (
+              <span className="live-keyboard-hint">当前 Core 版本暂不支持键盘文本输入</span>
+            ) : directTypingEnabled ? (
+              <span className="live-keyboard-hint is-live">直输已开启 · Esc=返回 · Tab/Enter/退格直达</span>
+            ) : null}
           </div>
         )}
         <div className="live-preview-footer" aria-live="polite">

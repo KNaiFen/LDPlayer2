@@ -34,6 +34,9 @@ export function useConsoleData(page: Page, options: UseConsoleDataOptions = {}) 
   const { autoRefreshPaused = false, viewerPingPaused = false } = options;
   const [dashboard, setDashboard] = useState<DashboardStatus | null>(null);
   const [nodes, setNodes] = useState<NodeInfo[]>([]);
+  const [nodesLoaded, setNodesLoaded] = useState(false);
+  const [dashboardError, setDashboardError] = useState("");
+  const [nodesError, setNodesError] = useState("");
   const [schedulerPreview, setSchedulerPreview] = useState<SchedulerPreview | null>(null);
   const [previewHealth, setPreviewHealth] = useState<PreviewHealthResponse | null>(null);
   const [stuckPreviews, setStuckPreviews] = useState<StuckPreviewResponse | null>(null);
@@ -198,16 +201,46 @@ export function useConsoleData(page: Page, options: UseConsoleDataOptions = {}) 
         fetchNodes(signal),
       ]);
       if (signal.aborted) return;
-      if (dashboardResult.status === "rejected") throw dashboardResult.reason;
-      if (nodesResult.status === "rejected") throw nodesResult.reason;
-      const dashboardData = dashboardResult.value;
-      setDashboard(dashboardData);
-      setPollIntervalSeconds(normalizeConsolePollIntervalSeconds(dashboardData.poll_interval_seconds));
-      setNodes(nodesResult.value.nodes);
-      setError("");
-      setLastSyncedAt(new Date());
-      setConsecutiveFailures(0);
-      await refreshAuxiliaryForPage(currentPage, signal);
+
+      const coreErrors: string[] = [];
+      let dashboardSucceeded = false;
+      let nodesSucceeded = false;
+
+      if (dashboardResult.status === "fulfilled") {
+        dashboardSucceeded = true;
+        const dashboardData = dashboardResult.value;
+        setDashboard(dashboardData);
+        setPollIntervalSeconds(normalizeConsolePollIntervalSeconds(dashboardData.poll_interval_seconds));
+        setDashboardError("");
+      } else if (!isAbortError(dashboardResult.reason)) {
+        const message = dashboardResult.reason instanceof Error ? dashboardResult.reason.message : "总览状态加载失败";
+        setDashboardError(message);
+        coreErrors.push(message);
+      }
+
+      if (nodesResult.status === "fulfilled") {
+        nodesSucceeded = true;
+        setNodes(nodesResult.value.nodes);
+        setNodesLoaded(true);
+        setNodesError("");
+      } else if (!isAbortError(nodesResult.reason)) {
+        const message = nodesResult.reason instanceof Error ? nodesResult.reason.message : "节点列表加载失败";
+        setNodesError(message);
+        coreErrors.push(message);
+      }
+
+      if (coreErrors.length > 0) {
+        setConsecutiveFailures((count) => count + 1);
+        setError(coreErrors.join("；"));
+      } else if (dashboardSucceeded && nodesSucceeded) {
+        setError("");
+        setLastSyncedAt(new Date());
+        setConsecutiveFailures(0);
+      }
+
+      if (dashboardSucceeded || nodesSucceeded) {
+        await refreshAuxiliaryForPage(currentPage, signal);
+      }
     } catch (err) {
       if (!signal.aborted) {
         setConsecutiveFailures((count) => count + 1);
@@ -332,6 +365,9 @@ export function useConsoleData(page: Page, options: UseConsoleDataOptions = {}) 
   return {
     dashboard,
     nodes,
+    nodesLoaded,
+    dashboardError,
+    nodesError,
     schedulerPreview,
     previewHealth,
     stuckPreviews,
@@ -346,6 +382,7 @@ export function useConsoleData(page: Page, options: UseConsoleDataOptions = {}) 
     refreshing,
     lastSyncedAt,
     consecutiveFailures,
+    pollIntervalSeconds,
     setError,
     refresh,
     changeRuntimeMetricsRange,

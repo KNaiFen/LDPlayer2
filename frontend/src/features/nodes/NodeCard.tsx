@@ -60,7 +60,7 @@ export const NodeCard = React.memo(function NodeCard({
     runStartedAt,
   });
   const planLabel = formatPlan(node);
-  const compactPlanLabel = compactRunPlanText(node.current_plan, node.current_action ?? "未运行");
+  const compactPlanLabel = compactRunPlanText(node.current_plan, node.current_action ?? (activeNode ? "手动运行" : "—"));
   const primaryReason = node.attention_reasons[0] ?? (activeNode ? "当前运行中" : "暂无异常");
   const stalePreviewAgeLabel = imageOk && imageUrl && (!activeNode || (canShowPersistentPreview && imageSource === "persistent"))
     ? stalePreviewAgeText(previewHealth)
@@ -281,6 +281,9 @@ export const NodeCard = React.memo(function NodeCard({
   }
 
   const ribbonText = formatNodeCardRibbonText(activeNode, node.attention_level);
+  const showPreviewHealthBadge = Boolean(
+    previewHealth && (activeNode || previewHealth.state !== "not_running"),
+  );
 
   return (
     <article
@@ -397,17 +400,28 @@ export const NodeCard = React.memo(function NodeCard({
           </div>
         )}
         {privacyMode && imageOk && imageUrl && <div className="privacy-preview-mask" aria-hidden="true" />}
-        <div className={`attention-ribbon ${node.attention_level} ${activeNode ? "is-running" : "is-stopped"}`}>{ribbonText}</div>
-        {(previewHealth || stalePreviewAgeLabel) && (
-          <div className="preview-status-row">
-            {stalePreviewAgeLabel && (
-              <div className="preview-age-badge" aria-label={`预览截图已超过 1 小时，截图时间：${stalePreviewAgeLabel}`}>
-                {stalePreviewAgeLabel}
-              </div>
-            )}
-            {previewHealth && <div className={`preview-health-badge ${previewHealthTone(previewHealth.state)}`}>{previewHealthText(previewHealth.state)}</div>}
+        <div className="node-preview-hud-bottom">
+          <div
+            className={`attention-ribbon ${node.attention_level} ${activeNode ? "is-running" : "is-stopped"}`}
+            title={ribbonText}
+          >
+            <span>{ribbonText}</span>
           </div>
-        )}
+          {(showPreviewHealthBadge || stalePreviewAgeLabel) && (
+            <div className="preview-status-row">
+              {stalePreviewAgeLabel && (
+                <div className="preview-age-badge" aria-label={`预览截图已超过 1 小时，截图时间：${stalePreviewAgeLabel}`}>
+                  {stalePreviewAgeLabel}
+                </div>
+              )}
+              {showPreviewHealthBadge && previewHealth && (
+                <div className={`preview-health-badge ${previewHealthTone(previewHealth.state)}`}>
+                  {previewHealthText(previewHealth.state)}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
       </div>
       <div className="node-body">
         <div className="node-title">

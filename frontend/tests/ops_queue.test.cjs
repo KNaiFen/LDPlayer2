@@ -64,17 +64,41 @@ function makeItem(overrides = {}) {
 test("OPS_SUBTABS exposes all operational subtabs with zero placeholders", () => {
   const logic = loadTsModule("features/ops/logic.ts");
   const byId = Object.fromEntries(logic.OPS_SUBTABS.map((tab) => [tab.id, tab]));
-  assert.equal(logic.OPS_SUBTABS.length, 9);
+  assert.equal(logic.OPS_SUBTABS.length, 10);
+  assert.deepEqual(
+    logic.OPS_SUBTABS.slice(-3).map((tab) => tab.id),
+    ["vm_manager", "login_templates", "script_config"],
+  );
   assert.equal(byId.health.available, true);
   assert.equal(byId.jobs.available, true);
   assert.equal(byId.vm_manager.available, true);
   assert.equal(byId.vm_manager.label, "虚拟机管理");
+  assert.equal(byId.login_templates.available, true);
+  assert.equal(byId.login_templates.label, "登号模板");
   assert.equal(byId.script_config.available, true);
   assert.equal(byId.disk.available, true);
   assert.equal(byId.tuning.available, true);
   assert.equal(byId.config_guard.available, true);
   assert.equal(byId.memory.available, true);
   assert.equal(byId.artifacts.available, true);
+  assert.equal(logic.resolveOpsKindLabel("account_login"), "自动登号");
+  assert.equal(logic.resolveOpsPhaseLabel("waiting_manual"), "等待人工接管");
+  assert.equal(logic.resolveOpsPhaseLabel("step:2/6"), "执行步骤 2/6");
+  assert.equal(logic.resolveOpsWaitReasonLabel("manual_intervention_required"), "等待人工在直播窗接管处理");
+  assert.match(logic.resolveOpsErrorCodeLabel("template_not_executable"), /尚未配置/);
+  assert.match(logic.resolveOpsErrorCodeLabel("template_assets_payload_too_large"), /600 KB/);
+});
+
+test("TaskQueueTab passes memoized callbacks to LivePreviewLightbox to prevent poll reconnects", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const source = fs.readFileSync(
+    path.join(__dirname, "..", "src", "features", "ops", "TaskQueueTab.tsx"),
+    "utf8",
+  );
+  assert.match(source, /onActiveChange=\{handleManualLiveActiveChange\}/);
+  assert.match(source, /onClose=\{handleCloseManualLive\}/);
+  assert.doesNotMatch(source, /onActiveChange=\{\(\) => \{\}\}/);
 });
 
 test("dynamic slot telemetry formats 16+1, 12+4, 11+4, and untrusted sampling accurately", () => {

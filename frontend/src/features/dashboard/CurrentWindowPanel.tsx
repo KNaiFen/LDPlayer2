@@ -34,7 +34,7 @@ export function CurrentWindowPanel({
           <span className="section-kicker mono">ACTIVE WINDOWS</span>
           <div className="section-title-row">
             <h2>当前运行窗口</h2>
-            <span className="section-count mono">{windowProgress.length}</span>
+            <span className="section-count mono">{dashboard ? windowProgress.length : "—"}</span>
           </div>
         </div>
         <SchedulerPreviewPanel preview={schedulerPreview} mode="summary" />
@@ -102,7 +102,9 @@ export function CurrentWindowPanel({
             </div>
           );
         }) : (
-          <div className="section-empty-inline">当前没有激活的运行窗口</div>
+          <div className="section-empty-inline">
+            {dashboard ? "当前没有激活的运行窗口" : "暂无法获取运行窗口状态"}
+          </div>
         )}
       </div>
 

@@ -1234,6 +1234,9 @@ class CoreConnection:
     last_error: str | None = None
     revoked_reason: str | None = None
     authenticated_token: str | None = field(default=None, repr=False)
+    is_secure_or_loopback: bool = True
+    boot_relogin_token: str | None = field(default=None, repr=False)
+    boot_relogin_plans: dict[int, Any] = field(default_factory=dict, repr=False)
     proxy_status: dict[str, Any] | None = None
     proxy_config_version: str | None = None
 

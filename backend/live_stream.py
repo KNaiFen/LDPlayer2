@@ -9,7 +9,7 @@ import re
 from typing import Any
 
 from ldplayer2_core.h264_fmp4 import LDMP_INIT, LDMP_KEYFRAME, parse_ldmp_packet
-from ldplayer2_core.live_capture import LIVE_INPUT_APP_TARGETS, LIVE_INPUT_SCRIPT_COMMANDS
+from ldplayer2_core.live_capture import LIVE_INPUT_APP_TARGETS, LIVE_INPUT_SCRIPT_COMMANDS, is_valid_live_input_text
 
 
 def build_live_session_status(
@@ -34,6 +34,7 @@ def build_live_session_status(
         "lease_expires_at": iso_or_none(current.get("lease_expires_at")),
         "transport": current.get("stream_mode", "poll"),
         "input_supported": bool(current.get("input_supported", False)),
+        "input_text_supported": bool(current.get("input_text_supported", False)),
         "codec": current.get("codec", "jpeg"),
         "codec_mime": current.get("codec_mime"),
         "capture_mode": current.get("capture_mode"),
@@ -64,7 +65,7 @@ def live_input_identity(payload: dict[str, Any]) -> dict[str, Any]:
     identity = {}
     if type(input_id := payload.get("id")) is int and 1 <= input_id <= 2_147_483_647:
         identity["id"] = input_id
-    if (action := payload.get("action")) in ("tap", "swipe", "key", "switch_app", "script"):
+    if (action := payload.get("action")) in ("tap", "swipe", "key", "switch_app", "script", "text"):
         identity["action"] = action
     return identity
 
@@ -77,6 +78,9 @@ def sanitize_live_input(
     if action == "key":
         key = payload.get("key")
         return {**identity, "key": key} if isinstance(key, str) and key in keycodes else None
+    if action == "text":
+        value = payload.get("text")
+        return {**identity, "text": value} if is_valid_live_input_text(value) else None
     if action == "switch_app":
         target = payload.get("target")
         return {**identity, "target": target} if isinstance(target, str) and target in LIVE_INPUT_APP_TARGETS else None
@@ -108,7 +112,14 @@ def sanitize_live_input_ack(
     if (action := identity.get("action")) is None or type(ok := payload.get("ok")) is not bool:
         return None
     ack = {**identity, "ok": ok}
-    if ok and action == "key":
+    if action == "text":
+        if not ok:
+            error = payload.get("error")
+            ack["error"] = error if error in (
+                "操作队列繁忙，请稍候", "键盘文本必须为 1–256 个可打印 ASCII 字符",
+                "当前连接不支持实时操控",
+            ) else "客机键盘文本输入失败"
+    elif ok and action == "key":
         if isinstance(key := payload.get("key"), str) and key in keycodes:
             ack["key"] = key
     elif ok and action == "switch_app":

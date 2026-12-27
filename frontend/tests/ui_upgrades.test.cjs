@@ -386,3 +386,68 @@ test("host resource monitor helpers handle presets, gap breaking, geometry, tick
   assert.equal(calls[0].url, "/ops/cores/win%2F01/resource-history?preset=12h&max_points=180");
   assert.equal(calls[0].init.headers.Authorization, "Bearer res-token");
 });
+
+test("node status filter, optional run-state grouping, and card ribbon helpers distinguish running vs stopped", () => {
+  const nodesLogic = loadTsModule("features/nodes/logic.ts");
+
+  const sampleNodes = [
+    { node_key: "Core_1:1", status: true, state: "running", attention_level: "critical", automation_enabled: true },
+    { node_key: "Core_1:2", status: false, state: "idle", attention_level: "critical", automation_enabled: true },
+    { node_key: "Core_1:3", status: true, state: "screenshotting", attention_level: "active", automation_enabled: true },
+    { node_key: "Core_1:4", status: false, state: "cooldown", attention_level: "warning", automation_enabled: true },
+    { node_key: "Core_1:5", status: false, state: "idle", attention_level: "idle", automation_enabled: false },
+  ];
+
+  assert.deepStrictEqual(nodesLogic.countNodesByRunState(sampleNodes), {
+    all: 5,
+    running: 2,
+    stopped: 3,
+    abnormal: 3,
+  });
+
+  assert.deepStrictEqual(
+    nodesLogic.filterNodesByStatus(sampleNodes, "all").map((n) => n.node_key),
+    ["Core_1:1", "Core_1:2", "Core_1:3", "Core_1:4", "Core_1:5"],
+  );
+  assert.deepStrictEqual(
+    nodesLogic.filterNodesByStatus(sampleNodes, "running").map((n) => n.node_key),
+    ["Core_1:1", "Core_1:3"],
+  );
+  assert.deepStrictEqual(
+    nodesLogic.filterNodesByStatus(sampleNodes, "stopped").map((n) => n.node_key),
+    ["Core_1:2", "Core_1:4", "Core_1:5"],
+  );
+  assert.deepStrictEqual(
+    nodesLogic.filterNodesByStatus(sampleNodes, "abnormal").map((n) => n.node_key),
+    ["Core_1:1", "Core_1:2", "Core_1:4"],
+  );
+
+  const partitioned = nodesLogic.partitionNodesByRunState(sampleNodes);
+  assert.deepStrictEqual(partitioned.running.map((n) => n.node_key), ["Core_1:1", "Core_1:3"]);
+  assert.deepStrictEqual(partitioned.stopped.map((n) => n.node_key), ["Core_1:2", "Core_1:4", "Core_1:5"]);
+
+  // Ribbon text keeps stopped state explicit even when rolling health is warning/critical.
+  assert.equal(nodesLogic.formatNodeCardRibbonText(true, "critical"), "重点处理");
+  assert.equal(nodesLogic.formatNodeCardRibbonText(true, "warning"), "需要留意");
+  assert.equal(nodesLogic.formatNodeCardRibbonText(true, "active"), "运行中");
+  assert.equal(nodesLogic.formatNodeCardRibbonText(false, "critical"), "未启动 · 重点处理");
+  assert.equal(nodesLogic.formatNodeCardRibbonText(false, "warning"), "未启动 · 需要留意");
+  assert.equal(nodesLogic.formatNodeCardRibbonText(false, "idle"), "未启动");
+
+  // Default grouping stays off; UI wires dimming classes, filter tabs, and optional sections.
+  const nodesPageSrc = readSrc("features/nodes/NodesPage.tsx");
+  assert.match(nodesPageSrc, /groupByStatus = false/);
+  assert.match(nodesPageSrc, /statusFilter = "all"/);
+  assert.match(nodesPageSrc, /nodes-status-tabs/);
+  assert.match(nodesPageSrc, /nodes-group-toggle/);
+
+  const nodeCardSrc = readSrc("features/nodes/NodeCard.tsx");
+  assert.match(nodeCardSrc, /activeNode \? "is-running" : "is-stopped"/);
+  assert.match(nodeCardSrc, /formatNodeCardRibbonText\(activeNode, node\.attention_level\)/);
+
+  const nodesCss = readSrc("styles/nodes.css");
+  assert.match(nodesCss, /\.node-card\.is-stopped \.node-preview img\s*\{[^}]*grayscale/);
+  assert.doesNotMatch(nodesCss, /\.node-preview::before/);
+  assert.match(nodesCss, /\.node-run-indicator\.is-running/);
+  assert.match(nodesCss, /\.node-run-indicator\.is-stopped/);
+});

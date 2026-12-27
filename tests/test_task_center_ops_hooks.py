@@ -579,3 +579,126 @@ class TaskCenterOpsHooksTests(unittest.IsolatedAsyncioTestCase):
         })
         await asyncio.wait_for(done.wait(), timeout=2.0)
         self.assertEqual(dispatched, [("default", 1, "boot_flow_failed", "timed out")])
+
+    async def test_intercepted_node_auto_reboot_yields_to_maintenance_instead_of_stalling(self) -> None:
+        sub_root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+        def fresh_center(tag: str):
+            base = make_config(str(sub_root / f"{tag}.sqlite"))
+            return self.center(replace(base, runtime=replace(base.runtime, max_auto_reboots_per_run=2)))
+
+        # 1. Core/script reboot signal on intercepted scheduler node yields immediately without consuming reboot budget.
+        center, commands = fresh_center("core_yield")
+        events: list[dict] = []
+        center.set_operational_event_recorder(lambda **ev: events.append(ev))
+        windows = center.get_active_windows()
+        center._set_active_windows(windows)
+        center.lifecycle_state = "running"
+        await center.launch(windows)
+        node = center.nodes["default:1"]
+        self.assertTrue(node.status)
+        center.admission.set_intercept(node.key)
+        center.admission.changed.clear()
+
+        self.assertFalse(
+            await center.handle_core_node_reboot_request(
+                "default", 1, "script_login_network_error", "登录页等待进入游戏按钮超时(15秒)",
+            )
+        )
+        self.assertFalse(node.status)
+        self.assertNotIn(("default", 1), commands.running)
+        self.assertEqual(center._core_auto_reboot_retries, {})
+        self.assertEqual(node.core_auto_reboot_count, 0)
+        self.assertIsNone(node.core_auto_reboot_backoff_until)
+        self.assertFalse(node.core_auto_reboot_fused)
+        self.assertEqual(node.core_auto_reboot_fuse_count, 0)
+        self.assertEqual(sum(1 for call in commands.calls if call == ("reboot", "default", 1)), 0)
+        self.assertEqual(sum(1 for call in commands.calls if call == ("quit", "default", 1)), 1)
+        self.assertTrue(center.admission.changed.is_set())
+        self.assertIsNone(center.actors[node.key].cooldown_until)
+        self.assertEqual(center.window_node_next_cycles[windows[0].key][node.key], 1)
+        self.assertIn(node.key, center.window_node_retry_positions[windows[0].key])
+        self.assertEqual(center.metrics.get_node_daily(node.key).timeout_count, 0)
+        self.assertEqual(center.metrics.list_recent_stability_events(since=self.now - timedelta(days=1), limit=20), [])
+        yield_ev = next(e for e in events if e["action"] == "scheduler_maintenance_yield_stop")
+        self.assertEqual(yield_ev["severity"], "info")
+        self.assertEqual(yield_ev["payload"]["trigger_source"], "core")
+        self.assertEqual(yield_ev["payload"]["trigger_reason"], "script_login_network_error")
+        await center._running_indexes_by_core()
+        self.assertEqual(center.admission.claim_node_online(), node.key)
+
+        # 2. Detection threshold_reboot (need_reboot=True) on intercepted node also yields cleanly.
+        center2, commands2 = fresh_center("detection_yield")
+        events2: list[dict] = []
+        center2.set_operational_event_recorder(lambda **ev: events2.append(ev))
+        windows2 = center2.get_active_windows()
+        center2._set_active_windows(windows2)
+        center2.lifecycle_state = "running"
+        await center2.launch(windows2)
+        node2 = center2.nodes["default:1"]
+        self.assertTrue(node2.status)
+        node2.need_reboot = True
+        node2.detection_reboot_trigger = ("threshold_reboot", "stable_unknown")
+        center2.admission.set_intercept(node2.key)
+        await center2.status_check(windows2)
+        self.assertFalse(node2.status)
+        self.assertFalse(node2.need_reboot)
+        self.assertIsNone(node2.detection_reboot_trigger)
+        self.assertEqual(sum(1 for call in commands2.calls if call == ("reboot", "default", 1)), 0)
+        self.assertEqual(sum(1 for call in commands2.calls if call == ("quit", "default", 1)), 1)
+        yield_ev2 = next(e for e in events2 if e["action"] == "scheduler_maintenance_yield_stop")
+        self.assertEqual(yield_ev2["payload"]["trigger_source"], "detection")
+        self.assertEqual(yield_ev2["payload"]["trigger_reason"], "threshold_reboot")
+        self.assertEqual(yield_ev2["payload"]["rule_id"], "stable_unknown")
+        await center2._running_indexes_by_core()
+        self.assertEqual(center2.admission.claim_node_online(), node2.key)
+
+        # 3. Host-exclusive soft drain also triggers maintenance yield on auto-reboot.
+        center3, commands3 = fresh_center("host_drain_yield")
+        windows3 = center3.get_active_windows()
+        center3._set_active_windows(windows3)
+        center3.lifecycle_state = "running"
+        await center3.launch(windows3)
+        self.assertTrue(center3.nodes["default:1"].status)
+        self.assertTrue(center3.admission.register_host_exclusive("default"))
+        node3 = center3.nodes["default:1"]
+        node3.need_reboot = True
+        await center3.status_check(windows3)
+        self.assertFalse(node3.status)
+        self.assertEqual(sum(1 for call in commands3.calls if call == ("quit", "default", 1)), 1)
+
+        # 4. Race fallback: intercept added while _reboot_node returns LaunchDeferred("maintenance").
+        center4, commands4 = fresh_center("race_yield")
+        windows4 = center4.get_active_windows()
+        center4._set_active_windows(windows4)
+        center4.lifecycle_state = "running"
+        await center4.launch(windows4)
+        node4 = center4.nodes["default:1"]
+        self.assertTrue(node4.status)
+
+        async def racing_reboot(*_args, **_kwargs):
+            center4.admission.set_intercept(node4.key)
+            return LaunchDeferred("maintenance")
+
+        with patch.object(center4, "_reboot_node", side_effect=racing_reboot):
+            self.assertFalse(
+                await center4.handle_core_node_reboot_request("default", 1, "boot_flow_failed", "race"),
+            )
+        self.assertFalse(node4.status)
+        self.assertEqual(node4.core_auto_reboot_count, 0)
+        self.assertEqual(center4._core_auto_reboot_retries, {})
+        self.assertEqual(sum(1 for call in commands4.calls if call == ("quit", "default", 1)), 1)
+
+        # 5. Manual launch node is not forcibly yielded by detection reboot while intercepted.
+        center5, commands5 = fresh_center("manual_preserved")
+        windows5 = center5.get_active_windows()
+        center5._set_active_windows(windows5)
+        center5.lifecycle_state = "running"
+        await center5.launch_node(1)
+        node5 = center5.nodes["default:1"]
+        self.assertTrue(node5.status)
+        node5.need_reboot = True
+        center5.admission.set_intercept(node5.key)
+        await center5.status_check(windows5)
+        self.assertTrue(node5.status)
+        self.assertEqual(sum(1 for call in commands5.calls if call == ("quit", "default", 1)), 0)

@@ -1806,42 +1806,69 @@ async def _maybe_resume_after_backend_auto_restart() -> None:
     auto_run_enabled = bool(config.console.task_center_auto_run_on_backend_startup)
     action: str | None = None
     wake_reason: str | None = None
+    intended_action: str | None = None
 
-    if auto_run_enabled:
-        if restored_status == "paused":
-            task_center._backend_startup_automation_consumed = True
-            _record_event(
-                category="task_center",
-                action="auto_run_preserved_paused_on_backend_startup",
-                message="task center remains paused by operator intent",
-                payload={
-                    "auto_run_enabled": True,
-                    "marker_present": marker is not None,
-                    "restored_snapshot_status": restored_status,
-                },
-            )
-            return
-        if restored_status == "running" and resume_available:
+    try:
+        if auto_run_enabled:
+            if restored_status == "paused":
+                task_center._backend_startup_automation_consumed = True
+                _record_event(
+                    category="task_center",
+                    action="auto_run_preserved_paused_on_backend_startup",
+                    message="task center remains paused by operator intent",
+                    payload={
+                        "auto_run_enabled": True,
+                        "marker_present": marker is not None,
+                        "restored_snapshot_status": restored_status,
+                    },
+                )
+                return
+            if restored_status == "running" and resume_available:
+                intended_action = "auto_resume_on_backend_startup"
+                changed = await task_center.resume()
+                if changed is False:
+                    task_center._backend_startup_automation_consumed = True
+                    return
+                action = intended_action
+                wake_reason = "backend_startup_auto_resume"
+            else:
+                intended_action = "auto_start_on_backend_startup"
+                changed = await task_center.start()
+                if changed is False:
+                    task_center._backend_startup_automation_consumed = True
+                    return
+                action = intended_action
+                wake_reason = "backend_startup_auto_start"
+        elif marker is not None and restored_status == "running" and resume_available:
+            intended_action = "auto_resume_after_backend_restart"
             changed = await task_center.resume()
             if changed is False:
                 task_center._backend_startup_automation_consumed = True
                 return
-            action = "auto_resume_on_backend_startup"
-            wake_reason = "backend_startup_auto_resume"
-        else:
-            changed = await task_center.start()
-            if changed is False:
-                task_center._backend_startup_automation_consumed = True
-                return
-            action = "auto_start_on_backend_startup"
-            wake_reason = "backend_startup_auto_start"
-    elif marker is not None and restored_status == "running" and resume_available:
-        changed = await task_center.resume()
-        if changed is False:
-            task_center._backend_startup_automation_consumed = True
-            return
-        action = "auto_resume_after_backend_restart"
-        wake_reason = "backend_auto_restart_resume"
+            action = intended_action
+            wake_reason = "backend_auto_restart_resume"
+    except MaintenanceConflict as error:
+        task_center._backend_startup_automation_consumed = True
+        log.warning(
+            "task center startup automation skipped due to active maintenance (intended_action={}): {}",
+            intended_action,
+            error,
+        )
+        _record_event(
+            category="task_center",
+            action="auto_run_skipped_due_to_maintenance",
+            severity="warning",
+            message=f"task center startup automation skipped due to active maintenance: {error}",
+            payload={
+                "auto_run_enabled": auto_run_enabled,
+                "marker_present": marker is not None,
+                "restored_snapshot_status": restored_status,
+                "intended_action": intended_action,
+                "error": str(error),
+            },
+        )
+        _invalidate_read_snapshot_cache()
+        return
 
     if action is None or wake_reason is None:
         task_center._backend_startup_automation_consumed = True

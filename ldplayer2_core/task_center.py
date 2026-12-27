@@ -536,6 +536,12 @@ class TaskCenter:
     def is_maintenance_target(self, node_key: str) -> bool:
         return self.admission.is_node_owned(node_key)
 
+    def _maintenance_awaiting_node_exit(self, node: EmulatorNode) -> bool:
+        return (
+            not self.is_maintenance_target(node.key)
+            and (self.admission.is_intercepted(node.key) or self.admission.host_is_draining(node.core_id))
+        )
+
     def require_no_maintenance(self, *, node_key: str | None = None, core_id: str | None = None) -> None:
         if self.admission.maintenance_conflicts(key=node_key, core_id=core_id):
             raise MaintenanceConflict("maintenance is active")
@@ -3528,6 +3534,7 @@ class TaskCenter:
         *,
         can_dispatch: Callable[[], bool] | None = None,
         decision_lock_held: bool = False,
+        extra_payload: dict[str, Any] | None = None,
     ) -> None:
         cycle = node.run_cycle
         window_progress_gen = self._window_progress_generation.get(target_window.key, 0) if target_window else None
@@ -3564,6 +3571,7 @@ class TaskCenter:
             can_dispatch=can_dispatch,
             decision_lock_held=decision_lock_held,
             settle_progress=settle_progress if eligible else None,
+            extra_payload=extra_payload,
         )
 
     def _confirm_node_quit(self, node: EmulatorNode, settle_progress: Callable[[], None] | None = None,
@@ -3589,9 +3597,12 @@ class TaskCenter:
         can_dispatch: Callable[[], bool] | None = None,
         settle_progress: Callable[[], None] | None = None,
         decision_lock_held: bool = False,
+        extra_payload: dict[str, Any] | None = None,
     ) -> bool:
         event_type = NodeEventType.TIMEOUT_REACHED if reason == "timeout" else NodeEventType.QUIT_REQUESTED
-        event_payload = self._node_event_payload(node, source=event_source, reason=reason, mode=mode)
+        event_payload = self._node_event_payload(
+            node, source=event_source, reason=reason, mode=mode, extra=extra_payload,
+        )
         action: str | None = None
         before_ask: Callable[[], None] | None = None
         if event_source == "scheduler":
@@ -3602,6 +3613,10 @@ class TaskCenter:
                 action = "scheduler_fuse_stop"
                 severity = "warning"
                 label = "auto-reboot fused stop requested"
+            elif reason == "maintenance_yield":
+                action = "scheduler_maintenance_yield_stop"
+                severity = "info"
+                label = "maintenance yield stop requested"
             elif mode == Mode.Quit:
                 action = "scheduler_policy_stop" if reason == "policy_stop" else "scheduler_timeout_stop"
                 severity = "warning"
@@ -3624,6 +3639,8 @@ class TaskCenter:
             self._confirm_node_quit(node, settle_progress)
             if reason == "auto_reboot_fused":
                 self.request_replan(f"node {node.key} auto-reboot fused stop")
+            elif reason == "maintenance_yield":
+                self.request_replan(f"node {node.key} yielded to maintenance")
 
         try:
             result = await self._ask_actor_if_current(
@@ -3654,6 +3671,44 @@ class TaskCenter:
                 )
             raise
         return result is not None and result.accepted
+
+    async def _yield_for_maintenance_instead_of_reboot(
+        self,
+        node: EmulatorNode,
+        *,
+        expected_state_version: int,
+        source: str,
+        reason: str,
+        detail: str,
+        rule_id: str | None,
+        target_window: ActiveWindow | None,
+        can_dispatch: Callable[[], bool],
+    ) -> None:
+        if source == "core":
+            target_window = (
+                self._active_window_for_node(node.key, self.current_windows)
+                or self._active_window_for_node(node.key, self.get_active_windows())
+            )
+        log.info(
+            "node {} auto-reboot yielded to pending maintenance (source={}, reason={})",
+            node.key,
+            source,
+            reason,
+        )
+        await self._settle_scheduled_quit(
+            node,
+            target_window,
+            expected_state_version,
+            "maintenance_yield",
+            can_dispatch=can_dispatch,
+            decision_lock_held=True,
+            extra_payload={
+                "trigger_source": source,
+                "trigger_reason": reason,
+                **({"detail": detail} if detail else {}),
+                **({"rule_id": rule_id} if rule_id else {}),
+            },
+        )
 
     async def handle_core_node_reboot_request(
         self,
@@ -3795,6 +3850,18 @@ class TaskCenter:
                     can_dispatch=can_dispatch, decision_lock_held=True,
                 )
                 return False
+            if node.run_source != "manual" and self._maintenance_awaiting_node_exit(node):
+                await self._yield_for_maintenance_instead_of_reboot(
+                    node,
+                    expected_state_version=actor.state_version if source == "core" else expected_state_version,
+                    source=source,
+                    reason=reason,
+                    detail=detail,
+                    rule_id=rule_id,
+                    target_window=target_window,
+                    can_dispatch=can_dispatch,
+                )
+                return False
             prev_fused = node.core_auto_reboot_fused
             node.core_auto_reboot_run_identity = run_identity
             node.core_auto_reboot_count = prev_count + 1
@@ -3844,6 +3911,24 @@ class TaskCenter:
                 raise
             if outcome is not True:
                 rollback_attempt()
+                if (
+                    isinstance(outcome, LaunchDeferred)
+                    and outcome.reason == "maintenance"
+                    and node.run_source != "manual"
+                    and self._maintenance_awaiting_node_exit(node)
+                    and can_dispatch()
+                ):
+                    await self._yield_for_maintenance_instead_of_reboot(
+                        node,
+                        expected_state_version=actor.state_version,
+                        source=source,
+                        reason=reason,
+                        detail=detail,
+                        rule_id=rule_id,
+                        target_window=target_window,
+                        can_dispatch=can_dispatch,
+                    )
+                    return False
                 if isinstance(outcome, LaunchDeferred) and source == "core" and not retrying and can_dispatch():
                     async def retry() -> None:
                         await asyncio.sleep(CORE_REBOOT_RETRY_SECONDS)

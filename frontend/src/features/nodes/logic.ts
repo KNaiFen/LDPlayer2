@@ -27,6 +27,13 @@ import { isActiveNode, nodeIdentity } from "./utils";
 
 export type NodeAction = "launch" | "quit" | "reboot";
 export type NodeSortMode = "attention" | "running";
+export type NodeStatusFilter = "all" | "running" | "stopped" | "abnormal";
+export type NodeRunStateCounts = {
+  all: number;
+  running: number;
+  stopped: number;
+  abnormal: number;
+};
 export type NodeProxyEgressOption = {
   id: string;
   label: string;
@@ -187,6 +194,57 @@ export function nodeSortGroup(node: NodeInfo, mode: NodeSortMode): number {
   }
   if (node.automation_enabled) return 2;
   return 3;
+}
+
+export function isNodeRunningForDisplay(node: Pick<NodeInfo, "status" | "state">): boolean {
+  return node.status === true || isActiveNode(node);
+}
+
+export function isNodeAbnormalForDisplay(node: Pick<NodeInfo, "attention_level">): boolean {
+  return node.attention_level === "critical" || node.attention_level === "warning";
+}
+
+export function countNodesByRunState(nodes: readonly NodeInfo[]): NodeRunStateCounts {
+  let running = 0;
+  let abnormal = 0;
+  for (const node of nodes) {
+    if (isNodeRunningForDisplay(node)) running += 1;
+    if (isNodeAbnormalForDisplay(node)) abnormal += 1;
+  }
+  return {
+    all: nodes.length,
+    running,
+    stopped: nodes.length - running,
+    abnormal,
+  };
+}
+
+export function filterNodesByStatus(nodes: readonly NodeInfo[], statusFilter: NodeStatusFilter): NodeInfo[] {
+  if (statusFilter === "all") return [...nodes];
+  if (statusFilter === "running") return nodes.filter((node) => isNodeRunningForDisplay(node));
+  if (statusFilter === "stopped") return nodes.filter((node) => !isNodeRunningForDisplay(node));
+  return nodes.filter((node) => isNodeAbnormalForDisplay(node));
+}
+
+export function partitionNodesByRunState(nodes: readonly NodeInfo[]): { running: NodeInfo[]; stopped: NodeInfo[] } {
+  const running: NodeInfo[] = [];
+  const stopped: NodeInfo[] = [];
+  for (const node of nodes) {
+    if (isNodeRunningForDisplay(node)) running.push(node);
+    else stopped.push(node);
+  }
+  return { running, stopped };
+}
+
+export function formatNodeCardRibbonText(activeNode: boolean, attentionLevel: NodeInfo["attention_level"]): string {
+  if (activeNode) {
+    if (attentionLevel === "critical") return "重点处理";
+    if (attentionLevel === "warning") return "需要留意";
+    return "运行中";
+  }
+  if (attentionLevel === "critical") return "未启动 · 重点处理";
+  if (attentionLevel === "warning") return "未启动 · 需要留意";
+  return "未启动";
 }
 
 export function isCurrentRunPreviewAvailable(

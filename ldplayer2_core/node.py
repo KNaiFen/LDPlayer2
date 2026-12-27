@@ -209,8 +209,12 @@ class EmulatorNode:
         if mode == Mode.Quit_Good:
             log.success(f"client {self.label()}[{get_time_interval(self.start_times)}]: done, quit")
         elif mode == Mode.Quit:
-            label = {"policy_stop": "policy stop", "timeout": "timeout",
-                     "auto_reboot_fused": "auto-reboot fused stop"}.get(reason, "manual stop")
+            label = {
+                "policy_stop": "policy stop",
+                "timeout": "timeout",
+                "auto_reboot_fused": "auto-reboot fused stop",
+                "maintenance_yield": "maintenance yield stop",
+            }.get(reason, "manual stop")
             log.info(f"client {self.label()}[{get_time_interval(self.start_times)}]: {label}, quit")
         elif mode == Mode.Quit_Patch:
             log.warning(f"client {self.label()}[{get_time_interval(self.start_times)}]: unexpected running, quit")

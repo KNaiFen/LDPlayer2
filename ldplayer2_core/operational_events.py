@@ -24,6 +24,7 @@ TIMELINE_OPERATIONAL_ACTIONS = (
     "scheduler_stop_success",
     "scheduler_timeout_stop",
     "scheduler_policy_stop",
+    "scheduler_maintenance_yield_stop",
     "scheduler_patch_stop",
     "scheduler_unexpected_running_quit",
     "reboot",

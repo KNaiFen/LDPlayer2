@@ -899,7 +899,12 @@ class TimelineQueries:
             kind = "timeout_stop"
             label = "超时"
             timeline_kind = "timeout_stop"
-        elif action in {"scheduler_policy_stop", "scheduler_patch_stop", "scheduler_unexpected_running_quit"}:
+        elif action in {
+            "scheduler_policy_stop",
+            "scheduler_maintenance_yield_stop",
+            "scheduler_patch_stop",
+            "scheduler_unexpected_running_quit",
+        }:
             kind = "stop_policy"
             label = "停止"
             timeline_kind = "timeout_stop"

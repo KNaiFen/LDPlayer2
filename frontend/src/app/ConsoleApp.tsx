@@ -19,7 +19,7 @@ import { TASK_CENTER_CONFIRMATION, UNSAVED_SETTINGS_CONFIRMATION, STALE_SYNC_MS 
 import { Sidebar } from "./Sidebar";
 import { useConsoleData } from "./useConsoleData";
 import type { Page, SettingsDiscardAction, TaskCenterLifecycleAction, Theme } from "./types";
-import type { NodeSortMode } from "../features/nodes/NodesPage";
+import type { NodeSortMode, NodeStatusFilter } from "../features/nodes/NodesPage";
 import type { SettingsTab } from "../features/settings/constants";
 import type { NodeInfo } from "../types";
 
@@ -45,6 +45,22 @@ export function ConsoleApp({
   const [batchOpen, setBatchOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [nodeSortMode, setNodeSortMode] = useState<NodeSortMode>("attention");
+  const [nodeStatusFilter, setNodeStatusFilter] = useState<NodeStatusFilter>("all");
+  const [nodeGroupByStatus, setNodeGroupByStatus] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("ldplayer2.nodes.groupByStatus") === "true";
+    } catch {
+      return false;
+    }
+  });
+  const handleNodeGroupByStatusChange = useCallback((next: boolean) => {
+    setNodeGroupByStatus(next);
+    try {
+      window.localStorage.setItem("ldplayer2.nodes.groupByStatus", next ? "true" : "false");
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
   const [nodeProxyFilter, setNodeProxyFilter] = useState<NodeProxyFilterValue>("all");
   const [privacyMode, setPrivacyMode] = useState(false);
   const [settingsDirty, setSettingsDirty] = useState(false);
@@ -407,6 +423,8 @@ export function ConsoleApp({
                 previewHealth={previewHealth}
                 query={query}
                 sortMode={nodeSortMode}
+                statusFilter={nodeStatusFilter}
+                groupByStatus={nodeGroupByStatus}
                 hasProxyNodes={hasProxyNodes}
                 proxyFilter={effectiveNodeProxyFilter}
                 proxyEgressOptions={proxyEgressOptions}
@@ -415,6 +433,8 @@ export function ConsoleApp({
                 cardPreviewIntervalSeconds={cardPreviewIntervalSeconds}
                 onQuery={setQuery}
                 onSortModeChange={setNodeSortMode}
+                onStatusFilterChange={setNodeStatusFilter}
+                onGroupByStatusChange={handleNodeGroupByStatusChange}
                 onProxyFilterChange={setNodeProxyFilter}
                 onOpenNode={openNodeModal}
                 onBatch={openBatchModal}

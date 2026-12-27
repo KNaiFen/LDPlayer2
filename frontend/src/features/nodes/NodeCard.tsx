@@ -3,7 +3,6 @@ import { Camera } from "lucide-react";
 import { fetchCardPreviewObjectUrl, fetchLatestScreenshotObjectUrl, isAbortError } from "../../api";
 import type { NodeInfo, NodePreviewHealth } from "../../types";
 import {
-  attentionText,
   compactRunPlanText,
   formatDateTime,
   outcomeText,
@@ -13,6 +12,7 @@ import { previewHealthText, previewHealthTone, stalePreviewAgeText } from "../sh
 import { maskIpsInText } from "../shared/privacy";
 import { cardPreviewScheduler, computeCardPreviewInitialDelayMs } from "./cardPreviewScheduler";
 import {
+  formatNodeCardRibbonText,
   formatNodeProxyBadge,
   formatNodeProxyIssueSuffix,
   formatPlan,
@@ -280,8 +280,14 @@ export const NodeCard = React.memo(function NodeCard({
     onOpen(node);
   }
 
+  const ribbonText = formatNodeCardRibbonText(activeNode, node.attention_level);
+
   return (
-    <article ref={cardRef} className={`node-card ${compact ? "compact" : ""} ${node.health} attention-${node.attention_level}`} onDoubleClick={() => onOpen(node)}>
+    <article
+      ref={cardRef}
+      className={`node-card ${compact ? "compact" : ""} ${activeNode ? "is-running" : "is-stopped"} ${node.health} attention-${node.attention_level}`}
+      onDoubleClick={() => onOpen(node)}
+    >
       <div
         className={`node-actions ${popoverOpen ? "open" : ""} popover-${popoverPlacement}`}
         ref={actionRef}
@@ -373,7 +379,8 @@ export const NodeCard = React.memo(function NodeCard({
         )}
       </div>
       <div className={`node-preview ${privacyMode && imageOk && imageUrl ? "privacy-obscured" : ""}`} onClick={() => onOpen(node)}>
-        <div className="node-id-badge">
+        <div className={`node-id-badge ${activeNode ? "is-running" : "is-stopped"}`}>
+          <span className={`node-run-indicator ${activeNode ? "is-running" : "is-stopped"}`} aria-hidden="true" />
           <span>ID</span>
           <strong>{node.index}</strong>
         </div>
@@ -390,7 +397,7 @@ export const NodeCard = React.memo(function NodeCard({
           </div>
         )}
         {privacyMode && imageOk && imageUrl && <div className="privacy-preview-mask" aria-hidden="true" />}
-        <div className={`attention-ribbon ${node.attention_level}`}>{attentionText(node.attention_level)}</div>
+        <div className={`attention-ribbon ${node.attention_level} ${activeNode ? "is-running" : "is-stopped"}`}>{ribbonText}</div>
         {(previewHealth || stalePreviewAgeLabel) && (
           <div className="preview-status-row">
             {stalePreviewAgeLabel && (

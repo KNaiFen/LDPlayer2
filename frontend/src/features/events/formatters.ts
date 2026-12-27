@@ -11,6 +11,10 @@ const OPERATIONAL_EVENT_TEMPLATES: Record<string, string> = {
   task_center_pause: "调度中心已暂停",
   task_center_resume: "调度中心已继续",
   task_center_auto_resume_after_backend_restart: "后端自动重启后已继续调度",
+  task_center_auto_resume_on_backend_startup: "后端启动后已自动继续调度",
+  task_center_auto_start_on_backend_startup: "后端启动后已自动启动调度",
+  task_center_auto_run_preserved_paused_on_backend_startup: "后端启动后已保持人工暂停状态",
+  task_center_auto_run_skipped_due_to_maintenance: "存在活跃维护任务，已跳过启动自动恢复调度",
   manual_launch: "手动启动节点 {node}",
   node_launch: "手动启动节点 {node}",
   node_launch_failed: "手动启动节点 {node} 失败",
@@ -31,6 +35,8 @@ const OPERATIONAL_EVENT_TEMPLATES: Record<string, string> = {
   node_scheduler_stop_success_failed: "调度正常停止节点 {node} 失败",
   node_scheduler_policy_stop: "调度请求策略停止节点 {node}",
   node_scheduler_policy_stop_failed: "调度策略停止节点 {node} 失败",
+  node_scheduler_maintenance_yield_stop: "节点 {node} 维护让位退场",
+  node_scheduler_maintenance_yield_stop_failed: "节点 {node} 维护让位退场失败",
   node_scheduler_patch_stop: "调度请求补偿停止节点 {node}",
   node_scheduler_patch_stop_failed: "调度补偿停止节点 {node} 失败",
   node_scheduler_unexpected_running_quit: "调度请求退出异常运行节点 {node}",
@@ -494,6 +500,8 @@ function translateKnownEnglishMessage(message: string, payload: Record<string, u
   }
   match = /^node\s+([A-Za-z0-9_.-]+:\d+)\s+policy stop requested$/.exec(trimmed);
   if (match) return withEventContext(`调度请求策略停止节点 ${match[1]}`, payload);
+  match = /^node\s+([A-Za-z0-9_.-]+:\d+)\s+maintenance yield stop requested$/.exec(trimmed);
+  if (match) return withEventContext(`节点 ${match[1]} 维护让位退场`, payload);
   match = /^node\s+([A-Za-z0-9_.-]+:\d+)\s+patch stop requested$/.exec(trimmed);
   if (match) return withEventContext(`调度请求补偿停止节点 ${match[1]}`, payload);
   match = /^node\s+([A-Za-z0-9_.-]+:\d+)\s+unexpected running, quit patch requested$/.exec(trimmed);
@@ -535,6 +543,7 @@ function nodeTimelineFailureText(event: NodeTimelineEvent, node: string): string
   if (message.includes("scheduler_timeout_stop_failed")) return `调度超时停止节点 ${node} 失败`;
   if (message.includes("scheduler_stop_success_failed")) return `调度正常停止节点 ${node} 失败`;
   if (message.includes("scheduler_policy_stop_failed")) return `调度策略停止节点 ${node} 失败`;
+  if (message.includes("scheduler_maintenance_yield_stop_failed")) return `节点 ${node} 维护让位退场失败`;
   if (message.includes("scheduler_patch_stop_failed")) return `调度补偿停止节点 ${node} 失败`;
   if (message.includes("scheduler_unexpected_running_quit_failed")) return `调度退出异常运行节点 ${node} 失败`;
   if (message.includes("launch failed")) return `手动启动节点 ${node} 失败`;

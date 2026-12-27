@@ -13,6 +13,7 @@
   .modal.node-detail-modal,
   .status-dot.healthy,
   .status-dot.critical,
+  .node-run-indicator.is-running,
   .node-op-bar .sq.is-pulsing,
   .node-ops-dock .sq.is-pulsing,
   .node-ops-dock,
@@ -55,7 +56,10 @@
   .history-event-detail-locate-btn:active,
   .proxy-source-revoke-btn:not(:disabled):active,
   .emulator-seg-option:active,
-  .boot-flow-hash-pill:active {
+  .boot-flow-hash-pill:active,
+  .nodes-status-tab:active,
+  .nodes-sort-toggle button:active,
+  .nodes-section-collapse:active {
     transform: none !important;
   }
 }
@@ -238,6 +242,14 @@
   /* Nodes page mobile gutters & 1-col full-width grid */
   .nodes-toolbar {
     padding: 12px 16px;
+  }
+
+  .nodes-status-tabs {
+    gap: 8px 12px;
+  }
+
+  .nodes-section-header {
+    margin: 14px 16px 0;
   }
 
   .nodes-grid {

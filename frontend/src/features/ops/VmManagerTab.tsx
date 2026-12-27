@@ -1,0 +1,1449 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import {
+  AlertTriangle,
+  Copy,
+  FileJson,
+  RefreshCw,
+  Search,
+  SlidersHorizontal,
+  Trash2,
+  Upload,
+  X,
+} from "lucide-react";
+import { fetchSettingsConfig } from "../../api";
+import type { SchedulePlanConfig } from "../../types";
+import { ModalShell } from "../shared/ui";
+import { fetchConfigGuard, fetchScriptConfigSchema, mutateConfigGuard } from "./api";
+import {
+  ConfigGuardEditModal,
+  ConfigGuardStatusChip,
+  type ConfigGuardEditModalItem,
+} from "./ConfigGuardShared";
+import { OpsPreviewConfirmModal } from "./OpsJobCreatorModal";
+import {
+  buildVmRemovePayload,
+  canEditConfigGuardItem,
+  canRemoveVmItem,
+  formatConfigGuardError,
+  formatConfigGuardFlags,
+  formatConfigGuardSpec,
+  getConfigGuardEditBlockReason,
+  getVmRemoveBlockReason,
+  isConfigGuardEditBlockedByRunning,
+  isLatestRequest,
+  matchesVmManagerFilter,
+  summarizeConfigGuardActionResult,
+  type VmManagerFilter,
+} from "./logic";
+import {
+  buildVmCloneBatchPayload,
+  countModifiedControls,
+  createScriptProfile,
+  loadLocalScriptPresets,
+  normalizeValuesForSchema,
+  parseImportedProfileBundle,
+  type ScriptConfigPreset,
+  type ScriptProfileEntry,
+  type ScriptUiSchema,
+} from "./scriptConfigLogic";
+import type {
+  OpsHealthResponse,
+  OpsRequest,
+  VmConfigGuardInspectResponse,
+  VmConfigGuardItem,
+  VmConfigGuardPatch,
+} from "./types";
+
+type VmNotice = {
+  tone: "info" | "success" | "warning" | "error";
+  text: string;
+  failures?: Array<{ node_id: number; reason: string }>;
+  showQueueLink?: boolean;
+};
+
+type VmCloneDraftRow = {
+  id: string;
+  name: string;
+  plan_id: string;
+  automation_enabled: boolean;
+  account_username: string;
+  has_password: boolean;
+  preset_label: string;
+  script_ui: Record<string, string> | null;
+};
+
+const VM_FILTER_TABS: ReadonlyArray<{ id: VmManagerFilter; label: string }> = [
+  { id: "all", label: "全部" },
+  { id: "ldp", label: "已登记 LDP" },
+  { id: "unregistered", label: "未登记" },
+  { id: "running", label: "运行中" },
+  { id: "stopped", label: "已停机" },
+];
+
+export type VmManagerCloneHandoff = {
+  profiles: ScriptProfileEntry[];
+  schema: ScriptUiSchema;
+  nonce: number;
+};
+
+function suggestNextVmName(items: ReadonlyArray<VmConfigGuardItem>): string {
+  const maxId = items.reduce((max, item) => Math.max(max, item.node_id), 0);
+  return `节点 ${maxId + 1}`;
+}
+
+export function VmManagerTab({
+  health,
+  cloneHandoff = null,
+  onConsumeCloneHandoff,
+  onOpenQueue,
+  onOpsChanged,
+}: {
+  health: OpsHealthResponse | null;
+  cloneHandoff?: VmManagerCloneHandoff | null;
+  onConsumeCloneHandoff?: () => void;
+  onOpenQueue?: () => void;
+  onOpsChanged?: () => void;
+}) {
+  const coreIds = useMemo(
+    () => Object.keys(health?.cores ?? {}).sort((a, b) => a.localeCompare(b)),
+    [health?.cores],
+  );
+  const [selectedCoreId, setSelectedCoreId] = useState<string>(() => coreIds[0] ?? "");
+  const [inspect, setInspect] = useState<VmConfigGuardInspectResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [filter, setFilter] = useState<VmManagerFilter>("all");
+  const [query, setQuery] = useState("");
+  const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  const [mutating, setMutating] = useState(false);
+  const [notice, setNotice] = useState<VmNotice | null>(null);
+
+  const [editItems, setEditItems] = useState<ConfigGuardEditModalItem[] | null>(null);
+  const [cloneModalState, setCloneModalState] = useState<{
+    sourceNodeId: number;
+    initialProfiles?: ScriptProfileEntry[] | null;
+    initialSchema?: ScriptUiSchema | null;
+  } | null>(null);
+  const [removeModalItems, setRemoveModalItems] = useState<VmConfigGuardItem[] | null>(null);
+  const [previewRequest, setPreviewRequest] = useState<{
+    title: string;
+    description: string;
+    confirmText: string;
+    payload: OpsRequest;
+    kindLabel: string;
+  } | null>(null);
+
+  const [plans, setPlans] = useState<SchedulePlanConfig[]>([]);
+  const [schema, setSchema] = useState<ScriptUiSchema | null>(null);
+
+  const mountedRef = useRef(true);
+  const scanControllerRef = useRef<AbortController | null>(null);
+  const scanReqIdRef = useRef(0);
+  const handledHandoffNonceRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      scanControllerRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (coreIds.length === 0) return;
+    if (!selectedCoreId || !coreIds.includes(selectedCoreId)) {
+      setSelectedCoreId(coreIds[0]);
+    }
+  }, [coreIds, selectedCoreId]);
+
+  const loadInspect = useCallback(async (targetCoreId: string) => {
+    scanControllerRef.current?.abort();
+    if (!targetCoreId) {
+      setInspect(null);
+      setError("");
+      return;
+    }
+    const controller = new AbortController();
+    scanControllerRef.current = controller;
+    const reqId = ++scanReqIdRef.current;
+    setLoading(true);
+    setError("");
+    try {
+      const response = await fetchConfigGuard(targetCoreId, null, controller.signal);
+      if (!mountedRef.current || !isLatestRequest(reqId, scanReqIdRef.current, controller.signal.aborted)) {
+        return;
+      }
+      setInspect(response);
+      setError("");
+      const availableIds = new Set(response.items.map((item) => item.node_id));
+      setSelectedIds((current) => current.filter((id) => availableIds.has(id)));
+    } catch (err) {
+      if (!mountedRef.current || !isLatestRequest(reqId, scanReqIdRef.current, controller.signal.aborted)) {
+        return;
+      }
+      setError(formatConfigGuardError(err, "inspect"));
+    } finally {
+      if (mountedRef.current && reqId === scanReqIdRef.current) {
+        setLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    setSelectedIds([]);
+    setFilter("all");
+    setQuery("");
+    setNotice(null);
+    setEditItems(null);
+    setRemoveModalItems(null);
+    setInspect(null);
+    if (selectedCoreId) {
+      void loadInspect(selectedCoreId);
+    }
+  }, [loadInspect, selectedCoreId]);
+
+  useEffect(() => {
+    let active = true;
+    void fetchSettingsConfig()
+      .then((res) => {
+        if (active) setPlans(res.config.scheduler.plans ?? []);
+      })
+      .catch(() => {
+        // Keep plan selection optional if settings fetch fails.
+      });
+    void fetchScriptConfigSchema()
+      .then((res) => {
+        if (active) setSchema(res);
+      })
+      .catch(() => {
+        // Keep script schema lazy-loadable inside clone modal.
+      });
+    return () => { active = false; };
+  }, []);
+
+  const allItems = inspect?.items ?? [];
+  const defaultSourceNodeId = useMemo(() => {
+    if (allItems.some((item) => item.node_id === 0)) return 0;
+    return allItems[0]?.node_id ?? 0;
+  }, [allItems]);
+
+  useEffect(() => {
+    if (!cloneHandoff || cloneHandoff.nonce === handledHandoffNonceRef.current) return;
+    if (!selectedCoreId) return;
+    handledHandoffNonceRef.current = cloneHandoff.nonce;
+    setCloneModalState({
+      sourceNodeId: defaultSourceNodeId,
+      initialProfiles: cloneHandoff.profiles,
+      initialSchema: cloneHandoff.schema,
+    });
+    onConsumeCloneHandoff?.();
+  }, [cloneHandoff, defaultSourceNodeId, onConsumeCloneHandoff, selectedCoreId]);
+
+  const coreHealth = selectedCoreId ? health?.cores?.[selectedCoreId] ?? null : null;
+  const coreOnline = Boolean(coreHealth?.online);
+  const canOperate = Boolean(inspect?.online && inspect?.supported && !mutating);
+  const editSupported = Boolean(inspect?.online && inspect?.supported && inspect?.edit_supported === true);
+  const renameSupported = Boolean(editSupported && inspect?.rename_supported === true);
+
+  const counts = useMemo(() => ({
+    all: allItems.length,
+    ldp: allItems.filter((item) => item.configured_in_ldp).length,
+    unregistered: allItems.filter((item) => !item.configured_in_ldp).length,
+    running: allItems.filter((item) => item.running === true).length,
+    stopped: allItems.filter((item) => item.running !== true).length,
+  }), [allItems]);
+
+  const filteredItems = useMemo(
+    () => allItems.filter((item) => matchesVmManagerFilter(item, filter, query)),
+    [allItems, filter, query],
+  );
+
+  const itemById = useMemo(
+    () => new Map(allItems.map((item) => [item.node_id, item])),
+    [allItems],
+  );
+
+  const selectedItems = useMemo(
+    () => selectedIds.map((id) => itemById.get(id)).filter((item): item is VmConfigGuardItem => Boolean(item)),
+    [itemById, selectedIds],
+  );
+
+  const selectedEditableItems = useMemo(
+    () => selectedItems.filter(canEditConfigGuardItem),
+    [selectedItems],
+  );
+  const selectedEditBlockedRunningItems = useMemo(
+    () => selectedItems.filter(isConfigGuardEditBlockedByRunning),
+    [selectedItems],
+  );
+  const selectedRemovableItems = useMemo(
+    () => selectedItems.filter(canRemoveVmItem),
+    [selectedItems],
+  );
+
+  const visibleAllSelected = filteredItems.length > 0
+    && filteredItems.every((item) => selectedIds.includes(item.node_id));
+
+  function toggleRowSelection(nodeId: number) {
+    setSelectedIds((current) =>
+      current.includes(nodeId) ? current.filter((id) => id !== nodeId) : [...current, nodeId].sort((a, b) => a - b),
+    );
+  }
+
+  function toggleVisibleSelection() {
+    if (visibleAllSelected) {
+      const visibleSet = new Set(filteredItems.map((item) => item.node_id));
+      setSelectedIds((current) => current.filter((id) => !visibleSet.has(id)));
+      return;
+    }
+    const merged = new Set([...selectedIds, ...filteredItems.map((item) => item.node_id)]);
+    setSelectedIds([...merged].sort((a, b) => a - b));
+  }
+
+  async function executeUpdateConfig(nodeIds: number[], configPatch: VmConfigGuardPatch) {
+    if (!selectedCoreId || nodeIds.length === 0 || mutating) return;
+    setMutating(true);
+    setNotice(null);
+    try {
+      const result = await mutateConfigGuard(selectedCoreId, {
+        action: "update_config",
+        node_ids: nodeIds,
+        config_patch: configPatch,
+      });
+      if (!mountedRef.current) return;
+      const summary = summarizeConfigGuardActionResult(result);
+      setNotice({
+        tone: summary.tone,
+        text: summary.text,
+        failures: summary.failures,
+      });
+      setSelectedIds([]);
+      setEditItems(null);
+      await loadInspect(selectedCoreId);
+      onOpsChanged?.();
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setEditItems(null);
+      setNotice({
+        tone: "error",
+        text: formatConfigGuardError(err, "action"),
+      });
+    } finally {
+      if (mountedRef.current) setMutating(false);
+    }
+  }
+
+  if (coreIds.length === 0) {
+    return (
+      <section className="ops-section">
+        <div className="ops-empty-state">
+          <p>暂无已配置的 Core 节点，请先在设置中配置并连接 Core。</p>
+        </div>
+      </section>
+    );
+  }
+
+  return (
+    <div className="ops-optimizer">
+      <div className="ops-summary-strip ops-optimizer-toolbar">
+        <div className="ops-summary-lead">
+          <h2 className="ops-section-title">虚拟机管理</h2>
+          <label className="ops-inline-core-select">
+            <span>目标 Core</span>
+            <select
+              className="ops-select"
+              value={selectedCoreId}
+              onChange={(event) => setSelectedCoreId(event.target.value)}
+            >
+              {coreIds.map((id) => (
+                <option key={id} value={id}>{id}</option>
+              ))}
+            </select>
+          </label>
+          <span className={`ops-online-chip ${coreOnline ? "is-online" : "is-offline"}`}>
+            <span className={`sq ${coreOnline ? "green" : "red"}`} aria-hidden="true" />
+            <span>{coreOnline ? "在线" : "离线"}</span>
+          </span>
+        </div>
+        <div className="ops-opt-actions">
+          <button
+            className="primary-button ops-compact-btn"
+            type="button"
+            disabled={!canOperate || allItems.length === 0}
+            onClick={() => setCloneModalState({ sourceNodeId: defaultSourceNodeId })}
+          >
+            <Copy size={13} aria-hidden="true" />
+            <span>复制虚拟机</span>
+          </button>
+          <button
+            className={`secondary-button ops-compact-btn ${loading ? "is-refreshing" : ""}`.trim()}
+            type="button"
+            disabled={loading || mutating}
+            onClick={() => void loadInspect(selectedCoreId)}
+          >
+            <RefreshCw size={13} aria-hidden="true" />
+            <span>扫描虚拟机</span>
+          </button>
+        </div>
+      </div>
+
+      <section className="ops-section ops-opt-section ops-vm-section" aria-labelledby="ops-vm-list-heading">
+        <div className="ops-section-header">
+          <div className="ops-logs-title-group">
+            <h3 id="ops-vm-list-heading" className="ops-opt-heading">宿主机雷电虚拟机</h3>
+            <span className="ops-vm-count-hint mono tabular-nums">
+              共 {counts.all} 台 · 已登记 LDP {counts.ldp} · 未登记 {counts.unregistered} · 运行中 {counts.running}
+            </span>
+          </div>
+        </div>
+
+        {notice && (
+          <div className={`ops-notice ops-cg-notice is-${notice.tone}`} role={notice.tone === "error" ? "alert" : "status"}>
+            <div className="ops-notice-content ops-cg-notice-content">
+              <div className="ops-vm-notice-row">
+                <span>{notice.text}</span>
+                {notice.showQueueLink && onOpenQueue && (
+                  <button type="button" className="inline-link-button" onClick={onOpenQueue}>
+                    查看任务队列 →
+                  </button>
+                )}
+              </div>
+              {notice.failures && notice.failures.length > 0 && (
+                <div className="ops-cg-failure-list mono">
+                  {notice.failures.slice(0, 10).map((failure) => (
+                    <span key={failure.node_id}>#{failure.node_id}：{failure.reason}</span>
+                  ))}
+                  {notice.failures.length > 10 && <span>…其余 {notice.failures.length - 10} 台失败</span>}
+                </div>
+              )}
+            </div>
+            <button
+              className="ops-notice-dismiss"
+              type="button"
+              title="关闭提示"
+              aria-label="关闭提示"
+              onClick={() => setNotice(null)}
+            >
+              <X size={14} aria-hidden="true" />
+            </button>
+          </div>
+        )}
+
+        {error && (
+          <div className="ops-inline-error" role="alert">
+            <AlertTriangle size={15} aria-hidden="true" />
+            <span>{error}</span>
+            <button
+              className="secondary-button ops-inline-retry"
+              type="button"
+              onClick={() => void loadInspect(selectedCoreId)}
+            >
+              重试
+            </button>
+          </div>
+        )}
+
+        {loading && !inspect ? (
+          <div className="ops-skeleton-rows ops-cg-skeleton" aria-label="正在扫描宿主机虚拟机">
+            <div className="ops-skeleton-line" />
+            <div className="ops-skeleton-line" />
+            <div className="ops-skeleton-line" />
+          </div>
+        ) : inspect && !inspect.online ? (
+          <div className="ops-cg-empty-state">
+            <AlertTriangle size={15} aria-hidden="true" />
+            <span>{coreOnline ? "Core 连接尚未就绪，暂无法扫描宿主机虚拟机。" : "Core 当前离线，上线后可管理宿主机虚拟机。"}</span>
+          </div>
+        ) : inspect && !inspect.supported ? (
+          <div className="ops-cg-empty-state">
+            <AlertTriangle size={15} aria-hidden="true" />
+            <span>当前连接的 Core 版本不支持虚拟机扫描与管理（需升级 Core）。</span>
+          </div>
+        ) : inspect && allItems.length === 0 ? (
+          <div className="ops-group-empty">未扫描到任何雷电虚拟机实例。</div>
+        ) : inspect ? (
+          <>
+            <div className="ops-cg-filter-bar">
+              <div className="ops-cg-filter-tabs" role="tablist" aria-label="虚拟机筛选">
+                {VM_FILTER_TABS.map((tab) => {
+                  const isActive = filter === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={isActive}
+                      className={`ops-cg-filter-tab ${isActive ? "active" : ""}`.trim()}
+                      onClick={() => setFilter(tab.id)}
+                    >
+                      <span>{tab.label}</span>
+                      <em className="tabular-nums">{counts[tab.id]}</em>
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="sc-search-wrap ops-vm-search">
+                <Search size={13} aria-hidden="true" />
+                <input
+                  type="text"
+                  value={query}
+                  placeholder="按编号或名称筛选虚拟机"
+                  aria-label="筛选虚拟机"
+                  onChange={(event) => setQuery(event.target.value)}
+                />
+              </div>
+            </div>
+
+            <div className="ops-cg-batch-bar">
+              <div className="ops-cg-batch-lead">
+                <span className="ops-cursor-hint tabular-nums">已选 {selectedIds.length} 台</span>
+                {selectedIds.length > 0 && (
+                  <button
+                    className="ghost-button ops-compact-btn"
+                    type="button"
+                    disabled={mutating}
+                    onClick={() => setSelectedIds([])}
+                  >
+                    清空
+                  </button>
+                )}
+              </div>
+              <div className="ops-cg-batch-actions">
+                <button
+                  className="dark-button ops-compact-btn"
+                  type="button"
+                  disabled={!canOperate || !editSupported || selectedEditableItems.length === 0}
+                  title={!editSupported
+                    ? "当前 Core 版本不支持在线修改虚拟机配置，请升级 Core"
+                    : selectedEditBlockedRunningItems.length > 0 && selectedEditableItems.length === 0
+                      ? `所选 ${selectedEditBlockedRunningItems.length} 台虚拟机正在运行（需先停机后再修改）`
+                      : "修改所选停机虚拟机的配置（单台可改名，多台可批量改 CPU/内存/分辨率等）"}
+                  onClick={() => setEditItems(selectedItems)}
+                >
+                  <SlidersHorizontal size={13} aria-hidden="true" />
+                  <span>修改配置{selectedEditableItems.length > 0 ? ` (${selectedEditableItems.length})` : ""}</span>
+                </button>
+                <button
+                  className="danger-button ops-compact-btn"
+                  type="button"
+                  disabled={!canOperate || selectedRemovableItems.length === 0 || selectedRemovableItems.length > 20}
+                  title={selectedRemovableItems.length > 20
+                    ? `单批最多删除 20 台虚拟机（当前已选 ${selectedRemovableItems.length} 台），请分批操作`
+                    : selectedItems.length > 0 && selectedRemovableItems.length === 0
+                      ? "所选虚拟机均不可删除（0 号基础机不可删除，运行中需先停机）"
+                      : "永久删除所选停机虚拟机（自动排除 0 号基础机与运行中虚拟机）"}
+                  onClick={() => setRemoveModalItems(selectedRemovableItems)}
+                >
+                  <Trash2 size={13} aria-hidden="true" />
+                  <span>删除虚拟机{selectedRemovableItems.length > 0 ? ` (${selectedRemovableItems.length})` : ""}</span>
+                </button>
+              </div>
+            </div>
+
+            {filteredItems.length === 0 ? (
+              <div className="ops-group-empty">当前筛选条件下无匹配虚拟机。</div>
+            ) : (
+              <div className="ops-cg-table ops-vm-table" role="table" aria-label="宿主机虚拟机列表">
+                <div className="ops-cg-head ops-vm-head" role="row">
+                  <span className="ops-cg-check-col" role="columnheader">
+                    <input
+                      type="checkbox"
+                      aria-label="全选当前筛选虚拟机"
+                      checked={visibleAllSelected}
+                      onChange={toggleVisibleSelection}
+                    />
+                  </span>
+                  <span role="columnheader">虚拟机</span>
+                  <span role="columnheader">LDP 登记</span>
+                  <span role="columnheader">运行与守护</span>
+                  <span role="columnheader">硬件规格</span>
+                  <span className="ops-cg-action-col" role="columnheader">操作</span>
+                </div>
+                {filteredItems.map((item) => {
+                  const checked = selectedIds.includes(item.node_id);
+                  const summary = item.current_summary ?? item.summary ?? null;
+                  const vmName = summary?.player_name || `leidian${item.node_id}`;
+                  const specText = formatConfigGuardSpec(summary);
+                  const specFlags = formatConfigGuardFlags(summary);
+                  const missingOnHost = item.config_exists === false || item.status === "missing";
+                  const editable = canEditConfigGuardItem(item);
+                  const editBlockedReason = editable ? "" : getConfigGuardEditBlockReason(item);
+                  const removable = canRemoveVmItem(item);
+                  const removeBlockedReason = removable ? "" : getVmRemoveBlockReason(item);
+
+                  return (
+                    <div className={`ops-cg-item ${checked ? "is-selected" : ""}`.trim()} key={item.node_id} role="rowgroup">
+                      <div className="ops-cg-row ops-vm-row" role="row">
+                        <span className="ops-cg-cell ops-cg-check-col" role="cell">
+                          <input
+                            type="checkbox"
+                            aria-label={`选择虚拟机 #${item.node_id} ${vmName}`}
+                            checked={checked}
+                            onChange={() => toggleRowSelection(item.node_id)}
+                          />
+                        </span>
+                        <span className="ops-cg-cell ops-cg-node-cell" role="cell" data-label="虚拟机">
+                          <span className="ops-cg-node-main">
+                            <strong className="mono">#{String(item.node_id).padStart(2, "0")}</strong>
+                            <span className="ops-cg-node-name" title={vmName}>{vmName}</span>
+                            {item.node_id === 0 && <span className="ops-vm-tag is-template">模板基线</span>}
+                          </span>
+                        </span>
+                        <span className="ops-cg-cell ops-vm-ldp-cell" role="cell" data-label="LDP 登记">
+                          {item.configured_in_ldp ? (
+                            <span className="ops-vm-ldp-info">
+                              <span className="ops-vm-tag is-registered">已登记</span>
+                              {item.ldp_name && item.ldp_name !== vmName && (
+                                <span className="ops-cg-node-sub" title={item.ldp_name}>节点名：{item.ldp_name}</span>
+                              )}
+                            </span>
+                          ) : (
+                            <span className="ops-vm-tag is-unregistered">未登记</span>
+                          )}
+                        </span>
+                        <span className="ops-cg-cell ops-vm-state-cell" role="cell" data-label="运行与守护">
+                          {missingOnHost ? (
+                            <span className="ops-vm-run-pill is-stopped">
+                              <span className="sq gray" aria-hidden="true" />
+                              <span>实机缺失</span>
+                            </span>
+                          ) : (
+                            <span className={`ops-vm-run-pill ${item.running === true ? "is-running" : "is-stopped"}`}>
+                              <span className={`sq ${item.running === true ? "green" : "gray"}`} aria-hidden="true" />
+                              <span>{item.running === true ? "运行中" : "已停机"}</span>
+                            </span>
+                          )}
+                          <ConfigGuardStatusChip status={item.status} />
+                        </span>
+                        <span className="ops-cg-cell ops-cg-spec-cell" role="cell" data-label="硬件规格">
+                          <span className="mono">{specText}</span>
+                          {specFlags.length > 0 && (
+                            <span className="ops-cg-spec-flags">{specFlags.join(" · ")}</span>
+                          )}
+                        </span>
+                        <span className="ops-cg-cell ops-cg-action-col" role="cell" data-label="操作">
+                          <button
+                            className="secondary-button ops-row-btn ops-cg-row-btn"
+                            type="button"
+                            disabled={!canOperate || missingOnHost}
+                            title={missingOnHost ? "宿主机配置文件缺失，不可作为复制源" : `基于虚拟机 #${item.node_id} 复制新虚拟机`}
+                            onClick={() => setCloneModalState({ sourceNodeId: item.node_id })}
+                          >
+                            复制
+                          </button>
+                          {editSupported && (
+                            <button
+                              className="secondary-button ops-row-btn ops-cg-row-btn"
+                              type="button"
+                              disabled={!canOperate || !editable}
+                              title={editable ? "修改虚拟机名称与硬件配置" : editBlockedReason}
+                              aria-label={editable ? `修改虚拟机 #${item.node_id} 配置` : `修改虚拟机 #${item.node_id}（${editBlockedReason}）`}
+                              onClick={() => {
+                                if (editable) setEditItems([item]);
+                              }}
+                            >
+                              修改
+                            </button>
+                          )}
+                          <button
+                            className="danger-button ops-row-btn ops-cg-row-btn"
+                            type="button"
+                            disabled={!canOperate || !removable}
+                            title={removable ? "删除该雷电虚拟机" : removeBlockedReason}
+                            aria-label={removable ? `删除虚拟机 #${item.node_id}` : `删除虚拟机 #${item.node_id}（${removeBlockedReason}）`}
+                            onClick={() => {
+                              if (removable) setRemoveModalItems([item]);
+                            }}
+                          >
+                            删除
+                          </button>
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </>
+        ) : null}
+      </section>
+
+      {editItems && selectedCoreId && createPortal(
+        <ConfigGuardEditModal
+          coreId={selectedCoreId}
+          items={editItems}
+          busy={mutating}
+          renameSupported={renameSupported}
+          onCancel={() => {
+            if (!mutating) setEditItems(null);
+          }}
+          onSubmit={(nodeIds, patch) => void executeUpdateConfig(nodeIds, patch)}
+        />,
+        document.body,
+      )}
+
+      {cloneModalState && selectedCoreId && createPortal(
+        <VmCloneModal
+          coreId={selectedCoreId}
+          items={allItems}
+          initialSourceNodeId={cloneModalState.sourceNodeId}
+          initialProfiles={cloneModalState.initialProfiles ?? null}
+          initialSchema={cloneModalState.initialSchema ?? null}
+          plans={plans}
+          schema={schema}
+          onSchemaLoaded={setSchema}
+          onClose={() => setCloneModalState(null)}
+          onRequestPreview={(req) => {
+            setCloneModalState(null);
+            setPreviewRequest(req);
+          }}
+        />,
+        document.body,
+      )}
+
+      {removeModalItems && selectedCoreId && createPortal(
+        <VmRemoveModal
+          coreId={selectedCoreId}
+          items={removeModalItems}
+          onClose={() => setRemoveModalItems(null)}
+          onConfirm={(autoUnregisterNodes) => {
+            const ids = removeModalItems.map((item) => item.node_id);
+            const payload = buildVmRemovePayload({
+              coreId: selectedCoreId,
+              nodeIds: ids,
+              autoUnregisterNodes,
+            });
+            const idList = ids.slice(0, 12).map((id) => `#${id}`).join("、");
+            setRemoveModalItems(null);
+            setPreviewRequest({
+              title: `永久删除 ${ids.length} 台雷电虚拟机`,
+              description: [
+                `目标核心：${selectedCoreId}`,
+                `待删除：${idList}${ids.length > 12 ? ` 等 ${ids.length} 台` : ""}`,
+                autoUnregisterNodes ? "同步注销 LDP 节点登记与代理映射" : "仅删除底层虚拟机（保留 LDP 登记）",
+              ].join(" · "),
+              confirmText: "确认提交删除任务",
+              payload,
+              kindLabel: "删除虚拟机",
+            });
+          }}
+        />,
+        document.body,
+      )}
+
+      {previewRequest && (
+        <OpsPreviewConfirmModal
+          title={previewRequest.title}
+          description={previewRequest.description}
+          confirmText={previewRequest.confirmText}
+          payload={previewRequest.payload}
+          onClose={() => setPreviewRequest(null)}
+          onSubmitted={(jobIds) => {
+            const count = jobIds.length || 1;
+            const kindLabel = previewRequest.kindLabel;
+            setPreviewRequest(null);
+            setSelectedIds([]);
+            setNotice({
+              tone: "success",
+              text: `已提交 ${count} 个${kindLabel}任务`,
+              showQueueLink: true,
+            });
+            onOpsChanged?.();
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+function VmCloneModal({
+  coreId,
+  items,
+  initialSourceNodeId,
+  initialProfiles,
+  initialSchema,
+  plans,
+  schema,
+  onSchemaLoaded,
+  onClose,
+  onRequestPreview,
+}: {
+  coreId: string;
+  items: VmConfigGuardItem[];
+  initialSourceNodeId: number;
+  initialProfiles: ScriptProfileEntry[] | null;
+  initialSchema: ScriptUiSchema | null;
+  plans: SchedulePlanConfig[];
+  schema: ScriptUiSchema | null;
+  onSchemaLoaded: (next: ScriptUiSchema) => void;
+  onClose: () => void;
+  onRequestPreview: (req: {
+    title: string;
+    description: string;
+    confirmText: string;
+    payload: OpsRequest;
+    kindLabel: string;
+  }) => void;
+}) {
+  const presets = useMemo<ScriptConfigPreset[]>(() => loadLocalScriptPresets(), []);
+  const cloneableItems = useMemo(
+    () => items.filter((item) => item.config_exists !== false && item.status !== "missing"),
+    [items],
+  );
+  const [sourceNodeId, setSourceNodeId] = useState<number>(() => (
+    cloneableItems.some((item) => item.node_id === initialSourceNodeId)
+      ? initialSourceNodeId
+      : (cloneableItems[0]?.node_id ?? initialSourceNodeId)
+  ));
+  const [mode, setMode] = useState<"single" | "bundle">(
+    initialProfiles && initialProfiles.length > 0 ? "bundle" : "single",
+  );
+
+  // Single-copy state
+  const [singleName, setSingleName] = useState<string>(() => suggestNextVmName(items));
+  const [singlePlanId, setSinglePlanId] = useState<string>("");
+  const [singlePresetName, setSinglePresetName] = useState<string>("");
+  const [singleAccount, setSingleAccount] = useState<string>("");
+
+  // Imported / handoff bundle rows
+  const [bundleRows, setBundleRows] = useState<VmCloneDraftRow[]>(() => (
+    initialProfiles && initialProfiles.length > 0
+      ? initialProfiles.map((profile, idx) => ({
+          id: profile.id || `handoff_${idx}`,
+          name: profile.node_name || `节点 ${idx + 1}`,
+          plan_id: profile.plan_id || "",
+          automation_enabled: Boolean(profile.automation_enabled),
+          account_username: profile.account.username.trim(),
+          has_password: Boolean(profile.account.password),
+          preset_label: "脚本配置方案",
+          script_ui: { ...profile.script_ui },
+        }))
+      : []
+  ));
+  const [addPresetName, setAddPresetName] = useState<string>(() => presets[0]?.name ?? "");
+
+  // Shared clone options
+  const [autoEnrollGuard, setAutoEnrollGuard] = useState(true);
+  const [autoRegisterNodes, setAutoRegisterNodes] = useState(true);
+  const [autoPushScriptConfig, setAutoPushScriptConfig] = useState(true);
+  const [pushConcurrency, setPushConcurrency] = useState(4);
+  const [localSchema, setLocalSchema] = useState<ScriptUiSchema | null>(() => initialSchema ?? schema);
+  const [loadingSchema, setLoadingSchema] = useState(false);
+  const [feedback, setFeedback] = useState<{ tone: "info" | "warning" | "error"; text: string } | null>(null);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (initialSchema) {
+      setLocalSchema(initialSchema);
+      return;
+    }
+    if (schema) {
+      setLocalSchema(schema);
+      return;
+    }
+    let active = true;
+    setLoadingSchema(true);
+    void fetchScriptConfigSchema()
+      .then((loaded) => {
+        if (!active) return;
+        setLocalSchema(loaded);
+        onSchemaLoaded(loaded);
+      })
+      .catch(() => {
+        // Optional when only cloning without script config push.
+      })
+      .finally(() => {
+        if (active) setLoadingSchema(false);
+      });
+    return () => { active = false; };
+  }, [initialSchema, onSchemaLoaded, schema]);
+
+  async function ensureSchema(): Promise<ScriptUiSchema> {
+    if (localSchema) return localSchema;
+    const loaded = await fetchScriptConfigSchema();
+    setLocalSchema(loaded);
+    onSchemaLoaded(loaded);
+    return loaded;
+  }
+
+  async function handleImportJsonFile(file: File) {
+    setFeedback(null);
+    try {
+      const resolvedSchema = await ensureSchema();
+      const { profiles: imported, warnings } = parseImportedProfileBundle(await file.text(), resolvedSchema);
+      const nextRows: VmCloneDraftRow[] = imported.map((profile, idx) => ({
+        id: profile.id || `import_${Date.now()}_${idx}`,
+        name: profile.node_name || `节点 ${idx + 1}`,
+        plan_id: profile.plan_id || "",
+        automation_enabled: Boolean(profile.automation_enabled),
+        account_username: profile.account.username.trim(),
+        has_password: Boolean(profile.account.password),
+        preset_label: "JSON 导入",
+        script_ui: { ...profile.script_ui },
+      }));
+      setBundleRows(nextRows);
+      setMode("bundle");
+      setFeedback({
+        tone: warnings.length > 0 ? "warning" : "info",
+        text: warnings.length > 0
+          ? `已载入 ${nextRows.length} 份配置（${warnings.join("；")}）`
+          : `已载入 ${nextRows.length} 份配置，将从 #${sourceNodeId} 克隆对应虚拟机`,
+      });
+    } catch (err) {
+      setFeedback({
+        tone: "error",
+        text: err instanceof Error ? err.message : "导入脚本配置 JSON 失败",
+      });
+    }
+  }
+
+  async function handleAddPresetRow() {
+    const preset = presets.find((p) => p.name === addPresetName);
+    if (!preset) return;
+    setFeedback(null);
+    try {
+      const resolvedSchema = await ensureSchema();
+      const nextIdx = bundleRows.length + 1;
+      const normalized = normalizeValuesForSchema(resolvedSchema, preset.values);
+      setBundleRows((prev) => [
+        ...prev,
+        {
+          id: `preset_${Date.now()}_${nextIdx}`,
+          name: `${preset.name}_${nextIdx}`,
+          plan_id: "",
+          automation_enabled: false,
+          account_username: "",
+          has_password: false,
+          preset_label: `预设：${preset.name}`,
+          script_ui: normalized,
+        },
+      ]);
+    } catch (err) {
+      setFeedback({
+        tone: "error",
+        text: err instanceof Error ? err.message : "加载脚本 Schema 失败",
+      });
+    }
+  }
+
+  const hasAnyScriptConfig = useMemo(() => {
+    if (mode === "single") return Boolean(singlePresetName);
+    return bundleRows.some((row) => Boolean(row.script_ui));
+  }, [bundleRows, mode, singlePresetName]);
+
+  async function handleSubmit() {
+    setFeedback(null);
+    const shouldPush = autoPushScriptConfig && hasAnyScriptConfig;
+    let resolvedSchema = localSchema;
+    if (shouldPush && !resolvedSchema) {
+      try {
+        resolvedSchema = await ensureSchema();
+      } catch (err) {
+        setFeedback({
+          tone: "error",
+          text: err instanceof Error ? `无法同步脚本 Schema：${err.message}` : "无法同步脚本 Schema",
+        });
+        return;
+      }
+    }
+
+    if (mode === "single") {
+      const cleanedName = singleName.trim();
+      if (!cleanedName) {
+        setFeedback({ tone: "warning", text: "请输入新虚拟机名称" });
+        return;
+      }
+      const preset = singlePresetName ? presets.find((p) => p.name === singlePresetName) ?? null : null;
+      const payload: OpsRequest = resolvedSchema && shouldPush && preset
+        ? buildVmCloneBatchPayload({
+            coreId,
+            templateNodeId: sourceNodeId,
+            profiles: [
+              createScriptProfile(resolvedSchema, 1, {
+                node_name: cleanedName,
+                plan_id: singlePlanId,
+                automation_enabled: false,
+                account: { username: singleAccount.trim(), password: "" },
+                script_ui: preset.values,
+              }),
+            ],
+            schema: resolvedSchema,
+            autoEnrollConfigGuard: autoEnrollGuard,
+            autoRegisterNodes,
+            autoPushScriptConfig: true,
+            pushConcurrency,
+          })
+        : {
+            kind: "vm_clone_batch",
+            core_ids: [coreId],
+            params: {
+              template_node_id: sourceNodeId,
+              nodes: [
+                {
+                  name: cleanedName.slice(0, 60),
+                  plan_id: singlePlanId || null,
+                  automation_enabled: false,
+                },
+              ],
+              auto_enroll_config_guard: autoEnrollGuard,
+              auto_register_nodes: autoRegisterNodes,
+              auto_push_script_config: false,
+            },
+          };
+
+      const descParts = [
+        `目标核心：${coreId}`,
+        `源虚拟机：#${sourceNodeId}`,
+        `新虚拟机：${cleanedName}`,
+        shouldPush && preset ? `克隆后自动写入预设「${preset.name}」` : "仅复制虚拟机（保持源机脚本存档原样）",
+      ];
+      if (singleAccount.trim()) {
+        descParts.push(`备注账号 ${singleAccount.trim()}（密码不入任务库）`);
+      }
+      onRequestPreview({
+        title: `从 #${sourceNodeId} 复制新虚拟机「${cleanedName}」`,
+        description: descParts.join(" · "),
+        confirmText: "确认提交复制任务",
+        payload,
+        kindLabel: "复制虚拟机",
+      });
+      return;
+    }
+
+    // Bundle mode
+    if (bundleRows.length === 0) {
+      setFeedback({ tone: "warning", text: "请先导入脚本配置 JSON 或从预设模板添加至少一条记录" });
+      return;
+    }
+    if (bundleRows.length > 20) {
+      setFeedback({ tone: "warning", text: "单批最多同时克隆 20 台虚拟机，请精简列表后提交" });
+      return;
+    }
+    if (shouldPush && !resolvedSchema) {
+      setFeedback({ tone: "error", text: "脚本 Schema 未就绪，无法附带写入脚本配置" });
+      return;
+    }
+
+    const payload: OpsRequest = resolvedSchema && shouldPush
+      ? buildVmCloneBatchPayload({
+          coreId,
+          templateNodeId: sourceNodeId,
+          profiles: bundleRows.map((row, idx) => createScriptProfile(resolvedSchema!, idx + 1, {
+            id: row.id,
+            node_name: row.name.trim() || `节点 ${idx + 1}`,
+            plan_id: row.plan_id,
+            automation_enabled: row.automation_enabled,
+            account: { username: row.account_username, password: "" },
+            script_ui: row.script_ui ?? resolvedSchema!.defaults,
+          })),
+          schema: resolvedSchema,
+          autoEnrollConfigGuard: autoEnrollGuard,
+          autoRegisterNodes,
+          autoPushScriptConfig: true,
+          pushConcurrency,
+        })
+      : {
+          kind: "vm_clone_batch",
+          core_ids: [coreId],
+          params: {
+            template_node_id: sourceNodeId,
+            nodes: bundleRows.map((row, idx) => ({
+              name: (row.name.trim() || `节点 ${idx + 1}`).slice(0, 60),
+              plan_id: row.plan_id || null,
+              automation_enabled: row.automation_enabled,
+            })),
+            auto_enroll_config_guard: autoEnrollGuard,
+            auto_register_nodes: autoRegisterNodes,
+            auto_push_script_config: false,
+          },
+        };
+
+    const withAccounts = bundleRows.filter((row) => row.account_username || row.has_password).length;
+    const descParts = [
+      `目标核心：${coreId}`,
+      `源虚拟机：#${sourceNodeId}`,
+      `克隆数量：${bundleRows.length} 台`,
+      shouldPush ? "克隆后自动排队写入各自脚本配置" : "仅复制虚拟机",
+    ];
+    if (withAccounts > 0) {
+      descParts.push(`含 ${withAccounts} 份账号信息（密码不入任务库，建机完成后可于直播登录）`);
+    }
+    onRequestPreview({
+      title: `从 #${sourceNodeId} 按配置包复制 ${bundleRows.length} 台虚拟机`,
+      description: descParts.join(" · "),
+      confirmText: "确认提交复制任务",
+      payload,
+      kindLabel: "复制虚拟机",
+    });
+  }
+
+  return (
+    <ModalShell className="ops-vm-clone-modal" onClose={onClose}>
+      <div className="modal-header">
+        <div>
+          <h2>复制现有虚拟机</h2>
+          <p className="mono">{coreId} · 基于已有虚拟机受控克隆，自动刷新设备指纹</p>
+        </div>
+        <button
+          className="ghost-button icon-button"
+          type="button"
+          title="关闭"
+          aria-label="关闭复制虚拟机弹窗"
+          onClick={onClose}
+        >
+          <X size={16} aria-hidden="true" />
+        </button>
+      </div>
+
+      {feedback && (
+        <div className={`sc-notice is-${feedback.tone}`} role={feedback.tone === "error" ? "alert" : "status"}>
+          <span>{feedback.text}</span>
+        </div>
+      )}
+
+      <div className="ops-vm-clone-body">
+        <div className="ops-vm-clone-top-row">
+          <label className="sc-field-row ops-vm-source-field">
+            <span className="sc-field-label">源虚拟机（复制母本）</span>
+            <select
+              aria-label="选择源虚拟机"
+              value={sourceNodeId}
+              onChange={(event) => setSourceNodeId(Number(event.target.value))}
+            >
+              {cloneableItems.map((item) => {
+                const name = item.current_summary?.player_name ?? item.summary?.player_name ?? `leidian${item.node_id}`;
+                return (
+                  <option key={item.node_id} value={item.node_id}>
+                    #{String(item.node_id).padStart(2, "0")} {name}{item.node_id === 0 ? "（0 号模板机）" : ""}
+                  </option>
+                );
+              })}
+            </select>
+          </label>
+
+          <div className="sc-field-row">
+            <span className="sc-field-label">配置来源</span>
+            <div className="sc-seg" role="tablist" aria-label="复制方式">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === "single"}
+                className={mode === "single" ? "is-active" : ""}
+                onClick={() => setMode("single")}
+              >
+                单台复制
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === "bundle"}
+                className={mode === "bundle" ? "is-active" : ""}
+                onClick={() => setMode("bundle")}
+              >
+                导入脚本配置 / 预设（{bundleRows.length}）
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {mode === "single" ? (
+          <div className="ops-vm-single-grid">
+            <label className="sc-field-row">
+              <span className="sc-field-label">新虚拟机名称</span>
+              <input
+                type="text"
+                maxLength={60}
+                value={singleName}
+                placeholder="例如：大号 12"
+                onChange={(event) => setSingleName(event.target.value)}
+              />
+            </label>
+            <label className="sc-field-row">
+              <span className="sc-field-label">运行计划（登记后生效，可选）</span>
+              <select
+                aria-label="选择运行计划"
+                value={singlePlanId}
+                onChange={(event) => setSinglePlanId(event.target.value)}
+              >
+                <option value="">不分配计划</option>
+                {plans.map((plan) => (
+                  <option key={plan.id} value={plan.id}>{plan.name} ({plan.id})</option>
+                ))}
+              </select>
+            </label>
+            <label className="sc-field-row">
+              <span className="sc-field-label">套用脚本配置预设（来自「脚本配置」）</span>
+              <select
+                aria-label="选择脚本配置预设"
+                value={singlePresetName}
+                onChange={(event) => setSinglePresetName(event.target.value)}
+              >
+                <option value="">不写入（保留源虚拟机原样）</option>
+                {presets.map((preset) => (
+                  <option key={preset.name} value={preset.name}>{preset.name}</option>
+                ))}
+              </select>
+            </label>
+            <label className="sc-field-row">
+              <span className="sc-field-label">待登账号备注（可选，不入库）</span>
+              <input
+                type="text"
+                autoComplete="off"
+                value={singleAccount}
+                placeholder="仅用于建机提示"
+                onChange={(event) => setSingleAccount(event.target.value)}
+              />
+            </label>
+          </div>
+        ) : (
+          <div className="ops-vm-bundle-box">
+            <div className="ops-vm-bundle-bar">
+              <input
+                ref={importInputRef}
+                type="file"
+                accept=".json,application/json"
+                hidden
+                onChange={(event) => {
+                  const file = event.target.files?.[0];
+                  event.target.value = "";
+                  if (file) void handleImportJsonFile(file);
+                }}
+              />
+              <button
+                type="button"
+                className="secondary-button sc-mini-btn"
+                onClick={() => importInputRef.current?.click()}
+              >
+                <Upload size={13} aria-hidden="true" />
+                <span>导入脚本配置 JSON</span>
+              </button>
+              {presets.length > 0 && (
+                <div className="ops-vm-preset-adder">
+                  <select
+                    aria-label="选择本地脚本配置预设"
+                    value={addPresetName}
+                    onChange={(event) => setAddPresetName(event.target.value)}
+                  >
+                    {presets.map((preset) => (
+                      <option key={preset.name} value={preset.name}>{preset.name}</option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="secondary-button sc-mini-btn"
+                    disabled={!addPresetName || loadingSchema}
+                    onClick={() => void handleAddPresetRow()}
+                  >
+                    <FileJson size={13} aria-hidden="true" />
+                    <span>按预设加 1 台</span>
+                  </button>
+                </div>
+              )}
+              {bundleRows.length > 0 && (
+                <button
+                  type="button"
+                  className="ghost-button sc-mini-btn"
+                  onClick={() => setBundleRows([])}
+                >
+                  清空列表
+                </button>
+              )}
+            </div>
+
+            {bundleRows.length === 0 ? (
+              <div className="sc-empty-hint">
+                点击「导入脚本配置 JSON」（支持「脚本配置」或离线单文件 HTML 导出的多账号配置包）或从已存本地预设添加条目；导入几份就从源虚拟机克隆几台。
+              </div>
+            ) : (
+              <div className="ops-vm-bundle-list">
+                {bundleRows.map((row, idx) => {
+                  const modCount = localSchema && row.script_ui
+                    ? countModifiedControls(localSchema, row.script_ui)
+                    : null;
+                  return (
+                    <div key={row.id} className="ops-vm-bundle-row">
+                      <span className="mono ops-vm-bundle-idx">#{idx + 1}</span>
+                      <input
+                        type="text"
+                        aria-label={`第 ${idx + 1} 台虚拟机名称`}
+                        value={row.name}
+                        maxLength={60}
+                        onChange={(event) => setBundleRows((prev) => prev.map((item, i) => (
+                          i === idx ? { ...item, name: event.target.value } : item
+                        )))}
+                      />
+                      <select
+                        aria-label={`第 ${idx + 1} 台运行计划`}
+                        value={row.plan_id}
+                        onChange={(event) => setBundleRows((prev) => prev.map((item, i) => (
+                          i === idx ? { ...item, plan_id: event.target.value } : item
+                        )))}
+                      >
+                        <option value="">不分配计划</option>
+                        {plans.map((plan) => (
+                          <option key={plan.id} value={plan.id}>{plan.name}</option>
+                        ))}
+                      </select>
+                      <span className="ops-vm-bundle-meta mono">
+                        {row.account_username ? `账号 ${row.account_username}` : "无账号"}
+                        {modCount !== null ? ` · 改${modCount}项` : ` · ${row.preset_label}`}
+                      </span>
+                      <button
+                        type="button"
+                        className="icon-button sc-icon-mini"
+                        title="移除该条目"
+                        aria-label={`移除第 ${idx + 1} 条克隆配置`}
+                        onClick={() => setBundleRows((prev) => prev.filter((_, i) => i !== idx))}
+                      >
+                        <Trash2 size={12} aria-hidden="true" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="ops-vm-clone-options">
+          <div className="sc-clone-checks">
+            <label className="switch-row">
+              <input
+                type="checkbox"
+                checked={autoEnrollGuard}
+                onChange={(event) => setAutoEnrollGuard(event.target.checked)}
+              />
+              <span>自动刷新唯一设备指纹并纳管配置守护</span>
+            </label>
+            <label className="switch-row">
+              <input
+                type="checkbox"
+                checked={autoRegisterNodes}
+                onChange={(event) => setAutoRegisterNodes(event.target.checked)}
+              />
+              <span>自动登记到 LDP 节点列表</span>
+            </label>
+            <label className="switch-row">
+              <input
+                type="checkbox"
+                checked={autoPushScriptConfig && hasAnyScriptConfig}
+                disabled={!hasAnyScriptConfig}
+                onChange={(event) => setAutoPushScriptConfig(event.target.checked)}
+              />
+              <span>克隆后自动排队写入各自脚本配置</span>
+            </label>
+          </div>
+          {autoPushScriptConfig && hasAnyScriptConfig && (
+            <label className="sc-inline-num">
+              <span>配置写入并发</span>
+              <input
+                type="number"
+                min={1}
+                max={12}
+                value={pushConcurrency}
+                onChange={(event) => setPushConcurrency(Math.max(1, Math.min(12, Number(event.target.value) || 1)))}
+              />
+            </label>
+          )}
+        </div>
+      </div>
+
+      <div className="button-row confirm-actions">
+        <button type="button" className="secondary-button" onClick={onClose}>取消</button>
+        <button
+          type="button"
+          className="primary-button"
+          disabled={mode === "single" ? !singleName.trim() : bundleRows.length === 0}
+          onClick={() => void handleSubmit()}
+        >
+          <Copy size={14} aria-hidden="true" />
+          <span>下一步：预检并提交</span>
+        </button>
+      </div>
+    </ModalShell>
+  );
+}
+
+function VmRemoveModal({
+  coreId,
+  items,
+  onClose,
+  onConfirm,
+}: {
+  coreId: string;
+  items: VmConfigGuardItem[];
+  onClose: () => void;
+  onConfirm: (autoUnregisterNodes: boolean) => void;
+}) {
+  const [autoUnregister, setAutoUnregister] = useState(true);
+  const registeredCount = items.filter((item) => item.configured_in_ldp).length;
+
+  return (
+    <ModalShell className="ops-vm-remove-modal" onClose={onClose}>
+      <div className="modal-header">
+        <div>
+          <h2>确认删除 {items.length} 台雷电虚拟机</h2>
+          <p className="mono">{coreId} · 删除底层磁盘与配置文件，操作不可撤销</p>
+        </div>
+        <button
+          className="ghost-button icon-button"
+          type="button"
+          title="关闭"
+          aria-label="关闭删除虚拟机确认弹窗"
+          onClick={onClose}
+        >
+          <X size={16} aria-hidden="true" />
+        </button>
+      </div>
+
+      <div className="ops-vm-remove-body">
+        <div className="ops-vm-remove-warning" role="alert">
+          <AlertTriangle size={15} aria-hidden="true" />
+          <span>
+            将按宿主机独占维护流程暂退隔离 Vulkan（如已开启）、执行 <span className="mono">ldconsole remove</span> 并自动移出配置守护基线。
+          </span>
+        </div>
+
+        <div className="ops-vm-remove-list mono">
+          {items.map((item) => {
+            const name = item.current_summary?.player_name ?? item.summary?.player_name ?? `leidian${item.node_id}`;
+            return (
+              <div key={item.node_id} className="ops-vm-remove-row">
+                <strong>#{String(item.node_id).padStart(2, "0")}</strong>
+                <span>{name}</span>
+                <span className="ops-vm-remove-tag">
+                  {item.configured_in_ldp ? `已登记 LDP（${item.ldp_name || item.node_id}）` : "未登记 LDP"}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+
+        {registeredCount > 0 && (
+          <label className="switch-row ops-vm-remove-check">
+            <input
+              type="checkbox"
+              checked={autoUnregister}
+              onChange={(event) => setAutoUnregister(event.target.checked)}
+            />
+            <span>删除成功后同步从 LDP 节点列表与代理端口映射中注销（涉及 {registeredCount} 台）</span>
+          </label>
+        )}
+      </div>
+
+      <div className="button-row confirm-actions">
+        <button type="button" className="secondary-button" data-modal-focus onClick={onClose}>取消</button>
+        <button
+          type="button"
+          className="danger-button"
+          disabled={items.length === 0 || items.length > 20}
+          onClick={() => onConfirm(autoUnregister)}
+        >
+          <Trash2 size={14} aria-hidden="true" />
+          <span>{items.length > 20 ? "单批最多删除 20 台" : "下一步：预检并删除"}</span>
+        </button>
+      </div>
+    </ModalShell>
+  );
+}

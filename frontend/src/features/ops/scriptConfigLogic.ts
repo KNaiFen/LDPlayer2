@@ -50,6 +50,7 @@ export type NodeScriptConfigReadResponse = {
   online: boolean;
   node_running: boolean;
   exists: boolean;
+  parse_ok?: boolean;
   selected_script?: string | null;
   config_path?: string | null;
   values: Record<string, string>;
@@ -422,5 +423,109 @@ export function buildVmCloneBatchPayload(params: {
       ui_sha256: params.schema.ui_sha256,
       push_concurrency: safeConcurrency,
     },
+  };
+}
+
+export type PullableNodeSummary = {
+  core_id?: string | null;
+  node_id?: number | null;
+  index: number;
+  name?: string | null;
+  status?: boolean | null;
+};
+
+export function formatPullNodeKey(node: Pick<PullableNodeSummary, "core_id" | "node_id" | "index">): string {
+  return `${node.core_id ?? "default"}:${node.node_id ?? node.index}`;
+}
+
+export function partitionNodesForConfigPull<T extends PullableNodeSummary>(
+  nodes: readonly T[],
+): { running: T[]; stopped: T[]; defaultKey: string } {
+  const running: T[] = [];
+  const stopped: T[] = [];
+  for (const node of nodes) {
+    if (node.status) running.push(node);
+    else stopped.push(node);
+  }
+  const first = running[0] ?? stopped[0] ?? null;
+  return {
+    running,
+    stopped,
+    defaultKey: first ? formatPullNodeKey(first) : "",
+  };
+}
+
+export type NodeConfigPullOutcome =
+  | {
+      ok: true;
+      tone: "success" | "warning";
+      values: Record<string, string>;
+      modifiedCount: number;
+      message: string;
+    }
+  | {
+      ok: false;
+      tone: "warning";
+      message: string;
+    };
+
+export function resolveNodeConfigPullResult(
+  response: NodeScriptConfigReadResponse,
+  schema: ScriptUiSchema,
+  targetProfileName: string,
+  sourceNodeLabel: string,
+): NodeConfigPullOutcome {
+  const nodeLabel = sourceNodeLabel.trim() || `节点 ${response.node_id}`;
+  if (!response.online) {
+    return {
+      ok: false,
+      tone: "warning",
+      message: `Core ${response.core_id} 当前离线，无法读取 ${nodeLabel} 的客机存档`,
+    };
+  }
+  if (!response.node_running) {
+    return {
+      ok: false,
+      tone: "warning",
+      message: `${nodeLabel} 当前未运行，请先启动该节点后再读取其客机存档`,
+    };
+  }
+  if (!response.exists) {
+    return {
+      ok: false,
+      tone: "warning",
+      message: `${nodeLabel} 客机内尚无 ${response.schema.config_file} 存档，已保留当前方案未覆盖`,
+    };
+  }
+  const hasCorruptWarning = response.warnings.some((w) => (
+    w.includes("为空") || w.includes("无法解析") || w.includes("格式不是数组")
+  ));
+  if (response.parse_ok === false || hasCorruptWarning) {
+    const detail = response.warnings.length > 0 ? response.warnings.join("；") : "客机存档内容为空或格式损坏";
+    return {
+      ok: false,
+      tone: "warning",
+      message: `${nodeLabel} 客机存档不可用（${detail}），已保留当前方案未覆盖`,
+    };
+  }
+  const normalized = normalizeValuesForSchema(schema, response.values);
+  const modifiedCount = countModifiedControls(schema, normalized);
+  const profileLabel = targetProfileName.trim() || "当前方案";
+  const baseText = `已从 ${nodeLabel} 读取配置到「${profileLabel}」（较默认改动 ${modifiedCount} 项）`;
+  if (response.warnings.length > 0) {
+    return {
+      ok: true,
+      tone: "warning",
+      values: normalized,
+      modifiedCount,
+      message: `${baseText}；${response.warnings.join("；")}`,
+    };
+  }
+  return {
+    ok: true,
+    tone: "success",
+    values: normalized,
+    modifiedCount,
+    message: baseText,
   };
 }

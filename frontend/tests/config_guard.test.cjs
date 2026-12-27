@@ -522,3 +522,238 @@ test("config guard blocks restoring running instances and shows circuit_open ite
   assert.match(sharedSrc, /item\.running !== true/);
   assert.match(sharedSrc, /已排除以下运行中实例（需先停机后再恢复）/);
 });
+
+test("config guard runtime config edit helpers, API payload and event formatter work cleanly", async (t) => {
+  const opsLogic = loadTsModule("features/ops/logic.ts");
+  const opsApi = loadTsModule("features/ops/api.ts");
+  const formatters = loadTsModule("features/events/formatters.ts");
+
+  const summary = {
+    player_name: "节点1",
+    cpu_count: 2,
+    memory_size: 4096,
+    resolution: "1280x720@240",
+    adb_debug: 1,
+    root_mode: true,
+    force_landscape: true,
+  };
+
+  assert.equal(opsLogic.canEditConfigGuardItem({ status: "healthy", running: false, current_summary: summary }), true);
+  assert.equal(opsLogic.canEditConfigGuardItem({ status: "unmanaged", running: false, current_summary: summary }), true);
+  assert.equal(opsLogic.canEditConfigGuardItem({ status: "healthy", running: true, current_summary: summary }), false);
+  assert.equal(opsLogic.canEditConfigGuardItem({ status: "drifted", running: false, current_summary: summary }), false);
+  assert.equal(opsLogic.canEditConfigGuardItem({ status: "corrupt", running: false, current_summary: null }), false);
+  assert.equal(opsLogic.isConfigGuardEditBlockedByRunning({ status: "healthy", running: true, current_summary: summary }), true);
+  assert.equal(opsLogic.isConfigGuardEditBlockedByRunning({ status: "drifted", running: true, current_summary: summary }), false);
+  assert.match(opsLogic.getConfigGuardEditBlockReason({ status: "healthy", running: true, current_summary: summary }), /运行中/);
+  assert.match(opsLogic.getConfigGuardEditBlockReason({ status: "drifted", running: false, current_summary: summary }), /已漂移/);
+
+  const hints = opsLogic.summarizeSelectedVmConfigValues([
+    {
+      current_summary: summary,
+      current_config: {
+        cpu_count: 2,
+        memory_size: 2048,
+        resolution: { width: 1280, height: 720 },
+        resolution_dpi: 240,
+        root_mode: true,
+        force_landscape: true,
+        auto_rotate: false,
+        lock_window: true,
+        adb_debug: 1,
+      },
+    },
+    {
+      current_summary: { ...summary, cpu_count: 4, memory_size: 4096 },
+      current_config: {
+        cpu_count: 4,
+        memory_size: 4096,
+        resolution: { width: 1280, height: 720 },
+        resolution_dpi: 240,
+        root_mode: false,
+        force_landscape: true,
+        auto_rotate: false,
+        lock_window: true,
+        adb_debug: 1,
+      },
+    },
+  ]);
+  assert.equal(hints.cpuText, "多值 (2–4 核)");
+  assert.equal(hints.memoryText, "多值 (2048–4096 MB)");
+  assert.equal(hints.resolutionText, "1280×720");
+  assert.equal(hints.rootText, "多值");
+  assert.equal(hints.forceLandscapeText, "开启");
+  assert.equal(hints.autoRotateText, "关闭");
+  assert.equal(hints.lockWindowText, "开启");
+  assert.equal(hints.adbDebugText, "本地 (1)");
+
+  const built = opsLogic.buildVmConfigPatch({
+    ...hints.initialDraft,
+    cpuEnabled: true,
+    cpuCount: "2",
+    memoryEnabled: true,
+    memorySize: "3072",
+    resolutionEnabled: true,
+    resolutionWidth: "960",
+    resolutionHeight: "540",
+    dpiEnabled: true,
+    resolutionDpi: "160",
+    rootMode: "on",
+    adbDebug: "2",
+  });
+  assert.deepStrictEqual(built.errors, []);
+  assert.deepStrictEqual(built.patch, {
+    cpu_count: 2,
+    memory_size: 3072,
+    resolution: { width: 960, height: 540 },
+    resolution_dpi: 160,
+    root_mode: true,
+    adb_debug: 2,
+  });
+  assert.equal(built.summaryLines.length, 6);
+
+  const invalidBuilt = opsLogic.buildVmConfigPatch({
+    ...hints.initialDraft,
+    cpuEnabled: true,
+    cpuCount: "0",
+    memoryEnabled: true,
+    memorySize: "128",
+  });
+  assert.equal(invalidBuilt.errors.length, 2);
+
+  const storage = makeMemoryStorage();
+  storage.setItem("ldplayer2.console.auth", "test-token");
+  mockGlobal(t, "localStorage", storage);
+  mockGlobal(t, "window", { dispatchEvent() {}, location: { protocol: "http:", host: "127.0.0.1:5173" } });
+  const calls = [];
+  mockGlobal(t, "fetch", async (url, init) => {
+    calls.push({ url, init });
+    return new Response(
+      JSON.stringify({
+        core_id: "win-01",
+        action: "update_config",
+        ok: true,
+        succeeded_count: 2,
+        failed_count: 0,
+        results: [
+          { node_id: 1, ok: true, changed_keys: ["advancedSettings.memorySize"] },
+          { node_id: 2, ok: true, changed_keys: [] },
+        ],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  });
+
+  const result = await opsApi.mutateConfigGuard("win-01", {
+    action: "update_config",
+    node_ids: [1, 2],
+    config_patch: { memory_size: 3072, cpu_count: 2 },
+  });
+  assert.equal(calls[0].url, "/ops/cores/win-01/config-guard/actions");
+  assert.deepStrictEqual(JSON.parse(calls[0].init.body), {
+    action: "update_config",
+    node_ids: [1, 2],
+    config_patch: { memory_size: 3072, cpu_count: 2 },
+  });
+  const summarized = opsLogic.summarizeConfigGuardActionResult(result);
+  assert.equal(summarized.tone, "success");
+  assert.match(summarized.text, /已更新 1 台，另有 1 台原配置已一致/);
+
+  const eventText = formatters.operationalEventDisplayText({
+    id: 99,
+    created_at: "2026-12-27T00:00:00Z",
+    category: "ops",
+    action: "config_guard_update_config",
+    severity: "info",
+    core_id: "win-01",
+    node_id: null,
+    node_key: null,
+    message: "配置守护 update_config",
+    payload: { succeeded_node_ids: [1, 2], failed_count: 0, changed_keys: ["cpu_count", "memory_size"] },
+  });
+  assert.match(eventText, /修改实例运行配置/);
+  assert.match(eventText, /cpu_count、memory_size/);
+});
+
+test("vm manager helpers support single-VM rename, safe remove guards, filtering, and tab deduplication", () => {
+  const { readFileSync } = require("node:fs");
+  const path = require("node:path");
+  const opsLogic = loadTsModule("features/ops/logic.ts");
+
+  const renameBuilt = opsLogic.buildVmConfigPatch({
+    playerNameEnabled: true,
+    playerName: "大号-10",
+    cpuEnabled: false,
+    cpuCount: "2",
+    memoryEnabled: false,
+    memorySize: "2048",
+    resolutionEnabled: false,
+    resolutionWidth: "1280",
+    resolutionHeight: "720",
+    dpiEnabled: false,
+    resolutionDpi: "240",
+    rootMode: "keep",
+    forceLandscape: "keep",
+    autoRotate: "keep",
+    lockWindow: "keep",
+    adbDebug: "keep",
+  });
+  assert.deepStrictEqual(renameBuilt.errors, []);
+  assert.deepStrictEqual(renameBuilt.patch, { player_name: "大号-10" });
+
+  const badRename = opsLogic.buildVmConfigPatch({
+    playerNameEnabled: true,
+    playerName: "bad/name",
+    cpuEnabled: false,
+    cpuCount: "2",
+    memoryEnabled: false,
+    memorySize: "2048",
+    resolutionEnabled: false,
+    resolutionWidth: "1280",
+    resolutionHeight: "720",
+    dpiEnabled: false,
+    resolutionDpi: "240",
+    rootMode: "keep",
+    forceLandscape: "keep",
+    autoRotate: "keep",
+    lockWindow: "keep",
+    adbDebug: "keep",
+  });
+  assert.equal(badRename.errors.length, 1);
+
+  assert.equal(opsLogic.canRemoveVmItem({ node_id: 0, running: false }), false);
+  assert.match(opsLogic.getVmRemoveBlockReason({ node_id: 0, running: false }), /0 号基础虚拟机/);
+  assert.equal(opsLogic.canRemoveVmItem({ node_id: 5, running: true }), false);
+  assert.match(opsLogic.getVmRemoveBlockReason({ node_id: 5, running: true }), /停机/);
+  assert.equal(opsLogic.canRemoveVmItem({ node_id: 5, running: false, config_exists: false, status: "missing" }), false);
+  assert.match(opsLogic.getVmRemoveBlockReason({ node_id: 5, running: false, config_exists: false, status: "missing" }), /缺失/);
+  assert.equal(opsLogic.canRemoveVmItem({ node_id: 5, running: false, config_exists: true, status: "healthy" }), true);
+
+  const removePayload = opsLogic.buildVmRemovePayload({
+    coreId: "Core_1",
+    nodeIds: [0, 9, 5, 9],
+    autoUnregisterNodes: true,
+  });
+  assert.equal(removePayload.kind, "vm_remove");
+  assert.deepStrictEqual(removePayload.core_ids, ["Core_1"]);
+  assert.deepStrictEqual(removePayload.params, { node_ids: [5, 9], auto_unregister_nodes: true });
+
+  const tplItem = { node_id: 0, configured_in_ldp: false, running: false, ldp_name: null, current_summary: { player_name: "模板机" }, summary: null };
+  const ldpItem = { node_id: 10, configured_in_ldp: true, running: true, ldp_name: "十号机", current_summary: { player_name: "leidian10" }, summary: null };
+  assert.equal(opsLogic.matchesVmManagerFilter(tplItem, "unregistered", "模板"), true);
+  assert.equal(opsLogic.matchesVmManagerFilter(tplItem, "ldp", ""), false);
+  assert.equal(opsLogic.matchesVmManagerFilter(ldpItem, "running", "十号"), true);
+  assert.equal(opsLogic.matchesVmManagerFilter(ldpItem, "stopped", ""), false);
+
+  const scriptSrc = readFileSync(path.resolve(__dirname, "../src/features/ops/ScriptConfigTab.tsx"), "utf8");
+  assert.doesNotMatch(scriptSrc, /vm_clone_batch/);
+  assert.doesNotMatch(scriptSrc, /从模板机新建节点/);
+
+  const cgSrc = readFileSync(path.resolve(__dirname, "../src/features/ops/ConfigGuardSection.tsx"), "utf8");
+  assert.doesNotMatch(cgSrc, /ConfigGuardEditModal/);
+
+  const vmSrc = readFileSync(path.resolve(__dirname, "../src/features/ops/VmManagerTab.tsx"), "utf8");
+  assert.match(vmSrc, /ConfigGuardEditModal/);
+  assert.match(vmSrc, /buildVmCloneBatchPayload/);
+  assert.match(vmSrc, /buildVmRemovePayload/);
+});

@@ -334,7 +334,10 @@ export function ConfigGuardSection({
     setMutating(true);
     setNotice(null);
     try {
-      const result = await mutateConfigGuard(coreId, { action, node_ids: nodeIds });
+      const result = await mutateConfigGuard(coreId, {
+        action,
+        node_ids: nodeIds,
+      });
       if (!mountedRef.current) return;
       const summary = summarizeConfigGuardActionResult(result);
       setNotice(summary);

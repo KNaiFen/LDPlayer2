@@ -204,6 +204,47 @@ class HeadlessPreparationTests(unittest.TestCase):
                              [("Pictures", str(pictures.resolve()))])
             self.assertEqual({path: path.read_bytes() for path in originals}, originals)
 
+    def test_ephemeral_vbox_syncs_cpu_and_memory_from_config_without_modifying_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install = root / "install"
+            vm = install / "vms" / "leidian3"
+            vm.mkdir(parents=True)
+            source = vm / "leidian.vbox"
+            source.write_text('''<?xml version="1.0"?><VirtualBox xmlns="http://www.virtualbox.org/" version="1.15-windows">
+              <Machine uuid="{old}" name="leidian3">
+              <MediaRegistry><HardDisks><HardDisk uuid="{sys}" location="system.vmdk" format="VMDK" type="Normal"/>
+              <HardDisk uuid="{data}" location="data.vmdk" format="VMDK" type="Normal"/></HardDisks></MediaRegistry>
+              <Hardware><CPU count="4"><PAE enabled="true"/><LongMode enabled="false"/></CPU>
+              <Memory RAMSize="4096" PageFusion="true"/>
+              <Network><Adapter slot="0" enabled="true" type="virtio"><NAT/></Adapter></Network></Hardware>
+              <StorageControllers><StorageController name="SATA" type="AHCI" PortCount="3">
+              <AttachedDevice type="HardDisk" port="0" device="0"><Image uuid="{sys}"/></AttachedDevice>
+              <AttachedDevice type="HardDisk" port="1" device="0"><Image uuid="{data}"/></AttachedDevice>
+              </StorageController></StorageControllers></Machine></VirtualBox>''', encoding="utf-8")
+            (vm / "system.vmdk").write_text('ddb.uuid.image = "system-uuid"\n', encoding="ascii")
+            (vm / "data.vmdk").write_text('ddb.uuid.image = "data-uuid"\n', encoding="ascii")
+            config = install / "vms" / "config" / "leidian3.config"
+            config.parent.mkdir(parents=True)
+            config.write_bytes(json.dumps({
+                "statusSettings.playerName": "测试节点",
+                "advancedSettings.cpuCount": 2,
+                "advancedSettings.memorySize": 2048,
+                "advancedSettings.resolution": {"width": 960, "height": 540},
+            }, ensure_ascii=False).encode("gbk"))
+            source_before = source.read_bytes()
+
+            spec = prepare_ephemeral_vbox(install, root / "work", 3)
+            tree = ET.parse(spec.vbox_path)
+            cpu = next(item for item in tree.getroot().iter() if item.tag.endswith("CPU"))
+            mem = next(item for item in tree.getroot().iter() if item.tag.endswith("Memory"))
+            pae = next(item for item in cpu.iter() if item.tag.endswith("PAE"))
+            self.assertEqual(cpu.get("count"), "2")
+            self.assertEqual(pae.get("enabled"), "true")
+            self.assertEqual((mem.get("RAMSize"), mem.get("PageFusion")), ("2048", "true"))
+            self.assertEqual((spec.width, spec.height), (960, 540))
+            self.assertEqual(source.read_bytes(), source_before)
+
 
 class HeadlessRuntimeTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):

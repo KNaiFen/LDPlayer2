@@ -62,10 +62,12 @@ import type {
   VmConfigGuardActionResponse,
   VmConfigGuardCounts,
   VmConfigGuardDiffItem,
+  VmConfigGuardEditableConfig,
   VmConfigGuardFilter,
   VmConfigGuardGlobalStatus,
   VmConfigGuardInspectResponse,
   VmConfigGuardItem,
+  VmConfigGuardPatch,
   VmConfigGuardStatus,
   VmConfigGuardSummary,
 } from "./types";
@@ -114,6 +116,16 @@ export const OPS_SUBTABS: ReadonlyArray<{
     available: true,
   },
   {
+    id: "vm_manager",
+    label: "虚拟机管理",
+    available: true,
+  },
+  {
+    id: "script_config",
+    label: "脚本配置",
+    available: true,
+  },
+  {
     id: "disk",
     label: "硬盘瘦身",
     available: true,
@@ -136,11 +148,6 @@ export const OPS_SUBTABS: ReadonlyArray<{
   {
     id: "artifacts",
     label: "物料与分发",
-    available: true,
-  },
-  {
-    id: "script_config",
-    label: "脚本配置",
     available: true,
   },
 ];
@@ -587,6 +594,7 @@ export const OPS_KNOWN_JOB_KINDS: ReadonlyArray<string> = [
   "guest_trim",
   "host_adblock",
   "vm_clone_batch",
+  "vm_remove",
   "artifact_prefetch",
   "apk_install",
   "executor_script_push",
@@ -704,7 +712,8 @@ const OPS_KIND_LABELS: Record<string, string> = {
   performance_mode_switch: "性能模式切换",
   guest_trim: "客机裁剪",
   host_adblock: "宿主机去广告",
-  vm_clone_batch: "模板机克隆新建节点",
+  vm_clone_batch: "复制虚拟机",
+  vm_remove: "删除虚拟机",
   artifact_prefetch: "物料预拉缓存",
   apk_install: "APK 安装/更新",
   executor_script_push: "脚本推送（XX_Executor）",
@@ -1549,7 +1558,12 @@ export const OPS_ERROR_CODE_LABELS: Record<string, string> = {
   recovery_required: "目标 Core 存在待恢复维护任务",
   toolkit_unavailable: "独立工具包不可用或能力受限",
   unknown_target: "目标节点在实机或配置中不存在",
-  unknown_template_node: "指定的模板机编号在宿主机实例列表中不存在",
+  unknown_template_node: "指定的源虚拟机编号在宿主机实例列表中不存在",
+  unknown_remove_node: "指定的待删除虚拟机在宿主机实例列表中不存在",
+  notification_policy_references_node: "该虚拟机对应节点被通知策略单独引用，请先调整通知策略后再删除",
+  cannot_remove_last_ldp_node: "不能注销系统中最后一个已登记的 LDP 节点（至少需保留 1 个节点，或取消同步注销）",
+  cannot_remove_base_vm: "0 号基础虚拟机不可删除",
+  config_guard_rename_unsupported: "当前 Core 版本不支持在线修改虚拟机名称，请升级 Core",
   maintenance_overlap: "目标节点与未结束的维护任务重叠",
   records_unavailable: "录制启动配置 (.record) 不可用",
   proxy_binding_unavailable: "代理绑定参数不可用",
@@ -2603,6 +2617,7 @@ export const CONFIG_GUARD_ACTION_LABELS: Record<VmConfigGuardAction, string> = {
   restore: "恢复基线",
   unenroll: "移出监管",
   reset_circuit: "解除熔断",
+  update_config: "修改运行配置",
 };
 
 export function resolveConfigGuardActionLabel(action: VmConfigGuardAction): string {
@@ -2748,6 +2763,344 @@ export function canUnenrollConfigGuardItem(item: Pick<VmConfigGuardItem, "enroll
   return item.enrolled;
 }
 
+export function canEditConfigGuardItem(
+  item: Pick<VmConfigGuardItem, "status" | "running" | "current_summary">,
+): boolean {
+  if (item.running === true) return false;
+  if (item.current_summary === null) return false;
+  return item.status === "healthy" || item.status === "unmanaged";
+}
+
+export function isConfigGuardEditBlockedByRunning(
+  item: Pick<VmConfigGuardItem, "status" | "running" | "current_summary">,
+): boolean {
+  return item.running === true && canEditConfigGuardItem({ ...item, running: false });
+}
+
+export function getConfigGuardEditBlockReason(
+  item: Pick<VmConfigGuardItem, "status" | "running" | "current_summary">,
+): string {
+  if (item.running === true) return "运行中（需先停机）";
+  if (item.status === "drifted") return "已漂移（请先接纳或恢复基线）";
+  if (item.status === "circuit_open") return "已熔断（请先恢复或接纳基线）";
+  if (item.status === "vm_uuid_mismatch") return "实例已重建（请先重新纳管）";
+  if (item.status === "baseline_invalid") return "基线无效（请先接纳新基线）";
+  if (item.status === "corrupt" || item.status === "missing" || item.current_summary === null) {
+    return "配置损坏或缺失";
+  }
+  return "";
+}
+
+export const VM_CONFIG_CPU_PRESETS = [1, 2, 3, 4, 6, 8] as const;
+export const VM_CONFIG_MEMORY_PRESETS = [1024, 1536, 2048, 3072, 4096, 6144, 8192] as const;
+export const VM_CONFIG_DPI_PRESETS = [160, 240, 320, 480] as const;
+export const VM_CONFIG_RESOLUTION_PRESETS = [
+  { label: "960×540", width: 960, height: 540, dpi: 160 },
+  { label: "1280×720", width: 1280, height: 720, dpi: 240 },
+  { label: "1600×900", width: 1600, height: 900, dpi: 240 },
+  { label: "720×1280", width: 720, height: 1280, dpi: 320 },
+] as const;
+
+export type VmConfigTriBool = "keep" | "on" | "off";
+export type VmConfigAdbChoice = "keep" | "1" | "2";
+
+export type VmConfigEditDraft = {
+  playerNameEnabled?: boolean;
+  playerName?: string;
+  cpuEnabled: boolean;
+  cpuCount: string;
+  memoryEnabled: boolean;
+  memorySize: string;
+  resolutionEnabled: boolean;
+  resolutionWidth: string;
+  resolutionHeight: string;
+  dpiEnabled: boolean;
+  resolutionDpi: string;
+  rootMode: VmConfigTriBool;
+  forceLandscape: VmConfigTriBool;
+  autoRotate: VmConfigTriBool;
+  lockWindow: VmConfigTriBool;
+  adbDebug: VmConfigAdbChoice;
+};
+
+export type VmConfigCurrentHints = {
+  playerNameText: string;
+  cpuText: string;
+  memoryText: string;
+  resolutionText: string;
+  dpiText: string;
+  rootText: string;
+  forceLandscapeText: string;
+  autoRotateText: string;
+  lockWindowText: string;
+  adbDebugText: string;
+  initialDraft: VmConfigEditDraft;
+};
+
+export function parseConfigGuardSummaryResolution(
+  text: string | null | undefined,
+): { width: number; height: number; dpi: number } | null {
+  if (!text) return null;
+  const match = /^(\d+)\s*[x×]\s*(\d+)\s*@\s*(\d+)$/i.exec(text.trim());
+  if (!match) return null;
+  return { width: Number(match[1]), height: Number(match[2]), dpi: Number(match[3]) };
+}
+
+export function resolveItemEditableConfig(
+  item: Pick<VmConfigGuardItem, "current_config" | "current_summary">,
+): VmConfigGuardEditableConfig | null {
+  if (item.current_config) return item.current_config;
+  const summary = item.current_summary;
+  if (!summary) return null;
+  const parsed = parseConfigGuardSummaryResolution(summary.resolution);
+  if (!parsed) return null;
+  return {
+    player_name: summary.player_name,
+    cpu_count: summary.cpu_count,
+    memory_size: summary.memory_size,
+    resolution: { width: parsed.width, height: parsed.height },
+    resolution_dpi: parsed.dpi,
+    root_mode: summary.root_mode,
+    force_landscape: summary.force_landscape,
+    auto_rotate: null,
+    lock_window: null,
+    adb_debug: summary.adb_debug,
+  };
+}
+
+function summarizeNumericSet(values: number[], unit: string): string {
+  if (values.length === 0) return "—";
+  const unique = [...new Set(values)].sort((a, b) => a - b);
+  if (unique.length === 1) return `${unique[0]} ${unit}`;
+  return `多值 (${unique[0]}–${unique[unique.length - 1]} ${unit})`;
+}
+
+function summarizeBoolSet(values: Array<boolean | null>): string {
+  const known = values.filter((v): v is boolean => v !== null);
+  if (known.length === 0) return "未记录";
+  const unique = new Set(known);
+  if (unique.size === 1) {
+    const label = known[0] ? "开启" : "关闭";
+    return known.length === values.length ? label : `${label}（部分未记录）`;
+  }
+  return "多值";
+}
+
+function summarizeAdbSet(values: number[]): string {
+  if (values.length === 0) return "—";
+  const unique = [...new Set(values)];
+  if (unique.length === 1) {
+    if (unique[0] === 1) return "本地 (1)";
+    if (unique[0] === 2) return "远程 (2)";
+    return String(unique[0]);
+  }
+  return "多值";
+}
+
+export function summarizeSelectedVmConfigValues(
+  items: ReadonlyArray<Pick<VmConfigGuardItem, "current_config" | "current_summary">>,
+): VmConfigCurrentHints {
+  const configs = items
+    .map(resolveItemEditableConfig)
+    .filter((cfg): cfg is VmConfigGuardEditableConfig => cfg !== null);
+  const first = configs[0] ?? null;
+
+  const resStrings = configs.map((c) => `${c.resolution.width}×${c.resolution.height}`);
+  const uniqueRes = [...new Set(resStrings)];
+  const resolutionText = uniqueRes.length === 0
+    ? "—"
+    : uniqueRes.length === 1
+      ? uniqueRes[0]
+      : `多值 (${uniqueRes.length} 种)`;
+
+  const names = items
+    .map((item) => item.current_config?.player_name ?? item.current_summary?.player_name ?? "")
+    .map((name) => name.trim())
+    .filter(Boolean);
+  const uniqueNames = [...new Set(names)];
+  const playerNameText = uniqueNames.length === 0
+    ? "—"
+    : uniqueNames.length === 1
+      ? uniqueNames[0]
+      : `多值 (${uniqueNames.length} 个)`;
+
+  return {
+    playerNameText,
+    cpuText: summarizeNumericSet(configs.map((c) => c.cpu_count), "核"),
+    memoryText: summarizeNumericSet(configs.map((c) => c.memory_size), "MB"),
+    resolutionText,
+    dpiText: summarizeNumericSet(configs.map((c) => c.resolution_dpi), "DPI"),
+    rootText: summarizeBoolSet(configs.map((c) => c.root_mode)),
+    forceLandscapeText: summarizeBoolSet(configs.map((c) => c.force_landscape)),
+    autoRotateText: summarizeBoolSet(configs.map((c) => c.auto_rotate)),
+    lockWindowText: summarizeBoolSet(configs.map((c) => c.lock_window)),
+    adbDebugText: summarizeAdbSet(configs.map((c) => c.adb_debug)),
+    initialDraft: {
+      playerNameEnabled: false,
+      playerName: names[0] ?? "",
+      cpuEnabled: false,
+      cpuCount: String(first?.cpu_count ?? 2),
+      memoryEnabled: false,
+      memorySize: String(first?.memory_size ?? 2048),
+      resolutionEnabled: false,
+      resolutionWidth: String(first?.resolution.width ?? 1280),
+      resolutionHeight: String(first?.resolution.height ?? 720),
+      dpiEnabled: false,
+      resolutionDpi: String(first?.resolution_dpi ?? 240),
+      rootMode: "keep",
+      forceLandscape: "keep",
+      autoRotate: "keep",
+      lockWindow: "keep",
+      adbDebug: "keep",
+    },
+  };
+}
+
+function parseStrictBoundedInt(raw: string, min: number, max: number): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const num = Number(trimmed);
+  if (!Number.isSafeInteger(num) || num < min || num > max) return null;
+  return num;
+}
+
+export function buildVmConfigPatch(draft: VmConfigEditDraft): {
+  patch: VmConfigGuardPatch;
+  errors: string[];
+  summaryLines: string[];
+} {
+  const patch: VmConfigGuardPatch = {};
+  const errors: string[] = [];
+  const summaryLines: string[] = [];
+
+  if (draft.playerNameEnabled) {
+    const cleaned = (draft.playerName ?? "").trim();
+    if (!cleaned || cleaned.length > 60) {
+      errors.push("虚拟机名称必须为 1–60 个非空字符");
+    } else if (/[\x00-\x1f\x7f"\\<>|*?/:]/.test(cleaned)) {
+      errors.push("虚拟机名称不能包含非法符号或控制字符");
+    } else {
+      patch.player_name = cleaned;
+      summaryLines.push(`虚拟机名 → ${cleaned}`);
+    }
+  }
+  if (draft.cpuEnabled) {
+    const val = parseStrictBoundedInt(draft.cpuCount, 1, 16);
+    if (val === null) {
+      errors.push("核心数必须为 1–16 的整数");
+    } else {
+      patch.cpu_count = val;
+      summaryLines.push(`核心数 → ${val} 核`);
+    }
+  }
+  if (draft.memoryEnabled) {
+    const val = parseStrictBoundedInt(draft.memorySize, 512, 16384);
+    if (val === null) {
+      errors.push("内存上限必须为 512–16384 MB 的整数");
+    } else {
+      patch.memory_size = val;
+      summaryLines.push(`内存上限 → ${val} MB`);
+    }
+  }
+  if (draft.resolutionEnabled) {
+    const width = parseStrictBoundedInt(draft.resolutionWidth, 320, 3840);
+    const height = parseStrictBoundedInt(draft.resolutionHeight, 320, 3840);
+    if (width === null || height === null) {
+      errors.push("分辨率宽高必须均为 320–3840 的整数");
+    } else {
+      patch.resolution = { width, height };
+      summaryLines.push(`分辨率 → ${width}×${height}`);
+    }
+  }
+  if (draft.dpiEnabled) {
+    const dpi = parseStrictBoundedInt(draft.resolutionDpi, 120, 640);
+    if (dpi === null) {
+      errors.push("DPI 必须为 120–640 的整数");
+    } else {
+      patch.resolution_dpi = dpi;
+      summaryLines.push(`DPI → ${dpi}`);
+    }
+  }
+  if (draft.rootMode !== "keep") {
+    patch.root_mode = draft.rootMode === "on";
+    summaryLines.push(`ROOT 权限 → ${patch.root_mode ? "开启" : "关闭"}`);
+  }
+  if (draft.forceLandscape !== "keep") {
+    patch.force_landscape = draft.forceLandscape === "on";
+    summaryLines.push(`强制横屏 → ${patch.force_landscape ? "开启" : "关闭"}`);
+  }
+  if (draft.autoRotate !== "keep") {
+    patch.auto_rotate = draft.autoRotate === "on";
+    summaryLines.push(`自动旋转 → ${patch.auto_rotate ? "开启" : "关闭"}`);
+  }
+  if (draft.lockWindow !== "keep") {
+    patch.lock_window = draft.lockWindow === "on";
+    summaryLines.push(`锁定窗口 → ${patch.lock_window ? "开启" : "关闭"}`);
+  }
+  if (draft.adbDebug !== "keep") {
+    patch.adb_debug = draft.adbDebug === "2" ? 2 : 1;
+    summaryLines.push(`ADB 调试 → ${patch.adb_debug === 2 ? "远程连接 (2)" : "本地连接 (1)"}`);
+  }
+
+  return { patch, errors, summaryLines };
+}
+
+export type VmManagerFilter = "all" | "ldp" | "unregistered" | "running" | "stopped";
+
+export function canRemoveVmItem(
+  item: Pick<VmConfigGuardItem, "node_id" | "running"> & { config_exists?: boolean; status?: string },
+): boolean {
+  if (item.node_id < 1) return false;
+  if (item.running === true) return false;
+  if (item.config_exists === false || item.status === "missing") return false;
+  return true;
+}
+
+export function getVmRemoveBlockReason(
+  item: Pick<VmConfigGuardItem, "node_id" | "running"> & { config_exists?: boolean; status?: string },
+): string {
+  if (item.node_id === 0) return "0 号基础虚拟机不可删除";
+  if (item.running === true) return "运行中（需先停机后再删除）";
+  if (item.config_exists === false || item.status === "missing") return "宿主机配置文件缺失，无法确认实机存在";
+  return "";
+}
+
+export function matchesVmManagerFilter(
+  item: Pick<VmConfigGuardItem, "node_id" | "configured_in_ldp" | "running" | "ldp_name" | "current_summary" | "summary">,
+  filter: VmManagerFilter,
+  query = "",
+): boolean {
+  if (filter === "ldp" && !item.configured_in_ldp) return false;
+  if (filter === "unregistered" && item.configured_in_ldp) return false;
+  if (filter === "running" && item.running !== true) return false;
+  if (filter === "stopped" && item.running === true) return false;
+  const q = query.trim().toLowerCase();
+  if (!q) return true;
+  const idText = String(item.node_id);
+  const vmName = (item.current_summary?.player_name ?? item.summary?.player_name ?? "").toLowerCase();
+  const ldpName = (item.ldp_name ?? "").toLowerCase();
+  return idText.includes(q) || `#${idText}`.includes(q) || vmName.includes(q) || ldpName.includes(q);
+}
+
+export function buildVmRemovePayload(params: {
+  coreId: string;
+  nodeIds: readonly number[];
+  autoUnregisterNodes: boolean;
+}): OpsRequest {
+  const uniqueIds = Array.from(new Set(params.nodeIds.map((id) => Math.trunc(id))))
+    .filter((id) => Number.isInteger(id) && id >= 1 && id <= 999)
+    .sort((a, b) => a - b)
+    .slice(0, 20);
+  return {
+    kind: "vm_remove",
+    core_ids: [params.coreId],
+    params: {
+      node_ids: uniqueIds,
+      auto_unregister_nodes: Boolean(params.autoUnregisterNodes),
+    },
+  };
+}
+
 export function isConfigGuardAttentionStatus(status: VmConfigGuardStatus): boolean {
   return (
     status === "corrupt"
@@ -2826,6 +3179,32 @@ export function summarizeConfigGuardActionResult(response: VmConfigGuardActionRe
       reason: item.error || item.error_code || "执行失败",
     }));
   if (response.failed_count === 0) {
+    if (response.action === "update_config") {
+      const hasChangeDetails = response.results.some((item) => Array.isArray(item.changed_keys));
+      if (hasChangeDetails) {
+        const updatedCount = response.results.filter((item) => (item.changed_keys?.length ?? 0) > 0).length;
+        const unchangedCount = response.succeeded_count - updatedCount;
+        if (updatedCount === 0) {
+          return {
+            tone: "success",
+            text: `${label}完成：所选 ${response.succeeded_count} 台原配置均已一致，无需写入。`,
+            failures: [],
+          };
+        }
+        if (unchangedCount > 0) {
+          return {
+            tone: "success",
+            text: `${label}完成：已更新 ${updatedCount} 台，另有 ${unchangedCount} 台原配置已一致（下次启动生效）。`,
+            failures: [],
+          };
+        }
+        return {
+          tone: "success",
+          text: `${label}完成：已更新 ${updatedCount} 台（已纳管节点已同步基线，下次启动生效）。`,
+          failures: [],
+        };
+      }
+    }
     return {
       tone: "success",
       text: `${label}完成：成功 ${response.succeeded_count} 台。`,

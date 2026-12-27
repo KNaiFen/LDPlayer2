@@ -61,10 +61,18 @@ def _find(parent: ET.Element, name: str) -> ET.Element | None:
     return next((item for item in parent.iter() if _local(item.tag) == name), None)
 
 
-def _config_values(path: Path) -> tuple[dict[str, str], tuple[int, int]]:
+def _decode_config_text(path: Path) -> str:
+    data = path.read_bytes()
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("gbk", errors="replace")
+
+
+def _config_values(path: Path) -> tuple[dict[str, str], tuple[int, int], int | None, int | None]:
     if not path.is_file():
-        return {}, (1280, 720)
-    raw_text = path.read_text(encoding="utf-8-sig", errors="replace")
+        return {}, (1280, 720), None, None
+    raw_text = _decode_config_text(path)
     try:
         parsed = json.loads(raw_text)
     except ValueError:
@@ -80,7 +88,11 @@ def _config_values(path: Path) -> tuple[dict[str, str], tuple[int, int]]:
         height = res.get("height") if isinstance(res, dict) else parsed.get("height")
         w = int(width) if isinstance(width, int) and not isinstance(width, bool) and width > 0 else 1280
         h = int(height) if isinstance(height, int) and not isinstance(height, bool) and height > 0 else 720
-        return values, (w, h)
+        raw_cpu = parsed.get("advancedSettings.cpuCount")
+        raw_mem = parsed.get("advancedSettings.memorySize")
+        cpu_count = raw_cpu if type(raw_cpu) is int and 1 <= raw_cpu <= 64 else None
+        memory_size = raw_mem if type(raw_mem) is int and raw_mem >= 512 else None
+        return values, (w, h), cpu_count, memory_size
     parser = configparser.ConfigParser(interpolation=None, strict=False)
     parser.read_string(raw_text)
     flat: dict[str, str] = {}
@@ -97,7 +109,11 @@ def _config_values(path: Path) -> tuple[dict[str, str], tuple[int, int]]:
     }
     w = next((int(flat[k]) for k in ("resolutionwidth", "width") if flat.get(k, "").isdigit() and int(flat[k]) > 0), 1280)
     h = next((int(flat[k]) for k in ("resolutionheight", "height") if flat.get(k, "").isdigit() and int(flat[k]) > 0), 720)
-    return values, (w, h)
+    cpu_text = flat.get("cpucount", "")
+    mem_text = flat.get("memorysize", "")
+    cpu_count = int(cpu_text) if cpu_text.isdigit() and 1 <= int(cpu_text) <= 64 else None
+    memory_size = int(mem_text) if mem_text.isdigit() and int(mem_text) >= 512 else None
+    return values, (w, h), cpu_count, memory_size
 
 
 def prepare_ephemeral_vbox(install_dir: Path, work_dir: Path, index: int) -> HeadlessSpec:
@@ -206,12 +222,27 @@ def prepare_ephemeral_vbox(install_dir: Path, work_dir: Path, index: int) -> Hea
                                        "hostport": str(5555 + 2 * index), "guestport": "5555"})
 
     hardware = _find(machine, "Hardware")
+    if hardware is None:
+        hardware = ET.SubElement(machine, tag("Hardware"))
     folders = _find(machine, "SharedFolders")
     if folders is None:
-        folders = ET.SubElement(hardware if hardware is not None else machine, tag("SharedFolders"))
+        folders = ET.SubElement(hardware, tag("SharedFolders"))
     for folder in list(folders):
         folders.remove(folder)
-    shared_paths, (width, height) = _config_values(source_config)
+    shared_paths, (width, height), cpu_count, memory_size = _config_values(source_config)
+    if cpu_count is not None:
+        cpu_node = _child(hardware, "CPU")
+        if cpu_node is None:
+            cpu_node = ET.Element(tag("CPU"))
+            hardware.insert(0, cpu_node)
+        cpu_node.set("count", str(cpu_count))
+    if memory_size is not None:
+        memory_node = _child(hardware, "Memory")
+        if memory_node is None:
+            memory_node = ET.Element(tag("Memory"))
+            insert_index = 1 if len(hardware) > 0 and _local(hardware[0].tag) == "CPU" else 0
+            hardware.insert(insert_index, memory_node)
+        memory_node.set("RAMSize", str(memory_size))
     for name in ("Pictures", "Misc", "Applications"):
         host_path = Path(shared_paths[name]) if shared_paths.get(name) else None
         if host_path is not None and host_path.is_dir():

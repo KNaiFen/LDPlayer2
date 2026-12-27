@@ -8,7 +8,9 @@ import { MemoryMonitorTab } from "./MemoryMonitorTab";
 import { OpsErrorBoundary } from "./OpsErrorBoundary";
 import { OptimizerTab } from "./OptimizerTab";
 import { ScriptConfigTab } from "./ScriptConfigTab";
+import type { ScriptProfileEntry, ScriptUiSchema } from "./scriptConfigLogic";
 import { TaskQueueTab } from "./TaskQueueTab";
+import { VmManagerTab, type VmManagerCloneHandoff } from "./VmManagerTab";
 import type { OpsHealthResponse, OpsSubTab } from "./types";
 
 export function OpsPage({
@@ -34,6 +36,7 @@ export function OpsPage({
 }) {
   const [activeTab, setActiveTab] = useState<OpsSubTab>(requestedTab?.tab ?? "health");
   const [requestedJob, setRequestedJob] = useState<{ jobId: string; nonce: number } | null>(null);
+  const [vmCloneHandoff, setVmCloneHandoff] = useState<VmManagerCloneHandoff | null>(null);
   const subnavRef = useRef<HTMLElement | null>(null);
 
   const openQueue = useCallback((jobId?: string) => {
@@ -41,6 +44,19 @@ export function OpsPage({
     if (jobId) {
       setRequestedJob((current) => ({ jobId, nonce: (current?.nonce ?? 0) + 1 }));
     }
+  }, []);
+
+  const handleCloneProfilesFromScriptConfig = useCallback((profiles: ScriptProfileEntry[], schema: ScriptUiSchema) => {
+    setVmCloneHandoff((current) => ({
+      profiles: profiles.map((p) => ({
+        ...p,
+        account: { ...p.account },
+        script_ui: { ...p.script_ui },
+      })),
+      schema,
+      nonce: (current?.nonce ?? 0) + 1,
+    }));
+    setActiveTab("vm_manager");
   }, []);
 
   useEffect(() => {
@@ -111,6 +127,14 @@ export function OpsPage({
           />
         ) : activeTab === "memory" ? (
           <MemoryMonitorTab health={health} />
+        ) : activeTab === "vm_manager" ? (
+          <VmManagerTab
+            health={health}
+            cloneHandoff={vmCloneHandoff}
+            onConsumeCloneHandoff={() => setVmCloneHandoff(null)}
+            onOpenQueue={() => openQueue()}
+            onOpsChanged={() => void onRefreshHealth()}
+          />
         ) : activeTab === "artifacts" ? (
           <ArtifactsDistributeTab
             health={health}
@@ -122,6 +146,7 @@ export function OpsPage({
             health={health}
             onOpenQueue={() => openQueue()}
             onOpsChanged={() => void onRefreshHealth()}
+            onCloneProfiles={handleCloneProfilesFromScriptConfig}
           />
         )}
       </OpsErrorBoundary>

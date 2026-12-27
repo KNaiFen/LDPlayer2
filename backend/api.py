@@ -1003,12 +1003,22 @@ def _handle_config_guard_event(core_id: str, event: dict[str, Any]) -> None:
         task.add_done_callback(config_guard_alert_tasks.discard)
 
 
-def _record_config_guard_action(core_id: str, action: str, succeeded: list[int], failed_count: int) -> None:
+def _record_config_guard_action(
+    core_id: str,
+    action: str,
+    succeeded: list[int],
+    failed_count: int,
+    *,
+    updated_fields: list[str] | None = None,
+) -> None:
     if succeeded and action in ("enroll", "adopt", "restore", "reset_circuit"):
         task_center.clear_config_guard_backoff(core_id, succeeded)
+    payload: dict[str, Any] = {"succeeded_node_ids": succeeded, "failed_count": failed_count}
+    if updated_fields:
+        payload["changed_keys"] = updated_fields
     _record_event(category="ops", action=f"config_guard_{action}", core_id=core_id,
                   message=f"配置守护 {action}：成功 {len(succeeded)} 项，失败 {failed_count} 项",
-                  payload={"succeeded_node_ids": succeeded, "failed_count": failed_count})
+                  payload=payload)
 
 
 def _record_backend_config_load_result(result: ConfigLoadResult[AppConfig]) -> None:
@@ -1048,7 +1058,8 @@ def _resolve_proxy_route(core_id: str, node_id: int) -> dict[str, str] | None:
 def _new_proxy_binding_service(state: BindingState) -> ProxyBindingService:
     jobs = OpsService(OpsStore(state.path.parent / "ldplayer2_ops.sqlite3"), core_registry, task_center,
                       _record_event, commit_runtime_mode=_commit_verified_performance_mode,
-                      register_cloned_nodes=_register_cloned_nodes)
+                      register_cloned_nodes=_register_cloned_nodes,
+                      unregister_removed_nodes=_unregister_removed_nodes)
     jobs.proxy = ProxyBindingService(
         state, lambda: config, lambda: core_registry, lambda: task_center,
         config_apply_lock, _apply_proxy_binding_config, _broadcast_core_config_updates, jobs,
@@ -4572,6 +4583,71 @@ async def _register_cloned_nodes(core_id: str, created_nodes: list[dict[str, Any
         tombstone_reconcile_tasks.add(task)
         task.add_done_callback(tombstone_reconcile_tasks.discard)
     return registered
+
+
+async def _unregister_removed_nodes(core_id: str, removed_node_ids: list[int]) -> list[int]:
+    target_ids = {int(nid) for nid in removed_node_ids if type(nid) is int and nid >= 1}
+    if not target_ids:
+        return []
+    unregistered: list[int] = []
+    proxy_changed = False
+    schedule_changed = False
+    async with config_apply_lock:
+        current = load_raw_config()
+        raw = deepcopy(current)
+        next_nodes: list[dict[str, Any]] = []
+        for node in raw.get("nodes") or []:
+            if isinstance(node, dict):
+                n_core = str(node.get("core_id") or "default")
+                raw_id = node.get("node_id", node.get("id"))
+                if n_core == core_id and type(raw_id) is int and raw_id in target_ids:
+                    unregistered.append(raw_id)
+                    continue
+            next_nodes.append(node)
+        proxy_cores = (raw.get("proxy") or {}).get("cores")
+        if isinstance(proxy_cores, dict) and isinstance(proxy_cores.get(core_id), dict):
+            node_ports = proxy_cores[core_id].get("node_ports")
+            if isinstance(node_ports, dict):
+                for nid in target_ids:
+                    if str(nid) in node_ports:
+                        node_ports.pop(str(nid), None)
+                        proxy_changed = True
+        for core_entry in raw.get("cores") or []:
+            if isinstance(core_entry, dict) and core_entry.get("id") == core_id:
+                ops_raw = core_entry.get("ops")
+                sched_raw = ops_raw.get("disk_compact_schedule") if isinstance(ops_raw, dict) else None
+                if isinstance(sched_raw, dict) and isinstance(sched_raw.get("target_node_ids"), list):
+                    old_targets = sched_raw["target_node_ids"]
+                    new_targets = [nid for nid in old_targets if not (type(nid) is int and nid in target_ids)]
+                    if len(new_targets) != len(old_targets):
+                        sched_raw["target_node_ids"] = new_targets if new_targets else None
+                        schedule_changed = True
+        if unregistered or proxy_changed or schedule_changed:
+            changed_fields: list[str] = []
+            if unregistered:
+                raw["nodes"] = next_nodes
+                changed_fields.append("nodes")
+            if proxy_changed:
+                changed_fields.append("proxy")
+            if schedule_changed:
+                changed_fields.append("cores")
+            config_backups.create(current, reason="vm_remove", changed_fields=changed_fields)
+            await _apply_staged_config_update_locked(
+                raw, parse_config(raw), request_replan=False, reconcile_tombstones=False,
+            )
+            _invalidate_read_snapshot_cache()
+            notification_service.request_evaluate("settings_updated")
+    if unregistered or proxy_changed or schedule_changed:
+        async def _broadcast_later() -> None:
+            try:
+                await _broadcast_core_config_updates()
+            except Exception as error:
+                log.warning(f"broadcast config after vm remove cleanup failed: {error}")
+
+        task = asyncio.create_task(_broadcast_later())
+        tombstone_reconcile_tasks.add(task)
+        task.add_done_callback(tombstone_reconcile_tasks.discard)
+    return unregistered
 
 
 async def _commit_verified_performance_mode(core_id, mode, target_launch_mode=None):

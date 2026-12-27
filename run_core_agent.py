@@ -78,7 +78,7 @@ from ldplayer2_core.screenshot_paths import resolve_screenshot_path, validate_sc
 from ldplayer2_core.ops_executor import DONE, OPS_COMMANDS, OpsExecutor
 from ldplayer2_core.ops_kit import OpsKit
 from ldplayer2_core.ld5_headless import load_states
-from ldplayer2_core.ld5_runtime import HostCpuSampler, LD5Runtime, host_memory_snapshot
+from ldplayer2_core.ld5_runtime import HostCpuSampler, LD5Runtime, call_fresh_list2, host_memory_snapshot
 from ldplayer2_core.guest_memory import (
     GUEST_MEMORY_SAMPLE_CMD,
     MemoryPressureTracker,
@@ -92,7 +92,7 @@ from ldplayer2_core.guest_memory import (
 from ldplayer2_core.supervision import Progress, SubsystemSupervisor
 from ldplayer2_core.supervisor_job import probe_job_breakaway
 from ldplayer2_core.utils import CommandExecutionError, async_run_exec
-from ldplayer2_core.vm_config_guard import ConfigGuardError, VMConfigGuard
+from ldplayer2_core.vm_config_guard import ConfigGuardError, VMConfigGuard, normalize_vm_config_patch
 
 
 READ_ONLY_TEST_COMMANDS = ("get_running_list",)
@@ -2399,6 +2399,8 @@ class CoreAgent:
             **({"proxy_gateway": True} if self.proxy_bridge is not None else {}),
             **self.ops.capabilities(),
             "vm_config_guard": True,
+            "vm_config_guard_edit": True,
+            "vm_config_guard_rename": True,
             "guest_memory_monitor": True,
             "script_config": True,
             "script_trace": True,
@@ -3186,7 +3188,7 @@ class CoreAgent:
             elif action == "reset_circuit":
                 results = guard.reset_circuit(node_ids)
             elif action == "restore":
-                rows = await self.runtime.list2()
+                rows = await call_fresh_list2(self.runtime)
                 gate = self.ops.gate
                 maintenance_nodes = {entry.get("target") for entry in self.ops.entries.values()
                                      if entry.get("mode") == "node_online"
@@ -3209,6 +3211,35 @@ class CoreAgent:
                                             "error": exc.message})
                         else:
                             results.append({"node_id": node, "ok": True})
+                        continue
+                    results.append({"node_id": node, "ok": False, "error": error})
+            elif action == "update_config":
+                patch = normalize_vm_config_patch(payload.get("config_patch"))
+                rows = await call_fresh_list2(self.runtime)
+                gate = self.ops.gate
+                maintenance_nodes = {entry.get("target") for entry in self.ops.entries.values()
+                                     if entry.get("mode") == "node_online"
+                                     and entry["state"] not in DONE and entry.get("installation") == self.ops._installation()}
+                results = []
+                for node in node_ids:
+                    if node in gate._regular or node in gate.members or node in maintenance_nodes or self.ops.host_locked:
+                        error = "实例有在途启动或维护占位，拒绝修改"
+                    elif node not in rows:
+                        error = "运行列表中找不到实例，拒绝修改"
+                    elif is_non_idle(rows[node]):
+                        error = "实例尚未停机，拒绝修改"
+                    elif gate.state == "conflict" or gate.pending:
+                        error = "安装目录有未完成的维护恢复，拒绝修改"
+                    else:
+                        try:
+                            updated = guard.update_node_config(node, patch)
+                        except ConfigGuardError as exc:
+                            results.append({"node_id": node, "ok": False, "error_code": exc.error_code,
+                                            "error": exc.message})
+                        except (OSError, ValueError) as exc:
+                            results.append({"node_id": node, "ok": False, "error": str(exc)})
+                        else:
+                            results.append(updated)
                         continue
                     results.append({"node_id": node, "ok": False, "error": error})
             else:

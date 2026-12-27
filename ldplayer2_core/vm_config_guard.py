@@ -27,6 +27,86 @@ CONFIG_GUARD_ALERT_ACTIONS = frozenset({"config_guard_restore_failed", "config_g
 CONFIG_GUARD_ACTIONS = CONFIG_GUARD_ALERT_ACTIONS | {"config_guard_restored", "config_guard_blocked_unmanaged"}
 CONFIG_GUARD_COUNTS = ("total", "enrolled", "unmanaged", "healthy", "drifted", "corrupt", "missing",
                        "vm_uuid_mismatch", "circuit_open", "baseline_invalid")
+EDITABLE_VM_CONFIG_KEYS: dict[str, str] = {
+    "player_name": "statusSettings.playerName",
+    "cpu_count": "advancedSettings.cpuCount",
+    "memory_size": "advancedSettings.memorySize",
+    "resolution": "advancedSettings.resolution",
+    "resolution_dpi": "advancedSettings.resolutionDpi",
+    "root_mode": "basicSettings.rootMode",
+    "force_landscape": "basicSettings.isForceLandscape",
+    "auto_rotate": "basicSettings.autoRotate",
+    "lock_window": "basicSettings.lockWindow",
+    "adb_debug": "basicSettings.adbDebug",
+}
+_PLAYER_NAME_BAD_RE = re.compile(r'[\x00-\x1f\x7f"\\<>|*?/:]')
+
+
+def normalize_vm_config_patch(patch: Any) -> dict[str, Any]:
+    if not isinstance(patch, dict) or not patch:
+        raise ValueError("config_patch 必须为非空对象")
+    unknown = sorted(set(patch) - set(EDITABLE_VM_CONFIG_KEYS))
+    if unknown:
+        raise ValueError(f"不支持修改的配置项：{', '.join(unknown)}")
+
+    def bounded_int(value: Any, minimum: int, maximum: int, name: str) -> int:
+        if type(value) is not int or not minimum <= value <= maximum:
+            raise ValueError(f"{name} 必须为 {minimum}–{maximum} 的整数")
+        return value
+
+    normalized: dict[str, Any] = {}
+    for field, value in patch.items():
+        if field == "player_name":
+            if not isinstance(value, str):
+                raise ValueError("player_name 必须为字符串")
+            cleaned = value.strip()
+            if not cleaned or len(cleaned) > 60:
+                raise ValueError("player_name 必须为 1–60 个非空字符")
+            if _PLAYER_NAME_BAD_RE.search(cleaned):
+                raise ValueError("player_name 不能包含非法字符或控制字符")
+            normalized[field] = cleaned
+        elif field == "cpu_count":
+            normalized[field] = bounded_int(value, 1, 16, "cpu_count")
+        elif field == "memory_size":
+            normalized[field] = bounded_int(value, 512, 16384, "memory_size")
+        elif field == "resolution":
+            if not isinstance(value, dict) or set(value.keys()) != {"width", "height"}:
+                raise ValueError("resolution 必须为包含 width 和 height 的对象")
+            normalized[field] = {
+                "width": bounded_int(value.get("width"), 320, 3840, "resolution.width"),
+                "height": bounded_int(value.get("height"), 320, 3840, "resolution.height"),
+            }
+        elif field == "resolution_dpi":
+            normalized[field] = bounded_int(value, 120, 640, "resolution_dpi")
+        elif field in ("root_mode", "force_landscape", "auto_rotate", "lock_window"):
+            if type(value) is not bool:
+                raise ValueError(f"{field} 必须为布尔值")
+            normalized[field] = value
+        elif field == "adb_debug":
+            if type(value) is not int or value not in (1, 2):
+                raise ValueError("adb_debug 仅允许 1（本地连接）或 2（远程连接）")
+            normalized[field] = value
+    if not normalized:
+        raise ValueError("至少需要提供一项有效配置修改")
+    return normalized
+
+
+def extract_editable_vm_config(raw: dict[str, Any]) -> dict[str, Any]:
+    resolution = raw["advancedSettings.resolution"]
+    auto_rotate = raw.get("basicSettings.autoRotate")
+    lock_window = raw.get("basicSettings.lockWindow")
+    return {
+        "player_name": raw["statusSettings.playerName"],
+        "cpu_count": raw["advancedSettings.cpuCount"],
+        "memory_size": raw["advancedSettings.memorySize"],
+        "resolution": {"width": resolution["width"], "height": resolution["height"]},
+        "resolution_dpi": raw["advancedSettings.resolutionDpi"],
+        "root_mode": raw["basicSettings.rootMode"],
+        "force_landscape": raw["basicSettings.isForceLandscape"],
+        "auto_rotate": auto_rotate if type(auto_rotate) is bool else None,
+        "lock_window": lock_window if type(lock_window) is bool else None,
+        "adb_debug": raw["basicSettings.adbDebug"],
+    }
 
 
 class ConfigGuardError(RuntimeError):
@@ -235,7 +315,7 @@ class VMConfigGuard:
         items = []
         for index in sorted(ids):
             entry = entries.get(str(index))
-            summary, warnings, diff_count, diff = None, [], None, None
+            summary, current_config, warnings, diff_count, diff = None, None, [], None, None
             current_uuid, error, data = None, None, None
             try:
                 current_uuid = self._uuid(index)
@@ -243,6 +323,7 @@ class VMConfigGuard:
                 if raw is not None:
                     try:
                         summary, warnings = validate_vm_config_health(raw)
+                        current_config = extract_editable_vm_config(raw)
                     except ValueError as exc:
                         reason, error = "corrupt", str(exc)
                 status = reason or "unmanaged"
@@ -272,6 +353,7 @@ class VMConfigGuard:
                           "running": None if running_ids is None else index in running_ids,
                           "config_exists": data is not None,
                           "current_vm_uuid": current_uuid, "current_summary": summary,
+                          "current_config": current_config,
                           "warnings": warnings, "error": error, "diff_count": diff_count, "diff": diff})
         global_entry = manifest["global_config"]
         try:
@@ -366,6 +448,81 @@ class VMConfigGuard:
             self._commit(manifest)
         except (OSError, ValueError) as error:
             raise self.report_restore_failure(node_id, "更新黄金基线失败", after_stop=False) from error
+
+    def update_node_config(self, node_id: int, patch: dict[str, Any]) -> dict[str, Any]:
+        normalized = normalize_vm_config_patch(patch)
+        manifest = self._manifest()
+        entry = manifest["nodes"].get(str(node_id))
+        path = unlinked(self._node_path(node_id))
+        data, raw, reason = self._read_live(path)
+        if reason == "missing" or data is None:
+            raise ValueError("实例配置文件不存在，无法修改")
+        if reason == "corrupt" or raw is None:
+            raise ValueError("实例配置文件损坏，请先恢复或修复后再修改")
+        current_summary, current_warnings = validate_vm_config_health(raw)
+        if entry is not None:
+            if entry["vm_uuid"]:
+                current_uuid = self._uuid(node_id)
+                if current_uuid is None:
+                    raise ValueError("无法读取实例 leidian.vbox 身份，拒绝修改配置")
+                if current_uuid != entry["vm_uuid"]:
+                    raise ValueError("实例已重建，请先重新纳管后再修改")
+            if entry.get("circuit_open"):
+                raise ValueError("实例配置守护已熔断，请先恢复或接纳基线后再修改")
+            try:
+                self._read_blob(entry)
+            except (OSError, ValueError) as exc:
+                raise ValueError(f"黄金基线无效，请先接纳新基线后再修改：{exc}") from exc
+            if compute_semantic_hash(raw) != entry["semantic_hash"]:
+                raise ValueError("实例配置已漂移，请先接纳或恢复基线后再修改")
+
+        updated_raw = dict(raw)
+        changed_keys: list[str] = []
+        for field, value in normalized.items():
+            config_key = EDITABLE_VM_CONFIG_KEYS[field]
+            next_value = dict(value) if isinstance(value, dict) else value
+            if config_key not in raw or _canonical(raw[config_key]) != _canonical(next_value):
+                updated_raw[config_key] = next_value
+                changed_keys.append(config_key)
+        if not changed_keys:
+            return {"node_id": node_id, "ok": True, "changed_keys": [],
+                    "summary": current_summary, "warnings": current_warnings}
+
+        summary, warnings = validate_vm_config_health(updated_raw)
+        new_bytes = serialize_ld_config(updated_raw)
+        new_semantic_hash = compute_semantic_hash(updated_raw)
+
+        if entry is not None:
+            new_blob_sha = self._save_blob(new_bytes)
+            atomic_write_bytes(path, new_bytes)
+            try:
+                if compute_semantic_hash(decode_ld_config_bytes(path.read_bytes())) != new_semantic_hash:
+                    raise ValueError("写入后的配置语义哈希校验失败")
+                entry.update(
+                    blob_sha256=new_blob_sha,
+                    semantic_hash=new_semantic_hash,
+                    summary=summary,
+                    updated_at=_now(),
+                )
+                _clear_circuit(entry)
+                self._commit(manifest)
+            except BaseException:
+                try:
+                    atomic_write_bytes(path, data)
+                except OSError as rollback_error:
+                    log.warning("配置守护回滚实例 {} 现场配置失败：{}", node_id, rollback_error)
+                raise
+        else:
+            atomic_write_bytes(path, new_bytes)
+            if compute_semantic_hash(decode_ld_config_bytes(path.read_bytes())) != new_semantic_hash:
+                try:
+                    atomic_write_bytes(path, data)
+                except OSError as rollback_error:
+                    log.warning("配置守护回滚实例 {} 现场配置失败：{}", node_id, rollback_error)
+                raise ValueError("写入后的配置语义哈希校验失败")
+
+        return {"node_id": node_id, "ok": True, "changed_keys": changed_keys,
+                "summary": summary, "warnings": warnings}
 
     def report_restore_failure(self, node_id: int, message: str, *, after_stop: bool, detail=None) -> ConfigGuardError:
         self.on_event("config_guard_restore_failed", node_id=node_id, severity="critical", message=message,

@@ -50,6 +50,7 @@ import type {
   VmConfigGuardAction,
   VmConfigGuardActionResponse,
   VmConfigGuardInspectResponse,
+  VmConfigGuardPatch,
 } from "./types";
 
 const OPS_HEALTH_TIMEOUT_MS = 10_000;
@@ -309,16 +310,24 @@ export function fetchConfigGuard(
 
 export function mutateConfigGuard(
   coreId: string,
-  payload: { action: VmConfigGuardAction; node_ids: number[] },
+  payload: {
+    action: VmConfigGuardAction;
+    node_ids: number[];
+    config_patch?: VmConfigGuardPatch;
+  },
 ): Promise<VmConfigGuardActionResponse> {
+  const body: Record<string, unknown> = {
+    action: payload.action,
+    node_ids: payload.node_ids,
+  };
+  if (payload.config_patch !== undefined) {
+    body.config_patch = payload.config_patch;
+  }
   return request<VmConfigGuardActionResponse>(
     `/ops/cores/${encodeURIComponent(coreId)}/config-guard/actions`,
     {
       method: "POST",
-      body: JSON.stringify({
-        action: payload.action,
-        node_ids: payload.node_ids,
-      }),
+      body: JSON.stringify(body),
     },
     OPS_CONFIG_GUARD_TIMEOUT_MS,
   );

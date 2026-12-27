@@ -21,7 +21,7 @@ from .operation_records import GateBudget, LaunchGate, OperationRecords, RecordE
 from .ops_kit import ADBLOCK, GUEST, supports_disk_transactions
 from .script_config import saved_dat_to_values, serialize_saved_dat
 from .utils import CommandExecutionError, async_run_exec
-from .vm_clone import clone_instances_from_template
+from .vm_clone import clone_instances_from_template, remove_instances
 from .vm_config_guard import ConfigGuardError
 
 
@@ -29,7 +29,7 @@ OPS_COMMANDS = frozenset({"ops_inspect", "ops_begin", "ops_snapshot", "ops_cance
 KIND_MODES = {"proxy_bind": "node_online", "noop": "slotless", "noop_host": "host_exclusive",
               "noop_node": "node_online", "guest_trim": "node_online",
               "performance_mode_switch": "host_exclusive", "host_adblock": "host_exclusive",
-              "vm_clone_batch": "host_exclusive",
+              "vm_clone_batch": "host_exclusive", "vm_remove": "host_exclusive",
               "artifact_prefetch": "slotless", "apk_install": "node_online", "executor_script_push": "node_online",
               "executor_config_push": "node_online",
               "disk_audit": "host_exclusive", "disk_compact": "host_exclusive", "disk_backup_cleanup": "slotless"}
@@ -58,7 +58,7 @@ class OpsExecutor:
                                  disk_backup_cleanup=self.disks.cleanup)
             self.handlers.update(performance_mode_switch=self._performance_switch,
                                  guest_trim=self._guest_trim, host_adblock=self._host_adblock,
-                                 vm_clone_batch=self._vm_clone_batch,
+                                 vm_clone_batch=self._vm_clone_batch, vm_remove=self._vm_remove,
                                  executor_config_push=self._executor_config_push)
             if artifact_connection is not None:
                 self.artifact_cache = ArtifactCache(data_dir / "artifact_cache", artifact_connection)
@@ -250,7 +250,8 @@ class OpsExecutor:
                 entry["job_id"] == payload["job_id"] and entry["state"] == "recovery_required"
                 and entry["installation"] != self._installation() for entry in self.entries.values()):
             return {"ok": False, "error": "select the installation that owns the maintenance item before recovery"}
-        if self.runtime and any(entry.get("kind") == "performance_mode_switch" and entry["state"] == "recovery_required"
+        if self.runtime and any(entry.get("kind") in {"performance_mode_switch", "vm_clone_batch", "vm_remove"}
+                                and entry["state"] == "recovery_required"
                                 and entry["installation"] == self._installation()
                                 and (not payload.get("job_id") or entry["job_id"] == payload["job_id"])
                                 for entry in self.entries.values()):
@@ -429,7 +430,7 @@ class OpsExecutor:
             if mode == "node_online":
                 await gate.enter(entries[0]["job_id"], tuple(entry["target"] for entry in entries))
                 entered = True
-            elif mode == "host_exclusive" and self.runtime and kind in {"performance_mode_switch", "host_adblock", "vm_clone_batch"}:
+            elif mode == "host_exclusive" and self.runtime and kind in {"performance_mode_switch", "host_adblock", "vm_clone_batch", "vm_remove"}:
                 async with asyncio.timeout(gate.budget.drain):
                     while gate._regular:
                         gate._regular_changed.clear()
@@ -484,7 +485,7 @@ class OpsExecutor:
             if entry["mode"] == "node_online":
                 async with asyncio.timeout_at(gate.deadline - gate.budget.quit):
                     return await self.handlers[entry["kind"]](entry, params, gate)
-            if entry["kind"] in DISK_JOBS | {"vm_clone_batch"}:
+            if entry["kind"] in DISK_JOBS | {"vm_clone_batch", "vm_remove"}:
                 return await self.handlers[entry["kind"]](entry, params, gate)
             async with asyncio.timeout(gate.budget.operation):
                 return await self.handlers[entry["kind"]](entry, params, gate)
@@ -629,6 +630,15 @@ class OpsExecutor:
             nodes_spec=list(params["nodes"]),
             config_guard=self.config_guard,
             auto_enroll_config_guard=bool(params.get("auto_enroll_config_guard", True)),
+            cancelled=lambda: entry["cancel_requested"],
+            run=self.run,
+        )
+
+    async def _vm_remove(self, entry, params, gate):
+        return await remove_instances(
+            self.runtime,
+            node_ids=[int(nid) for nid in params["node_ids"]],
+            config_guard=self.config_guard,
             cancelled=lambda: entry["cancel_requested"],
             run=self.run,
         )

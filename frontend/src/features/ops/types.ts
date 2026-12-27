@@ -121,7 +121,16 @@ export type OpsExportRequest = {
   include_logs?: boolean;
 };
 
-export type OpsSubTab = "health" | "jobs" | "disk" | "tuning" | "config_guard" | "memory" | "artifacts" | "script_config";
+export type OpsSubTab =
+  | "health"
+  | "jobs"
+  | "vm_manager"
+  | "script_config"
+  | "disk"
+  | "tuning"
+  | "config_guard"
+  | "memory"
+  | "artifacts";
 
 export type OpsErrorBoundaryState = {
   hasError: boolean;
@@ -711,6 +720,37 @@ export type VmConfigGuardSummary = {
   force_landscape: boolean;
 };
 
+export type VmConfigGuardResolution = {
+  width: number;
+  height: number;
+};
+
+export type VmConfigGuardEditableConfig = {
+  player_name?: string;
+  cpu_count: number;
+  memory_size: number;
+  resolution: VmConfigGuardResolution;
+  resolution_dpi: number;
+  root_mode: boolean;
+  force_landscape: boolean;
+  auto_rotate: boolean | null;
+  lock_window: boolean | null;
+  adb_debug: number;
+};
+
+export type VmConfigGuardPatch = {
+  player_name?: string;
+  cpu_count?: number;
+  memory_size?: number;
+  resolution?: VmConfigGuardResolution;
+  resolution_dpi?: number;
+  root_mode?: boolean;
+  force_landscape?: boolean;
+  auto_rotate?: boolean;
+  lock_window?: boolean;
+  adb_debug?: 1 | 2;
+};
+
 export type VmConfigGuardDiffItem = {
   key: string;
   baseline: unknown;
@@ -733,7 +773,8 @@ export type VmConfigGuardAction =
   | "adopt"
   | "restore"
   | "unenroll"
-  | "reset_circuit";
+  | "reset_circuit"
+  | "update_config";
 
 export type VmConfigGuardFilter = "all" | "healthy" | "drifted" | "attention" | "unmanaged";
 
@@ -761,6 +802,7 @@ export type VmConfigGuardItem = {
   circuit_reason?: string | null;
   current_vm_uuid: string | null;
   current_summary: VmConfigGuardSummary | null;
+  current_config?: VmConfigGuardEditableConfig | null;
   warnings: string[];
   error: string | null;
   diff_count: number | null;
@@ -792,6 +834,8 @@ export type VmConfigGuardInspectResponse = {
   core_id: string;
   online: boolean;
   supported: boolean;
+  edit_supported?: boolean;
+  rename_supported?: boolean;
   guard_enabled: boolean;
   applied_guard_enabled: boolean | null;
   items: VmConfigGuardItem[];
@@ -802,6 +846,8 @@ export type VmConfigGuardInspectResponse = {
 export type VmConfigGuardActionResultItem = {
   node_id: number;
   ok: boolean;
+  changed_keys?: string[];
+  summary?: VmConfigGuardSummary | null;
   warnings?: string[];
   error_code?: string | null;
   error?: string | null;

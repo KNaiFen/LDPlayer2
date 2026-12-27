@@ -218,8 +218,13 @@ async def clone_instances_from_template(
             status = await kit.status(checked=True)
             if status.get("verified_runtime_mode") == "vulkan":
                 await runtime.wait_idle_service(kit)
-                rolled = await kit.invoke(FLEET, "StopAndRollback", checked=True)
+                try:
+                    rolled = await kit.invoke(FLEET, "StopAndRollback", checked=True)
+                except Exception as error:
+                    runtime._verified_vulkan = None
+                    return {"ok": False, "recovery_required": True, "error": f"暂退隔离 Vulkan 服务异常：{error}"}
                 if not rolled.get("ok"):
+                    runtime._verified_vulkan = None
                     return {"ok": False, "recovery_required": True, "error": rolled.get("error") or "无法暂退隔离 Vulkan 服务"}
                 rolled_back_vulkan = True
                 runtime._verified_vulkan = None
@@ -329,4 +334,124 @@ async def clone_instances_from_template(
             result["error"] = restore_error
         elif failed:
             result["error"] = f"{len(failed)}/{len(nodes_spec)} 台实例克隆失败：{failed[0]['error']}"
+        return result
+
+
+async def remove_instances(
+    runtime: Any,
+    *,
+    node_ids: list[int],
+    config_guard: VMConfigGuard | None = None,
+    cancelled: Callable[[], bool] = lambda: False,
+    run: Callable[..., Any] = async_run_exec,
+) -> dict[str, Any]:
+    ordered_ids = list(dict.fromkeys(int(nid) for nid in node_ids))
+    if not ordered_ids:
+        return {"ok": False, "error": "待删除虚拟机列表为空"}
+    if any(nid < 1 for nid in ordered_ids):
+        return {"ok": False, "error": "0 号基础虚拟机不可删除"}
+
+    async with runtime.launch_lock:
+        sample = await call_fresh_list2(runtime)
+        if any(is_non_idle(row) for row in sample.values()) or await runtime.unknown_vms(sample=sample):
+            return {"ok": False, "error": "宿主机仍有运行中或归属不明的虚拟机，请先全部停机后再删除"}
+        missing = [nid for nid in ordered_ids if nid not in sample]
+        if missing:
+            return {"ok": False, "error": f"虚拟机 {', '.join(f'#{nid}' for nid in missing)} 不存在于 ldconsole list2 中"}
+
+        kit = runtime.kit()
+        ops = runtime.ops()
+        rolled_back_vulkan = False
+        vulkan_restored: bool | None = None
+        if ops.performance_mode.enabled and kit.root is not None:
+            status = await kit.status(checked=True)
+            if status.get("verified_runtime_mode") == "vulkan":
+                await runtime.wait_idle_service(kit)
+                try:
+                    rolled = await kit.invoke(FLEET, "StopAndRollback", checked=True)
+                except Exception as error:
+                    runtime._verified_vulkan = None
+                    return {"ok": False, "recovery_required": True, "error": f"暂退隔离 Vulkan 服务异常：{error}"}
+                if not rolled.get("ok"):
+                    runtime._verified_vulkan = None
+                    return {"ok": False, "recovery_required": True, "error": rolled.get("error") or "无法暂退隔离 Vulkan 服务"}
+                rolled_back_vulkan = True
+                runtime._verified_vulkan = None
+
+        removed: list[dict[str, Any]] = []
+        failed: list[dict[str, Any]] = []
+        recovery_required = False
+        restore_error: str | None = None
+
+        try:
+            for nid in ordered_ids:
+                if cancelled():
+                    break
+                try:
+                    remove_error: CommandExecutionError | None = None
+                    try:
+                        await run(
+                            runtime.console("remove", "--index", str(nid)),
+                            timeout=120,
+                            log_output=False,
+                        )
+                    except CommandTimeoutError:
+                        raise
+                    except CommandExecutionError as err:
+                        remove_error = err
+
+                    after = await call_fresh_list2(runtime)
+                    if nid in after:
+                        if remove_error is not None:
+                            raise remove_error
+                        raise ValueError(f"执行删除后虚拟机 #{nid} 仍存在于实例列表")
+
+                    unenrolled = False
+                    unenroll_error: str | None = None
+                    if config_guard is not None:
+                        try:
+                            rows = config_guard.unenroll([nid])
+                            unenrolled = bool(rows and rows[0].get("ok"))
+                        except Exception as guard_err:
+                            unenroll_error = str(guard_err) or type(guard_err).__name__
+                            log.warning("删除虚拟机 #{} 后移出配置守护失败：{}", nid, unenroll_error)
+
+                    entry_result: dict[str, Any] = {
+                        "node_id": nid,
+                        "config_guard_unenrolled": unenrolled,
+                    }
+                    if unenroll_error:
+                        entry_result["unenroll_error"] = unenroll_error
+                    removed.append(entry_result)
+                except Exception as error:
+                    failed.append({
+                        "node_id": nid,
+                        "error": str(error) or type(error).__name__,
+                    })
+        finally:
+            if rolled_back_vulkan:
+                try:
+                    release_idle_stock = False
+                    if not await runtime.wait_idle_service(kit, stock=True, timeout=6):
+                        if runtime._only_idle_stock_service(await runtime.processes()):
+                            release_idle_stock = True
+                    await runtime._start(kit, ops.performance_mode, release_idle_stock=release_idle_stock)
+                    vulkan_restored = True
+                except Exception as error:
+                    vulkan_restored = False
+                    recovery_required = True
+                    restore_error = f"删除后恢复隔离 Vulkan 运行时失败：{error}"
+
+        ok = len(failed) == 0 and len(removed) == len(ordered_ids) and not recovery_required
+        result: dict[str, Any] = {
+            "ok": ok,
+            "removed": removed,
+            "failed": failed,
+            "vulkan_restored": vulkan_restored,
+            "recovery_required": recovery_required,
+        }
+        if restore_error:
+            result["error"] = restore_error
+        elif failed:
+            result["error"] = f"{len(failed)}/{len(ordered_ids)} 台虚拟机删除失败：{failed[0]['error']}"
         return result

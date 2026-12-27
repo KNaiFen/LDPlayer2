@@ -10,7 +10,7 @@ from typing import Annotated, Any, Callable, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from starlette.websockets import WebSocketDisconnect
 
 from ldplayer2_core.android_sdk import AndroidSDK, ArtifactError
@@ -235,14 +235,67 @@ def make_artifact_download_router(runtime, registry):
     return router
 
 
+class VmConfigResolutionPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    width: Annotated[int, Field(strict=True, ge=320, le=3840)]
+    height: Annotated[int, Field(strict=True, ge=320, le=3840)]
+
+
+class VmConfigPatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    player_name: Annotated[str, Field(min_length=1, max_length=60)] | None = None
+    cpu_count: Annotated[int, Field(strict=True, ge=1, le=16)] | None = None
+    memory_size: Annotated[int, Field(strict=True, ge=512, le=16384)] | None = None
+    resolution: VmConfigResolutionPatch | None = None
+    resolution_dpi: Annotated[int, Field(strict=True, ge=120, le=640)] | None = None
+    root_mode: Annotated[bool, Field(strict=True)] | None = None
+    force_landscape: Annotated[bool, Field(strict=True)] | None = None
+    auto_rotate: Annotated[bool, Field(strict=True)] | None = None
+    lock_window: Annotated[bool, Field(strict=True)] | None = None
+    adb_debug: Annotated[int, Field(strict=True, ge=1, le=2)] | None = None
+
+    @field_validator("player_name")
+    @classmethod
+    def validate_player_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned or len(cleaned) > 60:
+            raise ValueError("虚拟机名称必须为 1–60 个非空字符")
+        if re.search(r'[\x00-\x1f\x7f"\\<>|*?/:]', cleaned):
+            raise ValueError("虚拟机名称不能包含非法字符或控制字符")
+        return cleaned
+
+    @model_validator(mode="after")
+    def require_any_field(self) -> "VmConfigPatchRequest":
+        if not self.model_dump(exclude_none=True):
+            raise ValueError("至少需要修改一项运行配置")
+        return self
+
+
 class ConfigGuardActionRequest(BaseModel):
-    action: Literal["enroll", "adopt", "restore", "unenroll", "reset_circuit"]
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["enroll", "adopt", "restore", "unenroll", "reset_circuit", "update_config"]
     node_ids: list[Annotated[int, Field(strict=True, ge=0)]] = Field(min_length=1, max_length=200)
+    config_patch: VmConfigPatchRequest | None = None
 
     @field_validator("node_ids")
     @classmethod
     def distinct_ids(cls, ids: list[int]) -> list[int]:
         return list(dict.fromkeys(ids))
+
+    @model_validator(mode="after")
+    def validate_patch_for_action(self) -> "ConfigGuardActionRequest":
+        if self.action == "update_config" and self.config_patch is None:
+            raise ValueError("update_config 必须提供 config_patch")
+        if self.action != "update_config" and self.config_patch is not None:
+            raise ValueError(f"{self.action} 不支持携带 config_patch")
+        if self.action == "update_config" and self.config_patch is not None and self.config_patch.player_name is not None and len(self.node_ids) > 1:
+            raise ValueError("虚拟机改名仅支持单台操作，请勿批量重命名")
+        return self
 
 
 class NodeScriptConfigWriteRequest(BaseModel):
@@ -255,7 +308,7 @@ class NodeScriptConfigWriteRequest(BaseModel):
 
 
 def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable[[], RemoteCoreRegistry], auth: Callable,
-                    *, config_guard_action_recorded: Callable[[str, str, list[int], int], None] | None = None,
+                    *, config_guard_action_recorded: Callable[..., None] | None = None,
                     metrics: Callable[[], Any] | None = None,
                     script_trace_store: Callable[[], ScriptTraceStore | None] | None = None):
     router = APIRouter(prefix="/ops", dependencies=[Depends(auth)])
@@ -561,7 +614,13 @@ def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable
     async def inspect_config_guard(core_id: str, node_id: int | None = Query(None, ge=0)) -> dict:
         current, core, connection, supported = config_guard_core(core_id)
         applied = (connection.capabilities.get("config") or {}).get("vm_config_guard_enabled") if supported else None
+        edit_supported = bool(supported and connection is not None
+                              and connection.capabilities.get("vm_config_guard_edit") is True)
+        rename_supported = bool(edit_supported and connection is not None
+                                and connection.capabilities.get("vm_config_guard_rename") is True)
         response = {"core_id": core_id, "online": connection is not None, "supported": supported,
+                    "edit_supported": edit_supported,
+                    "rename_supported": rename_supported,
                     "guard_enabled": core.ops.vm_config_guard_enabled,
                     "applied_guard_enabled": applied if type(applied) is bool else None,
                     "items": [], "counts": dict.fromkeys(CONFIG_GUARD_COUNTS, 0), "global_config": None}
@@ -667,8 +726,25 @@ def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable
                 "config_guard_unsupported", "该 Core 不支持实例配置守护",
             )
             raise HTTPException(409, {"code": code, "message": message})
+        if request.action == "update_config" and connection.capabilities.get("vm_config_guard_edit") is not True:
+            raise HTTPException(409, {
+                "code": "config_guard_edit_unsupported",
+                "message": "当前 Core 版本不支持在线修改实例配置，请升级 Core",
+            })
+        if (request.action == "update_config" and request.config_patch is not None
+                and request.config_patch.player_name is not None
+                and connection.capabilities.get("vm_config_guard_rename") is not True):
+            raise HTTPException(409, {
+                "code": "config_guard_rename_unsupported",
+                "message": "当前 Core 版本不支持在线修改虚拟机名称，请升级 Core",
+            })
+        wire_payload: dict[str, Any] = {"action": request.action, "node_ids": request.node_ids}
+        patch_dict: dict[str, Any] | None = None
+        if request.config_patch is not None:
+            patch_dict = request.config_patch.model_dump(exclude_none=True)
+            wire_payload["config_patch"] = patch_dict
         try:
-            result = await current.request(core_id, "config_guard_mutate", request.model_dump(),
+            result = await current.request(core_id, "config_guard_mutate", wire_payload,
                                            expected_connection=connection)
         except RemoteCoreError as error:
             raise HTTPException(503, str(error)) from error
@@ -676,7 +752,11 @@ def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable
         succeeded = [item["node_id"] for item in rows if item["ok"]]
         failed_count = len(rows) - len(succeeded)
         if config_guard_action_recorded is not None:
-            config_guard_action_recorded(core_id, request.action, succeeded, failed_count)
+            if patch_dict is not None:
+                config_guard_action_recorded(core_id, request.action, succeeded, failed_count,
+                                             updated_fields=sorted(patch_dict))
+            else:
+                config_guard_action_recorded(core_id, request.action, succeeded, failed_count)
         return {"core_id": core_id, "action": request.action, "ok": failed_count == 0,
                 "succeeded_count": len(succeeded), "failed_count": failed_count, "results": rows}
 
@@ -772,13 +852,22 @@ def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable
             }
         if not reply.get("ok"):
             raise HTTPException(409, reply.get("error") or "读取客机脚本配置失败")
-        values, warnings = saved_dat_to_values(schema, reply.get("raw_text") or "")
+        exists = bool(reply.get("exists"))
+        raw_text = reply.get("raw_text") or ""
+        if exists and not raw_text.strip():
+            values = dict(schema["defaults"])
+            warnings = ["客机存档文件为空，已回退默认值"]
+            parse_ok = False
+        else:
+            values, warnings = saved_dat_to_values(schema, raw_text)
+            parse_ok = (not exists) or not any("无法解析" in w or "格式不是数组" in w for w in warnings)
         return {
             "core_id": core_id,
             "node_id": node_id,
             "online": True,
             "node_running": True,
-            "exists": bool(reply.get("exists")),
+            "exists": exists,
+            "parse_ok": parse_ok,
             "selected_script": reply.get("selected_script"),
             "config_path": reply.get("config_path"),
             "values": values,

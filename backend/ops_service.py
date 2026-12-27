@@ -51,6 +51,7 @@ _BUSINESS_PARAMS = {"performance_mode_switch": {"target_enabled", "options", "ta
                     "vm_clone_batch": {"template_node_id", "nodes", "auto_enroll_config_guard",
                                        "auto_register_nodes", "auto_push_script_config",
                                        "config_file", "artifact_id", "ui_sha256", "push_concurrency"},
+                    "vm_remove": {"node_ids", "auto_unregister_nodes"},
                     "executor_config_push": {"config_file", "values", "mode", "merge_ids", "artifact_id",
                                              "ui_sha256", "concurrency"},
                     **{kind: {"artifact_id", "sha256"} | options for kind, options in _DISTRIBUTION_OPTIONS.items()}}
@@ -98,7 +99,7 @@ class OpsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     kind: Literal["proxy_bind", "noop", "noop_host", "noop_node",
                   "performance_mode_switch", "guest_trim", "host_adblock",
-                  "vm_clone_batch",
+                  "vm_clone_batch", "vm_remove",
                   "artifact_prefetch", "apk_install", "executor_script_push",
                   "executor_config_push",
                   "disk_audit", "disk_compact", "disk_backup_cleanup"]
@@ -206,6 +207,20 @@ class OpsRequest(BaseModel):
                 raise ValueError("push_concurrency 必须为 1–12 的整数")
             if "config_file" in params and params["config_file"] is not None:
                 validate_config_filename(params["config_file"])
+        elif self.kind == "vm_remove":
+            if len(self.core_ids or ()) != 1:
+                raise ValueError("虚拟机删除每次请求必须指定一个 Core")
+            raw_ids = params.get("node_ids")
+            if not isinstance(raw_ids, list) or not 1 <= len(raw_ids) <= 20:
+                raise ValueError("单批删除虚拟机数量必须在 1–20 之间")
+            if any(type(nid) is not int or nid < 0 or nid > 999 for nid in raw_ids):
+                raise ValueError("虚拟机编号必须为 0–999 的整数")
+            if any(nid == 0 for nid in raw_ids):
+                raise ValueError("0 号基础虚拟机不可删除")
+            if len(set(raw_ids)) != len(raw_ids):
+                raise ValueError("待删除虚拟机编号重复")
+            if "auto_unregister_nodes" in params and type(params["auto_unregister_nodes"]) is not bool:
+                raise ValueError("auto_unregister_nodes 必须为布尔值")
         elif self.kind == "executor_config_push":
             if "concurrency" in params and "maintenance_concurrency" in params:
                 raise ValueError("并发参数只接受 concurrency 或 maintenance_concurrency 之一")
@@ -253,12 +268,13 @@ class RecoverRequest(BaseModel):
 
 class OpsService:
     def __init__(self, store: OpsStore, registry, task_center, record_event, *,
-                 commit_runtime_mode=None, register_cloned_nodes=None):
+                 commit_runtime_mode=None, register_cloned_nodes=None, unregister_removed_nodes=None):
         self.store, self.registry, self.task_center, self.record_event = store, registry, task_center, record_event
         self.artifacts = ArtifactLibrary(store)
         self.admission = task_center.admission
         self.commit_runtime_mode = commit_runtime_mode
         self.register_cloned_nodes = register_cloned_nodes
+        self.unregister_removed_nodes = unregister_removed_nodes
         self.proxy = None
         self._ready = {}
         self._gate_states = {}
@@ -510,6 +526,37 @@ class OpsService:
                 tpl_id = int(body.params.get("template_node_id", 0))
                 if tpl_id not in set(observed["node_ids"]):
                     conflicts.append({"core_id": core_id, "code": "unknown_template_node", "node_id": tpl_id})
+            if body.kind == "vm_remove":
+                observed_ids = set(observed["node_ids"])
+                remove_ids = [int(nid) for nid in body.params.get("node_ids", ())]
+                for nid in remove_ids:
+                    if nid not in observed_ids:
+                        conflicts.append({"core_id": core_id, "code": "unknown_remove_node", "node_id": nid})
+                if body.params.get("auto_unregister_nodes", True):
+                    configured_nodes = getattr(self.registry.config, "nodes", ()) or ()
+                    if configured_nodes:
+                        remaining_nodes = [
+                            node for node in configured_nodes
+                            if not (node.core_id == core_id and node.node_id in remove_ids)
+                        ]
+                        if not remaining_nodes:
+                            conflicts.append({
+                                "core_id": core_id,
+                                "code": "cannot_remove_last_ldp_node",
+                            })
+                    notif_cfg = getattr(self.registry.config, "notifications", None)
+                    policies = getattr(notif_cfg, "policies", ()) if notif_cfg is not None else ()
+                    for policy in policies:
+                        scope = getattr(policy, "scope", None)
+                        if (scope is not None and getattr(scope, "type", None) == "node"
+                                and getattr(scope, "core_id", None) == core_id
+                                and getattr(scope, "node_id", None) in remove_ids):
+                            conflicts.append({
+                                "core_id": core_id,
+                                "code": "notification_policy_references_node",
+                                "node_id": scope.node_id,
+                                "detail": getattr(policy, "id", ""),
+                            })
             if body.kind == "proxy_bind":
                 if not observed["records_status"]["ok"]:
                     conflicts.append({"core_id": core_id, "code": "records_unavailable"})
@@ -691,6 +738,11 @@ class OpsService:
                     for idx, item in enumerate(params["nodes"])
                 ],
             }
+        elif kind == "vm_remove":
+            params = {
+                "node_ids": [int(nid) for nid in params["node_ids"]],
+                "auto_unregister_nodes": bool(params.get("auto_unregister_nodes", True)),
+            }
         elif kind == "executor_config_push":
             try:
                 schema = resolve_script_ui_schema(self.artifacts, artifact_id=params.get("artifact_id"))
@@ -778,6 +830,45 @@ class OpsService:
             return await self._submit_disk(OpsRequest(kind=job["kind"], core_ids=[job["core_id"]], params=params))
         if job["kind"] == "proxy_bind":
             params["by_core"] = {job["core_id"]: self.proxy.parameters(job["core_id"], keys)}
+        if job["kind"] == "vm_remove":
+            already_removed = {
+                int(row["node_id"])
+                for item in job["items"]
+                for row in ((item.get("result") or {}).get("removed") or [])
+                if isinstance(row, dict) and type(row.get("node_id")) is int
+            }
+            remaining_ids = [int(nid) for nid in params.get("node_ids", ()) if int(nid) not in already_removed]
+            if not remaining_ids:
+                raise HTTPException(409, "所有目标虚拟机均已删除，无需重试")
+            return await self.submit(OpsRequest(
+                kind="vm_remove",
+                core_ids=[job["core_id"]],
+                params={
+                    "node_ids": remaining_ids,
+                    "auto_unregister_nodes": bool(params.get("auto_unregister_nodes", True)),
+                },
+            ))
+        if job["kind"] == "vm_clone_batch":
+            already_created = {
+                int(row["profile_index"])
+                for item in job["items"]
+                for row in ((item.get("result") or {}).get("created") or [])
+                if isinstance(row, dict) and type(row.get("profile_index")) is int
+            }
+            remaining_nodes = [
+                {k: v for k, v in node.items() if k != "profile_index"}
+                for idx, node in enumerate(params.get("nodes") or ())
+                if idx not in already_created
+            ]
+            if not remaining_nodes:
+                raise HTTPException(409, "所有目标虚拟机均已克隆完成，无需重试")
+            retry_params = {k: v for k, v in params.items() if k in _BUSINESS_PARAMS["vm_clone_batch"]}
+            retry_params["nodes"] = remaining_nodes
+            return await self.submit(OpsRequest(
+                kind="vm_clone_batch",
+                core_ids=[job["core_id"]],
+                params=retry_params,
+            ))
         return self.enqueue(job["kind"], {job["core_id"]: keys}, params)
 
     def summary(self):
@@ -901,8 +992,10 @@ class OpsService:
         if (self.proxy is not None and job["kind"] == "proxy_bind" and item["result"] is not None
                 and self.store.latest_binding_result(item["target_key"]) == item["id"]):
             self.proxy.record_result(job, item)
-        if changed and job["kind"] == "vm_clone_batch" and item["state"] == "succeeded":
+        if changed and job["kind"] == "vm_clone_batch" and item["state"] in TERMINAL:
             await self._finalize_vm_clone_batch(conn.core_id, job, item)
+        if changed and job["kind"] == "vm_remove" and item["state"] in TERMINAL:
+            await self._finalize_vm_remove(conn.core_id, job, item)
         if changed or item["id"] in self._claimed and item["state"] in TERMINAL:
             self._after_item(job, item, audit=changed)
         try:
@@ -982,6 +1075,43 @@ class OpsService:
                 "created_node_ids": [row.get("node_id") for row in created],
                 "registered_node_ids": registered_ids,
                 "config_push_job_ids": queued_push_jobs,
+            },
+        )
+
+    async def _finalize_vm_remove(self, core_id: str, job: dict, item: dict) -> None:
+        result = item.get("result")
+        if not isinstance(result, dict):
+            return
+        removed = result.get("removed")
+        if not isinstance(removed, list) or not removed:
+            return
+        removed_ids = [int(row["node_id"]) for row in removed if type(row.get("node_id")) is int]
+        if not removed_ids:
+            return
+        params = job.get("params") or {}
+        unregistered_ids: list[int] = []
+        if params.get("auto_unregister_nodes", True) and self.unregister_removed_nodes is not None:
+            try:
+                unregistered_ids = await self.unregister_removed_nodes(core_id, removed_ids)
+            except Exception as error:
+                log.error("删除虚拟机后自动注销 LDP 节点失败（{}）：{}", core_id, error)
+                self.record_event(
+                    category="ops",
+                    action="vm_remove_unregister_failed",
+                    core_id=core_id,
+                    severity="warning",
+                    message=f"虚拟机已删除但注销 LDP 节点失败：{error}",
+                    payload={"job_id": job["id"], "removed_node_ids": removed_ids},
+                )
+        self.record_event(
+            category="ops",
+            action="vm_removed",
+            core_id=core_id,
+            message=f"已删除 {len(removed_ids)} 台虚拟机，自动注销 LDP 节点 {len(unregistered_ids)} 台",
+            payload={
+                "job_id": job["id"],
+                "removed_node_ids": removed_ids,
+                "unregistered_node_ids": unregistered_ids,
             },
         )
 
@@ -1203,6 +1333,10 @@ class OpsService:
             if self._gate_states.get(core) == "conflict" and mode != "slotless":
                 self.store.waiting_many([item["id"] for item in queued
                                          if item["wait_reason"] != "awaiting_recovery"], "awaiting_recovery")
+                continue
+            if first["kind"] in {"vm_clone_batch", "vm_remove"} and not self._supports(conn, first["kind"]):
+                self.store.waiting_many([item["id"] for item in queued
+                                         if item["wait_reason"] != "awaiting_core"], "awaiting_core")
                 continue
             if first["kind"] in {"disk_compact", "disk_backup_cleanup"} and not supports_disk_transactions(
                 self._disk_protocol(conn)

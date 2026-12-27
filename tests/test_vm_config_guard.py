@@ -32,7 +32,7 @@ from ldplayer2_core.sqlite_helpers import flush_sqlite_background_writes
 from ldplayer2_core.task_center import TaskCenter
 from ldplayer2_core.vm_config_guard import (
     ConfigGuardError, VMConfigGuard, compute_semantic_hash, decode_ld_config_bytes, diff_vm_config,
-    validate_vm_config_health,
+    normalize_vm_config_patch, validate_vm_config_health,
 )
 from run_core_agent import CoreAgent
 from tests.backend_isolation import activate_backend_test_isolation
@@ -282,6 +282,137 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual(self.fx.global_config.read_bytes(), good)
         self.assertEqual(self.fx.events[-1][1]["detail"]["reason"], "global_config_corrupt")
 
+    def test_normalize_vm_config_patch_bounds_and_types(self):
+        valid = normalize_vm_config_patch({
+            "cpu_count": 2,
+            "memory_size": 3072,
+            "resolution": {"width": 960, "height": 540},
+            "resolution_dpi": 160,
+            "root_mode": True,
+            "force_landscape": False,
+            "auto_rotate": True,
+            "lock_window": False,
+            "adb_debug": 2,
+        })
+        self.assertEqual(valid["cpu_count"], 2)
+        self.assertEqual(valid["memory_size"], 3072)
+        self.assertEqual(valid["resolution"], {"width": 960, "height": 540})
+        for invalid in (
+            None, [], {},
+            {"unknown_key": 1},
+            {"cpu_count": 0}, {"cpu_count": 17}, {"cpu_count": True}, {"cpu_count": "2"},
+            {"memory_size": 256}, {"memory_size": 16385}, {"memory_size": False},
+            {"resolution": {"width": 1280}},
+            {"resolution": {"width": 319, "height": 720}},
+            {"resolution": {"width": 1280, "height": 4000}},
+            {"resolution": {"width": 1280, "height": 720, "extra": 1}},
+            {"resolution_dpi": 100}, {"resolution_dpi": 641}, {"resolution_dpi": True},
+            {"root_mode": 1}, {"force_landscape": "true"}, {"auto_rotate": 0}, {"lock_window": None},
+            {"adb_debug": 0}, {"adb_debug": 3}, {"adb_debug": True},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                normalize_vm_config_patch(invalid)
+
+    def test_update_node_config_enrolled_unmanaged_noop_rollback_and_rejections(self):
+        self.fx.bind_uuid()
+        raw = {**healthy_config(), "basicSettings.left": 123, "basicSettings.autoRotate": False}
+        self.fx.write(raw, encoding="gbk")
+
+        # Unmanaged healthy node updates live config while staying unmanaged.
+        res_unmanaged = self.guard.update_node_config(1, {"memory_size": 3072, "cpu_count": 2, "auto_rotate": True})
+        self.assertTrue(res_unmanaged["ok"])
+        self.assertEqual(set(res_unmanaged["changed_keys"]), {
+            "advancedSettings.memorySize", "advancedSettings.cpuCount", "basicSettings.autoRotate",
+        })
+        live_after = decode_ld_config_bytes(self.fx.live.read_bytes())
+        self.assertEqual(live_after["advancedSettings.memorySize"], 3072)
+        self.assertEqual(live_after["advancedSettings.cpuCount"], 2)
+        self.assertIs(live_after["basicSettings.autoRotate"], True)
+        self.assertEqual(live_after["basicSettings.left"], 123)
+        self.assertEqual(live_after["propertySettings.phoneIMEI"], "fixture-imei")
+        row = self.row()
+        self.assertEqual(row["status"], "unmanaged")
+        self.assertEqual(row["current_config"]["memory_size"], 3072)
+        self.assertEqual(row["current_config"]["cpu_count"], 2)
+        self.assertIs(row["current_config"]["auto_rotate"], True)
+        self.assertIsNone(row["current_config"]["lock_window"])
+
+        # Enroll then update: updates both live and golden baseline in sync.
+        self.assertTrue(self.guard.enroll([1])[0]["ok"])
+        old_blob = self.row()["blob_sha256"]
+        res_enrolled = self.guard.update_node_config(1, {
+            "memory_size": 1536,
+            "resolution": {"width": 960, "height": 540},
+            "resolution_dpi": 160,
+            "root_mode": True,
+            "lock_window": True,
+            "adb_debug": 2,
+        })
+        self.assertTrue(res_enrolled["ok"])
+        self.assertEqual(len(res_enrolled["changed_keys"]), 6)
+        row = self.row()
+        self.assertEqual(row["status"], "healthy")
+        self.assertEqual(row["diff_count"], 0)
+        self.assertNotEqual(row["blob_sha256"], old_blob)
+        self.assertEqual(row["summary"]["memory_size"], 1536)
+        self.assertEqual(row["summary"]["resolution"], "960x540@160")
+        self.assertIs(row["summary"]["root_mode"], True)
+        self.assertEqual(row["summary"]["adb_debug"], 2)
+        self.assertIs(row["current_config"]["lock_window"], True)
+        self.ready()
+
+        # Idempotent no-op when values already match.
+        blob_before = self.row()["blob_sha256"]
+        noop = self.guard.update_node_config(1, {"memory_size": 1536, "root_mode": True})
+        self.assertEqual((noop["ok"], noop["changed_keys"]), (True, []))
+        self.assertEqual(self.row()["blob_sha256"], blob_before)
+
+        # Failed manifest commit rolls back live file so live and baseline remain consistent.
+        before_bytes = self.fx.live.read_bytes()
+
+        def fail_manifest_commit(path, data):
+            if path == self.guard.manifest_path:
+                raise OSError("fixture: commit failed")
+            atomic_write_bytes(path, data)
+
+        with patch("ldplayer2_core.vm_config_guard.atomic_write_bytes", side_effect=fail_manifest_commit):
+            with self.assertRaisesRegex(OSError, "commit failed"):
+                self.guard.update_node_config(1, {"memory_size": 4096})
+        self.assertEqual(self.fx.live.read_bytes(), before_bytes)
+        self.assertEqual(self.row()["status"], "healthy")
+
+        # Rejects drifted node.
+        self.fx.write({**decode_ld_config_bytes(before_bytes), "advancedSettings.cpuCount": 8})
+        with self.assertRaisesRegex(ValueError, "已漂移"):
+            self.guard.update_node_config(1, {"memory_size": 4096})
+
+        # Rejects circuit_open node.
+        for _ in range(3):
+            self.fx.live.write_bytes(b"corrupted")
+            if self.row()["consecutive_restores"] == 2:
+                with self.assertRaises(ConfigGuardError):
+                    self.ready()
+            else:
+                self.ready()
+        self.fx.live.write_bytes(before_bytes)
+        with self.assertRaisesRegex(ValueError, "已熔断"):
+            self.guard.update_node_config(1, {"memory_size": 4096})
+        self.guard.reset_circuit([1])
+
+        # Rejects vm_uuid_mismatch.
+        self.fx.bind_uuid()
+        with self.assertRaisesRegex(ValueError, "已重建"):
+            self.guard.update_node_config(1, {"memory_size": 4096})
+
+        # Rejects corrupt / missing files.
+        self.guard.unenroll([1])
+        self.fx.live.write_bytes(b"{broken")
+        with self.assertRaisesRegex(ValueError, "损坏"):
+            self.guard.update_node_config(1, {"memory_size": 4096})
+        self.fx.live.unlink()
+        with self.assertRaisesRegex(ValueError, "不存在"):
+            self.guard.update_node_config(1, {"memory_size": 4096})
+
 
 class CoreGuardTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -380,6 +511,37 @@ class CoreGuardTests(unittest.IsolatedAsyncioTestCase):
         gate.state, gate.members = "idle", ()
         self.assertTrue((await self.agent._handle_command("config_guard_mutate", payload))["results"][0]["ok"])
         self.assertEqual(self.fx.live.read_bytes(), original)
+
+    async def test_core_update_config_enforces_idle_gate_and_updates_baseline(self):
+        self.fx.write()
+        self.guard.enroll([1])
+        self.assertIs(self.agent._capabilities()["vm_config_guard_edit"], True)
+        payload = {"action": "update_config", "node_ids": [1, 88], "config_patch": {"memory_size": 3072, "cpu_count": 2}}
+
+        # Running/starting node and unknown node are rejected.
+        self.rows[1] = replace(self.rows[1], android_started=True)
+        res = await self.agent._handle_command("config_guard_mutate", payload)
+        self.assertEqual([row["ok"] for row in res["results"]], [False, False])
+        self.assertIn("尚未停机", res["results"][0]["error"])
+        self.assertIn("找不到", res["results"][1]["error"])
+
+        # Launch gate occupation blocks update.
+        self.rows[1] = replace(self.rows[1], android_started=False)
+        gate = self.agent.ops.gate
+        self.assertTrue(gate.acquire_regular(1))
+        blocked = await self.agent._handle_command("config_guard_mutate", payload)
+        self.assertFalse(blocked["results"][0]["ok"])
+        self.assertIn("占位", blocked["results"][0]["error"])
+        gate.release_regular(1)
+
+        # Idle node succeeds and keeps golden baseline healthy.
+        ok_res = await self.agent._handle_command("config_guard_mutate", {
+            "action": "update_config", "node_ids": [1], "config_patch": {"memory_size": 3072, "cpu_count": 2},
+        })
+        self.assertTrue(ok_res["results"][0]["ok"])
+        inspected = self.guard.inspect(1)["items"][0]
+        self.assertEqual(inspected["status"], "healthy")
+        self.assertEqual((inspected["summary"]["cpu_count"], inspected["summary"]["memory_size"]), (2, 3072))
 
     async def test_apk_root_restores_gbk_and_updates_only_root_key(self):
         raw = healthy_config()
@@ -665,3 +827,91 @@ class GuardHttpTests(unittest.TestCase):
         core = self.config.cores[0]
         disabled = replace(core, ops=replace(core.ops, vm_config_guard_enabled=False))
         self.assertEqual(api._performance_mode_changes(replace(self.config, cores=(disabled,))), {})
+
+    def test_http_update_config_capability_validation_and_roundtrip(self):
+        # Old Core with vm_config_guard=True but without vm_config_guard_edit returns edit_supported=False and 409.
+        with self.client.websocket_connect("/core/ws") as old_ws, ThreadPoolExecutor(max_workers=1) as executor:
+            old_ws.send_json({"type": "core.hello", "payload": {**self.hello, "capabilities": {"vm_config_guard": True}}})
+            old_ws.receive_json()
+            req = executor.submit(self.client.get, self.url, headers=self.headers)
+            wire = old_ws.receive_json()
+            old_ws.send_json({"type": "command.result", "request_id": wire["request_id"], "ok": True,
+                              "payload": self.fx.guard.inspect(None, known_ids=(1,), running_ids=set())})
+            state = req.result(timeout=3).json()
+            self.assertIs(state["supported"], True)
+            self.assertIs(state["edit_supported"], False)
+            rejected = self.client.post(self.url + "/actions", headers=self.headers, json={
+                "action": "update_config", "node_ids": [1], "config_patch": {"memory_size": 3072},
+            })
+            self.assertEqual((rejected.status_code, rejected.json()["detail"]["code"]),
+                             (409, "config_guard_edit_unsupported"))
+
+        # Capable Core validates schema and roundtrips update_config cleanly.
+        self.fx.write()
+        self.fx.guard.enroll([1])
+        with self.client.websocket_connect("/core/ws") as ws, ThreadPoolExecutor(max_workers=1) as executor:
+            ws.send_json({"type": "core.hello", "payload": {
+                **self.hello, "capabilities": {
+                    "vm_config_guard": True,
+                    "vm_config_guard_edit": True,
+                    "vm_config_guard_rename": True,
+                },
+            }})
+            ws.receive_json()
+
+            # Validation errors -> 422.
+            for bad_body in (
+                {"action": "update_config", "node_ids": [1]},
+                {"action": "update_config", "node_ids": [1], "config_patch": {}},
+                {"action": "update_config", "node_ids": [1], "config_patch": {"memory_size": 128}},
+                {"action": "update_config", "node_ids": [1], "config_patch": {"cpu_count": True}},
+                {"action": "update_config", "node_ids": [1], "config_patch": {"adb_debug": 0}},
+                {"action": "update_config", "node_ids": [1], "config_patch": {"player_name": "   "}},
+                {"action": "update_config", "node_ids": [1], "config_patch": {"player_name": "bad/name"}},
+                {"action": "update_config", "node_ids": [1, 2], "config_patch": {"player_name": "批量改名应拒绝"}},
+                {"action": "enroll", "node_ids": [1], "config_patch": {"memory_size": 2048}},
+            ):
+                bad = self.client.post(self.url + "/actions", headers=self.headers, json=bad_body)
+                self.assertEqual(bad.status_code, 422, f"{bad_body}: {bad.text}")
+
+            req_inspect = executor.submit(self.client.get, self.url, headers=self.headers)
+            wire = ws.receive_json()
+            ws.send_json({"type": "command.result", "request_id": wire["request_id"], "ok": True,
+                          "payload": self.fx.guard.inspect(None, known_ids=(1,), running_ids=set())})
+            inspected = req_inspect.result(timeout=3).json()
+            self.assertIs(inspected["edit_supported"], True)
+            self.assertIs(inspected["rename_supported"], True)
+            self.assertEqual(inspected["items"][0]["current_config"]["memory_size"], 2048)
+
+            req_edit = executor.submit(self.client.post, self.url + "/actions", headers=self.headers, json={
+                "action": "update_config", "node_ids": [1],
+                "config_patch": {"player_name": "测试大号-1", "memory_size": 3072, "cpu_count": 2},
+            })
+            wire = ws.receive_json()
+            self.assertEqual(wire["command"], "config_guard_mutate")
+            self.assertEqual(wire["payload"], {
+                "action": "update_config", "node_ids": [1],
+                "config_patch": {"player_name": "测试大号-1", "cpu_count": 2, "memory_size": 3072},
+            })
+            ws.send_json({"type": "command.result", "request_id": wire["request_id"], "ok": True,
+                          "payload": {"results": [self.fx.guard.update_node_config(1, wire["payload"]["config_patch"])]}})
+            edited = req_edit.result(timeout=3).json()
+            self.assertEqual((edited["ok"], edited["succeeded_count"], edited["failed_count"]), (True, 1, 0))
+            updated_summary = self.fx.guard.inspect(1)["items"][0]["summary"]
+            self.assertEqual(updated_summary["memory_size"], 3072)
+            self.assertEqual(updated_summary["player_name"], "测试大号-1")
+        events = self.store.list(category="ops", actions=("config_guard_update_config",))
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["payload"]["changed_keys"], ["cpu_count", "memory_size", "player_name"])
+
+        # Core with vm_config_guard_edit=True but without vm_config_guard_rename rejects player_name with 409.
+        with self.client.websocket_connect("/core/ws") as edit_only_ws:
+            edit_only_ws.send_json({"type": "core.hello", "payload": {
+                **self.hello, "capabilities": {"vm_config_guard": True, "vm_config_guard_edit": True},
+            }})
+            edit_only_ws.receive_json()
+            rejected_rename = self.client.post(self.url + "/actions", headers=self.headers, json={
+                "action": "update_config", "node_ids": [1], "config_patch": {"player_name": "旧核心改名"},
+            })
+            self.assertEqual((rejected_rename.status_code, rejected_rename.json()["detail"]["code"]),
+                             (409, "config_guard_rename_unsupported"))

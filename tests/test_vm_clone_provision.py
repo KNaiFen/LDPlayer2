@@ -17,6 +17,7 @@ from ldplayer2_core.vm_clone import (
     generate_random_android_id,
     generate_random_imei,
     generate_random_mac,
+    remove_instances,
 )
 from ldplayer2_core.vm_config_guard import VMConfigGuard, decode_ld_config_bytes, serialize_ld_config
 
@@ -199,6 +200,7 @@ class VmCloneOrchestrationTests(unittest.IsolatedAsyncioTestCase):
             admission = SimpleNamespace(
                 changed=SimpleNamespace(set=lambda: None),
                 set_intercept=lambda *args, **kwargs: None,
+                set_launch_gate=lambda *args, **kwargs: None,
                 is_node_owned=lambda *args, **kwargs: False,
             )
             task_center = SimpleNamespace(
@@ -207,6 +209,7 @@ class VmCloneOrchestrationTests(unittest.IsolatedAsyncioTestCase):
                 check_maintenance_admission=lambda: None,
                 set_maintenance_intercepts=lambda *args, **kwargs: None,
                 reconcile_maintenance_intercepts=lambda *args, **kwargs: None,
+                request_replan=lambda *args, **kwargs: None,
             )
             events: list[dict] = []
             service = OpsService(
@@ -250,6 +253,188 @@ class VmCloneOrchestrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sorted(it["target_key"] for it in detail["items"]), ["Core_1:11", "Core_1:12"])
             self.assertEqual(events[-1]["action"], "vm_clone_provisioned")
             self.assertEqual(events[-1]["payload"]["config_push_job_ids"], [pushed_jobs[0]["id"]])
+
+    async def test_remove_instances_rolls_back_vulkan_removes_unenrolls_and_restores(self):
+        import asyncio
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install = root / "LDPlayer4"
+            cfg_dir = install / "vms" / "config"
+            cfg_dir.mkdir(parents=True)
+            (cfg_dir / "leidians.config").write_text('{"framesPerSecond": 24}', encoding="utf-8")
+            for nid in (0, 5):
+                cfg = _sample_ld_config(f"虚拟机{nid}", f"86123456789012{nid}", f"0123456789abcde{nid}", f"02:11:22:33:44:5{nid}")
+                (cfg_dir / f"leidian{nid}.config").write_bytes(serialize_ld_config(cfg))
+                _write_vbox(install / "vms" / f"leidian{nid}", f"11111111-1111-1111-1111-11111111111{nid}")
+
+            rows = {
+                0: LDPlayerProcessRecord(0, "leidian0", False, None, None),
+                5: LDPlayerProcessRecord(5, "leidian5", False, None, None),
+            }
+
+            async def fake_run(argv, **kwargs):
+                if len(argv) >= 4 and argv[1] == "remove" and argv[2] == "--index":
+                    nid = int(argv[3])
+                    rows.pop(nid, None)
+                return ""
+
+            kit = SimpleNamespace(
+                root=root / "kit",
+                install=install,
+                status=AsyncMock(return_value={"verified_runtime_mode": "vulkan", "Instances": []}),
+                invoke=AsyncMock(return_value={"ok": True}),
+            )
+            runtime = SimpleNamespace(
+                launch_lock=asyncio.Lock(),
+                list2=AsyncMock(side_effect=lambda: dict(rows)),
+                unknown_vms=AsyncMock(return_value=False),
+                kit=lambda: kit,
+                ops=lambda: SimpleNamespace(performance_mode=SimpleNamespace(enabled=True)),
+                wait_idle_service=AsyncMock(return_value=True),
+                processes=AsyncMock(return_value=[]),
+                _only_idle_stock_service=lambda procs: False,
+                _start=AsyncMock(return_value={"verified_runtime_mode": "vulkan"}),
+                console=lambda cmd, *args: ["ldconsole.exe", cmd, *map(str, args)],
+                _verified_vulkan={"cached": True},
+            )
+            guard = VMConfigGuard(root / "data", install)
+            guard.enroll([5])
+
+            # Base VM #0 is rejected immediately.
+            rejected = await remove_instances(runtime, node_ids=[0], config_guard=guard, run=fake_run)
+            self.assertFalse(rejected["ok"])
+            self.assertIn("0 号基础虚拟机", rejected["error"])
+
+            result = await remove_instances(runtime, node_ids=[5], config_guard=guard, run=fake_run)
+            self.assertTrue(result["ok"])
+            self.assertTrue(result["vulkan_restored"])
+            self.assertEqual([r["node_id"] for r in result["removed"]], [5])
+            self.assertTrue(result["removed"][0]["config_guard_unenrolled"])
+            kit.invoke.assert_awaited_once()
+            runtime._start.assert_awaited_once()
+            enrolled_ids = {item["node_id"] for item in guard.inspect()["items"] if item["enrolled"]}
+            self.assertNotIn(5, enrolled_ids)
+
+    async def test_vm_remove_request_validation_preview_and_finalize(self):
+        valid = OpsRequest(
+            kind="vm_remove",
+            core_ids=["Core_1"],
+            params={"node_ids": [5, 6], "auto_unregister_nodes": True},
+        )
+        self.assertEqual(valid.kind, "vm_remove")
+        with self.assertRaises(ValueError):
+            OpsRequest(kind="vm_remove", core_ids=["Core_1"], params={"node_ids": [0]})
+        with self.assertRaises(ValueError):
+            OpsRequest(kind="vm_remove", core_ids=["Core_1"], params={"node_ids": [5, 5]})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = OpsStore(Path(tmp) / "ops.sqlite3")
+            unregistered: list[tuple[str, list[int]]] = []
+
+            async def fake_unregister(core_id: str, removed_ids: list[int]) -> list[int]:
+                unregistered.append((core_id, list(removed_ids)))
+                return list(removed_ids)
+
+            notif_policy = SimpleNamespace(
+                id="pol-node-9",
+                scope=SimpleNamespace(type="node", core_id="Core_1", node_id=9),
+            )
+            conn = SimpleNamespace(
+                core_id="Core_1",
+                capabilities={"ops_v1": True, "ops_features": ["vm_remove"]},
+            )
+            registry = SimpleNamespace(
+                config=SimpleNamespace(
+                    cores=[SimpleNamespace(id="Core_1")],
+                    notifications=SimpleNamespace(policies=(notif_policy,)),
+                ),
+                connections={"Core_1": conn},
+                is_current_connection=lambda c: c is conn,
+                request=AsyncMock(return_value={
+                    "launch_gate": "idle",
+                    "node_ids": [0, 5, 9],
+                    "running_instances": [],
+                    "pending_recovery": False,
+                }),
+            )
+            admission = SimpleNamespace(
+                changed=SimpleNamespace(set=lambda: None),
+                set_intercept=lambda *args, **kwargs: None,
+                set_launch_gate=lambda *args, **kwargs: None,
+                is_node_owned=lambda *args, **kwargs: False,
+            )
+            task_center = SimpleNamespace(
+                admission=admission,
+                nodes={},
+                _admission_connections=lambda: {},
+                check_maintenance_admission=lambda: None,
+                set_maintenance_intercepts=lambda *args, **kwargs: None,
+                reconcile_maintenance_intercepts=lambda *args, **kwargs: None,
+                request_replan=lambda *args, **kwargs: None,
+            )
+            events: list[dict] = []
+            service = OpsService(
+                store,
+                registry,
+                task_center,
+                lambda **kw: events.append(kw),
+                unregister_removed_nodes=fake_unregister,
+            )
+
+            preview = await service.preview(OpsRequest(
+                kind="vm_remove",
+                core_ids=["Core_1"],
+                params={"node_ids": [9, 99], "auto_unregister_nodes": True},
+            ))
+            self.assertFalse(preview["ok"])
+            codes = {c["code"] for c in preview["conflicts"]}
+            self.assertIn("unknown_remove_node", codes)
+            self.assertIn("notification_policy_references_node", codes)
+
+            await service._finalize_vm_remove(
+                "Core_1",
+                {"id": "job-rm-1", "params": {"auto_unregister_nodes": True}},
+                {"state": "succeeded", "result": {"ok": True, "removed": [{"node_id": 5}]}},
+            )
+            self.assertEqual(unregistered, [("Core_1", [5])])
+            self.assertEqual(events[-1]["action"], "vm_removed")
+            self.assertEqual(events[-1]["payload"]["unregistered_node_ids"], [5])
+
+            # Removing the last configured LDP node with auto_unregister_nodes=True is blocked at preview.
+            registry.config.nodes = (SimpleNamespace(core_id="Core_1", node_id=5),)
+            last_node_preview = await service.preview(OpsRequest(
+                kind="vm_remove",
+                core_ids=["Core_1"],
+                params={"node_ids": [5], "auto_unregister_nodes": True},
+            ))
+            self.assertFalse(last_node_preview["ok"])
+            self.assertIn("cannot_remove_last_ldp_node", {c["code"] for c in last_node_preview["conflicts"]})
+
+            # Partial failure on vm_remove still finalizes & unregisters already-deleted VMs via ingest_event.
+            registry.config.nodes = (
+                SimpleNamespace(core_id="Core_1", node_id=5),
+                SimpleNamespace(core_id="Core_1", node_id=9),
+            )
+            enq = service.enqueue("vm_remove", {"Core_1": ["Core_1"]}, {"node_ids": [5, 9], "auto_unregister_nodes": True})
+            partial_job = store.get(enq["jobs"][0]["id"])
+            partial_item = partial_job["items"][0]
+            conn.send_lock = __import__("asyncio").Lock()
+            conn.websocket = SimpleNamespace(send_json=AsyncMock())
+            conn.generation = 1
+            await service.receive_event(conn, {
+                "job_id": partial_job["id"],
+                "item_id": partial_item["id"],
+                "attempt": partial_item["attempt"],
+                "seq": 1,
+                "state": "failed",
+                "phase": "failed",
+                "result": {"ok": False, "removed": [{"node_id": 5}], "failed": [{"node_id": 9, "error": "boom"}]},
+                "error_code": "operation_failed",
+                "error_message": "boom",
+                "timestamp_utc": "2026-12-27T00:00:00+00:00",
+            })
+            self.assertEqual(unregistered[-1], ("Core_1", [5]))
 
 
 if __name__ == "__main__":

@@ -90,11 +90,13 @@ import { fetchConfigGuard, mutateConfigGuard } from "../ops/api";
 import {
   ConfigGuardConfirmModal,
   ConfigGuardDiffTable,
+  ConfigGuardEditModal,
   ConfigGuardStatusChip,
   type ConfigGuardConfirmState,
 } from "../ops/ConfigGuardShared";
 import {
   canAdoptConfigGuardItem,
+  canEditConfigGuardItem,
   canEnrollConfigGuardItem,
   canResetCircuitConfigGuardItem,
   canRestoreConfigGuardItem,
@@ -102,12 +104,18 @@ import {
   formatConfigGuardError,
   formatConfigGuardFlags,
   formatConfigGuardSpec,
+  isConfigGuardEditBlockedByRunning,
   isConfigGuardRestoreBlockedByRunning,
   resolveConfigGuardBannerMeta,
   resolveConfigGuardReasonLabel,
   summarizeConfigGuardActionResult,
 } from "../ops/logic";
-import type { OpsCreatorMode, VmConfigGuardAction, VmConfigGuardInspectResponse } from "../ops/types";
+import type {
+  OpsCreatorMode,
+  VmConfigGuardAction,
+  VmConfigGuardInspectResponse,
+  VmConfigGuardPatch,
+} from "../ops/types";
 import { nodeIdentity, syncWindowsFromNode } from "./utils";
 import {
   formatOperationElapsed,
@@ -1219,6 +1227,7 @@ function NodeConfigGuardSection({
   const [actionNotice, setActionNotice] = useState<{ tone: "success" | "warning" | "error"; text: string } | null>(null);
   const [diffExpanded, setDiffExpanded] = useState(false);
   const [confirmState, setConfirmState] = useState<ConfigGuardConfirmState | null>(null);
+  const [editOpen, setEditOpen] = useState(false);
   const mountedRef = useRef(true);
   const requestRef = useRef<AbortController | null>(null);
   const prevNodeRunningRef = useRef<{ key: string; running: boolean }>({ key: `${coreId}:${nodeId}`, running: nodeRunning });
@@ -1258,6 +1267,7 @@ function NodeConfigGuardSection({
     setDiffExpanded(false);
     setActionNotice(null);
     setConfirmState(null);
+    setEditOpen(false);
     void loadSingle();
   }, [coreId, nodeId]);
 
@@ -1274,12 +1284,16 @@ function NodeConfigGuardSection({
     }
   }, [coreId, nodeId, nodeRunning]);
 
-  async function runGuardAction(action: VmConfigGuardAction) {
+  async function runGuardAction(action: VmConfigGuardAction, configPatch?: VmConfigGuardPatch) {
     if (mutating) return;
     setMutating(true);
     setActionNotice(null);
     try {
-      const result = await mutateConfigGuard(coreId, { action, node_ids: [nodeId] });
+      const result = await mutateConfigGuard(coreId, {
+        action,
+        node_ids: [nodeId],
+        ...(configPatch ? { config_patch: configPatch } : {}),
+      });
       if (!mountedRef.current) return;
       const summary = summarizeConfigGuardActionResult(result);
       setActionNotice({
@@ -1289,12 +1303,14 @@ function NodeConfigGuardSection({
           : summary.text,
       });
       setConfirmState(null);
+      setEditOpen(false);
       setDiffExpanded(false);
       await loadSingle();
       onChanged();
     } catch (err) {
       if (!mountedRef.current) return;
       setConfirmState(null);
+      setEditOpen(false);
       setActionNotice({ tone: "error", text: formatConfigGuardError(err, "action") });
     } finally {
       if (mountedRef.current) setMutating(false);
@@ -1306,8 +1322,11 @@ function NodeConfigGuardSection({
   const summary = item?.current_summary ?? item?.summary ?? null;
   const specFlags = formatConfigGuardFlags(summary);
   const canOperate = Boolean(inspect?.online && inspect?.supported && !busy && !mutating);
+  const editSupported = Boolean(inspect?.online && inspect?.supported && inspect?.edit_supported === true);
   const showEnroll = item ? canEnrollConfigGuardItem(item) : false;
   const showAdopt = item ? canAdoptConfigGuardItem(item) : false;
+  const showEdit = item ? canEditConfigGuardItem(item) : false;
+  const editBlockedByRunning = item ? isConfigGuardEditBlockedByRunning(item) : false;
   const showRestore = item ? canRestoreConfigGuardItem(item) : false;
   const restoreBlockedByRunning = item ? isConfigGuardRestoreBlockedByRunning(item) : false;
   const showReset = item ? canResetCircuitConfigGuardItem(item) : false;
@@ -1379,8 +1398,22 @@ function NodeConfigGuardSection({
             <div className="node-cg-inline-note">{item.warnings.join("；")}</div>
           )}
 
-          {(hasDiff || showEnroll || showAdopt || showRestore || restoreBlockedByRunning || showReset || showUnenroll) && (
+          {(hasDiff || showEnroll || showAdopt || (editSupported && (showEdit || editBlockedByRunning)) || showRestore || restoreBlockedByRunning || showReset || showUnenroll) && (
             <div className="node-cg-actions">
+              {editSupported && (showEdit || editBlockedByRunning) && (
+                <button
+                  className="secondary-button ops-row-btn"
+                  type="button"
+                  disabled={!canOperate || editBlockedByRunning}
+                  title={editBlockedByRunning ? "需先停机后再修改配置" : "修改该实例的运行配置"}
+                  aria-label={editBlockedByRunning ? "修改配置（需先停机后再修改）" : "修改运行配置"}
+                  onClick={() => {
+                    if (!editBlockedByRunning) setEditOpen(true);
+                  }}
+                >
+                  修改配置
+                </button>
+              )}
               {hasDiff && (
                 <button
                   className="ghost-button ops-row-btn"
@@ -1474,6 +1507,20 @@ function NodeConfigGuardSection({
             if (!mutating) setConfirmState(null);
           }}
           onConfirm={() => void runGuardAction(confirmState.action)}
+        />,
+        document.body,
+      )}
+
+      {editOpen && item && createPortal(
+        <ConfigGuardEditModal
+          coreId={coreId}
+          items={[item]}
+          busy={mutating}
+          renameSupported={Boolean(inspect?.rename_supported)}
+          onCancel={() => {
+            if (!mutating) setEditOpen(false);
+          }}
+          onSubmit={(_ids, patch) => void runGuardAction("update_config", patch)}
         />,
         document.body,
       )}

@@ -119,3 +119,96 @@ test("buildVmCloneBatchPayload strips account passwords and preserves script_ui 
   assert.equal(req.params.nodes[0].name, "新号01");
   assert.equal(req.params.nodes[0].script_ui.xmzr, "3");
 });
+
+test("partitionNodesForConfigPull prioritizes running nodes and selects running default", () => {
+  const mod = loadTsModule("features/ops/scriptConfigLogic.ts");
+  const groups = mod.partitionNodesForConfigPull([
+    { core_id: "Core_1", node_id: 1, index: 1, name: "一号机", status: false },
+    { core_id: "Core_1", node_id: 10, index: 10, name: "十号机", status: true },
+    { core_id: "Core_1", node_id: 11, index: 11, name: "十一号机", status: false },
+  ]);
+  assert.deepEqual(groups.running.map((n) => n.node_id), [10]);
+  assert.deepEqual(groups.stopped.map((n) => n.node_id), [1, 11]);
+  assert.equal(groups.defaultKey, "Core_1:10");
+
+  const stoppedOnly = mod.partitionNodesForConfigPull([
+    { core_id: "Core_1", node_id: 2, index: 2, name: "二号机", status: false },
+  ]);
+  assert.equal(stoppedOnly.running.length, 0);
+  assert.equal(stoppedOnly.defaultKey, "Core_1:2");
+
+  const empty = mod.partitionNodesForConfigPull([]);
+  assert.equal(empty.defaultKey, "");
+});
+
+test("resolveNodeConfigPullResult protects active edits when node is offline, stopped, or unsaved", () => {
+  const mod = loadTsModule("features/ops/scriptConfigLogic.ts");
+  const schema = sampleSchema();
+
+  const offline = mod.resolveNodeConfigPullResult(
+    { core_id: "Core_1", node_id: 10, online: false, node_running: false, exists: false, values: schema.defaults, warnings: [], schema },
+    schema,
+    "方案 1",
+    "节点 10",
+  );
+  assert.equal(offline.ok, false);
+  assert.match(offline.message, /离线/);
+
+  const stopped = mod.resolveNodeConfigPullResult(
+    { core_id: "Core_1", node_id: 10, online: true, node_running: false, exists: false, values: schema.defaults, warnings: [], schema },
+    schema,
+    "方案 1",
+    "节点 10",
+  );
+  assert.equal(stopped.ok, false);
+  assert.match(stopped.message, /未运行/);
+
+  const unsaved = mod.resolveNodeConfigPullResult(
+    { core_id: "Core_1", node_id: 10, online: true, node_running: true, exists: false, values: schema.defaults, warnings: [], schema },
+    schema,
+    "方案 1",
+    "节点 10",
+  );
+  assert.equal(unsaved.ok, false);
+  assert.match(unsaved.message, /尚无/);
+
+  const emptyOrCorrupt = mod.resolveNodeConfigPullResult(
+    {
+      core_id: "Core_1",
+      node_id: 10,
+      online: true,
+      node_running: true,
+      exists: true,
+      parse_ok: false,
+      values: schema.defaults,
+      warnings: ["客机存档文件为空，已回退默认值"],
+      schema,
+    },
+    schema,
+    "方案 1",
+    "节点 10",
+  );
+  assert.equal(emptyOrCorrupt.ok, false);
+  assert.match(emptyOrCorrupt.message, /未覆盖/);
+
+  const okRes = mod.resolveNodeConfigPullResult(
+    {
+      core_id: "Core_1",
+      node_id: 10,
+      online: true,
+      node_running: true,
+      exists: true,
+      values: { ...schema.defaults, xmzr: "4", sdnrui: "0" },
+      warnings: [],
+      schema,
+    },
+    schema,
+    "方案 1",
+    "节点 10",
+  );
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.tone, "success");
+  assert.equal(okRes.modifiedCount, 2);
+  assert.equal(okRes.values.xmzr, "4");
+  assert.equal(okRes.values.sdnrui, "0");
+});

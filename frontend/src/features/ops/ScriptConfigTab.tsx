@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Copy,
+  Download,
   FileJson,
   Globe,
   Plus,
@@ -15,18 +16,21 @@ import { fetchNodes } from "../../api";
 import type { NodeInfo } from "../../types";
 import {
   downloadStandaloneScriptConfigurator,
+  fetchNodeScriptConfig,
   fetchScriptConfigSchema,
 } from "./api";
 import { OpsPreviewConfirmModal } from "./OpsJobCreatorModal";
 import { ScriptConfigEditor } from "./ScriptConfigEditor";
 import {
   buildScriptProfileBundle,
-  buildVmCloneBatchPayload,
   countModifiedControls,
   createScriptProfile,
+  formatPullNodeKey,
   loadLocalScriptPresets,
   normalizeValuesForSchema,
   parseImportedProfileBundle,
+  partitionNodesForConfigPull,
+  resolveNodeConfigPullResult,
   saveLocalScriptPresets,
   type ScriptConfigPreset,
   type ScriptProfileEntry,
@@ -35,17 +39,19 @@ import {
 import type { OpsHealthResponse, OpsRequest } from "./types";
 
 function nodeTargetKey(node: NodeInfo): string {
-  return `${node.core_id ?? "default"}:${node.node_id ?? node.index}`;
+  return formatPullNodeKey(node);
 }
 
 export function ScriptConfigTab({
   health,
   onOpenQueue,
   onOpsChanged,
+  onCloneProfiles,
 }: {
   health: OpsHealthResponse | null;
   onOpenQueue?: () => void;
   onOpsChanged?: () => void;
+  onCloneProfiles?: (profiles: ScriptProfileEntry[], schema: ScriptUiSchema) => void;
 }) {
   const [schema, setSchema] = useState<ScriptUiSchema | null>(null);
   const [selectedArtifactId, setSelectedArtifactId] = useState<string>("");
@@ -59,18 +65,14 @@ export function ScriptConfigTab({
   const [presetNameInput, setPresetNameInput] = useState("");
 
   const [nodes, setNodes] = useState<NodeInfo[]>([]);
+  const [pullNodeKey, setPullNodeKey] = useState("");
+  const [pullingNode, setPullingNode] = useState(false);
   const [coreFilter, setCoreFilter] = useState("");
   const [nodeQuery, setNodeQuery] = useState("");
   const [selectedNodeKeys, setSelectedNodeKeys] = useState<string[]>([]);
   const [pushMode, setPushMode] = useState<"replace" | "merge">("replace");
   const [selectedPageKeys, setSelectedPageKeys] = useState<Set<string>>(() => new Set());
   const [concurrency, setConcurrency] = useState(4);
-  const [actionDeck, setActionDeck] = useState<"clone" | "push">("clone");
-  const [cloneCoreId, setCloneCoreId] = useState("");
-  const [templateNodeId, setTemplateNodeId] = useState(0);
-  const [autoEnrollGuard, setAutoEnrollGuard] = useState(true);
-  const [autoRegisterNodes, setAutoRegisterNodes] = useState(true);
-  const [autoPushAfterClone, setAutoPushAfterClone] = useState(true);
   const [previewRequest, setPreviewRequest] = useState<{
     title: string;
     description: string;
@@ -81,6 +83,9 @@ export function ScriptConfigTab({
   const [notice, setNotice] = useState<{ tone: "info" | "success" | "warning" | "error"; text: string } | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const mountedRef = useRef(true);
+  const pullReqSeqRef = useRef(0);
+  const schemaShaRef = useRef("");
+  schemaShaRef.current = schema?.ui_sha256 ?? "";
 
   useEffect(() => {
     mountedRef.current = true;
@@ -139,11 +144,19 @@ export function ScriptConfigTab({
     return [...names].sort((a, b) => a.localeCompare(b));
   }, [health?.cores, nodes]);
 
+  const pullGroups = useMemo(() => partitionNodesForConfigPull(nodes), [nodes]);
+  const multiCore = coreOptions.length > 1;
+
   useEffect(() => {
-    if (!cloneCoreId && coreOptions.length > 0) {
-      setCloneCoreId(coreOptions[0]);
+    if (nodes.length === 0) {
+      if (pullNodeKey) setPullNodeKey("");
+      return;
     }
-  }, [cloneCoreId, coreOptions]);
+    const exists = nodes.some((node) => nodeTargetKey(node) === pullNodeKey);
+    if (!exists) {
+      setPullNodeKey(pullGroups.defaultKey);
+    }
+  }, [nodes, pullGroups.defaultKey, pullNodeKey]);
 
   const filteredNodes = useMemo(() => {
     const q = nodeQuery.trim().toLowerCase();
@@ -229,6 +242,52 @@ export function ScriptConfigTab({
     }
   }
 
+  async function handlePullFromNode() {
+    if (!schema || !activeProfile || !pullNodeKey || pullingNode) return;
+    const sourceNode = nodes.find((node) => nodeTargetKey(node) === pullNodeKey);
+    if (!sourceNode) {
+      setNotice({ tone: "warning", text: "请先选择要读取配置的节点" });
+      return;
+    }
+    const coreId = sourceNode.core_id ?? "default";
+    const nodeId = sourceNode.node_id ?? sourceNode.index;
+    const nodeLabel = sourceNode.name && sourceNode.name !== String(nodeId)
+      ? `节点 ${nodeId}（${sourceNode.name}）`
+      : `节点 ${nodeId}`;
+    const targetProfileId = activeProfile.id;
+    const targetProfileName = activeProfile.node_name || `节点 ${activeProfileIdx + 1}`;
+    const expectedUiSha = schema.ui_sha256;
+    const reqSeq = ++pullReqSeqRef.current;
+    setPullingNode(true);
+    setNotice(null);
+    try {
+      const response = await fetchNodeScriptConfig(coreId, nodeId, selectedArtifactId || undefined);
+      if (!mountedRef.current || reqSeq !== pullReqSeqRef.current) return;
+      if (schemaShaRef.current !== expectedUiSha) {
+        setNotice({ tone: "warning", text: "读取期间脚本版本已切换，已放弃应用旧版本读档结果" });
+        return;
+      }
+      const outcome = resolveNodeConfigPullResult(response, schema, targetProfileName, nodeLabel);
+      if (outcome.ok) {
+        setProfiles((prev) => prev.map((entry) => (
+          entry.id === targetProfileId ? { ...entry, script_ui: outcome.values } : entry
+        )));
+      }
+      setNotice({ tone: outcome.tone, text: outcome.message });
+      if (Boolean(sourceNode.status) !== Boolean(response.node_running)) {
+        void loadNodes();
+      }
+    } catch (err) {
+      if (!mountedRef.current || reqSeq !== pullReqSeqRef.current) return;
+      setNotice({
+        tone: "error",
+        text: err instanceof Error ? `读取 ${nodeLabel} 失败：${err.message}` : `读取 ${nodeLabel} 脚本配置失败`,
+      });
+    } finally {
+      if (mountedRef.current && reqSeq === pullReqSeqRef.current) setPullingNode(false);
+    }
+  }
+
   async function handleDownloadOfflineHtml() {
     setDownloadingHtml(true);
     try {
@@ -247,44 +306,6 @@ export function ScriptConfigTab({
       if (next.has(pageKey)) next.delete(pageKey);
       else next.add(pageKey);
       return next;
-    });
-  }
-
-  function openVmClonePreview() {
-    if (!schema || profiles.length === 0) return;
-    if (!cloneCoreId) {
-      setNotice({ tone: "warning", text: "请先选择目标核心（Core）" });
-      return;
-    }
-    if (profiles.length > 20) {
-      setNotice({ tone: "warning", text: "单批最多同时克隆 20 台实例，请分批导入" });
-      return;
-    }
-    const payload = buildVmCloneBatchPayload({
-      coreId: cloneCoreId,
-      templateNodeId,
-      profiles,
-      schema,
-      autoEnrollConfigGuard: autoEnrollGuard,
-      autoRegisterNodes,
-      autoPushScriptConfig: autoPushAfterClone,
-      pushConcurrency: concurrency,
-    });
-    const withAccounts = profiles.filter((p) => p.account.username.trim() || p.account.password).length;
-    const descParts = [
-      `目标核心：${cloneCoreId}`,
-      `模板机：#${templateNodeId}`,
-      `新建数量：${profiles.length} 台`,
-      autoPushAfterClone ? "克隆后自动排队写入各自脚本配置" : "仅克隆实例",
-    ];
-    if (withAccounts > 0) {
-      descParts.push(`有 ${withAccounts} 份配置含账号密码（密码不会写入任务库，建机完成后可于实时直播登录）`);
-    }
-    setPreviewRequest({
-      title: `从 ${templateNodeId} 号模板机克隆新建 ${profiles.length} 台节点`,
-      description: descParts.join(" · "),
-      confirmText: "确认提交克隆任务",
-      payload,
     });
   }
 
@@ -373,6 +394,49 @@ export function ScriptConfigTab({
           )}
         </div>
         <div className="sc-topbar-actions">
+          {nodes.length > 0 && (
+            <div className="sc-pull-group">
+              <select
+                className="sc-pull-select"
+                aria-label="选择要读取脚本配置的节点"
+                value={pullNodeKey}
+                disabled={pullingNode}
+                onChange={(event) => setPullNodeKey(event.target.value)}
+              >
+                {pullGroups.running.length > 0 && (
+                  <optgroup label={`运行中（${pullGroups.running.length}）`}>
+                    {pullGroups.running.map((node) => {
+                      const id = node.node_id ?? node.index;
+                      const label = multiCore
+                        ? `${node.core_id} #${id} ${node.name || `节点 ${id}`}`
+                        : `#${id} ${node.name || `节点 ${id}`}`;
+                      return <option key={nodeTargetKey(node)} value={nodeTargetKey(node)}>{label}</option>;
+                    })}
+                  </optgroup>
+                )}
+                {pullGroups.stopped.length > 0 && (
+                  <optgroup label={`未运行（${pullGroups.stopped.length}）`}>
+                    {pullGroups.stopped.map((node) => {
+                      const id = node.node_id ?? node.index;
+                      const label = multiCore
+                        ? `${node.core_id} #${id} ${node.name || `节点 ${id}`}`
+                        : `#${id} ${node.name || `节点 ${id}`}`;
+                      return <option key={nodeTargetKey(node)} value={nodeTargetKey(node)}>{label}</option>;
+                    })}
+                  </optgroup>
+                )}
+              </select>
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={!pullNodeKey || !activeProfile || pullingNode}
+                onClick={() => void handlePullFromNode()}
+              >
+                <Download size={14} aria-hidden="true" />
+                <span>{pullingNode ? "读取中…" : "从节点读取"}</span>
+              </button>
+            </div>
+          )}
           <input
             ref={importInputRef}
             type="file"
@@ -400,6 +464,18 @@ export function ScriptConfigTab({
             <FileJson size={14} aria-hidden="true" />
             <span>导出 JSON</span>
           </button>
+          {onCloneProfiles && (
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={profiles.length === 0}
+              title="将当前配置方案带入「虚拟机管理」复制现有虚拟机"
+              onClick={() => onCloneProfiles(profiles, schema)}
+            >
+              <Copy size={14} aria-hidden="true" />
+              <span>去虚拟机管理克隆</span>
+            </button>
+          )}
           <button
             type="button"
             className="dark-button"
@@ -412,9 +488,12 @@ export function ScriptConfigTab({
           <button
             type="button"
             className="icon-button"
-            title="重新同步脚本 Schema"
-            aria-label="重新同步脚本 Schema"
-            onClick={() => void loadSchema(selectedArtifactId || undefined)}
+            title="重新同步脚本 Schema 与节点列表"
+            aria-label="重新同步脚本 Schema 与节点列表"
+            onClick={() => {
+              void loadSchema(selectedArtifactId || undefined);
+              void loadNodes();
+            }}
           >
             <RefreshCw size={15} aria-hidden="true" />
           </button>
@@ -611,221 +690,115 @@ export function ScriptConfigTab({
                 schema={schema}
                 values={activeProfile.script_ui}
                 onChange={(nextValues) => updateActiveProfile({ script_ui: nextValues })}
-                partialMode={actionDeck === "push" && pushMode === "merge"}
+                partialMode={pushMode === "merge"}
                 selectedPageKeys={selectedPageKeys}
                 onTogglePageKey={togglePageKey}
               />
 
-              <section className="sc-push-panel" aria-label="节点下发与建号操作">
+              <section className="sc-push-panel" aria-label="批量推送到已有节点">
                 <div className="sc-push-head">
-                  <div className="sc-seg" role="tablist" aria-label="执行方式">
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={actionDeck === "clone"}
-                      className={actionDeck === "clone" ? "is-active" : ""}
-                      onClick={() => setActionDeck("clone")}
-                    >
-                      从模板机新建节点（{profiles.length} 台）
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={actionDeck === "push"}
-                      className={actionDeck === "push" ? "is-active" : ""}
-                      onClick={() => setActionDeck("push")}
-                    >
-                      批量推送到已有节点
-                    </button>
+                  <div>
+                    <strong className="sc-topbar-title">批量推送到已有节点</strong>
+                    <span className="sc-push-sub">将当前选中方案写入目标节点的 {schema.config_file}</span>
                   </div>
-                  {actionDeck === "clone" ? (
+                  <div className="sc-push-controls">
+                    <div className="sc-seg" role="group" aria-label="写入模式">
+                      <button
+                        type="button"
+                        className={pushMode === "replace" ? "is-active" : ""}
+                        aria-pressed={pushMode === "replace"}
+                        onClick={() => setPushMode("replace")}
+                      >
+                        全量覆盖
+                      </button>
+                      <button
+                        type="button"
+                        className={pushMode === "merge" ? "is-active" : ""}
+                        aria-pressed={pushMode === "merge"}
+                        onClick={() => setPushMode("merge")}
+                      >
+                        仅覆盖勾选页签
+                      </button>
+                    </div>
+                    <label className="sc-inline-num">
+                      <span>并发</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={12}
+                        value={concurrency}
+                        onChange={(event) => setConcurrency(Math.max(1, Math.min(12, Number(event.target.value) || 1)))}
+                      />
+                    </label>
                     <button
                       type="button"
                       className="primary-button"
-                      disabled={!cloneCoreId || profiles.length === 0}
-                      onClick={openVmClonePreview}
+                      disabled={selectedNodeKeys.length === 0}
+                      onClick={openBatchPushPreview}
                     >
-                      <Plus size={14} aria-hidden="true" />
-                      <span>从 #{templateNodeId} 模板机新建 {profiles.length} 台节点</span>
+                      <Send size={14} aria-hidden="true" />
+                      <span>推送至 {selectedNodeKeys.length} 台节点</span>
                     </button>
-                  ) : (
-                    <div className="sc-push-controls">
-                      <div className="sc-seg" role="group" aria-label="写入模式">
-                        <button
-                          type="button"
-                          className={pushMode === "replace" ? "is-active" : ""}
-                          aria-pressed={pushMode === "replace"}
-                          onClick={() => setPushMode("replace")}
-                        >
-                          全量覆盖
-                        </button>
-                        <button
-                          type="button"
-                          className={pushMode === "merge" ? "is-active" : ""}
-                          aria-pressed={pushMode === "merge"}
-                          onClick={() => setPushMode("merge")}
-                        >
-                          仅覆盖勾选页签
-                        </button>
-                      </div>
-                      <label className="sc-inline-num">
-                        <span>并发</span>
-                        <input
-                          type="number"
-                          min={1}
-                          max={12}
-                          value={concurrency}
-                          onChange={(event) => setConcurrency(Math.max(1, Math.min(12, Number(event.target.value) || 1)))}
-                        />
-                      </label>
-                      <button
-                        type="button"
-                        className="primary-button"
-                        disabled={selectedNodeKeys.length === 0}
-                        onClick={openBatchPushPreview}
-                      >
-                        <Send size={14} aria-hidden="true" />
-                        <span>推送至 {selectedNodeKeys.length} 台节点</span>
-                      </button>
-                    </div>
-                  )}
+                  </div>
                 </div>
 
-                {actionDeck === "clone" ? (
-                  <div className="sc-clone-deck">
-                    <div className="sc-clone-params">
-                      <label className="sc-field-row">
-                        <span className="sc-field-label">目标核心</span>
-                        <select
-                          aria-label="选择目标核心"
-                          value={cloneCoreId}
-                          onChange={(event) => setCloneCoreId(event.target.value)}
-                        >
-                          {coreOptions.length === 0 && <option value="">无可用核心</option>}
-                          {coreOptions.map((coreId) => (
-                            <option key={coreId} value={coreId}>{coreId}</option>
-                          ))}
-                        </select>
-                      </label>
-                      <label className="sc-field-row">
-                        <span className="sc-field-label">黄金模板机编号（建议 0 号机）</span>
-                        <input
-                          type="number"
-                          min={0}
-                          max={999}
-                          value={templateNodeId}
-                          onChange={(event) => setTemplateNodeId(Math.max(0, Math.min(999, Number(event.target.value) || 0)))}
-                        />
-                      </label>
-                      <label className="sc-field-row">
-                        <span className="sc-field-label">后续配置写入并发</span>
-                        <input
-                          type="number"
-                          min={1}
-                          max={12}
-                          value={concurrency}
-                          onChange={(event) => setConcurrency(Math.max(1, Math.min(12, Number(event.target.value) || 1)))}
-                        />
-                      </label>
-                    </div>
-                    <div className="sc-clone-checks">
-                      <label className="switch-row">
-                        <input
-                          type="checkbox"
-                          checked={autoEnrollGuard}
-                          onChange={(event) => setAutoEnrollGuard(event.target.checked)}
-                        />
-                        <span>自动刷新唯一设备指纹并纳管配置守护</span>
-                      </label>
-                      <label className="switch-row">
-                        <input
-                          type="checkbox"
-                          checked={autoRegisterNodes}
-                          onChange={(event) => setAutoRegisterNodes(event.target.checked)}
-                        />
-                        <span>自动登记到 LDP 节点列表</span>
-                      </label>
-                      <label className="switch-row">
-                        <input
-                          type="checkbox"
-                          checked={autoPushAfterClone}
-                          onChange={(event) => setAutoPushAfterClone(event.target.checked)}
-                        />
-                        <span>克隆后自动排队写入各自脚本配置（{schema.config_file}）</span>
-                      </label>
-                    </div>
-                    <div className="sc-clone-summary-list">
-                      {profiles.map((profile, idx) => (
-                        <div key={profile.id} className="sc-clone-summary-row">
-                          <span className="mono">#{idx + 1}</span>
-                          <strong>{profile.node_name || `节点 ${idx + 1}`}</strong>
-                          <span>{profile.plan_id ? `计划 ${profile.plan_id}` : "未分配计划"}</span>
-                          <span>{profile.account.username ? `待登账号 ${profile.account.username}` : "无账号"}</span>
-                        </div>
-                      ))}
-                    </div>
+                <div className="sc-node-filter-bar">
+                  <select
+                    aria-label="按核心筛选节点"
+                    value={coreFilter}
+                    onChange={(event) => setCoreFilter(event.target.value)}
+                  >
+                    <option value="">全部核心</option>
+                    {coreOptions.map((coreId) => (
+                      <option key={coreId} value={coreId}>{coreId}</option>
+                    ))}
+                  </select>
+                  <div className="sc-search-wrap">
+                    <Search size={13} aria-hidden="true" />
+                    <input
+                      type="text"
+                      value={nodeQuery}
+                      placeholder="按编号或名称筛选节点"
+                      aria-label="筛选节点"
+                      onChange={(event) => setNodeQuery(event.target.value)}
+                    />
                   </div>
-                ) : (
-                  <>
-                    <div className="sc-node-filter-bar">
-                      <select
-                        aria-label="按核心筛选节点"
-                        value={coreFilter}
-                        onChange={(event) => setCoreFilter(event.target.value)}
-                      >
-                        <option value="">全部核心</option>
-                        {coreOptions.map((coreId) => (
-                          <option key={coreId} value={coreId}>{coreId}</option>
-                        ))}
-                      </select>
-                      <div className="sc-search-wrap">
-                        <Search size={13} aria-hidden="true" />
-                        <input
-                          type="text"
-                          value={nodeQuery}
-                          placeholder="按编号或名称筛选节点"
-                          aria-label="筛选节点"
-                          onChange={(event) => setNodeQuery(event.target.value)}
-                        />
-                      </div>
-                      <button
-                        type="button"
-                        className="secondary-button sc-mini-btn"
-                        onClick={() => setSelectedNodeKeys(Array.from(new Set([...selectedNodeKeys, ...filteredNodes.map(nodeTargetKey)])))}
-                      >
-                        全选当前 ({filteredNodes.length})
-                      </button>
-                      <button
-                        type="button"
-                        className="ghost-button sc-mini-btn"
-                        onClick={() => setSelectedNodeKeys([])}
-                      >
-                        清空选择
-                      </button>
-                    </div>
+                  <button
+                    type="button"
+                    className="secondary-button sc-mini-btn"
+                    onClick={() => setSelectedNodeKeys(Array.from(new Set([...selectedNodeKeys, ...filteredNodes.map(nodeTargetKey)])))}
+                  >
+                    全选当前 ({filteredNodes.length})
+                  </button>
+                  <button
+                    type="button"
+                    className="ghost-button sc-mini-btn"
+                    onClick={() => setSelectedNodeKeys([])}
+                  >
+                    清空选择
+                  </button>
+                </div>
 
-                    <div className="sc-node-grid">
-                      {filteredNodes.map((node) => {
-                        const key = nodeTargetKey(node);
-                        const checked = selectedNodeSet.has(key);
-                        return (
-                          <button
-                            key={key}
-                            type="button"
-                            className={`sc-node-chip${checked ? " is-selected" : ""}`}
-                            aria-pressed={checked}
-                            onClick={() => setSelectedNodeKeys((prev) => (
-                              prev.includes(key) ? prev.filter((item) => item !== key) : [...prev, key]
-                            ))}
-                          >
-                            <span className="mono">{node.node_id ?? node.index}</span>
-                            <span className="sc-node-chip-name">{node.name || `节点 ${node.node_id ?? node.index}`}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </>
-                )}
+                <div className="sc-node-grid">
+                  {filteredNodes.map((node) => {
+                    const key = nodeTargetKey(node);
+                    const checked = selectedNodeSet.has(key);
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        className={`sc-node-chip${checked ? " is-selected" : ""}`}
+                        aria-pressed={checked}
+                        onClick={() => setSelectedNodeKeys((prev) => (
+                          prev.includes(key) ? prev.filter((item) => item !== key) : [...prev, key]
+                        ))}
+                      >
+                        <span className="mono">{node.node_id ?? node.index}</span>
+                        <span className="sc-node-chip-name">{node.name || `节点 ${node.node_id ?? node.index}`}</span>
+                      </button>
+                    );
+                  })}
+                </div>
               </section>
             </>
           )}
@@ -842,8 +815,7 @@ export function ScriptConfigTab({
           onSubmitted={(jobIds) => {
             setPreviewRequest(null);
             const count = jobIds.length || 1;
-            const kindLabel = previewRequest.payload.kind === "vm_clone_batch" ? "模板机克隆新建" : "脚本配置推送";
-            setNotice({ tone: "success", text: `已提交 ${count} 个${kindLabel}任务` });
+            setNotice({ tone: "success", text: `已提交 ${count} 个脚本配置推送任务` });
             onOpsChanged?.();
           }}
         />

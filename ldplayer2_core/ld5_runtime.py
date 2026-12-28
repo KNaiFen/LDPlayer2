@@ -8,6 +8,8 @@ import ctypes
 from dataclasses import asdict
 import json
 import os
+import re
+from functools import cache
 from pathlib import Path
 from ctypes import wintypes
 import time
@@ -20,6 +22,7 @@ from .guest_memory import VBoxMemoryLogSummary, find_best_vbox_log_summary
 from . import ld5_headless
 from .ld5_headless import build_headless_env, clear_state, load_states, prepare_ephemeral_vbox, save_state, spawn_detached
 from .logger import log
+from .live_capture import AdbRawCaptureError
 from .ops_kit import FLEET, STOCK
 from .utils import CommandExecutionError, async_run_exec
 from .vm_config_guard import VMConfigGuard
@@ -51,6 +54,42 @@ async def call_fresh_list2(runtime):
         _LIST2_FORCE_FRESH.reset(token)
 
 
+@cache
+def _process_api():
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    return kernel32
+
+
+def _query_windows_process(pid: int, name: str = "", path_buffer=None) -> dict | None:
+    api = _process_api()
+    handle = api.OpenProcess(0x1000, False, pid)
+    if not handle and ctypes.get_last_error() == 87:
+        return None
+    if handle:
+        try:
+            if path_buffer is None:
+                path_buffer = ctypes.create_unicode_buffer(32768)
+            size = wintypes.DWORD(len(path_buffer))
+            created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
+            if (api.QueryFullProcessImageNameW(handle, 0, path_buffer, ctypes.byref(size))
+                    and api.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
+                                            ctypes.byref(kernel), ctypes.byref(user))):
+                if exited.dwHighDateTime or exited.dwLowDateTime:
+                    return None
+                path = path_buffer.value
+                ticks = _FILETIME_EPOCH_TICKS + (created.dwHighDateTime << 32) + created.dwLowDateTime
+                return {"name": Path(path).name, "pid": pid, "path": path, "start_ticks": ticks, "command_line": None}
+        finally:
+            api.CloseHandle(handle)
+    # 全量归属检查必须能看见访问被拒的进程，点查则不能据此认领。
+    return {"name": name, "pid": pid, "path": None, "start_ticks": None, "command_line": None}
+
+
 def _enumerate_windows_processes() -> list[dict]:
     if os.name != "nt":
         raise ValueError("LD5 进程归属核验需要 Windows")
@@ -63,9 +102,6 @@ def _enumerate_windows_processes() -> list[dict]:
             ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD), ("szExeFile", wintypes.WCHAR * 260),
         ]
 
-    class FILETIME(ctypes.Structure):
-        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
-
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
     kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
@@ -73,12 +109,8 @@ def _enumerate_windows_processes() -> list[dict]:
     kernel32.Process32FirstW.restype = wintypes.BOOL
     kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
     kernel32.Process32NextW.restype = wintypes.BOOL
-    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    kernel32.OpenProcess.restype = wintypes.HANDLE
-    kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
-    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
-    kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE, ctypes.POINTER(FILETIME), ctypes.POINTER(FILETIME), ctypes.POINTER(FILETIME), ctypes.POINTER(FILETIME)]
-    kernel32.GetProcessTimes.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    path_buffer = ctypes.create_unicode_buffer(32768)
     snapshot = kernel32.CreateToolhelp32Snapshot(2, 0)
     if snapshot == wintypes.HANDLE(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
@@ -91,26 +123,9 @@ def _enumerate_windows_processes() -> list[dict]:
             name = str(entry.szExeFile)
             if name.casefold() in _PROCESS_NAMES:
                 pid = int(entry.th32ProcessID)
-                handle = kernel32.OpenProcess(0x1000, False, pid)
-                if not handle:
-                    error = ctypes.get_last_error()
-                    if error != 87:
-                        rows.append({"name": name, "pid": pid, "path": None, "start_ticks": None, "command_line": None})
-                else:
-                    try:
-                        path_buffer = ctypes.create_unicode_buffer(32768)
-                        path_size = wintypes.DWORD(len(path_buffer))
-                        created, exited, kernel_time, user_time = (FILETIME() for _ in range(4))
-                        if (kernel32.QueryFullProcessImageNameW(handle, 0, path_buffer, ctypes.byref(path_size))
-                                and kernel32.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
-                                                            ctypes.byref(kernel_time), ctypes.byref(user_time))):
-                            start_ticks = _FILETIME_EPOCH_TICKS + (created.dwHighDateTime << 32) + created.dwLowDateTime
-                            rows.append({"name": name, "pid": pid, "path": path_buffer.value,
-                                         "start_ticks": start_ticks, "command_line": None})
-                        else:
-                            rows.append({"name": name, "pid": pid, "path": None, "start_ticks": None, "command_line": None})
-                    finally:
-                        kernel32.CloseHandle(handle)
+                row = _query_windows_process(pid, name, path_buffer)
+                if row is not None:
+                    rows.append(row)
             has_entry = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
     finally:
         kernel32.CloseHandle(snapshot)
@@ -212,7 +227,8 @@ class LD5Runtime:
     def __init__(self, paths, ops, kit, *, hidden=lambda: False, breakaway=lambda: True,
                  global_settings=lambda: None, run=async_run_exec, config_guard: VMConfigGuard | None = None,
                  on_vm_memory_log: Callable[[int, VBoxMemoryLogSummary], None] | None = None,
-                 headless_reboot_settle_seconds: float = HEADLESS_REBOOT_SETTLE_SECONDS):
+                 headless_reboot_settle_seconds: float = HEADLESS_REBOOT_SETTLE_SECONDS,
+                 adb_read=None):
         self.paths, self.ops, self.kit = paths, ops, kit
         self.config_guard = config_guard
         self.on_vm_memory_log = on_vm_memory_log
@@ -224,6 +240,9 @@ class LD5Runtime:
         self._tuning_by_index: dict[int, asyncio.Task] = {}
         self.running_vm_count = 0
         self._boot_cache = {}
+        self.adb_read = adb_read
+        self.headless_nodes: set[int] = set()
+        self.connected_adb: dict[str, tuple[int, int, Path]] = {}
         self._last_vm_exit_at: float | None = None
         self._verified_vulkan: dict | None = None
         self._list2_inflight: asyncio.Task[dict[int, LDPlayerProcessRecord]] | None = None
@@ -260,13 +279,13 @@ class LD5Runtime:
             include_rotated=include_rotated,
         )
 
-    def _collect_vm_memory_log(
+    async def _collect_vm_memory_log(
         self, index: int, kit=None, *, include_rotated: bool = False,
     ) -> VBoxMemoryLogSummary | None:
         if self.on_vm_memory_log is None:
             return None
         try:
-            summary = self._read_vm_memory_log(index, kit, include_rotated=include_rotated)
+            summary = await asyncio.to_thread(self._read_vm_memory_log, index, kit, include_rotated=include_rotated)
             if summary is not None:
                 self.on_vm_memory_log(int(index), summary)
             return summary
@@ -274,25 +293,50 @@ class LD5Runtime:
             log.warning("VM {} VBox memory log collection failed: {}", index, error)
             return None
 
+    def forget_adb_connection(self, index: int | None = None) -> None:
+        if index is None:
+            self.connected_adb = {}
+        else:
+            self.connected_adb.pop(f"127.0.0.1:{5555 + 2 * index}", None)
+
+    async def _headless_boot_completed(self, index: int, adb: str, timeout: int) -> bool:
+        serial = f"127.0.0.1:{5555 + 2 * index}"
+        if self.adb_read is not None:
+            try:
+                value = await self.adb_read(index, "getprop sys.boot_completed", timeout=timeout,
+                                            prefer_network_serial=True)
+                return value.strip() == "1"
+            except AdbRawCaptureError as error:
+                self.connected_adb.pop(serial, None)
+                if error.reason != "transport_unavailable":
+                    raise CommandExecutionError(str(error)) from error
+            except ConnectionError:
+                self.connected_adb.pop(serial, None)
+        try:
+            await self.run([adb, "connect", serial], **self._quiet(timeout=timeout, log_output=False))
+            value = await self.run([adb, "-s", serial, "shell", "getprop", "sys.boot_completed"],
+                                   **self._quiet(timeout=timeout, log_output=False))
+            return value.strip() == "1"
+        except (CommandExecutionError, OSError, TimeoutError):
+            self.connected_adb.pop(serial, None)
+            try:
+                await self.run([adb, "disconnect", serial], **self._quiet(timeout=2, log_output=False))
+            except (CommandExecutionError, OSError, TimeoutError) as error:
+                log.debug("VM {} ADB disconnect failed: {}", index, error)
+            raise
+
     async def _probe_headless_record(self, index: int, state: dict, adb: str) -> tuple[int, LDPlayerProcessRecord]:
         pid = int(state["headless_pid"])
         key = (index, pid)
         if self._boot_cache.get(key) == "1":
             booted = True
         else:
-            serial = f"127.0.0.1:{state.get('adb_port', 5555 + 2 * index)}"
             try:
-                await self.run([adb, "connect", serial], **self._quiet(timeout=3, log_output=False))
-                value = (await self.run([adb, "-s", serial, "shell",
-                                         "getprop", "sys.boot_completed"], **self._quiet(timeout=3, log_output=False))).strip()
-            except (CommandExecutionError, OSError, TimeoutError):
-                value = ""
-                try:
-                    await self.run([adb, "disconnect", serial], **self._quiet(timeout=2, log_output=False))
-                except (CommandExecutionError, OSError, TimeoutError):
-                    pass
-            self._boot_cache[key] = value
-            booted = value == "1"
+                booted = await self._headless_boot_completed(index, adb, 3)
+            except (AdbRawCaptureError, CommandExecutionError, OSError, TimeoutError):
+                booted = False
+            if booted:
+                self._boot_cache[key] = "1"
         return index, LDPlayerProcessRecord(index, state.get("vm_name", f"leidian{index}"),
                                             booted, None, pid, starting=not booted)
 
@@ -323,8 +367,11 @@ class LD5Runtime:
     async def _list2_once(self, *, lock_held: bool = False):
         rows = await read_list2(self.console("list2"), self.run, timeout=3, lock_held=lock_held)
         kit = self.kit()
-        states = load_states(kit.work)
+        states = await asyncio.to_thread(load_states, kit.work)
         if not states:
+            if self.headless_nodes:
+                self.headless_nodes.clear()
+                self.forget_adb_connection()
             return rows
         processes = _processes_by_identity(await self.processes())
         adb = self.paths().adb.strip('"')
@@ -336,6 +383,10 @@ class LD5Runtime:
                                              state.get("headless_start_ticks")), ()), kit=kit,
             ) is not None
         ]
+        active_nodes = {index for index, _ in active}
+        for stopped in self.headless_nodes - active_nodes:
+            self.forget_adb_connection(stopped)
+        self.headless_nodes = active_nodes
         if active:
             probed = await asyncio.gather(*(self._probe_headless_record(index, state, adb) for index, state in active))
             for index, record in probed:
@@ -356,30 +407,41 @@ class LD5Runtime:
                     and process.get("start_ticks") == state.get("headless_start_ticks")
                     and process.get("path") and Path(process["path"]).resolve() == expected_path.resolve()
                     and (process.get("command_line") is None
-                         or f"--comment leidian{index}".casefold() in str(process["command_line"]).casefold())):
+                         or re.search(rf'(?<!\S)"?--comment"?\s+"?leidian{int(index)}"?(?!\S)',
+                                      str(process["command_line"]), re.IGNORECASE))):
                 return process
         return None
 
+    async def process_by_pid(self, pid: int):
+        if os.name == "nt" and getattr(self.processes, "__func__", None) is LD5Runtime.processes:
+            return await asyncio.to_thread(_query_windows_process, pid)
+        return next((row for row in await self.processes() if row["pid"] == pid), None)
+
+    async def headless_identity(self, index: int) -> tuple[int, int, Path] | None:
+        index = int(index)
+        connections = self.connected_adb
+        kit = self.kit()
+        state = await asyncio.to_thread(ld5_headless.load_state, kit.work, index)
+        if state is not None:
+            pid = state.get("headless_pid")
+            if (type(pid) is int and 0 < pid <= 0xffffffff and type(state.get("headless_start_ticks")) is int
+                    and isinstance(state.get("install_dir"), str)):
+                process = await self.process_by_pid(pid)
+                if process and await asyncio.to_thread(self._matching_headless_process, index, state, [process], kit=kit):
+                    if connections is not self.connected_adb:
+                        return None
+                    self.headless_nodes.add(index)
+                    return pid, state["headless_start_ticks"], kit.install
+        self.headless_nodes.discard(index)
+        self.forget_adb_connection(index)
+        return None
+
     async def is_headless_instance(self, index) -> bool:
-        state = load_states(self.kit().work).get(int(index))
-        if state is None:
-            return False
-        return self._matching_headless_process(int(index), state, await self.processes()) is not None
+        return await self.headless_identity(index) is not None
 
     async def is_booted(self, index) -> bool:
         if await self.is_headless_instance(index):
-            serial = f"127.0.0.1:{5555 + 2 * int(index)}"
-            adb = self.paths().adb.strip('"')
-            try:
-                await self.run([adb, "connect", serial], **self._quiet(timeout=5, log_output=False))
-                return (await self.run([adb, "-s", serial, "shell", "getprop",
-                                        "sys.boot_completed"], **self._quiet(timeout=5, log_output=False))).strip() == "1"
-            except (CommandExecutionError, OSError, TimeoutError):
-                try:
-                    await self.run([adb, "disconnect", serial], **self._quiet(timeout=2, log_output=False))
-                except (CommandExecutionError, OSError, TimeoutError):
-                    pass
-                raise
+            return await self._headless_boot_completed(int(index), self.paths().adb.strip('"'), 5)
         result = await self.run([self.paths().ldexe.strip('"'), "-s", str(index), "getprop",
                                  "sys.boot_completed"], **self._quiet(timeout=5, log_output=False))
         return result.strip() == "1"
@@ -394,7 +456,7 @@ class LD5Runtime:
                    "ldvboxheadless.exe": {STOCK / "LdVBoxHeadless.exe"}}
         if kit.root is not None:
             allowed["ldvboxheadless.exe"].add(kit.root / "runtime" / "LdVBoxHeadless.exe")
-        states = load_states(kit.work)
+        states = await asyncio.to_thread(load_states, kit.work)
         sample = (
             await call_fresh_list2(self) if fresh else await self.list2()
         ) if sample is None else sample
@@ -443,7 +505,7 @@ class LD5Runtime:
 
     async def orphaned_broker_indices(self):
         kit = self.kit()
-        states = load_states(kit.work)
+        states = await asyncio.to_thread(load_states, kit.work)
         processes = _processes_by_identity(await self.processes())
         orphaned = []
         for index, state in states.items():
@@ -475,7 +537,7 @@ class LD5Runtime:
 
     async def shutdown(self, index):
         self._cancel_tune(int(index))
-        state = load_states(self.kit().work).get(int(index))
+        state = await asyncio.to_thread(ld5_headless.load_state, self.kit().work, int(index))
         if state:
             processes = await self.processes()
             headless_alive = self._matching_headless_process(int(index), state, processes) is not None
@@ -488,7 +550,7 @@ class LD5Runtime:
             # Clean up stale headless state after crash/reboot, then fall through to regular shutdown.
             kit = self.kit()
             vboxmanage = self._vboxmanage(kit)
-            self._collect_vm_memory_log(int(index), kit)
+            await self._collect_vm_memory_log(int(index), kit)
             try:
                 await self.run([str(vboxmanage), "unregistervm", state["vm_uuid"]],
                                **self._quiet(timeout=10, log_output=False))
@@ -505,7 +567,7 @@ class LD5Runtime:
         async with asyncio.timeout(35):
             row = (await call_fresh_list2(self)).get(index)
             if row is None or not is_non_idle(row):
-                self._collect_vm_memory_log(int(index))
+                await self._collect_vm_memory_log(int(index))
                 return None
             pids = {row.dnplayer_pid, row.vbox_pid} - {None}
             paths = self.paths()
@@ -528,7 +590,7 @@ class LD5Runtime:
                     if not is_non_idle(row):
                         if not pids or not any(p["pid"] in pids for p in await self.processes()):
                             self._last_vm_exit_at = time.monotonic()
-                            self._collect_vm_memory_log(int(index))
+                            await self._collect_vm_memory_log(int(index))
                             return output
                     else:
                         pids.update(pid for pid in (row.dnplayer_pid, row.vbox_pid) if pid)
@@ -557,12 +619,14 @@ class LD5Runtime:
                     ctypes.windll.kernel32.CloseHandle(handle)
 
     async def _disconnect_headless_adb(self, index: int, state: dict) -> None:
+        self.headless_nodes.discard(index)
+        self.forget_adb_connection(index)
         adb = self.paths().adb.strip('"')
         serial = f"127.0.0.1:{state.get('adb_port', 5555 + 2 * index)}"
         try:
             await self.run([adb, "disconnect", serial], **self._quiet(timeout=3, log_output=False))
-        except (CommandExecutionError, OSError, TimeoutError):
-            pass
+        except (CommandExecutionError, OSError, TimeoutError) as error:
+            log.debug("VM {} ADB disconnect failed: {}", index, error)
 
     async def _shutdown_headless(self, index, state):
         kit = self.kit()
@@ -606,14 +670,14 @@ class LD5Runtime:
         vboxmanage = self._vboxmanage(kit)
         if self.on_vm_memory_log is not None:
             try:
-                summary = self._read_vm_memory_log(int(index), kit)
+                summary = await asyncio.to_thread(self._read_vm_memory_log, int(index), kit)
                 deadline = asyncio.get_running_loop().time() + 2.5
                 while summary is None or summary.parse_quality != "complete":
                     remaining = deadline - asyncio.get_running_loop().time()
                     if remaining <= 0:
                         break
                     await asyncio.sleep(min(0.25, remaining))
-                    summary = self._read_vm_memory_log(int(index), kit)
+                    summary = await asyncio.to_thread(self._read_vm_memory_log, int(index), kit)
                 if summary is not None:
                     self.on_vm_memory_log(int(index), summary)
             except Exception as error:
@@ -720,7 +784,7 @@ class LD5Runtime:
             self._verified_vulkan = None
             return False
         try:
-            options = json.loads((kit.work / "runtime-options.json").read_bytes())
+            options = json.loads(await asyncio.to_thread((kit.work / "runtime-options.json").read_bytes))
             if (options.get("owner") != cached["owner"]
                     or self._vulkan_mode_key(parse_performance_mode(options["mode"])) != cached["mode_key"]):
                 self._verified_vulkan = None
@@ -733,7 +797,7 @@ class LD5Runtime:
         except (CommandExecutionError, OSError, TimeoutError, ValueError):
             self._verified_vulkan = None
             return False
-        states = load_states(kit.work)
+        states = await asyncio.to_thread(load_states, kit.work)
         expected_svc = (kit.root / "runtime" / "LdVBoxSVC.exe").resolve()
         expected_headless = (kit.root / "runtime" / "LdVBoxHeadless.exe").resolve()
         expected_dnplayer = (kit.install / "dnplayer.exe").resolve()
@@ -858,14 +922,14 @@ class LD5Runtime:
             if (not status.get("Instances")
                     and self._last_vm_exit_at is not None
                     and time.monotonic() - self._last_vm_exit_at < 15.0):
-                self._check_vulkan_options(kit, mode, status)
+                await asyncio.to_thread(self._check_vulkan_options, kit, mode, status)
                 if not await self.wait_idle_service(kit, stock=False, timeout=8):
                     self._record_verified_vulkan(kit, mode, status, headless_available=headless_available)
                     return True
                 self._last_vm_exit_at = None
                 status = {**status, "verified_runtime_mode": "stock"}
             else:
-                self._check_vulkan_options(kit, mode, status)
+                await asyncio.to_thread(self._check_vulkan_options, kit, mode, status)
                 self._record_verified_vulkan(kit, mode, status, headless_available=headless_available)
                 return True
         if status["Instances"] or any(is_non_idle(r) for r in (await call_fresh_list2(self)).values()):
@@ -890,7 +954,7 @@ class LD5Runtime:
                     elif self._only_idle_isolated_service(kit, processes):
                         status = await kit.status(checked=True)
                         if status["verified_runtime_mode"] == "vulkan":
-                            self._check_vulkan_options(kit, mode, status)
+                            await asyncio.to_thread(self._check_vulkan_options, kit, mode, status)
                             self._record_verified_vulkan(kit, mode, status, headless_available=headless_available)
                             return True
                         raise ValueError("已有原版或归属不明的 LD5 进程，拒绝混跑 Vulkan")
@@ -939,7 +1003,7 @@ class LD5Runtime:
                     await self.check_launch_config(index, after_stop=True)
             output = await self._launch_locked(index, ops, command="launch" if stop_first else "reboot")
             if not stop_first:
-                self._collect_vm_memory_log(int(index), include_rotated=True)
+                await self._collect_vm_memory_log(int(index), include_rotated=True)
             return output
 
     async def launch(self, index, *, hidden=False, command="launch", allow_headless=True,
@@ -955,7 +1019,7 @@ class LD5Runtime:
         if allow_headless and ops.launch_mode == "headless":
             if not ops.performance_mode.enabled:
                 raise ValueError("纯无头启动必须启用性能模式")
-            state = load_states(kit.work).get(int(index))
+            state = await asyncio.to_thread(ld5_headless.load_state, kit.work, int(index))
             if state is not None and self._matching_headless_process(int(index), state, await self.processes(), kit=kit):
                 raise CommandExecutionError(f"实例 {index} 已在运行中，无法重复启动（请先停止或使用重启）")
             if not await self._try_fast_verified_vulkan(kit, ops.performance_mode, require_headless=True):

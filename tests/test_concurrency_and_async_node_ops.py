@@ -137,10 +137,12 @@ class EventLoopOffloadAndGraceTests(unittest.IsolatedAsyncioTestCase):
             config = make_config(str(Path(temp_dir) / "metrics.sqlite3"))
             tc = TaskCenter(commands=FakeCommands(config), config=config)
 
-            def tracked_metadata(core_id: str, node_id: int) -> dict[str, object]:
+            latest_many = api.core_registry.latest_preview_metadata_many
+
+            def tracked_metadata(pairs):
                 nonlocal observed_thread
                 observed_thread = threading.get_ident()
-                return {"exists": False}
+                return latest_many(pairs)
 
             def tracked_index() -> dict[str, object]:
                 nonlocal index_thread
@@ -150,10 +152,11 @@ class EventLoopOffloadAndGraceTests(unittest.IsolatedAsyncioTestCase):
             with (
                 patch.object(api, "task_center", tc),
                 patch.dict(api.core_registry.preview_status, clear=True),
-                patch.object(api.core_registry, "latest_preview_metadata", side_effect=tracked_metadata),
+                patch.object(api.core_registry, "latest_preview_metadata_many", side_effect=tracked_metadata) as batch,
                 patch.object(api, "preview_history_index_status", side_effect=tracked_index),
             ):
                 await api.dashboard_preview_health()
+                batch.assert_called_once_with([(node.core_id, node.node_id) for node in tc.nodes.values()])
 
         self.assertIsNotNone(observed_thread)
         self.assertNotEqual(observed_thread, loop_thread)

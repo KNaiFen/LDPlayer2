@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shlex
 
 from .command_api import LDPlayerCommandAPI as _BaseLDPlayerCommandAPI
 from .cpu_affinity import is_non_idle, read_list2
+from .logger import log
 from .temp_cleanup import delete_all_managed_temp_files, delete_managed_temp_files_for_node
 from .utils import CommandExecutionError, async_run_exec
 
@@ -21,22 +23,40 @@ class LDPlayerCommandAPI(_BaseLDPlayerCommandAPI):
             or self.runtime.hidden()
         )
 
-    async def _headless_adb(self, index, *args, retry_once: bool = False):
+    async def _headless_identity(self, index):
+        lookup = getattr(self.runtime, "headless_identity", None)
+        if lookup is None:
+            return await self.runtime.is_headless_instance(index)
+        return await lookup(index)
+
+    async def _headless_adb(self, index, *args, identity, retry_once: bool = False):
         adb = self.paths.adb.strip('"')
         serial = f"127.0.0.1:{5555 + 2 * int(index)}"
+        connected = self.runtime.connected_adb if isinstance(identity, tuple) else {}
         quiet = {"log_error": False} if self.runtime.run is async_run_exec else {}
         while True:
             try:
-                await self.runtime.run([adb, "connect", serial], timeout=5, log_output=False, **quiet)
-                return await self.runtime.run([adb, "-s", serial, *args], timeout=10, log_output=False, **quiet)
+                if connected.get(serial) != identity:
+                    connected.pop(serial, None)
+                    await self.runtime.run([adb, "connect", serial], timeout=5, log_output=False, **quiet)
+                    if isinstance(identity, tuple) and await self.runtime.headless_identity(index) != identity:
+                        break
+                result = await self.runtime.run([adb, "-s", serial, *args], timeout=10, log_output=False, **quiet)
+                connected[serial] = identity
+                return result
+            except asyncio.CancelledError:
+                connected.pop(serial, None)
+                raise
             except (CommandExecutionError, OSError, TimeoutError):
+                connected.pop(serial, None)
                 try:
                     await self.runtime.run([adb, "disconnect", serial], timeout=2, log_output=False, **quiet)
-                except (CommandExecutionError, OSError, TimeoutError):
-                    pass
+                except (CommandExecutionError, OSError, TimeoutError) as error:
+                    log.debug("VM {} ADB disconnect failed: {}", index, error)
                 if not retry_once:
                     raise
                 retry_once = False
+        raise CommandExecutionError(f"headless instance {index} changed")
 
     async def launch(self, index, core_id=None):
         if self.runtime is not None and (os.name == "nt" or self.runtime.ops().vm_config_guard_enabled):
@@ -52,7 +72,7 @@ class LDPlayerCommandAPI(_BaseLDPlayerCommandAPI):
         else:
             output = await super().quit(index, core_id)
             if self.runtime is not None:
-                self.runtime._collect_vm_memory_log(int(index))
+                await self.runtime._collect_vm_memory_log(int(index))
         if self.runtime is not None and self.runtime.ops().performance_mode.enabled:
             kit = self.runtime.kit()
             if kit.root is not None and not any(is_non_idle(r) for r in (await self.runtime.list2()).values()):
@@ -87,7 +107,7 @@ class LDPlayerCommandAPI(_BaseLDPlayerCommandAPI):
         if self.runtime is not None:
             for index, row in rows.items():
                 if is_non_idle(row):
-                    self.runtime._collect_vm_memory_log(int(index))
+                    await self.runtime._collect_vm_memory_log(int(index))
         return output
 
     async def reboot(self, index, core_id=None, *, before_stop=None):
@@ -101,7 +121,7 @@ class LDPlayerCommandAPI(_BaseLDPlayerCommandAPI):
             before_stop()
         output = await super().reboot(index, core_id)
         if self.runtime is not None:
-            self.runtime._collect_vm_memory_log(int(index))
+            await self.runtime._collect_vm_memory_log(int(index))
         return output
 
     async def sort_window(self, core_id=None):
@@ -109,6 +129,8 @@ class LDPlayerCommandAPI(_BaseLDPlayerCommandAPI):
             return await super().sort_window(core_id)
 
     async def adb_restart(self, core_id: str | None = None) -> None:
+        if self.runtime is not None:
+            self.runtime.forget_adb_connection()
         if adb := self.paths.adb.strip('"'):
             await async_run_exec((adb, "kill-server"), timeout=10)
         else:
@@ -130,8 +152,8 @@ class LDPlayerCommandAPI(_BaseLDPlayerCommandAPI):
     async def tap(self, index, x, y, core_id=None):
         if self.runtime is not None:
             headless_mode = self.runtime.ops().launch_mode == "headless"
-            if await self.runtime.is_headless_instance(index):
-                return await self._headless_adb(index, "shell", "input", "tap", str(x), str(y))
+            if identity := await self._headless_identity(index):
+                return await self._headless_adb(index, "shell", "input", "tap", str(x), str(y), identity=identity)
             if headless_mode:
                 raise CommandExecutionError(f"headless instance {index} is not running")
         return await super().tap(index, x, y, core_id)
@@ -139,13 +161,13 @@ class LDPlayerCommandAPI(_BaseLDPlayerCommandAPI):
     async def start_app(self, index, package_name, activity=None, core_id=None):
         if self.runtime is not None:
             headless_mode = self.runtime.ops().launch_mode == "headless"
-            if await self.runtime.is_headless_instance(index):
+            if identity := await self._headless_identity(index):
                 package = str(package_name).strip()
                 if activity:
                     component = activity if "/" in activity else f"{package}/{activity}"
-                    return await self._headless_adb(index, "shell", "am", "start", "-n", component)
+                    return await self._headless_adb(index, "shell", "am", "start", "-n", component, identity=identity)
                 return await self._headless_adb(index, "shell", "monkey", "-p", package,
-                                                "-c", "android.intent.category.LAUNCHER", "1")
+                                                "-c", "android.intent.category.LAUNCHER", "1", identity=identity)
             if headless_mode:
                 raise CommandExecutionError(f"headless instance {index} is not running")
         return await super().start_app(index, package_name, activity, core_id)
@@ -153,10 +175,12 @@ class LDPlayerCommandAPI(_BaseLDPlayerCommandAPI):
     async def screencap_to_shared_pictures(self, index, screenshot_name, core_id=None):
         if self.runtime is not None:
             headless_mode = self.runtime.ops().launch_mode == "headless"
-            if await self.runtime.is_headless_instance(index):
-                path = f"/mnt/shared/Pictures/Temp_Screenshots/{screenshot_name}.png"
+            if identity := await self._headless_identity(index):
+                path = shlex.quote(f"/mnt/shared/Pictures/Temp_Screenshots/{screenshot_name}.png")
                 return await self._headless_adb(
-                    index, "shell", "/system/bin/screencap", "-p", path, retry_once=True,
+                    index, "shell", f"/system/bin/screencap -p {path}; rc=$?; "
+                    f'if [ "$rc" = 0 ]; then size=$(wc -c < {path} 2>/dev/null) && echo "__png_bytes=$size"; fi; '
+                    'exit "$rc"', identity=identity, retry_once=True,
                 )
             if headless_mode:
                 raise CommandExecutionError(f"headless instance {index} is not running")

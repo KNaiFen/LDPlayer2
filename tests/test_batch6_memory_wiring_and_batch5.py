@@ -304,7 +304,7 @@ class MemoryWiringCoreTests(unittest.IsolatedAsyncioTestCase):
             1: SimpleNamespace(android_started=False, starting=False, dnplayer_pid=None, vbox_pid=101),
             2: SimpleNamespace(android_started=True, starting=False, dnplayer_pid=202, vbox_pid=203),
         })
-        agent.runtime._collect_vm_memory_log = Mock()
+        agent.runtime._collect_vm_memory_log = AsyncMock()
         agent.ops.gate.notify_regular_stopped = Mock()
         try:
             await agent._handle_vm_command("quit", {}, 1)
@@ -330,7 +330,7 @@ class MemoryWiringCoreTests(unittest.IsolatedAsyncioTestCase):
             is_headless_instance=AsyncMock(return_value=False),
             list2=AsyncMock(return_value=rows),
             orphaned_broker_indices=AsyncMock(return_value=[]),
-            _collect_vm_memory_log=Mock(),
+            _collect_vm_memory_log=AsyncMock(),
         )
         commands = object.__new__(LDPlayerCommandAPI)
         commands.runtime = runtime

@@ -4,12 +4,12 @@ import concurrent.futures
 import asyncio
 import json
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import tempfile
 import time
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import cv2
 from fastapi import HTTPException, Request
@@ -21,7 +21,9 @@ from backend import api
 from tests import BACKEND_TEST_ISOLATION
 from tests.backend_isolation import render_test_config
 from tests.helpers import auth_headers, preview_jpeg, preview_png
+from tests.test_core_agent_test_mode import test_config
 from ldplayer2_core.remote_commands import PreviewHistoryStore, RemoteCommandAPI, RemoteCoreError, RemoteCoreRegistry
+from run_core_agent import CoreAgent
 
 
 class FailingWebSocket:
@@ -854,6 +856,166 @@ class LivePreviewLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(api.preview_worker_state["last_wakeup_reason"], "live_preview_frame_timeout")
 
 
+class PreviewGenerationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.registry = RemoteCoreRegistry(api.config)
+        self.registry.preview_dir = root / "previews"
+        self.registry.preview_history_store = PreviewHistoryStore(root / "history.sqlite3")
+        self.core = api.config.cores[0]
+        self.node = next(node for node in api.task_center.nodes.values() if node.core_id == self.core.id)
+        self.connection = await self.registry.register(self.core.id, RecordingWebSocket())
+        self.enterContext(patch.object(api, "core_registry", self.registry))
+        self.enterContext(patch.object(api, "_configured_preview_nodes", return_value=[self.node]))
+        self.enterContext(patch.object(api, "_connected_non_test_core_ids", return_value={self.core.id}))
+        self.enterContext(patch.object(api, "preview_worker_state", {}))
+        self.enterContext(patch.object(api, "preview_round_cursors", {}))
+        self.enterContext(patch.object(api, "live_session", None))
+        self.enterContext(patch.object(self.node, "status", True))
+        self.enterContext(patch.object(self.node, "start_times", time.time() - 1200))
+        self.enterContext(patch.object(self.node, "last_reboot_time", None))
+        self.events = self.enterContext(patch.object(api, "_record_event"))
+        self.running = self.enterContext(patch.object(api.remote_commands, "get_running_list",
+                                                     AsyncMock(return_value=[self.node.node_id])))
+        self.capture = self.enterContext(patch.object(api.remote_commands, "capture_preview", AsyncMock()))
+        self.ids = self.core.id, self.node.node_id
+
+    async def upload(self, when, data, request_id=None, kind=None):
+        headers = [] if request_id is None else [(b"x-preview-request-id", request_id.encode())]
+        request = Request({"type": "http", "headers": headers}, receive=AsyncMock(return_value={
+            "type": "http.request", "body": data, "more_body": False,
+        }))
+        return await api.upload_node_preview(*self.ids, request, self.core.token, when.isoformat(), kind)
+
+    async def test_preview_request_id_passes_core_ws_validation(self):
+        async def reply(data):
+            await self.registry.handle_message(self.connection, {
+                "type": "command.result", "request_id": json.loads(data)["request_id"],
+                "ok": True, "payload": {"uploaded": True},
+            })
+
+        self.capture.side_effect = RemoteCommandAPI(self.registry).capture_preview
+        with patch.object(self.connection.websocket, "send_text", side_effect=reply) as send:
+            for prefix in ("-", "_"):
+                with self.subTest(prefix=prefix), patch.object(api, "token_urlsafe", return_value=prefix + "x" * 31):
+                    await api._request_preview_round()
+                    message = json.loads(send.await_args.args[0])
+                    self.assertFalse(message["request_id"].startswith(("-", "_")))
+                    self.assertEqual(message["payload"]["request_id"], message["request_id"])
+                    CoreAgent._validate_command_request(message)
+        self.assertEqual(send.await_count, 2)
+
+    async def test_preview_reuse_compares_instants_across_time_zones(self):
+        latest = datetime.now().astimezone() - timedelta(seconds=5)
+        await self.upload(latest, preview_jpeg(50))
+        self.capture.return_value = {"uploaded": True}
+        await api._request_preview_round()
+        payload = self.capture.await_args.kwargs
+        self.assertEqual(datetime.fromisoformat(payload["latest_captured_at"]), latest)
+        self.assertEqual(self.registry.get_preview_status(*self.ids)["latest_captured_at"],
+                         latest.replace(tzinfo=None).isoformat())
+
+        agent = CoreAgent(test_config(), test_mode=True)
+        agent._try_capture_raw = AsyncMock(return_value=(b"new", "raw"))
+        agent._post_preview = Mock()
+        other_zone = timezone(timedelta(hours=-8 if latest.utcoffset() >= timedelta(0) else 8))
+        for delta, mode in ((-1, "raw"), (0, "raw"), (1, "inspect_cache")):
+            with self.subTest(delta=delta):
+                captured = (latest + timedelta(seconds=delta)).astimezone(other_zone).isoformat()
+                frame = np.zeros((8, 8, 3), dtype=np.uint8)
+                agent._inspect_frame_cache[1] = ("shot", frame, frame.nbytes, captured, time.perf_counter())
+                result = await agent._capture_preview(1, payload)
+                self.assertEqual(result["capture_mode"], mode)
+
+    async def test_backoff_before_sampling_error_edges_event_order_and_duplicate_latest(self):
+        first = datetime.now() - timedelta(minutes=2)
+        await self.upload(first, preview_jpeg(50))
+        latest = self.registry.preview_path(*self.ids)
+        original = latest.read_bytes()
+        self.capture.return_value = {"uploaded": False, "reason_code": "invalid_frame", "error": "bad" * 400}
+        for i, delay in enumerate((30, 60, 120, 300, 300), 1):
+            status = self.registry.preview_status[self.node.key]
+            status["_retry_after"] = 0
+            start = time.monotonic()
+            await api._request_preview_round()
+            status = self.registry.preview_status[self.node.key]
+            self.assertEqual(status["consecutive_failures"], i)
+            self.assertAlmostEqual(status["_retry_after"] - start, delay, delta=1)
+            self.assertEqual(status["last_error_code"], "invalid_frame")
+            self.assertLessEqual(len(status["last_error"]), 512)
+            self.assertIsNone(api.preview_worker_state["last_error"])
+            self.assertIs(self.capture.await_args.kwargs["expected_connection"], self.connection)
+            self.assertIs(self.running.await_args.kwargs["expected_connection"], self.connection)
+            self.assertEqual(self.capture.await_args.kwargs["latest_captured_at"], first.astimezone().isoformat())
+            await api._request_preview_round()
+            self.assertEqual(self.running.await_count, i)
+        self.events.assert_called_once()
+        self.assertEqual(self.events.call_args.kwargs["severity"], "warning")
+        await self.upload(first, preview_jpeg(130))
+        self.assertEqual(len(self.registry.list_preview_history(*self.ids)), 1)
+        await self.upload(first - timedelta(minutes=1), preview_jpeg(150), kind="event")
+        self.assertEqual(latest.read_bytes(), original)
+        self.assertEqual(self.registry.get_preview_status(*self.ids)["consecutive_failures"], 5)
+        self.assertEqual(len(self.registry.list_preview_history(*self.ids)), 2)
+        await self.upload(first + timedelta(seconds=2), preview_jpeg(110))
+        await self.upload(first + timedelta(seconds=3), preview_jpeg(120))
+        status = self.registry.get_preview_status(*self.ids)
+        self.assertEqual((status["consecutive_failures"], status["next_retry_at"], status["last_error"]), (0, None, None))
+        self.assertEqual([call.kwargs["action"] for call in self.events.call_args_list], ["error", "recovered"])
+        self.assertNotEqual(latest.read_bytes(), original)
+
+    async def test_active_request_rejects_expired_or_rebooted_upload_including_during_decode(self):
+        request_ids = []
+        async def valid(*args, **kwargs):
+            request_ids.append(kwargs["request_id"])
+            await self.upload(datetime.now(), preview_jpeg(50), request_ids[-1])
+            return {"uploaded": True}
+        self.capture.side_effect = valid
+        await api._request_preview_round()
+        self.assertEqual(len(request_ids), 1)
+        self.assertNotIn(request_ids[0], api.active_preview_requests)
+        with self.assertRaises(HTTPException) as late:
+            await self.upload(datetime.now(), preview_jpeg(100), request_ids[0])
+        self.assertEqual(late.exception.status_code, 410)
+        path = self.registry.preview_path(*self.ids)
+        original = path.read_bytes()
+        prepare = self.registry._prepare_preview_jpeg
+        def reboot(*args, **kwargs):
+            self.node.last_reboot_time = datetime.now()
+            return prepare(*args, **kwargs)
+        with patch.object(self.registry, "_prepare_preview_jpeg", side_effect=reboot):
+            await api._request_preview_round()
+        self.assertEqual(len(request_ids), 2)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(api.preview_worker_state["last_round_skipped_stale"], 1)
+        self.events.assert_not_called()
+
+    async def test_replaced_connection_and_generation_drop_failures_without_resampling(self):
+        async def replace_connection(*args, **kwargs):
+            await self.registry.register(self.core.id, RecordingWebSocket())
+            raise RemoteCoreError("disconnected")
+        self.capture.side_effect = replace_connection
+        await api._request_preview_round()
+        await self.registry.close_connection_cleanup_tasks()
+        self.running.assert_awaited_once()
+        self.events.assert_not_called()
+        self.assertEqual(api.preview_worker_state["last_round_skipped_stale"], 1)
+        self.capture.side_effect = None
+        self.capture.return_value = {"uploaded": False, "reason_code": "capture_failed"}
+        await api._request_preview_round()
+        self.events.assert_called_once()
+        self.node.start_times += 3
+        async def change_run(**kwargs):
+            self.node.start_times += 1
+            return [self.node.node_id]
+        self.running.side_effect = change_run
+        await api._request_preview_round()
+        self.assertEqual((self.running.await_count, self.capture.await_count), (3, 2))
+        self.assertIsNone(self.registry.get_preview_status(*self.ids).get("last_error"))
+        self.events.assert_called_once()
+
+
+
 class CardPreviewLifecycleTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         api.active_auth_tokens.clear()
@@ -884,6 +1046,30 @@ class CardPreviewLifecycleTests(unittest.IsolatedAsyncioTestCase):
         with api.preview_capture_lock:
             capture = api.pending_preview_captures[capture_id]
             capture["future"].set_result(data)
+
+    async def test_card_capture_never_coalesces_across_reboot_or_returns_previous_frame(self):
+        started, release = asyncio.Event(), asyncio.Event()
+        node = api.task_center.nodes[self.node_config.key]
+        async def capture(**kwargs):
+            if not started.is_set():
+                started.set()
+                await release.wait()
+                return b"previous"
+            return b"current"
+
+        with (patch.object(api, "_connected_non_test_core_ids", return_value={self.core.id}),
+              patch.object(api, "_capture_transient_preview", side_effect=capture) as grab,
+              patch.object(node, "last_reboot_time", None)):
+            first = asyncio.create_task(api._get_card_preview(node.core_id, node.node_id))
+            await asyncio.wait_for(started.wait(), 1)
+            node.last_reboot_time = datetime.now()
+            current = asyncio.create_task(api._get_card_preview(node.core_id, node.node_id))
+            await asyncio.sleep(0)
+            release.set()
+            with self.assertRaises(api.CardPreviewConflict):
+                await first
+            self.assertEqual(await current, b"current")
+            self.assertEqual(grab.await_count, 2)
 
     async def test_card_preview_does_not_pause_history_or_change_viewer_activity(self) -> None:
         card_data = preview_jpeg(70, width=480, height=270)

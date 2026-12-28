@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Camera } from "lucide-react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Camera, RefreshCw } from "lucide-react";
 import { fetchCardPreviewObjectUrl, fetchLatestScreenshotObjectUrl, isAbortError } from "../../api";
 import type { NodeInfo, NodePreviewHealth } from "../../types";
 import {
@@ -10,8 +10,9 @@ import {
 } from "../../utils";
 import { previewHealthText, previewHealthTone, stalePreviewAgeText } from "../shared/previewHealth";
 import { maskIpsInText } from "../shared/privacy";
-import { cardPreviewScheduler, computeCardPreviewInitialDelayMs } from "./cardPreviewScheduler";
+import { cardPreviewScheduler } from "./cardPreviewScheduler";
 import {
+  decodeCurrentPreview,
   formatNodeCardRibbonText,
   formatNodeProxyBadge,
   formatNodeProxyIssueSuffix,
@@ -20,13 +21,20 @@ import {
 } from "./logic";
 import { isActiveNode } from "./utils";
 
+type CardImage = {
+  url: string;
+  source: "persistent" | "card";
+  time?: string | null;
+  timeLabel: "拍摄于" | "更新于";
+};
+
+
 export const NodeCard = React.memo(function NodeCard({
   node,
   previewHealth = null,
   onOpen,
   compact = false,
   privacyMode = false,
-  cardPreviewIntervalSeconds = 30,
   cardPreviewPaused = false,
 }: {
   node: NodeInfo;
@@ -37,9 +45,10 @@ export const NodeCard = React.memo(function NodeCard({
   cardPreviewIntervalSeconds?: number;
   cardPreviewPaused?: boolean;
 }) {
-  const [imageOk, setImageOk] = useState(true);
-  const [imageUrl, setImageUrl] = useState<string | null>(null);
-  const [imageSource, setImageSource] = useState<"persistent" | "card" | null>(null);
+  const [image, setImage] = useState<CardImage | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const [refreshFailed, setRefreshFailed] = useState(false);
+  const imageUrl = image?.url;
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [popoverPlacement, setPopoverPlacement] = useState<"down" | "up">("down");
   const [popoverMaxHeight, setPopoverMaxHeight] = useState(420);
@@ -49,8 +58,9 @@ export const NodeCard = React.memo(function NodeCard({
   const [pageVisible, setPageVisible] = useState(() => document.visibilityState === "visible");
   const cardRef = useRef<HTMLElement | null>(null);
   const actionRef = useRef<HTMLDivElement | null>(null);
-  const imageUrlRef = useRef<string | null>(null);
-  const imageSourceRef = useRef<"persistent" | "card" | null>(null);
+  const imageRef = useRef<CardImage | null>(null);
+  const imageVersion = useRef(0);
+  const manualRequest = useRef<AbortController | null>(null);
   const activeNode = isActiveNode(node);
   const runStartedAt = node.current_run_started_at ?? previewHealth?.current_run_started_at ?? "";
   const canShowPersistentPreview = isCurrentRunPreviewAvailable(node, previewHealth);
@@ -62,34 +72,28 @@ export const NodeCard = React.memo(function NodeCard({
   const planLabel = formatPlan(node);
   const compactPlanLabel = compactRunPlanText(node.current_plan, node.current_action ?? (activeNode ? "手动运行" : "—"));
   const primaryReason = node.attention_reasons[0] ?? (activeNode ? "当前运行中" : "暂无异常");
-  const stalePreviewAgeLabel = imageOk && imageUrl && (!activeNode || (canShowPersistentPreview && imageSource === "persistent"))
+  const stalePreviewAgeLabel = imageUrl && image?.source === "persistent" && previewHealth?.state !== "error"
     ? stalePreviewAgeText(previewHealth)
     : "";
   const coreId = node.core_id ?? "default";
   const nodeId = node.node_id ?? node.index;
-  const cardPreviewIntervalMs = Math.max(1, Math.floor(cardPreviewIntervalSeconds)) * 1000;
   const proxyBadge = node.proxy ? formatNodeProxyBadge(node.proxy, privacyMode) : null;
   const proxyIssue = formatNodeProxyIssueSuffix(node.proxy, privacyMode);
 
-  const commitImageUrl = useCallback((nextUrl: string, source: "persistent" | "card") => {
-    const previousUrl = imageUrlRef.current;
-    imageUrlRef.current = nextUrl;
-    imageSourceRef.current = source;
-    setImageSource(source);
-    setImageUrl(nextUrl);
-    setImageOk(true);
-    if (previousUrl && previousUrl !== nextUrl) URL.revokeObjectURL(previousUrl);
+  const commitImageUrl = useCallback((next: CardImage) => {
+    const previous = imageRef.current;
+    imageRef.current = next;
+    setImage(next);
+    setRefreshFailed(false);
+    if (previous && previous.url !== next.url) URL.revokeObjectURL(previous.url);
   }, []);
 
-  const releaseImageUrl = useCallback((source?: "persistent" | "card") => {
-    if (source && imageSourceRef.current !== source) return;
-    const currentUrl = imageUrlRef.current;
-    imageUrlRef.current = null;
-    imageSourceRef.current = null;
-    setImageSource(null);
-    setImageUrl(null);
-    setImageOk(true);
-    if (currentUrl) URL.revokeObjectURL(currentUrl);
+  const releaseImageUrl = useCallback((source?: CardImage["source"]) => {
+    const previous = imageRef.current;
+    if (!previous || (source && previous.source !== source)) return;
+    imageRef.current = null;
+    setImage(null);
+    URL.revokeObjectURL(previous.url);
   }, []);
 
   useEffect(() => {
@@ -107,11 +111,10 @@ export const NodeCard = React.memo(function NodeCard({
 
   useEffect(() => {
     if (!previewInView || !pageVisible) {
-      releaseImageUrl();
-    } else if (!activeNode) {
+      releaseImageUrl("persistent");
       releaseImageUrl("card");
     }
-  }, [activeNode, pageVisible, previewInView, releaseImageUrl]);
+  }, [pageVisible, previewInView, releaseImageUrl]);
 
   useEffect(() => {
     const handleVisibilityChange = () => setPageVisible(document.visibilityState === "visible");
@@ -119,76 +122,53 @@ export const NodeCard = React.memo(function NodeCard({
     return () => document.removeEventListener("visibilitychange", handleVisibilityChange);
   }, []);
 
-  useEffect(() => {
-    const previousUrl = imageUrlRef.current;
-    imageUrlRef.current = null;
-    imageSourceRef.current = null;
-    setImageSource(null);
-    setImageUrl(null);
-    setImageOk(true);
-    if (previousUrl) URL.revokeObjectURL(previousUrl);
-    return () => {
-      const currentUrl = imageUrlRef.current;
-      imageUrlRef.current = null;
-      imageSourceRef.current = null;
-      if (currentUrl) URL.revokeObjectURL(currentUrl);
-    };
-  }, [node.node_key]);
-
-  useEffect(() => {
+  useLayoutEffect(() => {
     const prev = prevRunStateRef.current;
-    if (prev.nodeKey !== node.node_key) {
-      prevRunStateRef.current = { nodeKey: node.node_key, active: activeNode, runStartedAt };
-      return;
-    }
     const startedNow = !prev.active && activeNode;
-    const restarted = activeNode && Boolean(prev.runStartedAt) && Boolean(runStartedAt) && prev.runStartedAt !== runStartedAt;
-    if (startedNow || restarted) {
-      releaseImageUrl();
-    }
+    const restarted = activeNode && prev.runStartedAt !== runStartedAt;
+    if (prev.nodeKey !== node.node_key || startedNow || restarted) releaseImageUrl();
+    else if (!activeNode) releaseImageUrl("card");
     prevRunStateRef.current = { nodeKey: node.node_key, active: activeNode, runStartedAt };
+    setRefreshing(false);
+    setRefreshFailed(false);
+    return () => {
+      imageVersion.current++;
+      manualRequest.current?.abort();
+      manualRequest.current = null;
+    };
   }, [activeNode, node.node_key, releaseImageUrl, runStartedAt]);
 
+  useLayoutEffect(() => {
+    if (activeNode && !canShowPersistentPreview) releaseImageUrl("persistent");
+  }, [activeNode, canShowPersistentPreview, image?.source, releaseImageUrl]);
+
+  useEffect(() => () => {
+    if (imageRef.current) URL.revokeObjectURL(imageRef.current.url);
+    imageRef.current = null;
+  }, []);
+
   useEffect(() => {
-    if (!previewInView || !pageVisible) return undefined;
-    if (activeNode && !canShowPersistentPreview) {
-      releaseImageUrl("persistent");
-      return undefined;
-    }
-    if (activeNode && imageSourceRef.current === "card") return undefined;
-    if (previewHealth && !previewHealth.latest_file_mtime) {
-      if (!imageUrlRef.current) setImageOk(false);
-      return undefined;
-    }
+    if (!previewInView || !pageVisible || (activeNode && !canShowPersistentPreview)) return;
+    if (previewHealth && !previewHealth.latest_file_mtime) return;
     const controller = new AbortController();
-    let cancelled = false;
+    const version = ++imageVersion.current;
+    const isCurrent = () => !controller.signal.aborted && version === imageVersion.current
+      && runStartedAt === prevRunStateRef.current.runStartedAt;
     void fetchLatestScreenshotObjectUrl(
-      { core_id: coreId, node_id: nodeId, index: node.index },
-      controller.signal,
-      previewHealth?.latest_file_mtime,
-    )
-      .then((url) => {
-        if (cancelled) {
-          if (url) URL.revokeObjectURL(url);
-          return;
-        }
-        if (url && activeNode && imageSourceRef.current === "card") {
-          URL.revokeObjectURL(url);
-          return;
-        }
-        if (url) commitImageUrl(url, "persistent");
-        else if (!imageUrlRef.current) setImageOk(false);
-      })
-      .catch((error) => {
-        if (!cancelled && !isAbortError(error) && !imageUrlRef.current) {
-          setImageOk(false);
-        }
-      });
-    return () => {
-      cancelled = true;
-      controller.abort();
-    };
-  }, [activeNode, canShowPersistentPreview, commitImageUrl, coreId, node.index, nodeId, pageVisible, previewHealth?.latest_file_mtime, previewInView, releaseImageUrl]);
+      { core_id: coreId, node_id: nodeId, index: node.index }, controller.signal, previewHealth?.latest_file_mtime,
+    ).then((url) => {
+      if (!url) return;
+      return decodeCurrentPreview(url, isCurrent, () => commitImageUrl({
+        url, source: "persistent",
+        time: previewHealth?.latest_captured_at ?? previewHealth?.latest_file_mtime,
+        timeLabel: previewHealth?.latest_captured_at ? "拍摄于" : "更新于",
+      }));
+    }).catch((error) => {
+      if (!isAbortError(error) && isCurrent()) setRefreshFailed(true);
+    });
+    return () => controller.abort();
+  }, [activeNode, canShowPersistentPreview, commitImageUrl, coreId, node.index, node.node_key, nodeId,
+    pageVisible, previewHealth?.latest_file_mtime, previewHealth?.latest_captured_at, previewInView, runStartedAt]);
 
   const skipCardPreviewSchedule =
     previewHealth?.state === "startup_warmup"
@@ -199,46 +179,36 @@ export const NodeCard = React.memo(function NodeCard({
     || node.state === "rebooting";
 
   useEffect(() => {
-    if (!previewInView || !pageVisible || !activeNode || cardPreviewPaused || skipCardPreviewSchedule) {
-      return undefined;
+    if (cardPreviewPaused || skipCardPreviewSchedule || !previewInView || !pageVisible) {
+      manualRequest.current?.abort();
     }
-    let cancelled = false;
-    let timer: number | null = null;
-    let controller: AbortController | null = null;
+  }, [cardPreviewPaused, pageVisible, previewInView, skipCardPreviewSchedule]);
 
-    const schedule = (delayMs: number) => {
-      timer = window.setTimeout(() => void capture(), delayMs);
-    };
-    const capture = async () => {
-      if (cancelled) return;
-      controller = new AbortController();
-      try {
-        const nextUrl = await cardPreviewScheduler.schedule(
-          { coreId, nodeKey: node.node_key },
-          (requestSignal) => fetchCardPreviewObjectUrl({ core_id: coreId, node_id: nodeId, index: node.index }, requestSignal),
-          controller.signal,
-          { dispose: (url) => URL.revokeObjectURL(url) },
-        );
-        if (cancelled) {
-          URL.revokeObjectURL(nextUrl);
-          return;
-        }
-        commitImageUrl(nextUrl, "card");
-      } catch (error) {
-        if (isAbortError(error)) return;
-      } finally {
-        controller = null;
-        if (!cancelled) schedule(cardPreviewIntervalMs);
+  async function refreshPreview() {
+    if (manualRequest.current) return;
+    const controller = new AbortController();
+    manualRequest.current = controller;
+    setRefreshing(true);
+    const version = ++imageVersion.current;
+    try {
+      const url = await cardPreviewScheduler.schedule(
+        { coreId, nodeKey: `${node.node_key}:${runStartedAt}` },
+        (signal) => fetchCardPreviewObjectUrl({ core_id: coreId, node_id: nodeId, index: node.index }, signal),
+        controller.signal,
+        { dispose: (value) => URL.revokeObjectURL(value) },
+      );
+      await decodeCurrentPreview(url, () => !controller.signal.aborted && version === imageVersion.current
+        && runStartedAt === prevRunStateRef.current.runStartedAt,
+        () => commitImageUrl({ url, source: "card", time: new Date().toISOString(), timeLabel: "更新于" }));
+    } catch (error) {
+      if (!isAbortError(error) && version === imageVersion.current) setRefreshFailed(true);
+    } finally {
+      if (manualRequest.current === controller) {
+        manualRequest.current = null;
+        setRefreshing(false);
       }
-    };
-
-    schedule(computeCardPreviewInitialDelayMs(node.node_key, cardPreviewIntervalMs));
-    return () => {
-      cancelled = true;
-      if (timer !== null) window.clearTimeout(timer);
-      controller?.abort();
-    };
-  }, [activeNode, cardPreviewIntervalMs, cardPreviewPaused, commitImageUrl, coreId, node.index, node.node_key, nodeId, pageVisible, previewInView, runStartedAt, skipCardPreviewSchedule]);
+    }
+  }
 
   function openPopover() {
     const rect = actionRef.current?.getBoundingClientRect();
@@ -291,6 +261,16 @@ export const NodeCard = React.memo(function NodeCard({
       className={`node-card ${compact ? "compact" : ""} ${activeNode ? "is-running" : "is-stopped"} ${node.health} attention-${node.attention_level}`}
       onDoubleClick={() => onOpen(node)}
     >
+      {activeNode && (
+        <div className="node-actions preview-refresh">
+          <button className="node-more" type="button" aria-label={`刷新节点 ${node.index} 预览`}
+            title={refreshing ? "正在刷新" : refreshFailed ? "刷新失败，点击重试" : "刷新预览"} disabled={refreshing || cardPreviewPaused || skipCardPreviewSchedule}
+            onDoubleClick={(event) => event.stopPropagation()}
+            onClick={(event) => { event.stopPropagation(); void refreshPreview(); }}>
+            <RefreshCw size={13} aria-hidden="true" />
+          </button>
+        </div>
+      )}
       <div
         className={`node-actions ${popoverOpen ? "open" : ""} popover-${popoverPlacement}`}
         ref={actionRef}
@@ -381,14 +361,14 @@ export const NodeCard = React.memo(function NodeCard({
           </div>
         )}
       </div>
-      <div className={`node-preview ${privacyMode && imageOk && imageUrl ? "privacy-obscured" : ""}`} onClick={() => onOpen(node)}>
+      <div className={`node-preview ${privacyMode && imageUrl ? "privacy-obscured" : ""}`} onClick={() => onOpen(node)}>
         <div className={`node-id-badge ${activeNode ? "is-running" : "is-stopped"}`}>
           <span className={`node-run-indicator ${activeNode ? "is-running" : "is-stopped"}`} aria-hidden="true" />
           <span>ID</span>
           <strong>{node.index}</strong>
         </div>
-        {imageOk && imageUrl ? (
-          <img src={imageUrl} alt={`节点 ${node.index} 截图`} onError={() => setImageOk(false)} />
+        {imageUrl ? (
+          <img src={imageUrl} alt={`节点 ${node.index} 截图`} />
         ) : (
           <div className="screenshot-empty">
             <Camera size={24} />
@@ -399,7 +379,7 @@ export const NodeCard = React.memo(function NodeCard({
             </span>
           </div>
         )}
-        {privacyMode && imageOk && imageUrl && <div className="privacy-preview-mask" aria-hidden="true" />}
+        {privacyMode && imageUrl && <div className="privacy-preview-mask" aria-hidden="true" />}
         <div className="node-preview-hud-bottom">
           <div
             className={`attention-ribbon ${node.attention_level} ${activeNode ? "is-running" : "is-stopped"}`}
@@ -417,6 +397,9 @@ export const NodeCard = React.memo(function NodeCard({
               {showPreviewHealthBadge && previewHealth && (
                 <div className={`preview-health-badge ${previewHealthTone(previewHealth.state)}`}>
                   {previewHealthText(previewHealth.state)}
+                  {previewHealth.state === "error" && image?.time && (
+                    <> · {image.timeLabel} {new Date(image.time).toTimeString().slice(0, 8)}</>
+                  )}
                 </div>
               )}
             </div>

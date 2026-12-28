@@ -261,6 +261,7 @@ export function fetchStuckPreviews(query: StuckPreviewsQuery = {}, signal?: Abor
 }
 
 type DashboardEventsQuery = {
+  excludeRoutinePreview?: boolean;
   limit?: number;
   startAt?: string;
   endAt?: string;
@@ -273,6 +274,7 @@ type DashboardEventsQuery = {
 
 export function fetchDashboardEvents(query: DashboardEventsQuery = {}, signal?: AbortSignal): Promise<OperationalEventsResponse> {
   const params = new URLSearchParams();
+  if (query.excludeRoutinePreview) params.set("exclude_routine_preview", "true");
   params.set("limit", String(query.limit ?? 20));
   if (query.startAt) params.set("start_at", query.startAt);
   if (query.endAt) params.set("end_at", query.endAt);

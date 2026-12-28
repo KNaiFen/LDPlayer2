@@ -843,6 +843,39 @@ class TaskCenterResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(task_center.worker_task)
         self.assertIsNone(task_center.reconciler_task)
 
+    async def test_blind_state_v3_round_trip_and_legacy_clock(self):
+        center = TaskCenter(commands=self.commands, config=self.config)
+        node = center.nodes["default:1"]
+        now = today_at_noon()
+        window = center.get_active_window(now)
+        center.current_window = window
+        center.current_windows = (window,)
+        center.current_window_keys = (window.key,)
+        center.window_node_attempts = {window.key: {node.key: 1}}
+        node.status = True
+        node.start_times = (now - timedelta(minutes=20)).timestamp()
+        node.death_time = now + timedelta(minutes=30)
+        node.last_valid_inspection_at = node.last_screen_time = now - timedelta(minutes=12)
+        node.last_inspection_attempt_at = now
+        node.blind_empty_since = now - timedelta(minutes=6)
+        node.inspection_failures, node.blind_empty_streak, node.blind_recovery_attempted = 3, 5, True
+        with patch("ldplayer2_core.task_center.datetime", frozen_datetime(now)):
+            snapshot = center.build_runtime_snapshot("running")
+            center.runtime_store.save(snapshot)
+            resumed = TaskCenter(commands=FakeCommands(self.config), config=self.config)
+            restored = resumed.nodes[node.key]
+            fields = ("last_inspection_attempt_at", "last_valid_inspection_at", "blind_empty_since",
+                      "inspection_failures", "blind_empty_streak", "blind_recovery_attempted")
+            for field in fields:
+                self.assertEqual(getattr(restored, field), getattr(node, field))
+                snapshot.nodes[node.key].pop(field)
+            center.runtime_store.save(snapshot)
+            old = TaskCenter(commands=FakeCommands(self.config), config=self.config)
+            legacy = old.nodes[node.key]
+            self.assertEqual((legacy.inspection_failures, legacy.blind_recovery_attempted), (0, False))
+            self.assertEqual(old._screenshot_due_at(legacy),
+                             node.last_screen_time + timedelta(seconds=old.runtime.screenshot_interval_seconds))
+
     async def test_restored_running_node_infers_current_plan_from_attempt_snapshot(self) -> None:
         first = TaskCenter(commands=self.commands, config=self.config)
         snapshot_time = today_at_noon()
@@ -2094,7 +2127,7 @@ class TaskCenterResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.commands.published_previews), 1)
         self.assertEqual(self.commands.published_previews[0]["screenshot_name"], "1_120")
 
-    async def test_screenshot_warn_decays_after_non_matching_or_invalid_rounds(self) -> None:
+    async def test_screenshot_warn_decays_only_after_valid_non_matching_rounds(self) -> None:
         for label, screenshot_result in (
             (
                 "no_match",
@@ -2177,8 +2210,10 @@ class TaskCenterResumeTests(unittest.IsolatedAsyncioTestCase):
 
                 event = task_center.metrics.list_detection_events("default:1", limit=1)[0]
                 self.assertEqual(event["warning_before"], 1)
-                self.assertEqual(event["warning_after"], 0)
-                self.assertEqual(node.screenshot_warn, 0)
+                expected = 0 if label in {"no_match", "ignore"} else 1
+                self.assertEqual(event["warning_after"], expected)
+                self.assertEqual(node.screenshot_warn, expected)
+                self.assertEqual(node.inspection_failures, expected)
                 self.assertFalse(node.need_reboot)
 
     async def test_direct_reboot_action_still_reboots_immediately(self) -> None:

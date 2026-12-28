@@ -341,6 +341,16 @@ class CoreAgentLoggingTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "command.result send failed"):
             await agent._command_worker(FailingSendWebSocket(), queue)
 
+    async def test_result_send_error_fingerprint_is_independent_of_request_id(self) -> None:
+        agent = CoreAgent(test_config(), test_mode=True)
+        with self.assertLogs(agent.logger, level="ERROR") as logs:
+            for request_id in ("req-first", "req-second"):
+                with self.assertRaisesRegex(RuntimeError, "command.result send failed"):
+                    await agent._process_command_message(FailingSendWebSocket(), {
+                        "request_id": request_id, "command": "diagnostic_ping", "payload": {"node_id": 7},
+                    })
+        self.assertEqual([(r.error_code, r.node_id) for r in logs.records], [("command_result_send_failed", 7)] * 2)
+
     async def test_run_once_exits_when_command_worker_exits_while_reader_waits(self) -> None:
         agent = CoreAgent(test_config(), test_mode=True)
         websocket = BlockingWebSocket()
@@ -387,7 +397,7 @@ class CoreAgentLoggingTests(unittest.IsolatedAsyncioTestCase):
 
                 result = await agent._handle_command("screenshot", {"node_id": 1, "screenshot_name": "manual"})
 
-                def fail_upload(_node_id: int, _data: bytes) -> None:
+                def fail_upload(_node_id: int, _data: bytes, *_metadata) -> None:
                     raise RuntimeError("preview upload failed: HTTP Error 401: Unauthorized")
 
                 agent._upload_preview = fail_upload  # type: ignore[method-assign]

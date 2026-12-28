@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import dataclass, field
 import ctypes
+from functools import lru_cache
 import os
 from pathlib import Path
 import re
@@ -56,30 +57,40 @@ def find_vbox_log_path(
 
 def parse_vbox_log_memory_summary(log_path: Path) -> VBoxMemoryLogSummary | None:
     try:
-        stat_result = Path(log_path).stat()
-        text = Path(log_path).read_text(encoding="utf-8", errors="replace")
+        path = Path(log_path).resolve()
+        stat = path.stat()
+        # Windows 短时间等长重写小日志可能保留相同时间戳。
+        scan = _scan_vbox_log if stat.st_size < 4096 and time() - stat.st_mtime < 0.1 else _cached_vbox_log
+        return scan(path, stat.st_mtime_ns, stat.st_size)
     except OSError:
         return None
 
-    ram_match = _RAM_SIZE_RE.search(text)
-    ram_size_mb = int(ram_match.group(1), 16) // _MIB if ram_match else None
-    private_pages = [int(value) for value in _PRIVATE_PAGES_RE.findall(text)]
-    guest_phys_peak_mib = round(max(private_pages) * 4.0 / 1024.0, 2) if private_pages else None
-    timestamps = list(_TIMESTAMP_RE.finditer(text))
-    shutdown_match = None
-    for line in text.splitlines():
-        if "TERMINATED" in line or "POWERING_OFF" in line:
-            match = _TIMESTAMP_RE.match(line)
-            if match:
-                shutdown_match = match
-    timestamp = shutdown_match or (timestamps[-1] if timestamps else None)
+
+def _scan_vbox_log(path: Path, mtime_ns: int, size: int) -> VBoxMemoryLogSummary:
+    ram_size_mb = peak = shutdown_match = latest = None
+    with path.open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            if ram_size_mb is None and "RamSize" in line and (match := _RAM_SIZE_RE.search(line)):
+                ram_size_mb = int(match[1], 16) // _MIB
+            if "cPrivatePages" in line:
+                for match in _PRIVATE_PAGES_RE.finditer(line):
+                    peak = max(peak or 0, int(match[1]))
+            if match := _TIMESTAMP_RE.match(line):
+                latest = match
+                if "TERMINATED" in line or "POWERING_OFF" in line:
+                    shutdown_match = match
+    guest_phys_peak_mib = round(peak * 4.0 / 1024.0, 2) if peak is not None else None
+    timestamp = shutdown_match or latest
     duration = None
     if timestamp:
         hours, minutes, seconds = (int(timestamp.group(index)) for index in (1, 2, 3))
         fraction = float("0." + timestamp.group(4))
         duration = hours * 3600 + minutes * 60 + seconds + fraction
     quality = "complete" if all(value is not None for value in (ram_size_mb, guest_phys_peak_mib, duration)) else "partial"
-    return VBoxMemoryLogSummary(ram_size_mb, guest_phys_peak_mib, duration, stat_result.st_mtime_ns, quality)
+    return VBoxMemoryLogSummary(ram_size_mb, guest_phys_peak_mib, duration, mtime_ns, quality)
+
+
+_cached_vbox_log = lru_cache(maxsize=128)(_scan_vbox_log)
 
 
 def find_best_vbox_log_summary(

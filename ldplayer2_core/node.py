@@ -52,6 +52,12 @@ class EmulatorNode:
     death_time: datetime | None = None
     start_times: float | None = None
     last_screen_time: datetime | None = None
+    last_inspection_attempt_at: datetime | None = None
+    last_valid_inspection_at: datetime | None = None
+    inspection_failures: int = 0
+    blind_empty_since: datetime | None = None
+    blind_empty_streak: int = 0
+    blind_recovery_attempted: bool = False
     screenshot_before: str | None = None
     screenshot_now: str | None = None
     screenshot_warn: int | None = None
@@ -103,6 +109,17 @@ class EmulatorNode:
             return None
         started = datetime.fromtimestamp(float(self.start_times)) if self.start_times is not None else None
         return max((value for value in (started, self.last_reboot_time) if value is not None), default=None)
+
+    def inspection_due_at(self, interval: int) -> datetime | None:
+        if not self.status or not self.run_require_success or self.need_quit or self.need_reboot:
+            return None
+        anchor = self.last_inspection_attempt_at or self.last_screen_time or self.current_run_started_at()
+        if self.inspection_failures:
+            interval = 30 if self.inspection_failures == 1 else min(120, max(60, interval))
+        return anchor + timedelta(seconds=interval) if anchor else None
+
+    def inspection_unavailable(self) -> bool:
+        return self.status and self.run_require_success and not self.need_quit and self.inspection_failures >= 3
 
     def reset_core_auto_reboot_backoff(self) -> None:
         self.core_auto_reboot_fuse_count = 0
@@ -166,10 +183,12 @@ class EmulatorNode:
         self.need_quit = False
         self.need_quit_detected_at = None
         self.death_time = death_time
-        self.last_screen_time = datetime.now()
+        self.init_screen()
         now = datetime.now()
+        self.last_screen_time = now
         self.start_times = now.timestamp()
         if not preserve_reboot_count:
+            self.blind_recovery_attempted = False
             self.current_reboot_count = 0
             self.core_auto_reboot_count = 0
             self.core_auto_reboot_run_identity = None
@@ -313,6 +332,7 @@ class EmulatorNode:
         self._clear_run_context()
 
     def _clear_run_context(self) -> None:
+        self.blind_recovery_attempted = False
         self.relaunch_count = 0
         self.relaunch_backoff_until = None
         self.initial_death_time = None
@@ -337,6 +357,11 @@ class EmulatorNode:
         self.core_auto_reboot_fused = False
 
     def init_screen(self) -> None:
+        self.last_inspection_attempt_at = None
+        self.last_valid_inspection_at = None
+        self.inspection_failures = 0
+        self.blind_empty_since = None
+        self.blind_empty_streak = 0
         self.last_screen_time = None
         self.screenshot_before = None
         self.screenshot_now = None
@@ -361,6 +386,8 @@ class EmulatorNode:
             "death_time",
             "start_times",
             "last_screen_time",
+            "last_inspection_attempt_at", "last_valid_inspection_at", "inspection_failures",
+            "blind_empty_since", "blind_empty_streak", "blind_recovery_attempted",
             "screenshot_before",
             "screenshot_now",
             "screenshot_warn",
@@ -425,6 +452,7 @@ class EmulatorNode:
         data["node_key"] = self.key
         for key in (
             "death_time", "last_screen_time", "last_end_time", "last_reboot_time",
+            "last_inspection_attempt_at", "last_valid_inspection_at", "blind_empty_since",
             "run_action_epoch_started_at", "need_quit_detected_at",
             "relaunch_backoff_until", "initial_death_time", "core_auto_reboot_last_at",
             "core_auto_reboot_backoff_until",

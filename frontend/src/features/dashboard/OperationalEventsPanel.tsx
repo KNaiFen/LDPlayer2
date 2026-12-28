@@ -20,7 +20,9 @@ export function OperationalEventsPanel({
   privacyMode?: boolean;
 }) {
   const [expandedEventsOpen, setExpandedEventsOpen] = useState(false);
-  const recentEvents = events.slice(0, 6);
+  const visible = events.filter((event) =>
+    event.category !== "preview" || !["error", "recovered"].includes(event.action));
+  const recentEvents = visible.slice(0, 6);
 
   return (
     <>
@@ -28,13 +30,11 @@ export function OperationalEventsPanel({
         <div className="section-header">
           <div className="section-title-row">
             <h2>最近事件</h2>
-            <span className="section-count mono">{events.length}</span>
+            <span className="section-count mono">{visible.length}</span>
           </div>
-          {events.length > 0 && (
-            <button className="inline-link-button" type="button" onClick={() => setExpandedEventsOpen(true)}>
-              历史 →
-            </button>
-          )}
+          <button className="inline-link-button" type="button" onClick={() => setExpandedEventsOpen(true)}>
+            历史 →
+          </button>
         </div>
 
         <div className="pulse-events-list">

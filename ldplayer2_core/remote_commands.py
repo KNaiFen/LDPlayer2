@@ -77,6 +77,9 @@ def _validated_preview_file_size(path: Path) -> int | None:
     return len(data) if image is not None else None
 
 
+PREVIEW_RETRY_SECONDS = (30, 60, 120, 300)
+
+
 class RemoteCoreError(RuntimeError):
     def __init__(self, message: str, *, error_code: str | None = None, vm_touched: bool = False) -> None:
         super().__init__(message)
@@ -535,24 +538,32 @@ class PreviewHistoryStore:
         }
 
     def latest(self, core_id: str, node_id: int, *, event_preview: bool | None = None) -> dict[str, Any] | None:
+        return self._read("load latest preview history row",
+                          lambda conn: self._latest(conn, core_id, node_id, event_preview))
+
+    def latest_many(self, pairs: Iterable[tuple[str, int]]) -> dict[str, dict[str, Any] | None]:
+        pairs = tuple(dict.fromkeys(pairs))
+        return self._read("load latest preview history rows", lambda conn: {
+            f"{core}:{node}": self._latest(conn, core, node) for core, node in pairs
+        }) if pairs else {}
+
+    def _latest(self, conn: sqlite3.Connection, core_id: str, node_id: int,
+                event_preview: bool | None = None) -> dict[str, Any] | None:
         clauses = ["core_id = ?", "node_id = ?"]
         params: list[Any] = [str(core_id), int(node_id)]
         if event_preview is not None:
             clauses.append("event_preview = ?")
             params.append(1 if event_preview else 0)
-        def _latest(conn: sqlite3.Connection) -> sqlite3.Row | None:
-            return conn.execute(
-                f"""
-                SELECT core_id, node_id, image_id, captured_at, size, event_preview,
-                       filename, thumbnail_filename
-                FROM preview_history
-                WHERE {' AND '.join(clauses)}
-                ORDER BY captured_at DESC, image_id DESC
-                LIMIT 1
-                """,
-                params,
-            ).fetchone()
-        row = self._read("load latest preview history row", _latest)
+        row = conn.execute(
+            f"""
+            SELECT core_id, node_id, image_id, captured_at, size, event_preview,
+                   filename, thumbnail_filename
+            FROM preview_history
+            WHERE {' AND '.join(clauses)}
+            ORDER BY captured_at DESC, image_id DESC
+            LIMIT 1
+            """, params,
+        ).fetchone()
         return self._row_to_item(row) if row is not None else None
 
     def count(self) -> int:
@@ -1606,6 +1617,7 @@ class RemoteCoreRegistry:
         allow_test_mode: bool = False,
         idempotency_key: str | None = None,
         expected_connection: CoreConnection | None = None,
+        request_id: str | None = None,
     ) -> Any:
         connection = self.connections.get(core_id)
         if expected_connection is not None and connection is not expected_connection:
@@ -1630,7 +1642,7 @@ class RemoteCoreRegistry:
         if len(connection.pending) >= MAX_PENDING_COMMANDS_PER_CORE:
             raise RemoteCoreError(f"too many pending remote commands for core: {core_id}")
 
-        request_id = uuid.uuid4().hex
+        request_id = request_id or uuid.uuid4().hex
         future = asyncio.get_running_loop().create_future()
         connection.pending[request_id] = future
         request_message = {
@@ -1806,6 +1818,8 @@ class RemoteCoreRegistry:
         event_preview: bool = False,
         *,
         validate_upload: Callable[[], None] | None = None,
+        on_recovered: Callable[[], None] | None = None,
+        validate_before_write: Callable[[], None] | None = None,
     ) -> Path:
         safe_core = validate_core_id(core_id)
         safe_node_id = int(node_id)
@@ -1821,20 +1835,22 @@ class RemoteCoreRegistry:
                 key = f"{safe_core}:{safe_node_id}"
                 latest_at = self.preview_status.get(key, {}).get("latest_captured_at")
                 if latest_at is None:
-                    latest = self.preview_history_store.latest(safe_core, safe_node_id)
+                    latest = await asyncio.to_thread(self.preview_history_store.latest, safe_core, safe_node_id)
+                    if validate_upload is not None:
+                        validate_upload()
                     latest_at = latest.get("captured_at") if latest is not None else None
-                update_latest = latest_at is None or preview_captured_at >= _as_local_naive_datetime(
-                    datetime.fromisoformat(str(latest_at))
-                )
+                previous_at = _as_local_naive_datetime(datetime.fromisoformat(str(latest_at))) if latest_at else None
+                if previous_at == preview_captured_at and not event_preview:
+                    return self.preview_path(safe_core, safe_node_id)
+                update_latest = previous_at is None or preview_captured_at > previous_at
                 save_method = self._save_preview_sync if update_latest else self._save_preview_history_only_sync
                 path = await asyncio.to_thread(
                     save_method, safe_core, safe_node_id, data, content_type, preview_captured_at, event_preview,
+                    **({"validate_before_write": validate_before_write} if validate_before_write else {}),
                 )
-                status = {
-                    **self.preview_status.get(key, {}),
-                    "last_success_at": received_at.isoformat(),
-                    "last_error": None,
-                }
+                if validate_before_write:
+                    validate_before_write()
+                status = dict(self.preview_status.get(key, {}))
                 if update_latest:
                     file_stat = path.stat()
                     status.update(last_size=file_stat.st_size,
@@ -1850,6 +1866,13 @@ class RemoteCoreRegistry:
                                       ).isoformat(),
                                       latest_file_mtime=datetime.fromtimestamp(file_stat.st_mtime).isoformat())
                 self.preview_status[key] = status
+                if update_latest and not event_preview:
+                    recovered = bool(status.get("consecutive_failures"))
+                    status.update(last_success_at=received_at.isoformat(), last_error=None, last_error_code=None,
+                                  consecutive_failures=0, next_retry_at=None, _retry_after=0,
+                                  last_skip_reason=None, last_skipped_at=None)
+                    if recovered and on_recovered is not None:
+                        on_recovered()
                 return path
             finally:
                 lock.release()
@@ -1880,10 +1903,13 @@ class RemoteCoreRegistry:
         content_type: str,
         captured_at: datetime,
         event_preview: bool,
+        validate_before_write: Callable[[], None] | None = None,
     ) -> Path:
         normalized_type = (content_type or "").split(";", 1)[0].strip().lower()
         event_png = event_preview and normalized_type == "image/png"
         preview_data, image = self._prepare_preview_jpeg(data, normalized_type, preserve_original=event_png)
+        if validate_before_write:
+            validate_before_write()
         path = self.preview_path(core_id, node_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         self._write_bytes_atomically(path, preview_data)
@@ -1903,10 +1929,13 @@ class RemoteCoreRegistry:
         content_type: str,
         captured_at: datetime,
         event_preview: bool,
+        validate_before_write: Callable[[], None] | None = None,
     ) -> Path:
         normalized_type = (content_type or "").split(";", 1)[0].strip().lower()
         event_png = event_preview and normalized_type == "image/png"
         preview_data, image = self._prepare_preview_jpeg(data, normalized_type, preserve_original=event_png)
+        if validate_before_write:
+            validate_before_write()
         self._save_preview_history(
             core_id, node_id, data if event_png else preview_data, captured_at,
             event_preview=event_preview, image=image, extension=".png" if event_png else ".jpg",
@@ -2672,13 +2701,26 @@ class RemoteCoreRegistry:
             "last_request_at": datetime.now().isoformat(),
         }
 
-    def record_preview_error(self, core_id: str, node_id: int, error: Exception | str) -> None:
+    def preview_in_backoff(self, key: str, run: tuple) -> bool:
+        status = self.preview_status.setdefault(key, {})
+        if status.get("_run", run) != run:
+            for field in ("last_error", "last_error_code", "last_error_at", "last_skip_reason", "last_skipped_at",
+                          "last_request_at", "next_retry_at", "_retry_after", "consecutive_failures"):
+                status.pop(field, None)
+        status["_run"] = run
+        return time.monotonic() < status.get("_retry_after", 0)
+
+    def record_preview_error(self, core_id: str, node_id: int, error: Exception | str,
+                             reason: str = "capture_failed") -> bool:
         key = f"{validate_core_id(core_id)}:{int(node_id)}"
-        self.preview_status[key] = {
-            **self.preview_status.get(key, {}),
-            "last_error_at": datetime.now().isoformat(),
-            "last_error": str(error),
-        }
+        status = self.preview_status.setdefault(key, {})
+        failures = status.get("consecutive_failures", 0) + 1
+        delay = PREVIEW_RETRY_SECONDS[min(failures, len(PREVIEW_RETRY_SECONDS)) - 1]
+        now = datetime.now()
+        status.update(last_error_at=now.isoformat(), last_error=str(error)[:512], last_error_code=reason,
+                      consecutive_failures=failures, next_retry_at=(now + timedelta(seconds=delay)).isoformat(),
+                      _retry_after=time.monotonic() + delay)
+        return failures == 1
 
     def record_preview_skip(self, core_id: str, node_id: int, reason: str) -> None:
         key = f"{validate_core_id(core_id)}:{int(node_id)}"
@@ -2689,17 +2731,23 @@ class RemoteCoreRegistry:
         }
 
     def get_preview_status(self, core_id: str, node_id: int) -> dict[str, Any]:
-        return dict(self.preview_status.get(f"{validate_core_id(core_id)}:{int(node_id)}", {}))
+        status = self.preview_status.get(f"{validate_core_id(core_id)}:{int(node_id)}", {})
+        return {name: value for name, value in status.items() if not name.startswith("_")}
 
-    def latest_preview_metadata(self, core_id: str, node_id: int) -> dict[str, Any]:
+    def latest_preview_metadata_many(self, pairs: list[tuple[str, int]]) -> dict[str, dict[str, Any]]:
+        latest = self.preview_history_store.latest_many(pairs)
+        return {f"{core}:{node}": self.latest_preview_metadata(core, node, history=latest)
+                for core, node in pairs}
+
+    def latest_preview_metadata(self, core_id: str, node_id: int, *, history: dict | None = None) -> dict[str, Any]:
         safe_core = validate_core_id(core_id)
         safe_node_id = int(node_id)
         status = self.get_preview_status(safe_core, safe_node_id)
         last_success_at = status.get("last_success_at")
-        if last_success_at:
+        if last_success_at or status.get("latest_file_mtime"):
             return {
                 "exists": True,
-                "captured_at": str(status.get("latest_captured_at") or last_success_at),
+                "captured_at": status.get("latest_captured_at"),
                 "mtime": str(status.get("latest_file_mtime") or last_success_at),
                 "size": status.get("last_size"),
             }
@@ -2709,11 +2757,12 @@ class RemoteCoreRegistry:
             return {"exists": False}
         if not S_ISREG(file_stat.st_mode):
             return {"exists": False}
-        latest = self.preview_history_store.latest(safe_core, safe_node_id)
+        latest = (self.preview_history_store.latest(safe_core, safe_node_id) if history is None
+                  else history[f"{safe_core}:{safe_node_id}"])
         mtime = datetime.fromtimestamp(file_stat.st_mtime).isoformat()
         return {
             "exists": True,
-            "captured_at": latest["captured_at"] if latest else mtime,
+            "captured_at": latest["captured_at"] if latest else None,
             "mtime": mtime,
             "size": file_stat.st_size,
         }
@@ -2824,10 +2873,12 @@ class RemoteCommandAPI:
             return
         await self._request_output(core_id, "adb_restart")
 
-    async def get_running_list(self, core_id: str | None = None, timeout_seconds: int | None = None) -> list[int] | bool:
+    async def get_running_list(self, core_id: str | None = None, timeout_seconds: int | None = None, *,
+                               expected_connection: CoreConnection | None = None) -> list[int] | bool:
         if core_id is None:
             return False
-        result = await self.registry.request(core_id, "get_running_list", timeout=timeout_seconds)
+        result = await self.registry.request(core_id, "get_running_list", timeout=timeout_seconds,
+                                             expected_connection=expected_connection)
         if isinstance(result, dict):
             return result.get("running", False)
         return False
@@ -2878,6 +2929,7 @@ class RemoteCommandAPI:
         click_targets: dict[str, Any] | None = None,
         min_screenshot_bytes: int = 0,
         core_id: str | None = None,
+        *, collect_evidence_on_invalid: bool = False,
     ) -> dict[str, Any]:
         result = await self.registry.request(
             self._required_core_id(core_id, "screenshot_inspect"),
@@ -2890,6 +2942,7 @@ class RemoteCommandAPI:
                 "hash_list": hash_list,
                 "click_targets": click_targets,
                 "min_screenshot_bytes": min_screenshot_bytes,
+                **({"collect_evidence_on_invalid": True} if collect_evidence_on_invalid else {}),
             },
             timeout=120,
         )
@@ -2903,6 +2956,8 @@ class RemoteCommandAPI:
         core_id: str | None = None,
         compression_mode: str = "core",
         timeout_seconds: int | None = None,
+        *, expected_connection: CoreConnection | None = None, request_id: str | None = None,
+        reuse_inspect_max_age_seconds: int | None = None, latest_captured_at: str | None = None,
     ) -> dict[str, Any]:
         core_id = self._required_core_id(core_id, "capture_preview")
         result = await self.registry.request(
@@ -2914,8 +2969,11 @@ class RemoteCommandAPI:
                 "max_edge": max(0, int(getattr(self.config.console, "preview_large_max_edge", 0))),
                 "screenshot_name": screenshot_name,
                 "compression_mode": compression_mode,
+                **({"request_id": request_id} if request_id else {}),
+                **({"reuse_inspect_max_age_seconds": reuse_inspect_max_age_seconds,
+                    "latest_captured_at": latest_captured_at} if reuse_inspect_max_age_seconds else {}),
             },
-            timeout=timeout_seconds or 120,
+            timeout=timeout_seconds or 120, expected_connection=expected_connection, request_id=request_id,
         )
         return result if isinstance(result, dict) else {"uploaded": False}
 
@@ -2931,6 +2989,7 @@ class RemoteCommandAPI:
         core_id: str | None = None,
         max_queue_age_ms: int | None = None,
         timeout_seconds: int | None = None,
+        expected_connection: CoreConnection | None = None,
     ) -> dict[str, Any]:
         core_id = self._required_core_id(core_id, "capture_live_preview")
         normalized_mode = str(compression_mode or "").strip().lower()
@@ -2948,7 +3007,7 @@ class RemoteCommandAPI:
                 "max_edge": max(1, int(max_edge)),
                 "compression_mode": normalized_mode,
             },
-            timeout=timeout_seconds or 20,
+            timeout=timeout_seconds or 20, expected_connection=expected_connection,
         )
         return result if isinstance(result, dict) else {"uploaded": False}
 

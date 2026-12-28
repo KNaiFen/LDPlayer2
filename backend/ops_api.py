@@ -451,7 +451,7 @@ def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable
         if node_id < 0:
             raise HTTPException(422, "node_id 必须为非负整数")
         store = trace_store()
-        snapshots = store.list_snapshots(core_id=core_id, node_id=node_id, limit=20)
+        snapshots = await asyncio.to_thread(store.list_snapshots, core_id=core_id, node_id=node_id, limit=20)
         connection = current.connections.get(core_id)
         online = bool(connection and current.is_current_connection(connection))
         supported = bool(online and connection.capabilities.get("script_trace") is True)
@@ -510,7 +510,7 @@ def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable
         if snapshot_id is not None or source == "snapshot":
             selected = snapshot_id or (snapshots[0]["snapshot_id"] if snapshots else None)
             try:
-                saved = store.get_snapshot(core_id, node_id, selected) if selected else None
+                saved = await asyncio.to_thread(store.get_snapshot, core_id, node_id, selected) if selected else None
             except ValueError as error:
                 raise HTTPException(422, str(error)) from error
             if snapshot_id and saved is None:
@@ -524,14 +524,15 @@ def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable
             if anchor_lookup:
                 anchor_source_reason = "explicit_source"
         elif anchor_lookup and target_epoch is not None:
-            candidates = store.find_candidate_snapshots_for_anchor(
-                core_id, node_id, target_epoch, screenshot_name=screenshot_name, limit=20
+            candidates = await asyncio.to_thread(
+                store.find_candidate_snapshots_for_anchor, core_id, node_id, target_epoch,
+                screenshot_name=screenshot_name, limit=20,
             )
             if screenshot_name:
                 for cand in candidates:
                     if cand.get("screenshot_name") != screenshot_name:
                         continue
-                    saved = store.get_snapshot(core_id, node_id, cand["snapshot_id"])
+                    saved = await asyncio.to_thread(store.get_snapshot, core_id, node_id, cand["snapshot_id"])
                     if saved:
                         chosen_source, snapshot, lines = "snapshot", saved["meta"], saved["lines"]
                         anchor_source_reason = "screenshot_match"
@@ -541,7 +542,7 @@ def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable
             if chosen_source == "none":
                 live_source, live_lines, live_trunc = await fetch_live()
                 if live_source == "live" and live_lines:
-                    live_span = summarize_lines_time_range(live_lines)
+                    live_span = await asyncio.to_thread(summarize_lines_time_range, live_lines)
                     if live_span is not None and (live_span[0] - 15 <= target_epoch <= live_span[1] + 60):
                         chosen_source, lines, live_truncated = "live", live_lines, live_trunc
                         anchor_source_reason = "live_range"
@@ -549,10 +550,10 @@ def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable
                 covering: list[tuple[int, float, dict[str, Any]]] = []
                 nearby_snaps: list[tuple[float, dict[str, Any]]] = []
                 for cand in candidates:
-                    saved = store.get_snapshot(core_id, node_id, cand["snapshot_id"])
+                    saved = await asyncio.to_thread(store.get_snapshot, core_id, node_id, cand["snapshot_id"])
                     if not saved:
                         continue
-                    span = summarize_lines_time_range(saved["lines"])
+                    span = await asyncio.to_thread(summarize_lines_time_range, saved["lines"])
                     if span is None:
                         continue
                     if span[0] - 15 <= target_epoch <= span[1] + 60:
@@ -583,7 +584,7 @@ def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable
                         if live_source == "live" and live_lines:
                             chosen_source, lines, live_truncated = "live", live_lines, live_trunc
                         elif snapshots:
-                            saved = store.get_snapshot(core_id, node_id, snapshots[0]["snapshot_id"])
+                            saved = await asyncio.to_thread(store.get_snapshot, core_id, node_id, snapshots[0]["snapshot_id"])
                             if saved:
                                 chosen_source, snapshot, lines = "snapshot", saved["meta"], saved["lines"]
                                 live_truncated = False
@@ -591,7 +592,7 @@ def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable
         else:
             chosen_source, lines, live_truncated = await fetch_live()
             if source == "auto" and (chosen_source == "none" or not lines) and snapshots:
-                saved = store.get_snapshot(core_id, node_id, snapshots[0]["snapshot_id"])
+                saved = await asyncio.to_thread(store.get_snapshot, core_id, node_id, snapshots[0]["snapshot_id"])
                 if saved:
                     chosen_source, snapshot, lines = "snapshot", saved["meta"], saved["lines"]
                     live_truncated = False
@@ -601,7 +602,8 @@ def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable
             snapshots = [*snapshots, snapshot]
 
         try:
-            queried = query_trace_page(
+            queried = await asyncio.to_thread(
+                query_trace_page,
                 lines,
                 task=task,
                 kind=kind,
@@ -658,10 +660,12 @@ def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable
         if not any(item.id == core_id for item in current.config.cores):
             raise HTTPException(404, "找不到 Core")
         store = trace_store()
-        items = store.list_snapshots(core_id=core_id, node_id=node_id, category=category, reason=reason,
-            since=datetime.now().astimezone() - timedelta(hours=hours), limit=limit)
+        items = await asyncio.to_thread(
+            store.list_snapshots, core_id=core_id, node_id=node_id, category=category, reason=reason,
+            since=datetime.now().astimezone() - timedelta(hours=hours), limit=limit,
+        )
         return {"core_id": core_id, "items": [{key: value for key, value in item.items() if key != "filename"} for item in items],
-                "storage": store.storage_summary(current.config.console)}
+                "storage": await asyncio.to_thread(store.storage_summary, current.config.console)}
 
     @router.get("/artifacts")
     async def list_artifacts() -> dict:

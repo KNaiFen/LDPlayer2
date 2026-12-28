@@ -157,16 +157,31 @@ def resolve_egress_health_state(
     return state, state == "unknown" and egress.get("sample_stale") is True
 
 
+def _gateway_applied(core, state, status, stale, expected_version) -> bool:
+    seen_at = status.get("last_seen_at")
+    return (
+        core.enabled and state == "running" and not stale and not status.get("restart_required")
+        and not gateway_has_error(state, status) and status.get("active_config_version") == expected_version
+        and isinstance(seen_at, str) and (datetime.now() - datetime.fromisoformat(seen_at)).total_seconds() <= 15
+    )
+
+
 def build_node_proxy_info(
     config: AppConfig, registry: RemoteCoreRegistry, core_id: str, node_id: int,
     verified: dict | None = None, expected_version: str | None = None,
     egress_statuses: dict[str, dict] | None = None, names: dict[str, str] | None = None,
+    gateway: tuple[str, dict, bool, bool] | None = None,
 ) -> dict | None:
     core = config.proxy.cores.get(core_id)
     if core is None or (port := core.node_ports.get(str(node_id))) is None:
         return None
 
-    state, status, stale = live_proxy_status(core_id, registry)
+    if gateway is None:
+        state, status, stale = live_proxy_status(core_id, registry)
+        expected_version = expected_version or gateway_config_version(build_core_gateway_payload(config, core_id, "pending"))
+        applied = _gateway_applied(core, state, status, stale, expected_version)
+    else:
+        state, status, stale, applied = gateway
     route = _object(_object(status.get("port_routes")).get(str(port))) if core.enabled and state == "running" else {}
     ids = {
         key: value if isinstance(value := route.get(key), str) and _ROUTE_ID.fullmatch(value) else None
@@ -186,13 +201,6 @@ def build_node_proxy_info(
     names = names if names is not None else bound_egress_names(config, core)
     pinned_id = core.slot_overrides.get(str(port))
     pinned = next((slot for slot in core.slots if slot.slot_id == pinned_id), None)
-    expected_version = expected_version or gateway_config_version(build_core_gateway_payload(config, core_id, "pending"))
-    seen_at = status.get("last_seen_at")
-    applied = (
-        core.enabled and state == "running" and not stale and not status.get("restart_required")
-        and not gateway_has_error(state, status) and status.get("active_config_version") == expected_version
-        and isinstance(seen_at, str) and (datetime.now() - datetime.fromisoformat(seen_at)).total_seconds() <= 15
-    )
     from .proxy_binding import node_binding_state
 
     if not core.enabled:
@@ -230,18 +238,18 @@ def build_node_proxy_info(
 def attach_nodes_proxy_info(
     nodes: list[dict], config: AppConfig, registry: RemoteCoreRegistry, verified: dict | None = None,
 ) -> list[dict]:
-    versions = {
-        core_id: gateway_config_version(build_core_gateway_payload(config, core_id, "pending"))
-        for core_id, core in config.proxy.cores.items() if core.node_ports
-    }
     cached = {}
     for core_id, core in config.proxy.cores.items():
-        status, _online, _support, _stale = _status(core_id, registry)
-        cached[core_id] = (proxy_egress_statuses(status), bound_egress_names(config, core))
+        if not core.node_ports:
+            continue
+        version = gateway_config_version(build_core_gateway_payload(config, core_id, "pending"))
+        state, status, stale = live_proxy_status(core_id, registry)
+        applied = _gateway_applied(core, state, status, stale, version)
+        cached[core_id] = dict(egress_statuses=proxy_egress_statuses(status), names=bound_egress_names(config, core),
+                               gateway=(state, status, stale, applied))
     return [
         {**node, "proxy": build_node_proxy_info(
-            config, registry, node["core_id"], node["node_id"], verified, versions.get(node["core_id"]),
-            *cached.get(node["core_id"], ({}, {})),
+            config, registry, node["core_id"], node["node_id"], verified, **cached.get(node["core_id"], {}),
         )}
         for node in nodes
     ]

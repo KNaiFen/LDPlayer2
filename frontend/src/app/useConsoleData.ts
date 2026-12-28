@@ -105,7 +105,7 @@ export function useConsoleData(page: Page, options: UseConsoleDataOptions = {}) 
       results = await Promise.allSettled([
         fetchSchedulerPreview(signal),
         fetchPreviewHealth(signal),
-        fetchDashboardEvents({ limit: 20 }, signal),
+        fetchDashboardEvents({ limit: 20, excludeRoutinePreview: true }, signal),
         fetchRuntimeMetrics(runtimeMetricsRequestParams(range), runtimeController.signal),
       ]);
     } finally {

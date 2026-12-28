@@ -463,7 +463,8 @@ class Batch2BackendOperationTests(unittest.IsolatedAsyncioTestCase):
             async def __aexit__(self, *_args):
                 return None
 
-        registry = SimpleNamespace(record_preview_skip=Mock())
+        registry = SimpleNamespace(record_preview_skip=Mock(), connections={"default": object()},
+                                   is_current_connection=Mock(return_value=True))
         capture = AsyncMock(return_value={"ok": True})
         with (patch.object(api, "task_center", center),
               patch.object(api, "core_registry", registry),
@@ -472,9 +473,9 @@ class Batch2BackendOperationTests(unittest.IsolatedAsyncioTestCase):
               patch.object(api, "_live_session_is_active", return_value=False),
               patch("backend.api.asyncio.Semaphore", return_value=Semaphore())):
             request = asyncio.create_task(api._request_preview_round_for_core(
-                "default", [node], quality=70, compression_mode="core", spacing=0,
+                "default", [api.PreviewContext.snapshot(node)], quality=70, compression_mode="core", spacing=0,
             ))
-            await acquired.wait()
+            await asyncio.wait_for(acquired.wait(), 2)
             node.last_reboot_time = datetime.now()
             release.set()
             result = await request

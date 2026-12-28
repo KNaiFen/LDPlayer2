@@ -247,11 +247,29 @@ export function formatNodeCardRibbonText(activeNode: boolean, attentionLevel: No
   return "未启动";
 }
 
+export async function decodeCurrentPreview(url: string, isCurrent: () => boolean, commit: () => void) {
+  let committed = false;
+  try {
+    if (!isCurrent()) return;
+    const image = new Image();
+    image.src = url;
+    await image.decode();
+    if (!isCurrent()) return;
+    commit();
+    committed = true;
+  } finally {
+    if (!committed) URL.revokeObjectURL(url);
+  }
+}
+
+
 export function isCurrentRunPreviewAvailable(
   node: Pick<NodeInfo, "state" | "current_run_started_at">,
-  previewHealth: Pick<NodePreviewHealth, "latest_file_mtime" | "current_run_started_at" | "is_current_run_preview"> | null | undefined,
+  previewHealth: Pick<NodePreviewHealth, "running" | "state" | "latest_file_mtime" | "current_run_started_at" | "is_current_run_preview"> | null | undefined,
 ): boolean {
   if (!isActiveNode(node)) return true;
+  if (previewHealth?.running === false || previewHealth?.state === "not_running") return false;
+  if (node.current_run_started_at && node.current_run_started_at !== previewHealth?.current_run_started_at) return false;
   if (typeof previewHealth?.is_current_run_preview === "boolean") {
     return previewHealth.is_current_run_preview;
   }

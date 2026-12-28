@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 import tempfile
 import threading
@@ -13,7 +14,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from backend import api
-from ldplayer2_core.remote_commands import RemoteCoreRegistry
+from ldplayer2_core.remote_commands import PreviewHistoryStore, RemoteCoreRegistry
 from tests.helpers import auth_headers, preview_jpeg
 
 
@@ -30,6 +31,40 @@ def reset_event_store_health_if_present() -> None:
 
 
 class PreviewPersistenceIsolationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cold_preview_revalidates_before_equal_timestamp_return(self):
+        registry = RemoteCoreRegistry(api.config)
+        now = datetime.now()
+        loop_thread = threading.get_ident()
+        stale = threading.Event()
+
+        def lookup(*args):
+            self.assertNotEqual(threading.get_ident(), loop_thread)
+            stale.set()
+            return {"captured_at": now.isoformat()}
+
+        def validate():
+            if stale.is_set():
+                raise HTTPException(410, "expired")
+
+        with patch.object(registry.preview_history_store, "latest", side_effect=lookup):
+            with self.assertRaises(HTTPException) as caught:
+                await registry.save_preview("default", 1, b"", captured_at=now, validate_upload=validate)
+        self.assertEqual(caught.exception.status_code, 410)
+
+    async def test_latest_many_one_closed_connection_and_tie_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PreviewHistoryStore(Path(tmp) / "preview.sqlite3")
+            now = datetime.now()
+            for image_id in ("b", "a"):
+                store.upsert(core_id="default", node_id=1, image_id=image_id, captured_at=now, size=1,
+                             event_preview=False, filename=image_id, thumbnail_filename="thumb")
+            with patch.object(store._sqlite, "_connect_once", wraps=store._sqlite._connect_once) as connect:
+                rows = await asyncio.to_thread(store.latest_many, [("default", 1), ("default", 2)])
+                self.assertEqual(connect.call_count, 1)
+            self.assertEqual(rows["default:1"]["id"], "b")
+            self.assertIsNone(rows["default:2"])
+            store.db_path.unlink()
+
     async def test_save_preview_offloads_file_and_thumbnail_work_to_thread(self) -> None:
         registry = RemoteCoreRegistry(api.config)
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -388,6 +423,33 @@ class ReadSnapshotCacheTests(unittest.TestCase):
 
 
 class AsyncReadSnapshotCacheTests(unittest.IsolatedAsyncioTestCase):
+    async def test_daily_singleflight_and_response_mutations_are_isolated(self):
+        node = dict(core_id="default", node_id=1, daily_metrics={"reboot_count": 2}, attention_reasons=["a"],
+                    run_active_task_results={"a": {"done": False}})
+        with (
+            patch.object(api, "read_snapshot_cache", api.ReadSnapshotCache(60)),
+            patch.object(api.task_center.metrics, "get_daily", return_value={}) as daily,
+            patch.object(api.task_center, "get_dashboard_status", return_value={"nodes": [node], "summary": {"x": 1}}) as build,
+            patch.object(api.task_center, "list_nodes", return_value=[node, {**node, "config_tombstone": True}]),
+        ):
+            first, second = await asyncio.gather(api.dashboard_status(), api.list_nodes())
+            self.assertEqual((len(first["nodes"]), len(second["nodes"])), (1, 2))
+            first["summary"]["x"] = 0
+            for result in (first, second):
+                card = result["nodes"][0]
+                card["daily_metrics"]["reboot_count"] = 9
+                card["attention_reasons"].clear()
+                card["run_active_task_results"]["a"]["done"] = True
+            updated = await api.dashboard_status()
+            self.assertEqual(updated["summary"]["x"], 1)
+            for result in (updated, await api.list_nodes()):
+                card = result["nodes"][0]
+                self.assertEqual(card["daily_metrics"]["reboot_count"], 2)
+                self.assertEqual(card["attention_reasons"], ["a"])
+                self.assertFalse(card["run_active_task_results"]["a"]["done"])
+            daily.assert_called_once()
+            build.assert_called_once()
+
     async def test_read_crossing_invalidation_cannot_replace_new_snapshot(self) -> None:
         loop = asyncio.get_running_loop()
         loop_thread = threading.get_ident()

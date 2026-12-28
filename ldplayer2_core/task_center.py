@@ -109,6 +109,8 @@ class PreparedTaskCenterConfigUpdate:
 TaskCenterEventRecorder = Callable[..., None]
 RUNNING_LIST_SYNC_GRACE_SECONDS = 120
 DEFAULT_SCREENSHOT_INSPECT_CONCURRENCY = 3
+BLIND_EMPTY_MIN_SAMPLES = 4
+BLIND_EXIT_MARGIN_SECONDS = 120
 MAX_INSPECT_NODES_PER_ROUND_PER_CORE = 12
 DRAIN_SYNC_GRACE_SECONDS = 10
 RELAUNCH_BACKOFF_SECONDS = (15, 30, 60)
@@ -238,6 +240,8 @@ class TaskCenter:
         self._config_guard_backoff_until: dict[str, datetime] = {}
         self._screenshot_retry_after: dict[str, datetime] = {}
         self._timeout_quit_retry_after: dict[str, datetime] = {}
+        self._blind_recovery_locks: dict[str, tuple[EmulatorNode, datetime | None]] = {}
+        self._inspection_connections: dict[str, object | None] = {}
         self._screenshot_retry_connections: dict[str, object] = {}
         self.last_replan_reason: str | None = None
         self.last_replan_time: datetime | None = None
@@ -1366,6 +1370,43 @@ class TaskCenter:
                 ).warning("scheduled node status check failed")
                 continue
 
+    def _blind_recovery_locked(self, core_id: str) -> bool:
+        trial = self._blind_recovery_locks.get(core_id)
+        if trial is None:
+            return False
+        target, _ = trial
+        return self.nodes.get(target.key) is target and target.status and target.blind_recovery_attempted
+
+    def _blind_recovery_ready(self, node: EmulatorNode, now: datetime, running: set[int]) -> bool:
+        interval = self.runtime.screenshot_interval_seconds
+        recent = max(180, 2 * interval)
+        last = node.last_inspection_attempt_at
+        if (not node.inspection_unavailable() or node.blind_empty_streak < BLIND_EMPTY_MIN_SAMPLES
+                or node.blind_empty_since is None or node.run_source != "scheduler"
+                or node.death_time is None or (node.death_time - now).total_seconds() <= BLIND_EXIT_MARGIN_SECONDS
+                or last is None or (last - node.blind_empty_since).total_seconds() < max(300, 3 * interval)
+                or not 0 <= (now - last).total_seconds() <= recent
+                or node.need_reboot or node.need_click is not None or node.need_quit_detected_at is not None
+                or node.key in self._pending_window_exit_stops or node.key in self.node_tombstones
+                or self._maintenance_awaiting_node_exit(node) or self.admission.snapshot()["drain"]
+                or self.admission.host_is_draining(node.core_id) or self.admission.is_intercepted(node.key)
+                or node.core_id in self.admission.unavailable_cores() or self.admission.confirm_sampled_idle(node.key)):
+            return False
+        connection = self._inspection_connections.get(node.key)
+        if connection is None or self._admission_connections().get(node.core_id) is not connection:
+            return False
+        peers = [other for other in self.nodes.values() if other.core_id == node.core_id
+                 and other.node_id in running and other.status and other.run_require_success
+                 and not other.need_quit and other.key not in self.node_tombstones
+                 and other.key not in self._pending_window_exit_stops and not self.is_maintenance_target(other.key)
+                 and not self._boot_relogin_guarded(other)]
+        return (sum(other.inspection_unavailable() for other in peers) * 10 < 3 * len(peers)
+                and any(other is not node and not other.inspection_failures
+                        and self._inspection_connections.get(other.key) is connection
+                        and other.last_valid_inspection_at is not None
+                        and 0 <= (now - other.last_valid_inspection_at).total_seconds() <= recent
+                        for other in peers))
+
     async def _evaluate_node_status(
         self,
         node: EmulatorNode,
@@ -1462,6 +1503,15 @@ class TaskCenter:
                 )
         elif running_by_core is not None and node.core_id in running_by_core:
             running_indexes = running_by_core[node.core_id]
+            if (node.node_id in running_indexes and node.inspection_unavailable()
+                    and not node.blind_recovery_attempted and not self._blind_recovery_locked(node.core_id)
+                    and not any(key.startswith(node.core_id + ":") for key in mass_drop_nodes or ())
+                    and self._blind_recovery_ready(node, sampled_at, running_indexes)):
+                await self._execute_or_fuse_auto_reboot(
+                    node, expected_state_version, source="detection", reason="inspection_blind_recovery",
+                    target_window=progress_window, blind_running=running_indexes,
+                )
+                return
             if node.node_id not in running_indexes:
                 self._running_list_stop_grace_until.pop(node.key, None)
             if node.status and node.node_id not in running_indexes:
@@ -1745,13 +1795,13 @@ class TaskCenter:
         self._screenshot_retry_connections.pop(key, None)
 
     def _screenshot_due_at(self, node: EmulatorNode) -> datetime | None:
-        if (not node.status or node.last_screen_time is None or node.run_require_success is False
-                or node.need_quit or node.need_reboot or node.key in self.node_tombstones
+        due = node.inspection_due_at(self.runtime.screenshot_interval_seconds)
+        if (due is None or node.key in self.node_tombstones
                 or node.key in self._pending_window_exit_stops or self.is_maintenance_target(node.key)
                 or not self._core_available(node.core_id) or self._boot_relogin_guarded(node)):
             return None
         return max(
-            node.last_screen_time + timedelta(seconds=self.runtime.screenshot_interval_seconds),
+            due,
             self._screenshot_retry_after.get(node.key, datetime.min),
         )
 
@@ -1852,7 +1902,7 @@ class TaskCenter:
         by_core: dict[str, list[EmulatorNode]] = {}
         for node in sorted(
             (self.nodes[key] for key in self.indexes if self._should_request_status_screenshot(self.nodes[key])),
-            key=lambda node: node.last_screen_time,
+            key=self._screenshot_due_at,
         ):
             batch = by_core.setdefault(node.core_id, [])
             if len(batch) < MAX_INSPECT_NODES_PER_ROUND_PER_CORE:
@@ -1876,7 +1926,7 @@ class TaskCenter:
                 self._advance_worker("inspecting screenshots")
                 actor = self._actor_for(node.key)
                 connection = connections.get(node.core_id)
-                previous_screen_time = node.last_screen_time
+                previous_attempt = node.last_inspection_attempt_at
                 logger = log.bind(subsystem="task_center", core_id=node.core_id, node_id=node.node_id)
                 try:
                     result = await actor.ask(
@@ -1890,8 +1940,9 @@ class TaskCenter:
                         self._clear_screenshot_retry(node.key)
                         return
                     logger.warning("scheduled screenshot inspection failed: actor did not accept request")
-                if (self.nodes.get(node.key) is node and node.last_screen_time == previous_screen_time and node.status
+                if (self.nodes.get(node.key) is node and node.last_inspection_attempt_at == previous_attempt and node.status
                         and connection is connections.get(node.core_id)):
+                    node.blind_empty_since, node.blind_empty_streak = None, 0
                     self._screenshot_retry_after[node.key] = datetime.now() + timedelta(
                         seconds=min(30, self.runtime.loop_interval_seconds),
                     )
@@ -1908,8 +1959,6 @@ class TaskCenter:
         moved = await self.commands.move_shared_screenshot_to_temp(screenshot_name, core_id=node.core_id)
         if moved:
             node.screenshot_now = screenshot_name
-            node.last_screen_time = datetime.now()
-            self._clear_screenshot_retry(node.key)
             self.metrics.record_screenshot(node.key, screenshot_name)
             self._save_runtime_snapshot()
         return moved
@@ -1919,40 +1968,129 @@ class TaskCenter:
     ) -> bool:
         if self._boot_relogin_guarded(node):
             return False
-        previous_screenshot_name = node.screenshot_before
-        node.screenshot_now = screenshot_name
+        current = self._manual_launch_guard(node)
+        run = node.start_times, node.last_reboot_time
+        connection = self._admission_connections().get(node.core_id)
+        anchor = node.last_valid_inspection_at or node.last_screen_time or node.current_run_started_at()
+        stale = node.inspection_failures >= 3 or (anchor is not None and
+            (datetime.now() - anchor).total_seconds() > max(120, 2 * self.runtime.screenshot_interval_seconds))
+        # 旧 Core 无前帧时不返回尺寸；带回候选帧取证，陈旧比对仍只用于重建基线。
+        legacy_probe = self._inspection_connections.get(node.key, connection) is None
+        previous_screenshot_name = None if stale and not legacy_probe else node.screenshot_before
         warning_before = node.screenshot_warn
         actions_before = (node.need_quit, node.need_reboot, node.need_click)
         result = await self.commands.screenshot_inspect(
             node.index,
-            node.screenshot_now,
+            screenshot_name,
             previous_screenshot_name=previous_screenshot_name,
             detection=screenshot_detection_to_raw(self.screenshot_detection),
             hash_list=self.hash_list,
             click_targets={key: list(value) for key, value in self.click_targets.items()},
             min_screenshot_bytes=self.runtime.min_screenshot_bytes,
             core_id=node.core_id,
+            **({"collect_evidence_on_invalid": True} if node.inspection_failures == 2 else {}),
         )
-        if self._boot_relogin_guarded(node):
+        if (not current() or not node.status or run != (node.start_times, node.last_reboot_time)
+                or self._boot_relogin_guarded(node) or self.is_maintenance_target(node.key)
+                or connection is None or connection is not self._admission_connections().get(node.core_id)):
             return False
         moved = bool(result.get("moved_to_host") or result.get("moved"))
-        if moved:
-            self.metrics.record_screenshot(node.key, node.screenshot_now)
-
         inspection = self._normalize_inspection_result(result, moved, previous_screenshot_name)
-        actions = [action for action in result.get("actions", []) if isinstance(action, dict)]
+        skipped = inspection["skipped_reason"]
+        details = inspection["details"]
+        if skipped == "node_state_changed" or details.get("reason_code") in {
+            "node_not_running", "capture_expired", "capture_cancelled",
+        }:
+            return False
+        now = node.last_inspection_attempt_at = datetime.now()
+        self._clear_screenshot_retry(node.key)
+        previous_connection = self._inspection_connections.get(node.key)
+        frame_valid = result.get("frame_valid")
+        if type(frame_valid) is bool:
+            self._inspection_connections[node.key] = connection
+            valid = moved and frame_valid and skipped not in {"invalid_screenshot", "not_moved"}
+        else:
+            self._inspection_connections.pop(node.key, None)
+            size = details.get("now_size")
+            exists = moved and details.get("now_exists") is not False and skipped != "not_moved"
+            if exists and skipped == "missing_previous_screenshot" and size is None:
+                self._inspection_connections[node.key] = None
+                node.blind_empty_since, node.blind_empty_streak = None, 0
+                if node.screenshot_before is None:
+                    node.screenshot_before = screenshot_name
+                self._record_detection_event(node=node, screenshot_name=screenshot_name,
+                                             previous_screenshot_name=previous_screenshot_name, result="skipped",
+                                             inspection=inspection, warning_before=warning_before)
+                if not defer_snapshot:
+                    self._save_runtime_snapshot()
+                return moved
+            minimum = 0 if details.get("capture_mode") in {"raw", "host_shm"} else self.runtime.min_screenshot_bytes
+            valid = exists and (size > minimum if size is not None else not skipped and inspection["status"] in {
+                "no_match", "matched", "ignore", "warn", "click", "quit_success", "reboot",
+            })
+        details["frame_valid"] = valid
+        if not valid:
+            inspection.update(status="skipped", skipped_reason="invalid_screenshot" if moved else "not_moved",
+                              actions=[], matches=[], matched_rule_id=None, matched_action=None)
+            details["actions_count"] = 0
+            capture = details.get("capture_details") or {}
+            host_bytes = capture.get("png_host_bytes")
+            empty = (result.get("frame_valid") is False and moved and capture.get("png_guest_bytes") in (None, 0)
+                     and (host_bytes == 0 or (host_bytes is None and details.get("now_size") == 0 and (
+                         capture.get("final_reason") == "png_empty" or details.get("reason_code") == "invalid_frame"
+                     ))))
+            if not empty or previous_connection is not connection:
+                node.blind_empty_since, node.blind_empty_streak = None, 0
+            if empty:
+                node.blind_empty_since = node.blind_empty_since or now
+                node.blind_empty_streak += 1
+            first_blind = node.inspection_failures == 2
+            node.inspection_failures = min(3, node.inspection_failures + 1)
+            details["inspection_failures"] = node.inspection_failures
+            if first_blind:
+                self._emit_node_operational_event(
+                    node, action="inspection_unavailable", severity="warning", message="画面采集失效，卡死检测不可用",
+                    payload={**details, "host_memory": self.admission.memory_pressure_cores().get(node.core_id)},
+                )
+            self._record_detection_event(node=node, screenshot_name=screenshot_name,
+                                         previous_screenshot_name=previous_screenshot_name, result="skipped",
+                                         inspection=inspection, warning_before=warning_before)
+            if first_blind or not defer_snapshot:
+                self._save_runtime_snapshot()
+            return moved
+
+        recovered = node.inspection_failures >= 3
+        node.inspection_failures = node.blind_empty_streak = 0
+        node.blind_empty_since = None
+        node.last_valid_inspection_at = now
+        node.screenshot_now = screenshot_name
+        self.metrics.record_screenshot(node.key, screenshot_name)
+        if recovered:
+            self._emit_node_operational_event(node, action="inspection_recovered", message="画面采集恢复，卡死检测可用")
+        trial = self._blind_recovery_locks.get(node.core_id)
+        if trial and trial[0] is node and node.last_reboot_time != trial[1]:
+            self._blind_recovery_locks.pop(node.core_id)
+        baseline_only = stale or previous_screenshot_name is None or skipped in {
+            "baseline_unavailable", "missing_previous_screenshot", "invalid_screenshot",
+        }
+        if stale:
+            node.screenshot_warn = 0
+        if baseline_only:
+            inspection.update(status="skipped", actions=[], matches=[], matched_rule_id=None, matched_action=None,
+                              skipped_reason=skipped or "missing_previous_screenshot")
+            details["actions_count"] = 0
+        actions = [] if baseline_only else [action for action in result.get("actions", []) if isinstance(action, dict)]
         warning_action_seen = False
         executable_action_seen = False
-        if previous_screenshot_name is not None and node.screenshot_now is not None:
+        if not baseline_only:
             if node.screenshot_warn is None:
                 node.screenshot_warn = 0
-            if moved:
-                for action in actions:
-                    if action.get("type") == "warn":
-                        warning_action_seen = True
-                    else:
-                        executable_action_seen = True
-                    self._apply_detection_result(node, action)
+            for action in actions:
+                if action.get("type") == "warn":
+                    warning_action_seen = True
+                else:
+                    executable_action_seen = True
+                self._apply_detection_result(node, action)
             if node.screenshot_warn >= 1:
                 node.screenshot_warn -= 1
 
@@ -1962,7 +2100,7 @@ class TaskCenter:
             warning_action_seen=warning_action_seen,
             executable_action_seen=executable_action_seen,
         )
-        if node.screenshot_warn is not None and node.screenshot_warn >= 2:
+        if not baseline_only and node.screenshot_warn is not None and node.screenshot_warn >= 2:
             node.screenshot_warn = 0
             node.need_reboot = True
             detection_result = "threshold_reboot"
@@ -1973,9 +2111,9 @@ class TaskCenter:
                 node.detection_reboot_trigger = (reason, inspection.get("matched_rule_id"))
         if moved and node.need_reboot is not True:
             node.screenshot_before = node.screenshot_now
-        node.last_screen_time = datetime.now()
+        node.last_screen_time = now
         self._clear_screenshot_retry(node.key)
-        if (defer_snapshot and (node.screenshot_warn != warning_before
+        if (defer_snapshot and (recovered or node.screenshot_warn != warning_before
                 or (node.need_quit, node.need_reboot, node.need_click) != actions_before)):
             self._save_runtime_snapshot()
         if publish_event:
@@ -2056,6 +2194,8 @@ class TaskCenter:
         if inspection["status"] == "skipped" and not inspection.get("skipped_reason"):
             inspection["skipped_reason"] = "not_moved" if not moved else "missing_previous_screenshot"
         details = inspection.get("details")
+        if isinstance(details, dict):
+            details = dict(details)
         if not isinstance(details, dict):
             details = {"raw_details": details}
         details.update(
@@ -2576,6 +2716,8 @@ class TaskCenter:
         self._pending_window_exit_stops.clear()
         self._screenshot_retry_after.clear()
         self._boot_relogin_guard.clear()
+        self._blind_recovery_locks.clear()
+        self._inspection_connections.clear()
         self._screenshot_retry_connections.clear()
         self._timeout_quit_retry_after.clear()
         self._window_metric_recovery_blocked.clear()
@@ -2613,6 +2755,9 @@ class TaskCenter:
         parsed.setdefault("run_occurrence_date", None)
         parsed.setdefault("relaunch_count", 0)
         parsed.setdefault("accumulated_run_seconds", 0.0)
+        parsed.setdefault("inspection_failures", 0)
+        parsed.setdefault("blind_empty_streak", 0)
+        parsed.setdefault("blind_recovery_attempted", False)
         parsed.setdefault("core_auto_reboot_count", 0)
         parsed.setdefault("core_auto_reboot_run_identity", None)
         parsed.setdefault("core_auto_reboot_last_at", None)
@@ -2622,6 +2767,7 @@ class TaskCenter:
         parsed.pop("config_tombstone", None)
         parsed.pop("config_tombstone_requires_quit", None)
         for key in (
+            "last_inspection_attempt_at", "last_valid_inspection_at", "blind_empty_since",
             "death_time", "last_screen_time", "last_end_time", "last_reboot_time",
             "run_action_epoch_started_at", "need_quit_detected_at",
             "relaunch_backoff_until", "initial_death_time", "core_auto_reboot_last_at",
@@ -3703,6 +3849,9 @@ class TaskCenter:
 
     def _confirm_node_quit(self, node: EmulatorNode, settle_progress: Callable[[], None] | None = None,
                            *, sampled_idle: bool = False) -> None:
+        if self._blind_recovery_locks.get(node.core_id, (None,))[0] is node:
+            self._blind_recovery_locks.pop(node.core_id)
+        self._inspection_connections.pop(node.key, None)
         self._mark_running_list_stop_grace(node)
         if settle_progress is not None:
             settle_progress()
@@ -3868,17 +4017,21 @@ class TaskCenter:
         self, node: EmulatorNode, expected_state_version: int, *, source: str, reason: str, detail: str = "",
         rule_id: str | None = None, target_window: ActiveWindow | None = None,
         max_auto_reboots_per_run: int | None = None, cooldown_seconds: float = 30.0,
-        retrying: bool = False,
+        retrying: bool = False, blind_running: set[int] | None = None,
     ) -> bool:
         key = node.key
         actor = self._actor_for(key)
         generation, start_times = self._lifecycle_generation, node.start_times
         initial_last_reboot_time = node.last_reboot_time
+        blind = reason == "inspection_blind_recovery"
+        blind_connection = self._admission_connections().get(node.core_id) if blind else None
         transition_states = {NodeState.STOPPING, NodeState.REBOOTING, NodeState.STARTING}
 
         def can_dispatch() -> bool:
             return (
-                (source != "core" or (self._lifecycle_generation == generation
+                (not blind or (self._admission_connections().get(node.core_id) is blind_connection
+                               and blind_running is not None and self._blind_recovery_ready(node, datetime.now(), blind_running)))
+                and ((source != "core" and not blind) or (self._lifecycle_generation == generation
                                       and self.lifecycle_state == "running" and not self.stop_requested
                                       and node.last_reboot_time == initial_last_reboot_time
                                       and not self._should_stop_for_policy(
@@ -3897,6 +4050,8 @@ class TaskCenter:
         async with decision_lock:
             if (actor.state_version != expected_state_version or not can_dispatch() or self._config_guard_in_backoff(key)
                     or (source == "core" and key in self._core_auto_reboot_retries and not retrying)):
+                return False
+            if blind and (node.blind_recovery_attempted or self._blind_recovery_locked(node.core_id)):
                 return False
             if actor.state in transition_states:
                 return False
@@ -3999,6 +4154,9 @@ class TaskCenter:
             prev_fused = node.core_auto_reboot_fused
             node.core_auto_reboot_run_identity = run_identity
             node.core_auto_reboot_count = prev_count + 1
+            if blind:
+                node.blind_recovery_attempted = True
+                self._blind_recovery_locks[node.core_id] = (node, initial_last_reboot_time)
             if source == "core":
                 node.core_auto_reboot_last_at = now
             node.core_auto_reboot_fused = False
@@ -4020,6 +4178,9 @@ class TaskCenter:
                 node.core_auto_reboot_run_identity = prev_run
                 node.core_auto_reboot_count = original_count
                 node.core_auto_reboot_fused = prev_fused
+                if blind:
+                    node.blind_recovery_attempted = False
+                    self._blind_recovery_locks.pop(node.core_id, None)
                 if source == "core":
                     node.core_auto_reboot_last_at = prev_at
                 self._save_runtime_snapshot()
@@ -4579,6 +4740,8 @@ class TaskCenter:
             realtime.append((95, f"自动重启熔断退避至 {until:%H:%M:%S}"))
         elif node.core_auto_reboot_fused:
             realtime.append((95, "自动重启已熔断"))
+        if node.inspection_unavailable():
+            realtime.append((70, "画面采集失效，卡死检测不可用"))
         if (warning := node.screenshot_warn or 0) > 0:
             realtime.append((85 if warning >= 2 else 45, f"卡死警告分 {warning}"))
         if node.status and node.death_time:

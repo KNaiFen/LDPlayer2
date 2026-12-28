@@ -8,6 +8,7 @@ from pathlib import Path
 import struct
 import tempfile
 from threading import Event
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -51,6 +52,249 @@ class TaskCenterInspectionTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await asyncio.gather(*(actor.stop() for actor in self.center.actors.values()))
         flush_sqlite_background_writes()
+
+    async def test_invalid_inspection_is_inert_until_valid_rebaseline(self):
+        node, center = self.node, self.center
+        node.screenshot_before = node.screenshot_now = "valid"
+        node.screenshot_warn = 1
+        node.need_click = (4, 2)
+        node.last_valid_inspection_at = node.last_screen_time = datetime.now()
+        center._emit_node_operational_event = Mock()
+        center._publish_detection_preview = AsyncMock()
+        invalid = {"frame_valid": False, "moved_to_host": True, "actions": [{"type": "reboot"}],
+                   "inspection": {"status": "matched", "matches": [{"type": "warn"}],
+                                  "details": {"reason_code": "invalid_frame", "now_size": 0,
+                                              "capture_details": {"png_guest_bytes": 0, "png_host_bytes": 0},
+                                              "evidence": {"display": "sf=32"}}}}
+        self.commands.screenshot_inspect = AsyncMock(return_value=invalid)
+        for i in range(4):
+            await center._capture_and_inspect_screen(node, f"bad{i}", defer_snapshot=True)
+            self.assertEqual(node.inspection_failures, min(i + 1, 3))
+            self.assertEqual(node.blind_empty_streak, i + 1)
+            self.assertEqual(node.need_click, (4, 2))
+            self.assertEqual((node.screenshot_warn, node.need_reboot, node.need_quit), (1, False, False))
+            self.assertEqual((node.screenshot_before, node.screenshot_now), ("valid", "valid"))
+            self.assertEqual(self.commands.screenshot_inspect.await_args.kwargs.get("collect_evidence_on_invalid"), True if i == 2 else None)
+            interval = 30 if i == 0 else min(120, max(60, center.runtime.screenshot_interval_seconds))
+            due = node.last_inspection_attempt_at + timedelta(seconds=interval)
+            self.assertEqual(center._screenshot_due_at(node), due)
+            self.assertEqual(center.actors[node.key].snapshot()["next_screenshot_at"], due.isoformat())
+        center._save_runtime_snapshot.assert_called_once()
+        center.metrics.record_screenshot.assert_not_called()
+        center._publish_detection_preview.assert_not_awaited()
+        center._emit_node_operational_event.assert_called_once()
+        event = center._emit_node_operational_event.call_args.kwargs
+        self.assertEqual((event["action"], event["severity"]), ("inspection_unavailable", "warning"))
+        self.assertEqual(event["payload"]["evidence"]["display"], "sf=32")
+        self.assertEqual(center.actors[node.key].snapshot()["health"], "warning")
+        self.commands.move_shared_screenshot_to_temp = AsyncMock(return_value=True)
+        valid_before = node.last_valid_inspection_at
+        await center._capture_screen_only(node, "manual")
+        self.assertEqual((node.inspection_failures, center._screenshot_due_at(node), node.last_valid_inspection_at),
+                         (3, due, valid_before))
+        self.commands.screenshot_inspect.return_value = {**invalid, "frame_valid": True, "inspection": {"status": "no_match"}}
+        await center._capture_and_inspect_screen(node, "new")
+        self.assertIsNone(self.commands.screenshot_inspect.await_args.kwargs["previous_screenshot_name"])
+        self.assertEqual((node.screenshot_warn, node.screenshot_before, node.inspection_failures, node.blind_empty_streak),
+                         (0, "new", 0, 0))
+        self.assertFalse(node.need_reboot)
+        self.assertEqual([c.kwargs["action"] for c in center._emit_node_operational_event.call_args_list],
+                         ["inspection_unavailable", "inspection_recovered"])
+
+    async def test_legacy_empty_png_survives_stale_reprobe_without_false_recovery(self):
+        center, node = self.center, self.node
+        node.last_screen_time = self.now
+        node.screenshot_warn = 1
+        center._emit_node_operational_event = Mock()
+
+        def legacy(*args, previous_screenshot_name, **kwargs):
+            if previous_screenshot_name is None:
+                return {"moved_to_host": True, "inspection": {
+                    "status": "skipped", "skipped_reason": "missing_previous_screenshot",
+                }}
+            return {"moved_to_host": True, "inspection": {
+                "status": "skipped", "skipped_reason": "invalid_screenshot", "details": {"now_size": 0},
+            }}
+
+        self.commands.screenshot_inspect = AsyncMock(side_effect=legacy)
+        for seconds, failures in ((0, 0), (60, 1), (90, 2), (150, 2), (210, 3), (270, 3)):
+            now = self.now + timedelta(seconds=seconds)
+            with patch("ldplayer2_core.task_center.datetime", frozen_datetime(now)):
+                await center._capture_and_inspect_screen(node, f"shot{seconds}")
+            self.assertEqual(node.last_inspection_attempt_at, now)
+            self.assertEqual((node.inspection_failures, node.screenshot_warn, node.blind_empty_streak), (failures, 1, 0))
+            self.assertEqual(node.screenshot_before, "shot0")
+            self.assertIsNone(node.last_valid_inspection_at)
+        self.assertIsNone(self.commands.screenshot_inspect.await_args_list[3].kwargs["previous_screenshot_name"])
+        center.metrics.record_screenshot.assert_not_called()
+        center._emit_node_operational_event.assert_called_once()
+        self.assertEqual(center._emit_node_operational_event.call_args.kwargs["action"], "inspection_unavailable")
+        self.commands.screenshot_inspect.side_effect = None
+        self.commands.screenshot_inspect.return_value = {
+            "moved_to_host": True, "inspection": {"status": "matched"}, "actions": [{"type": "reboot"}],
+        }
+        await center._capture_and_inspect_screen(node, "healthy")
+        self.assertEqual((node.screenshot_before, node.inspection_failures, node.screenshot_warn), ("healthy", 0, 0))
+        self.assertFalse(node.need_reboot)
+        self.assertEqual(center._emit_node_operational_event.call_args.kwargs["action"], "inspection_recovered")
+
+    async def test_legacy_partial_or_stale_capture_cannot_trigger_blind_trial(self):
+        center, node = self.center, self.node
+        node.screenshot_before = "old"
+        node.last_valid_inspection_at = datetime.now() - timedelta(hours=1)
+        node.screenshot_warn = 2
+        self.commands.screenshot_inspect = AsyncMock()
+        for flags, guest in (({}, 0), ({"frame_valid": False}, 35)):
+            node.blind_empty_streak = 3
+            self.commands.screenshot_inspect.return_value = {
+                **flags, "moved_to_host": True, "inspection": {"status": "skipped", "skipped_reason": "invalid_screenshot",
+                "details": {"now_size": 0, "capture_details": {"png_host_bytes": 0, "png_guest_bytes": guest}}}}
+            await center._capture_and_inspect_screen(node, "bad")
+            self.assertIsNone(self.commands.screenshot_inspect.await_args.kwargs["previous_screenshot_name"])
+            self.assertEqual((node.blind_empty_streak, node.screenshot_warn, node.screenshot_before), (0, 2, "old"))
+        def disconnected(*args, **kwargs):
+            self.commands.registry.connections["default"] = object()
+            return {"moved_to_host": True, "frame_valid": True}
+        self.commands.screenshot_inspect.side_effect = disconnected
+        self.assertFalse(await center._capture_and_inspect_screen(node, "late"))
+        self.assertEqual((node.inspection_failures, node.screenshot_before), (2, "old"))
+
+    async def _prepare_blind_trial(self, count):
+        center, node = self.center, self.node
+        center.lifecycle_state = "running"
+        now = datetime.now()
+        for index in range(1, count + 1):
+            peer = center.nodes[f"default:{index}"]
+            peer.status = peer.run_require_success = True
+            peer.run_source = "scheduler"
+            peer.start_times = (now - timedelta(minutes=20)).timestamp()
+            peer.death_time = now + timedelta(hours=1)
+            peer.last_valid_inspection_at = now - timedelta(seconds=3)
+            peer.last_inspection_attempt_at = now
+            self.commands.running.add(("default", index))
+            center._inspection_connections[peer.key] = self.commands.registry.connections["default"]
+        node.inspection_failures, node.blind_empty_streak = 3, 4
+        node.blind_empty_since = now - timedelta(minutes=10)
+        return await center._running_indexes_by_core()
+
+    async def _evaluate_blind(self, sample, mass_drop_nodes=None):
+        await self.center._evaluate_node_status(
+            self.node, self.windows[0], progress_window=self.windows[0],
+            expected_state_version=self.center.actors[self.node.key].state_version, running_by_core=sample,
+            sampled_at=datetime.now(), mass_drop_nodes=mass_drop_nodes,
+        )
+
+    async def test_isolated_empty_trial_uses_real_reboot_budget_and_unlocks_only_on_valid_frame(self):
+        sample = await self._prepare_blind_trial(10)
+        node, center = self.node, self.center
+        deadline = node.death_time
+        await self._evaluate_blind(sample)
+        self.assertIn(("reboot", "default", 1), self.commands.calls)
+        self.assertEqual(node.death_time, deadline)
+        self.assertTrue(node.blind_recovery_attempted)
+        self.assertEqual((node.core_auto_reboot_count, node.inspection_failures, node.blind_empty_streak), (1, 0, 0))
+        self.assertTrue(center._blind_recovery_locked("default"))
+        self.commands.screenshot_result = {"frame_valid": True, "moved_to_host": True}
+        await center._capture_and_inspect_screen(node, "restored")
+        self.assertFalse(center._blind_recovery_locked("default"))
+        self.assertTrue(node.blind_recovery_attempted)
+        node.inspection_failures, node.blind_empty_streak = 3, 4
+        node.blind_empty_since = datetime.now() - timedelta(hours=1)
+        await self._evaluate_blind(sample)
+        self.assertEqual(self.commands.calls.count(("reboot", "default", 1)), 1)
+
+    async def test_blind_trial_still_blocks_second_node_after_300_seconds_until_exit(self):
+        sample = await self._prepare_blind_trial(10)
+        center, first = self.center, self.node
+        await self._evaluate_blind(sample)
+        self.assertTrue(first.blind_recovery_attempted)
+        first.inspection_failures = 3
+        self.node = second = center.nodes["default:2"]
+        second.inspection_failures, second.blind_empty_streak = 3, 4
+        second.blind_empty_since = datetime.now() - timedelta(seconds=360)
+        center._execute_or_fuse_auto_reboot = AsyncMock()
+        with patch("ldplayer2_core.task_center.time") as clock:
+            clock.monotonic.return_value = time.monotonic() + 301
+            await self._evaluate_blind(sample)
+            center._execute_or_fuse_auto_reboot.assert_not_awaited()
+            first.status = False
+            await self._evaluate_blind(sample)
+        center._execute_or_fuse_auto_reboot.assert_awaited_once()
+        self.assertIs(center._execute_or_fuse_auto_reboot.await_args.args[0], second)
+
+    async def test_blind_trial_requires_fresh_samples_spanning_the_observation_window(self):
+        running = (await self._prepare_blind_trial(10))["default"]
+        now = datetime.now()
+        node = self.node
+        for start, age, ready in ((360, 90, False), (360, 60, True), (600, 181, False), (600, None, False)):
+            with self.subTest(start=start, age=age):
+                node.blind_empty_since = now - timedelta(seconds=start)
+                node.last_inspection_attempt_at = now - timedelta(seconds=age) if age is not None else None
+                self.assertEqual(self.center._blind_recovery_ready(node, now, running), ready)
+
+    async def test_blind_trial_requires_trusted_isolated_scheduler_run(self):
+        sample = await self._prepare_blind_trial(10)
+        node, center = self.node, self.center
+        center._execute_or_fuse_auto_reboot = AsyncMock()
+        center._settle_scheduled_quit = AsyncMock()
+        for field, value in (("run_source", "manual"), ("run_require_success", False), ("need_quit", True),
+                             ("blind_empty_streak", 3), ("blind_empty_since", datetime.now()), ("blind_recovery_attempted", True),
+                             ("death_time", datetime.now() + timedelta(seconds=30))):
+            with self.subTest(field=field), patch.object(node, field, value):
+                await self._evaluate_blind(sample)
+                center._execute_or_fuse_auto_reboot.assert_not_awaited()
+        await self._evaluate_blind(sample, {"default:3"})
+        await self._evaluate_blind({})
+        center.admission.set_drain(True)
+        await self._evaluate_blind(sample)
+        center.admission.set_drain(False)
+        with patch.dict(self.commands.registry.connections, default=object()):
+            await self._evaluate_blind(sample)
+        with patch.object(center, "is_maintenance_target", return_value=True):
+            await self._evaluate_blind(sample)
+        with patch.object(center, "_blind_recovery_locked", return_value=True):
+            await self._evaluate_blind(sample)
+        with patch.object(center.nodes["default:2"], "inspection_failures", 3), patch.object(
+            center.nodes["default:3"], "inspection_failures", 3,
+        ):
+            await self._evaluate_blind(sample)  # 恰好 30%。
+        for peer in center.nodes.values():
+            peer.last_valid_inspection_at = datetime.now() - timedelta(hours=1)
+        await self._evaluate_blind(sample)
+        center._execute_or_fuse_auto_reboot.assert_not_awaited()
+        center.nodes["default:2"].last_valid_inspection_at = datetime.now()
+        await self._evaluate_blind(sample)
+        self.assertEqual(center._execute_or_fuse_auto_reboot.await_args.kwargs["reason"], "inspection_blind_recovery")
+
+    async def test_blind_trial_does_not_bypass_budget_or_running_sample(self):
+        sample = await self._prepare_blind_trial(10)
+        node, center = self.node, self.center
+        with patch.object(center, "_execute_or_fuse_auto_reboot", AsyncMock()) as decide:
+            sample["default"].remove(1)
+            with patch.object(center, "_within_running_list_sync_grace", return_value=True):
+                await self._evaluate_blind(sample)
+            decide.assert_not_awaited()
+        sample["default"].add(1)
+        node.core_auto_reboot_run_identity = node.death_time.isoformat()
+        node.core_auto_reboot_count = center.runtime.max_auto_reboots_per_run
+        center._settle_scheduled_quit = AsyncMock()
+        await self._evaluate_blind(sample)
+        self.assertTrue(node.core_auto_reboot_fused)
+        self.assertNotIn(("reboot", "default", 1), self.commands.calls)
+
+    async def test_collective_blindness_32_nodes_never_reboots(self):
+        for index in range(15, 33):
+            self.center.nodes[f"default:{index}"] = replace(self.node, index=index)
+        sample = await self._prepare_blind_trial(32)
+        self.center._execute_or_fuse_auto_reboot = AsyncMock()
+        for i in range(1, 33):
+            peer = self.center.nodes[f"default:{i}"]
+            peer.inspection_failures, peer.blind_empty_streak = 3, 5
+            peer.blind_empty_since = self.node.blind_empty_since
+        for i in range(1, 33):
+            self.assertFalse(self.center._blind_recovery_ready(self.center.nodes[f"default:{i}"], datetime.now(), sample["default"]))
+        await self._evaluate_blind(sample)
+        self.center._execute_or_fuse_auto_reboot.assert_not_awaited()
 
     async def test_dynamic_sleep_layers_exclude_offline_and_replan_interrupts(self):
         compute = self.center._compute_running_loop_sleep_seconds
@@ -210,11 +454,12 @@ class TaskCenterInspectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(waiters), 6)
 
     async def test_no_match_merges_snapshot_and_match_saves_before_preview(self):
-        self.node.last_screen_time = datetime.now() - timedelta(minutes=2)
+        self.node.last_screen_time = datetime.now() - timedelta(seconds=90)
         self.node.screenshot_before = "1_1"
         self.node.screenshot_warn = 0
         self.commands.screenshot_result = {"moved": True, "actions": []}
         await self.center._inspect_due_nodes(self.windows, self.center._window_occurrences(self.windows))
+        self.assertEqual(self.center.metrics.record_detection_event.call_args.kwargs["result"], "no_match")
         self.center._save_runtime_snapshot.assert_called_once()
 
         self.center._save_runtime_snapshot.reset_mock()
@@ -512,7 +757,7 @@ class CoreInspectionTests(unittest.IsolatedAsyncioTestCase):
         agent = self.agent()
         raw = np.zeros((2, 2, 3), dtype=np.uint8)
         agent._try_capture_raw = AsyncMock(return_value=((raw, 12), "raw"))
-        agent._inspect_frame_cache[1] = ("1_before", raw, 12, "then")
+        agent._inspect_frame_cache[1] = ("1_before", raw, 12, "then", 0.0)
         detection_entered, release = asyncio.Event(), asyncio.Event()
         action = {"type": "reboot", "rule_id": "detected"}
 
@@ -534,7 +779,7 @@ class CoreInspectionTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         agent.commands.delete_number_temp_files.assert_not_awaited()
         agent.commands.quit = AsyncMock()
-        agent.runtime._collect_vm_memory_log = Mock()
+        agent.runtime._collect_vm_memory_log = AsyncMock()
         await agent._handle_vm_command("quit", {}, 1)
         release.set()
         result = await asyncio.wait_for(inspect, 1)
@@ -609,7 +854,7 @@ class CoreInspectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(sample_started.empty())
         tasks = tuple(agent._memory_patrol_tasks.values())
         agent.commands.quit = AsyncMock()
-        agent.runtime._collect_vm_memory_log = Mock()
+        agent.runtime._collect_vm_memory_log = AsyncMock()
         await agent._handle_vm_command("quit", {}, 1)
         self.assertEqual(await asyncio.wait_for(sample_started.get(), 1), 3)
         self.assertNotIn(1, agent._memory_patrol_tasks)

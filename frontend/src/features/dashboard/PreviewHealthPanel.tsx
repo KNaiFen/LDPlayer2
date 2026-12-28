@@ -11,13 +11,7 @@ export function PreviewHealthPanel({ health }: { health: PreviewHealthResponse |
   const [expandedPreviewHealthOpen, setExpandedPreviewHealthOpen] = useState(false);
   const freshCount = nodes.filter((item) => item.state === "fresh").length;
   const unhealthy = nodes.filter((item) => previewHealthNeedsAttention(item.state));
-  const healthSqClass = worker?.last_error
-    ? "orange"
-    : unhealthy.length > 0
-      ? "yellow"
-      : worker?.running
-        ? "green"
-        : "gray";
+  const healthSqClass = worker?.last_error ? "orange" : worker?.running ? "green" : "gray";
   const workerStatusText = worker?.paused
     ? "直播中暂停"
     : worker?.running
@@ -85,7 +79,10 @@ function PreviewHealthRow({ item, detailed = false }: { item: NodePreviewHealth;
           <span><em>节点</em><strong>{item.name}</strong></span>
           <span><em>最近活动</em><strong>{formatDateTime(activityTime)}</strong></span>
           <span><em>文件大小</em><strong>{item.last_size ? `${Math.round(item.last_size / 1024)} KB` : "无"}</strong></span>
-          {item.last_error && <span className="critical"><em>错误</em><strong>{item.last_error}</strong></span>}
+          <span><em>最近有效图</em><strong>{formatDateTime(item.latest_captured_at ?? item.latest_file_mtime)}</strong></span>
+          <span><em>连续失败</em><strong>{item.consecutive_failures ?? 0}</strong></span>
+          {item.last_error_code && <span><em>原因</em><strong>{item.last_error_code}</strong></span>}
+          {item.next_retry_at && <span><em>最早重试</em><strong>{formatDateTime(item.next_retry_at)}</strong></span>}
         </div>
       )}
     </div>

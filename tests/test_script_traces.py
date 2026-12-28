@@ -172,6 +172,24 @@ class ScriptTraceTests(unittest.TestCase):
             self.assertIsNone(store.get_snapshot("default", 1, sid))
             self.assertEqual(store._rows(), [])
 
+    def test_utf8_storage_totals_and_oldest_first_capacity_pruning(self):
+        with TemporaryDirectory() as directory:
+            store = ScriptTraceStore(directory)
+            lines = ["日志" * 100000]
+            now = datetime.now().astimezone()
+            for i in range(2):
+                sid = store.save_snapshot(core_id="default", node_id=1, category="completed", reason="ok",
+                                          lines=lines, captured_at=now + timedelta(seconds=i),
+                                          retention_days=2, max_mb=1)
+            settings = SimpleNamespace(script_trace_completed_retention_days=2, script_trace_completed_max_mb=1,
+                                       script_trace_abnormal_retention_days=2, script_trace_abnormal_max_mb=1)
+            summary = store.storage_summary(settings)
+            self.assertEqual(summary["abnormal"]["count"], 0)
+            self.assertEqual(summary["completed"]["count"], 1)
+            saved = store.get_snapshot("default", 1, sid)
+            self.assertEqual(saved["lines"], lines)
+            self.assertEqual(saved["meta"]["size_bytes"], summary["completed"]["total_bytes"])
+
     def test_categories_prune_independently_even_when_disabled(self):
         with TemporaryDirectory() as directory:
             store = ScriptTraceStore(directory)

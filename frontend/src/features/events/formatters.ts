@@ -42,6 +42,8 @@ const OPERATIONAL_EVENT_TEMPLATES: Record<string, string> = {
   node_scheduler_unexpected_running_quit: "调度请求退出异常运行节点 {node}",
   node_scheduler_unexpected_running_quit_failed: "调度退出异常运行节点 {node} 失败",
   node_scheduler_reboot: "调度请求重启节点 {node}",
+  node_inspection_unavailable: "节点 {node} 画面采集失效，卡死检测不可用",
+  node_inspection_recovered: "节点 {node} 画面采集恢复，卡死检测可用",
   node_scheduler_reboot_failed: "调度重启节点 {node} 失败",
   node_scheduler_click: "调度请求点击节点 {node}",
   node_scheduler_click_failed: "调度点击节点 {node} 失败",
@@ -109,6 +111,8 @@ const NODE_TIMELINE_EVENT_TEMPLATES: Record<string, string> = {
   scheduler_stop_success: "调度请求正常停止节点 {node}",
   scheduler_stop_policy: "调度请求策略停止节点 {node}",
   scheduler_reboot: "调度请求重启节点 {node}",
+  inspection_unavailable: "节点 {node} 画面采集失效，卡死检测不可用",
+  inspection_recovered: "节点 {node} 画面采集恢复，卡死检测可用",
   scheduler_click: "调度请求点击节点 {node}",
   scheduler_active_task: "调度请求执行主动任务 {node}",
   scheduler_active_task_succeeded: "主动任务执行完成 {node}",
@@ -313,7 +317,8 @@ export function detectionResultText(result: string): string {
 export function detectionSkipReasonText(reason: string): string {
   if (reason === "not_moved") return "截图未移动到主机";
   if (reason === "missing_previous_screenshot") return "缺少上一张截图";
-  if (reason === "invalid_screenshot") return "截图不存在或文件过小";
+  if (reason === "invalid_screenshot") return "截图缺失、过小或无法解码";
+  if (reason === "baseline_unavailable") return "上次画面不可用，已重建基线";
   return reason;
 }
 

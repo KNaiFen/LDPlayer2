@@ -1003,6 +1003,11 @@ export function NodeModal({
                 <h3>预览与检测</h3>
                 <DetailKvRow label="预览健康" value={previewHealthState ? `${previewHealthText(previewHealthState.state)} · ${previewHealthState.reason}` : "暂无预览健康数据"} />
                 <DetailKvRow label="卡死警告分" value={String(nodeState.screenshot_warn ?? 0)} />
+                <DetailKvRow label="最近巡检" value={formatDateTime(nodeState.last_inspection_attempt_at ?? null)} />
+                <DetailKvRow label="最近有效画面" value={formatDateTime(nodeState.last_valid_inspection_at ?? null)} />
+                <DetailKvRow label="连续采集失败" value={(nodeState.inspection_failures ?? 0) >= 3
+                  ? "连续 3 次以上，卡死检测不可用" : String(nodeState.inspection_failures ?? 0)} />
+                {nodeState.blind_recovery_attempted && <DetailKvRow label="空图自愈" value="本轮已尝试" />}
                 <DetailKvRow label="最近截图" value={nodeState.screenshot_now ?? nodeState.daily_metrics.last_screenshot_name ?? "无"} />
                 <DetailKvRow label="最后截图时间" value={formatDateTime(nodeState.last_screen_time)} />
                 <DetailKvRow label="下次截图" value={nodeState.screenshot_detection_paused_reason ? "已暂停" : formatDateTime(nodeState.next_screenshot_at)} />

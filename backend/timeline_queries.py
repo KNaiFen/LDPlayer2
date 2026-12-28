@@ -960,11 +960,13 @@ class TimelineQueries:
     def _is_significant_detection_event(self, event: dict[str, Any]) -> bool:
         result = str(event.get("result") or "")
         skipped_reason = event.get("skipped_reason")
+        details = event.get("details") if isinstance(event.get("details"), dict) else {}
+        if skipped_reason == "invalid_screenshot" and details.get("inspection_failures", 1) > 1:
+            return False
         if result in self.significant_detection_results:
             return True
         if skipped_reason in self.significant_detection_skips:
             return True
-        details = event.get("details") if isinstance(event.get("details"), dict) else {}
         status = str(details.get("inspection_status") or "")
         return "error" in status.lower()
 

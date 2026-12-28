@@ -437,19 +437,23 @@ class ScriptTraceStore:
                 "node_id": node_id, "category": category, "reason": reason, "rule_id": rule_id,
                 "screenshot_name": screenshot_name, "captured_at": captured_text,
                 "line_count": len(raw_lines), "size_bytes": 0, "truncated": bool(truncated)}
-        body = (json.dumps(meta, ensure_ascii=False, separators=(",", ":")) + "\n" +
-                ("\n".join(raw_lines) + ("\n" if raw_lines else ""))).encode("utf-8")
-        meta["size_bytes"] = len(body)
-        body = (json.dumps(meta, ensure_ascii=False, separators=(",", ":")) + "\n" +
-                ("\n".join(raw_lines) + ("\n" if raw_lines else ""))).encode("utf-8")
+        body = ("\n".join(raw_lines) + ("\n" if raw_lines else "")).encode("utf-8")
+        while True:
+            header = (json.dumps(meta, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+            size = len(header) + len(body)
+            if meta["size_bytes"] == size:
+                break
+            meta["size_bytes"] = size
         temp = path.with_suffix(path.suffix + ".tmp")
         with self._lock:
-            temp.write_bytes(body)
+            with temp.open("wb") as stream:
+                stream.write(header)
+                stream.write(body)
             os.replace(temp, path)
             def insert(conn: sqlite3.Connection) -> None:
                 conn.execute("INSERT INTO script_trace_snapshots (snapshot_id,core_id,node_id,category,reason,rule_id,screenshot_name,captured_at,captured_at_ts,line_count,size_bytes,truncated,filename) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                              (snapshot_id, core_id, node_id, category, reason, rule_id, screenshot_name,
-                              captured_text, captured.timestamp(), len(raw_lines), len(body), 1 if truncated else 0, str(path)))
+                              captured_text, captured.timestamp(), len(raw_lines), size, 1 if truncated else 0, str(path)))
             self._sqlite.run(insert, action="save_snapshot", write=True)
             if retention_days is not None and max_mb is not None:
                 self._prune_category(category, int(retention_days), int(max_mb))
@@ -525,21 +529,33 @@ class ScriptTraceStore:
 
     def _prune_category(self, category: str, retention_days: int, max_mb: int) -> None:
         cutoff = datetime.now().timestamp() - timedelta(days=max(1, retention_days)).total_seconds()
-        rows = self._rows("WHERE category=? ORDER BY captured_at_ts ASC, snapshot_id ASC", (category,))
-        total = sum(int(row["size_bytes"]) for row in rows)
         max_bytes = max(1, max_mb) * 1024 * 1024
-        for row in rows:
-            expired = float(row["captured_at_ts"]) < cutoff
-            if not expired and total <= max_bytes:
-                continue
-            try:
+
+        def prune_rows(conn):
+            total = conn.execute("SELECT COALESCE(SUM(size_bytes), 0) FROM script_trace_snapshots WHERE category=?",
+                                 (category,)).fetchone()[0]
+            rows = conn.execute(
+                "SELECT snapshot_id, filename, captured_at_ts, size_bytes FROM script_trace_snapshots "
+                "WHERE category=? AND (captured_at_ts < ? OR ?) ORDER BY captured_at_ts, snapshot_id",
+                (category, cutoff, total > max_bytes),
+            )
+            removed = []
+            for row in rows:
+                if row["captured_at_ts"] >= cutoff and total <= max_bytes:
+                    break
                 path = Path(row["filename"])
-                if path.exists() and not path.is_symlink():
-                    path.unlink()
-                self._sqlite.run(lambda conn, sid=row["snapshot_id"]: conn.execute("DELETE FROM script_trace_snapshots WHERE snapshot_id=?", (sid,)), action="prune_snapshot", write=True)
-                total -= int(row["size_bytes"])
-            except OSError:
-                continue
+                try:
+                    if not path.is_symlink():
+                        path.unlink(missing_ok=True)
+                except OSError:
+                    continue
+                removed.append((row["snapshot_id"],))
+                total -= row["size_bytes"]
+            if removed:
+                conn.executemany("DELETE FROM script_trace_snapshots WHERE snapshot_id=?", removed)
+
+        with self._lock:
+            self._sqlite.run(prune_rows, action="prune_snapshots", write=True)
 
     def prune(self, console_settings: Any) -> None:
         for category in _CATEGORIES:
@@ -547,14 +563,19 @@ class ScriptTraceStore:
             self._prune_category(category, getattr(console_settings, prefix + "_retention_days"), getattr(console_settings, prefix + "_max_mb"))
 
     def storage_summary(self, console_settings: Any) -> dict[str, dict[str, Any]]:
+        totals = self._sqlite.run(lambda conn: {
+            category: (count, size) for category, count, size in conn.execute(
+                "SELECT category, COUNT(*), SUM(size_bytes) FROM script_trace_snapshots GROUP BY category"
+            )
+        }, action="summarize_snapshots", write=False)
         result = {}
         for category in _CATEGORIES:
             prefix = "script_trace_abnormal" if category == "abnormal" else "script_trace_completed"
-            rows = self._rows("WHERE category=?", (category,))
+            count, size = totals.get(category, (0, 0))
             result[category] = {"enabled": bool(getattr(console_settings, prefix + "_enabled", True)),
                                "retention_days": int(getattr(console_settings, prefix + "_retention_days")),
                                "max_mb": int(getattr(console_settings, prefix + "_max_mb")),
-                               "count": len(rows), "total_bytes": sum(int(row["size_bytes"]) for row in rows)}
+                               "count": count, "total_bytes": size}
         return result
 
     def find_snapshots_for_events(self, requests: Iterable[dict[str, Any]]) -> dict[str, dict[str, Any] | None]:

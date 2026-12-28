@@ -142,6 +142,13 @@ class HostShmCaptureTests(unittest.IsolatedAsyncioTestCase):
         self.capturer.close()
         self.writer.close()
 
+    async def test_per_call_wait_does_not_change_live_frame_timeout(self):
+        with patch.object(self.capturer, "_capture_session_pixels", wraps=self.capturer._capture_session_pixels) as pixels:
+            await self.capturer.capture_raw(1, frame_timeout_seconds=1.2)
+            await self.capturer.capture_live_frame(1, 64)
+        self.assertEqual([call.kwargs["frame_timeout_seconds"] for call in pixels.call_args_list], [1.2, None])
+        self.assertEqual(self.capturer.timeout_seconds, 0.12)
+
     async def test_rgba_bottom_left_is_flipped_and_converted_to_bgr(self) -> None:
         raw = await self.capturer.capture_raw(1)
         view, width, height, pixel_format = decode_raw_screencap_view(raw)
@@ -178,6 +185,33 @@ class HostShmCaptureTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(image.shape, (2, 3, 3))
                 self.assertEqual(tuple(image[0, 0]), top_left)
                 self.assertEqual(tuple(image[1, 2]), bottom_right)
+
+    async def test_capture_bgr_matches_raw_with_padding_and_reclaims_only_idle(self):
+        for fmt in (HOST_SHM_FMT_RGBA8888, HOST_SHM_FMT_BGRA8888):
+            self.capturer.release_all()
+            self.writer.close()
+            self.writer = NamedShmWriter(self.pid, pixel_format=fmt, row_padding=12,
+                                         flags=HOST_SHM_FLAG_ORIGIN_BOTTOM_LEFT)
+            pixels = self.writer._pixels(17)
+            with patch.object(self.writer, "_pixels", return_value=pixels):
+                raw = await self.capturer.capture_raw(3)
+                image, size = await self.capturer.capture_bgr(3)
+            view, _, _, pixel_format = decode_raw_screencap_view(raw)
+            expected = raw_view_to_bgr(view, pixel_format)
+            self.assertEqual(size, len(raw))
+            session = self.capturer._sessions[self.pid]
+            lock = self.capturer._pid_locks[self.pid]
+            self.assertEqual(self.capturer.reclaim_idle_sessions(), 0)
+            session["last_used_monotonic"] -= 180
+            with lock:
+                self.capturer._pid_users[self.pid] = 1
+                self.assertEqual(self.capturer.reclaim_idle_sessions(), 0)
+                del self.capturer._pid_users[self.pid]
+                self.assertEqual(await asyncio.wait_for(asyncio.to_thread(self.capturer.reclaim_idle_sessions), 1), 1)
+            self.assertTrue(session["view"].closed)
+            self.assertIs(self.capturer._pid_locks[self.pid], lock)
+            self.assertTrue((image == expected).all())
+            await self.capturer.capture_bgr(3)
 
     async def test_same_pid_requests_are_serialized_and_keep_order(self) -> None:
         frames = await asyncio.gather(*(self.capturer.capture_raw(3) for _ in range(6)))

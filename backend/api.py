@@ -21,6 +21,7 @@ from secrets import compare_digest, token_urlsafe
 from threading import Lock
 import time
 from typing import Any, AsyncIterator, Awaitable, Callable, Literal, TypeVar
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
@@ -259,6 +260,41 @@ preview_capture_lock = Lock()
 card_preview_tasks_lock = Lock()
 
 
+@dataclass(frozen=True)
+class PreviewContext:
+    center: TaskCenter
+    generation: int
+    stop_epoch: int
+    node: EmulatorNode
+    start_times: float | None
+    last_reboot_time: datetime | None
+    connection: CoreConnection | None
+
+    @classmethod
+    def snapshot(cls, node: EmulatorNode) -> PreviewContext:
+        return cls(task_center, task_center._lifecycle_generation, task_center._stop_epoch, node,
+                   node.start_times, node.last_reboot_time, core_registry.connections.get(node.core_id))
+
+    def run(self) -> tuple:
+        return id(self.center), self.generation, self.stop_epoch, id(self.node), self.start_times, self.last_reboot_time
+
+    def current(self) -> bool:
+        node = self.node
+        return (task_center is self.center and task_center._lifecycle_generation == self.generation
+                and task_center._stop_epoch == self.stop_epoch and not task_center._hard_stop_in_progress()
+                and task_center.nodes.get(node.key) is node and node.status
+                and node.start_times == self.start_times and node.last_reboot_time == self.last_reboot_time
+                and not _node_is_config_tombstone(node.key) and not task_center.is_maintenance_target(node.key)
+                and core_registry.connections.get(node.core_id) is self.connection
+                and (core_registry.is_current_connection(self.connection) if self.connection is not None
+                     else node.core_id in _connected_non_test_core_ids()))
+
+
+active_preview_requests: dict[str, tuple[PreviewContext, float]] = {}
+card_preview_contexts: dict[str, PreviewContext] = {}
+
+
+
 class TransientPreviewError(RuntimeError):
     pass
 
@@ -334,10 +370,34 @@ class ReadSnapshotCache:
         self.ttl_seconds = ttl_seconds
         self._generation = 0
         self._entries: dict[str | tuple[str, str | None, str | None], tuple[float, Any]] = {}
+        self._pending: dict[str, asyncio.Task] = {}
 
     def invalidate(self) -> None:
         self._generation += 1
         self._entries.clear()
+        self._pending.clear()
+
+    async def shared(self, key: str, builder: Callable[[], Awaitable[Snapshot]]) -> Snapshot:
+        """读者自行隔离返回值；同代并发构建只执行一次。"""
+        now = time.monotonic()
+        entry = self._entries.get(key)
+        if entry is not None and now < entry[0]:
+            return entry[1]
+        generation = self._generation
+
+        async def build():
+            try:
+                value = await builder()
+                if generation == self._generation:
+                    self._entries[key] = (now + self.ttl_seconds, value)
+                return value
+            finally:
+                if generation == self._generation:
+                    self._pending.pop(key, None)
+
+        if key not in self._pending:
+            self._pending[key] = asyncio.create_task(build())
+        return await asyncio.shield(self._pending[key])
 
     async def get(
         self, key: str | tuple[str, str | None, str | None], builder: Callable[[], Awaitable[Snapshot]],
@@ -519,6 +579,7 @@ async def _capture_transient_preview(
     session_id: str | None = None,
     deadline_monotonic: float | None = None,
     live_settings: tuple[str, int, int] | None = None,
+    expected_connection: CoreConnection | None = None,
 ) -> bytes:
     if not (kind == "live" and _allows_manual_login_live_preview(core_id, node_id)):
         task_center.require_no_maintenance(node_key=node_key(core_id, node_id))
@@ -555,6 +616,7 @@ async def _capture_transient_preview(
                 max_edge=preview_live_max_edge,
                 max_queue_age_ms=max(1, int(remaining * 1000)),
                 timeout_seconds=max(1, int(remaining + 0.999)),
+                expected_connection=expected_connection,
             ),
             timeout=remaining,
         )
@@ -583,6 +645,7 @@ def _remove_card_preview_task(node_key_value: str, task: asyncio.Task[bytes]) ->
     with card_preview_tasks_lock:
         if card_preview_tasks.get(node_key_value) is task:
             card_preview_tasks.pop(node_key_value, None)
+            card_preview_contexts.pop(node_key_value, None)
 
 
 def _cancel_card_preview_tasks(
@@ -604,7 +667,9 @@ def _cancel_card_preview_tasks(
             task.cancel()
 
 
-async def _run_card_preview_capture(core_id: str, node_id: int, deadline: float) -> bytes:
+async def _run_card_preview_capture(core_id: str, node_id: int, deadline: float,
+                                    context: PreviewContext | None = None) -> bytes:
+    context = context or PreviewContext.snapshot(task_center.nodes[node_key(core_id, node_id)])
     core_lock = _card_preview_core_lock(core_id)
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -613,21 +678,17 @@ async def _run_card_preview_capture(core_id: str, node_id: int, deadline: float)
     try:
         if _live_session_is_active():
             raise CardPreviewConflict("live preview is active")
-        node = task_center.nodes.get(node_key(core_id, node_id))
-        if node is None or _node_is_config_tombstone(node.key) or not bool(node.status):
-            raise CardPreviewConflict("node is not running")
-        if core_id not in _connected_non_test_core_ids():
-            raise CardPreviewConflict("core is not connected")
+        if not context.current():
+            raise CardPreviewConflict("node state changed")
         data = await _capture_transient_preview(
             kind="card",
             core_id=core_id,
             node_id=node_id,
-            deadline_monotonic=deadline,
+            deadline_monotonic=deadline, expected_connection=context.connection,
         )
-        node = task_center.nodes.get(node_key(core_id, node_id))
         if _live_session_is_active():
             raise CardPreviewConflict("live preview is active")
-        if node is None or _node_is_config_tombstone(node.key) or not bool(node.status):
+        if not context.current():
             raise CardPreviewConflict("node is not running")
         return data
     finally:
@@ -636,16 +697,30 @@ async def _run_card_preview_capture(core_id: str, node_id: int, deadline: float)
 
 async def _get_card_preview(core_id: str, node_id: int) -> bytes:
     node_key_value = node_key(core_id, node_id)
+    context = PreviewContext.snapshot(task_center.nodes[node_key_value])
     loop = asyncio.get_running_loop()
     with card_preview_tasks_lock:
         task = card_preview_tasks.get(node_key_value)
-        if task is None or task.done() or task.get_loop() is not loop:
+        if task is None or task.done() or task.get_loop() is not loop or not card_preview_contexts[node_key_value].current():
             interval = max(1, int(config.console.preview_active_interval_seconds))
             deadline = time.monotonic() + min(interval, CARD_PREVIEW_COMMAND_TIMEOUT_SECONDS)
-            task = loop.create_task(_run_card_preview_capture(core_id, node_id, deadline))
+            task = loop.create_task(_run_card_preview_capture(core_id, node_id, deadline, context))
+            card_preview_contexts[node_key_value] = context
             card_preview_tasks[node_key_value] = task
             task.add_done_callback(lambda completed, key=node_key_value: _remove_card_preview_task(key, completed))
-    return await asyncio.shield(task)
+    try:
+        data = await asyncio.shield(task)
+    except asyncio.CancelledError as error:
+        if task.cancelled() and not context.current():
+            raise CardPreviewConflict("node state changed") from error
+        raise
+    except Exception as error:
+        if not context.current() or getattr(error, "error_code", None) in {"node_not_running", "capture_expired", "capture_cancelled"}:
+            raise CardPreviewConflict("node state changed") from error
+        raise
+    if not context.current():
+        raise CardPreviewConflict("node state changed")
+    return data
 
 
 def preview_worker_status() -> dict[str, Any]:
@@ -947,7 +1022,8 @@ def _record_event(
     payload: dict[str, Any] | None = None,
 ) -> None:
     if severity.lower() in {"warning", "error", "critical"}:
-        log.bind(subsystem=category, core_id=core_id or "", node_id=node_id, error_code=action).log(severity.upper(), message)
+        code = f"preview:{node_id}:{payload['reason_code']}" if category == "preview" and payload and "reason_code" in payload else action
+        log.bind(subsystem=category, core_id=core_id or "", node_id=node_id, error_code=code).log(severity.upper(), message)
     try:
         asyncio.get_running_loop()
     except RuntimeError:
@@ -2600,7 +2676,9 @@ async def card_preview(
             raise HTTPException(status_code=409, detail="live preview is active") from error
         raise
     except Exception as error:
-        log.warning(f"card preview failed for {core_id}:{node_id}: {error}")
+        reason = getattr(error, "error_code", None) or "capture_failed"
+        log.bind(subsystem="preview", core_id=core_id, node_id=node_id,
+                 error_code=f"card:{node_id}:{reason}").debug("card preview failed: {}", error)
         raise HTTPException(status_code=502, detail="card preview failed") from error
     return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
@@ -3314,20 +3392,37 @@ async def logout(payload: SessionRequest) -> dict[str, bool]:
     return {"ok": True}
 
 
+async def _poll_daily():
+    return await read_snapshot_cache.shared("daily", lambda: asyncio.to_thread(task_center.metrics.get_daily))
+
+
+def _copy_node_card(node: dict) -> dict:
+    card = node.copy()
+    for key in ("daily_metrics", "current_plan", "attention_reasons"):
+        if card.get(key) is not None:
+            card[key] = card[key].copy()
+    for key in ("runtime_windows", "run_active_tasks", "run_active_task_results"):
+        if card.get(key) is not None:
+            card[key] = deepcopy(card[key]) if card[key] else card[key].copy()
+    return card
+
+
 @router.get("/dashboard/status")
 async def dashboard_status(_: None = Depends(_require_auth)) -> dict[str, Any]:
     async def build_snapshot() -> dict[str, Any]:
-        daily = await asyncio.to_thread(task_center.metrics.get_daily)
+        daily = await _poll_daily()
         return task_center.get_dashboard_status(daily=daily)
 
     status = await read_aggregation_limiter.run(
         "dashboard_status",
-        lambda: read_snapshot_cache.get("dashboard", build_snapshot),
+        lambda: read_snapshot_cache.shared("dashboard", build_snapshot),
     )
-    status["event_store_healthy"] = bool(_event_store_health_snapshot()["healthy"])
-    status["poll_interval_seconds"] = config.console.poll_interval_seconds
-    status["proxy_summary"] = build_dashboard_proxy_summary(config, core_registry)
-    return status
+    response = {key: [_copy_node_card(node) for node in value] if key == "nodes" else deepcopy(value)
+                for key, value in status.items()}
+    response["event_store_healthy"] = bool(_event_store_health_snapshot()["healthy"])
+    response["poll_interval_seconds"] = config.console.poll_interval_seconds
+    response["proxy_summary"] = build_dashboard_proxy_summary(config, core_registry)
+    return response
 
 
 @router.get("/dashboard/scheduler-preview")
@@ -3341,14 +3436,16 @@ async def dashboard_preview_health(_: None = Depends(_require_auth)) -> dict[str
     hits = []
     misses = []
     for node in nodes:
-        (hits if core_registry.get_preview_status(node.core_id, node.node_id).get("last_success_at") else misses).append(node)
+        core_registry.preview_in_backoff(node.key, PreviewContext.snapshot(node).run())
+        status = core_registry.get_preview_status(node.core_id, node.node_id)
+        (hits if status.get("last_success_at") or status.get("latest_file_mtime") else misses).append(node)
     metadata = {
         node.key: core_registry.latest_preview_metadata(node.core_id, node.node_id) for node in hits
     }
     if misses:
-        metadata.update(await asyncio.to_thread(lambda: {
-            node.key: core_registry.latest_preview_metadata(node.core_id, node.node_id) for node in misses
-        }))
+        metadata.update(await asyncio.to_thread(
+            core_registry.latest_preview_metadata_many, [(node.core_id, node.node_id) for node in misses],
+        ))
     return {
         "generated_at": datetime.now().isoformat(),
         "stale_after_seconds": _preview_stale_after_seconds(),
@@ -3396,6 +3493,7 @@ async def dashboard_events(
     start_at: str | None = None,
     end_at: str | None = None,
     cursor: str | None = None,
+    exclude_routine_preview: bool = False,
     _: None = Depends(_require_auth),
 ) -> dict[str, Any]:
     parsed_start_at = _parse_iso_datetime(start_at) if start_at else None
@@ -3426,16 +3524,14 @@ async def dashboard_events(
     filters = dict(
         category=category, severity=severity, core_id=core_id, node_id=node_id,
         start_at=parsed_start_at, end_at=parsed_end_at,
+        exclude_routine_preview=exclude_routine_preview,
     )
 
-    def load_page() -> tuple[list[dict[str, Any]], int]:
-        return (
-            operational_events.list(limit=probe_limit, max_limit=probe_limit, before=before, before_id=before_id, **filters),
-            operational_events.count(**filters),
-        )
-
     rows, total_count = await read_aggregation_limiter.run(
-        "dashboard_events", lambda: asyncio.to_thread(load_page),
+        "dashboard_events", lambda: asyncio.to_thread(
+            operational_events.list_and_count, limit=probe_limit, max_limit=probe_limit,
+            before=before, before_id=before_id, **filters,
+        ),
     )
     events = rows[:bounded_limit]
     has_more = len(rows) > bounded_limit
@@ -3691,14 +3787,15 @@ async def get_running_emulators() -> dict[str, list[int] | bool]:
 @router.get("/nodes")
 async def list_nodes() -> dict[str, list[dict[str, Any]]]:
     async def build_snapshot() -> list[dict[str, Any]]:
-        daily = await asyncio.to_thread(task_center.metrics.get_daily)
+        daily = await _poll_daily()
         return task_center.list_nodes(daily=daily)
 
     nodes = await read_aggregation_limiter.run(
         "nodes",
-        lambda: read_snapshot_cache.get("nodes", build_snapshot),
+        lambda: read_snapshot_cache.shared("nodes", build_snapshot),
     )
-    return {"nodes": attach_nodes_proxy_info(nodes, config, core_registry, proxy_bindings.state.verified)}
+    return {"nodes": attach_nodes_proxy_info([_copy_node_card(node) for node in nodes], config, core_registry,
+                                             proxy_bindings.state.verified)}
 
 
 @router.post("/nodes")
@@ -3727,10 +3824,16 @@ async def upload_node_preview(
     x_preview_kind: str | None = Header(default=None),
 ) -> dict[str, Any]:
     core_id = _validate_core_id_for_http(core_id)
+    request_id = request.headers.get("X-Preview-Request-Id")
 
     def validate_upload() -> None:
         if not core_registry.authenticate(core_id, x_core_token or ""):
             raise HTTPException(status_code=401, detail="invalid core token")
+        if request_id is not None:
+            active = active_preview_requests.get(request_id)
+            if (active is None or time.monotonic() >= active[1] or active[0].node.key != node_key(core_id, node_id)
+                    or not active[0].current()):
+                raise HTTPException(status_code=410, detail="preview request expired")
         if (
             _node_is_config_tombstone(node_key(core_id, node_id))
             or not core_registry.has_configured_node(core_id, node_id)
@@ -3746,6 +3849,9 @@ async def upload_node_preview(
     if x_preview_captured_at and captured_at is None:
         raise HTTPException(status_code=422, detail="invalid preview captured time")
     event_preview = (x_preview_kind or "").strip().lower() == "event"
+    node = task_center.nodes.get(node_key(core_id, node_id))
+    if node is not None and not event_preview:
+        core_registry.preview_in_backoff(node.key, PreviewContext.snapshot(node).run())
     try:
         path = await core_registry.save_preview(
             core_id,
@@ -3755,6 +3861,11 @@ async def upload_node_preview(
             captured_at=captured_at,
             event_preview=event_preview,
             validate_upload=validate_upload,
+            validate_before_write=validate_upload if request_id is not None else None,
+            on_recovered=lambda: _record_event(
+                category="preview", action="recovered", message=f"preview recovered for {core_id}:{node_id}",
+                core_id=core_id, node_id=node_id, node_key_value=node_key(core_id, node_id),
+            ),
         )
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
@@ -5929,13 +6040,10 @@ def _preview_refresh_is_pending(
 
 
 def _preview_startup_remaining_seconds(node: Any, now: datetime | None = None) -> int:
-    start_times = getattr(node, "start_times", None)
-    if start_times is None:
+    started_at = node.current_run_started_at()
+    if started_at is None:
         return 0
-    try:
-        elapsed = (now or datetime.now()).timestamp() - float(start_times)
-    except (TypeError, ValueError):
-        return 0
+    elapsed = ((now or datetime.now()) - started_at).total_seconds()
     if elapsed >= PREVIEW_STARTUP_GRACE_SECONDS:
         return 0
     return max(1, int(PREVIEW_STARTUP_GRACE_SECONDS - elapsed))
@@ -5958,6 +6066,8 @@ def _preview_health_for_node(node: EmulatorNode, latest_metadata: dict[str, Any]
         and (run_started_at is None or latest_file_mtime >= run_started_at)
     )
     if run_started_at is not None:
+        if last_request_at is not None and last_request_at < run_started_at:
+            last_request_at = None
         if last_success_at is not None and last_success_at < run_started_at:
             last_success_at = None
         if last_error_at is not None and last_error_at < run_started_at:
@@ -6038,12 +6148,16 @@ def _preview_health_for_node(node: EmulatorNode, latest_metadata: dict[str, Any]
         "running": bool(node.status),
         "state": state,
         "reason": reason,
-        "last_request_at": status.get("last_request_at"),
-        "last_success_at": status.get("last_success_at"),
-        "last_error_at": status.get("last_error_at"),
-        "last_error": status.get("last_error"),
-        "last_skipped_at": status.get("last_skipped_at"),
-        "last_skip_reason": status.get("last_skip_reason"),
+        "last_request_at": last_request_at.isoformat() if last_request_at else None,
+        "last_success_at": last_success_at.isoformat() if last_success_at else None,
+        "last_error_at": last_error_at.isoformat() if last_error_at else None,
+        "last_error": status.get("last_error") if last_error_at else None,
+        "last_error_code": status.get("last_error_code") if last_error_at else None,
+        "consecutive_failures": status.get("consecutive_failures", 0) if last_error_at else 0,
+        "next_retry_at": status.get("next_retry_at") if last_error_at else None,
+        "last_skipped_at": last_skipped_at.isoformat() if last_skipped_at else None,
+        "last_skip_reason": status.get("last_skip_reason") if last_skipped_at else None,
+        "latest_captured_at": latest_metadata.get("captured_at") if is_current_run_preview else None,
         "last_size": status.get("last_size") or latest_metadata.get("size"),
         "latest_file_mtime": latest_file_mtime.isoformat() if latest_file_mtime else None,
         "current_run_started_at": run_started_at.isoformat() if run_started_at is not None else None,
@@ -6056,11 +6170,11 @@ def _preview_health_for_node(node: EmulatorNode, latest_metadata: dict[str, Any]
 def _preview_upload_failure_message(result: Any) -> str | None:
     if not isinstance(result, dict) or result.get("uploaded") is not False:
         return None
-    detail_keys = ("moved_to_host", "encoded", "screenshot_name", "error")
-    details = [f"{key}={result[key]}" for key in detail_keys if key in result]
+    detail_keys = ("reason_code", "moved_to_host", "encoded", "screenshot_name", "error")
+    details = [f"{key}={str(result[key])[:256]}" for key in detail_keys if key in result]
     if not details:
         details.append("uploaded=False")
-    return "core did not upload preview: " + ", ".join(details)
+    return ("core did not upload preview: " + ", ".join(details))[:512]
 
 
 async def _preview_loop(progress: Progress) -> None:
@@ -6116,13 +6230,12 @@ async def _request_preview_round() -> None:
     quality = max(1, min(100, config.console.preview_jpeg_quality))
     compression_mode = getattr(config.console, "preview_compression_mode", "core")
     connected_core_ids = _connected_non_test_core_ids()
-    runnable_by_core: dict[str, list[Any]] = {}
+    runnable_by_core: dict[str, list[PreviewContext]] = {}
     requested = 0
     skipped_offline = 0
     skipped_startup = 0
     skipped_not_running = 0
     skipped_stale = 0
-    last_error: str | None = None
     preview_worker_state.update({
         "last_round_started_at": datetime.now(),
         "last_round_finished_at": None,
@@ -6140,26 +6253,33 @@ async def _request_preview_round() -> None:
         if node.core_id not in connected_core_ids:
             skipped_offline += 1
             continue
+        context = PreviewContext.snapshot(node)
+        if core_registry.preview_in_backoff(node.key, context.run()):
+            skipped_stale += 1
+            continue
         if _preview_startup_remaining_seconds(node) > 0:
             skipped_startup += 1
             continue
-        runnable_by_core.setdefault(node.core_id, []).append(node)
-    running_by_core, running_errors = await _preview_running_lists_by_core(runnable_by_core.keys())
-    for error_message in running_errors:
-        last_error = error_message
-    ready_by_core: dict[str, list[Any]] = {}
+        if context.current():
+            runnable_by_core.setdefault(node.core_id, []).append(context)
+        else:
+            skipped_stale += 1
+    running_by_core, _ = await _preview_running_lists_by_core(runnable_by_core) if runnable_by_core else ({}, [])
+    ready_by_core: dict[str, list[PreviewContext]] = {}
     for core_id, nodes in runnable_by_core.items():
         if _live_session_is_active():
             break
         core_running_nodes = running_by_core.get(core_id)
-        if core_running_nodes is None:
-            continue
-        for node in nodes:
+        for context in nodes:
+            if not context.current() or core_running_nodes is None:
+                skipped_stale += 1
+                continue
+            node = context.node
             if node.node_id not in core_running_nodes:
                 skipped_not_running += 1
                 core_registry.record_preview_skip(node.core_id, node.node_id, "not_running_on_core")
                 continue
-            ready_by_core.setdefault(core_id, []).append(node)
+            ready_by_core.setdefault(core_id, []).append(context)
     core_results = await asyncio.gather(
         *[
             _request_preview_round_for_core(
@@ -6175,8 +6295,6 @@ async def _request_preview_round() -> None:
     for result in core_results:
         requested += int(result["requested"])
         skipped_stale += int(result["skipped_stale"])
-        if result.get("last_error"):
-            last_error = str(result["last_error"])
     preview_worker_state.update({
         "last_round_finished_at": datetime.now(),
         "last_round_requested": requested,
@@ -6184,24 +6302,29 @@ async def _request_preview_round() -> None:
         "last_round_skipped_startup": skipped_startup,
         "last_round_skipped_not_running": skipped_not_running,
         "last_round_skipped_stale": skipped_stale,
-        "last_error": last_error,
+        "last_error": None,
     })
 
 
-async def _preview_running_lists_by_core(core_ids: Any) -> tuple[dict[str, set[int] | None], list[str]]:
+async def _preview_running_lists_by_core(contexts: dict[str, list[PreviewContext]]) -> tuple[dict[str, set[int] | None], list[str]]:
     async def load_running_list(core_id: str) -> tuple[str, set[int] | None, str | None]:
         try:
             running_list = await remote_commands.get_running_list(
                 core_id=core_id,
                 timeout_seconds=PREVIEW_RUNNING_LIST_TIMEOUT_SECONDS,
+                **({"expected_connection": connection} if (connection := contexts[core_id][0].connection) else {}),
             )
         except Exception as error:
+            if any(ctx.current() for ctx in contexts[core_id]):
+                log.bind(subsystem="preview", core_id=core_id, error_code="preview_running_list").debug(
+                    "preview running list unavailable: {}", error,
+                )
             return core_id, None, str(error)
         return core_id, set(running_list) if running_list is not False else None, None
 
     running_by_core: dict[str, set[int] | None] = {}
     errors: list[str] = []
-    results = await asyncio.gather(*(load_running_list(str(core_id)) for core_id in sorted(set(core_ids))))
+    results = await asyncio.gather(*(load_running_list(core_id) for core_id in sorted(contexts)))
     for core_id, running_nodes, error_message in results:
         running_by_core[core_id] = running_nodes
         if error_message:
@@ -6211,15 +6334,15 @@ async def _preview_running_lists_by_core(core_ids: Any) -> tuple[dict[str, set[i
 
 async def _request_preview_round_for_core(
     core_id: str,
-    nodes: list[Any],
+    nodes: list[PreviewContext],
     *,
     quality: int,
     compression_mode: str,
     spacing: int,
 ) -> dict[str, Any]:
-    nodes = sorted(nodes, key=lambda node: node.node_id)
+    nodes = sorted(nodes, key=lambda context: context.node.node_id)
     cursor = preview_round_cursors.get(core_id, -1)
-    start = next((index for index, node in enumerate(nodes) if node.node_id > cursor), 0)
+    start = next((index for index, ctx in enumerate(nodes) if ctx.node.node_id > cursor), 0)
     nodes = nodes[start:] + nodes[:start]
     concurrency = max(1, min(PREVIEW_CORE_MAX_CONCURRENCY, len(nodes)))
     semaphore = asyncio.Semaphore(concurrency)
@@ -6227,15 +6350,24 @@ async def _request_preview_round_for_core(
     next_request_at = 0.0
     requested = 0
     skipped_stale = 0
-    last_error: str | None = None
 
-    async def request_node_preview(node: Any) -> None:
-        nonlocal next_request_at, requested, skipped_stale, last_error
+    async def request_node_preview(context: PreviewContext) -> None:
+        nonlocal next_request_at, requested, skipped_stale
+        node = context.node
         queued_at = time.monotonic()
         stale_deadline = queued_at + PREVIEW_REQUEST_QUEUE_STALE_SECONDS
-        started_at = node.start_times
-        last_reboot_at = node.last_reboot_time
+
+        def stale() -> bool:
+            nonlocal skipped_stale
+            if context.current():
+                return False
+            core_registry.record_preview_skip(core_id, node.node_id, "node_state_changed")
+            skipped_stale += 1
+            return True
+
         async with semaphore:
+            if stale():
+                return
             if _live_session_is_active():
                 core_registry.record_preview_skip(node.core_id, node.node_id, "live_paused")
                 return
@@ -6249,6 +6381,8 @@ async def _request_preview_round_for_core(
                     if next_request_at > now:
                         await asyncio.sleep(next_request_at - now)
                         now = time.monotonic()
+                    if stale():
+                        return
                     if now >= stale_deadline:
                         skipped_stale += 1
                         core_registry.record_preview_skip(node.core_id, node.node_id, "request_queue_stale")
@@ -6257,56 +6391,49 @@ async def _request_preview_round_for_core(
             if _live_session_is_active():
                 core_registry.record_preview_skip(node.core_id, node.node_id, "live_paused")
                 return
-            if (task_center.nodes.get(node.key) is not node or node.key in task_center.node_tombstones
-                    or not node.status or node.start_times != started_at
-                    or node.last_reboot_time != last_reboot_at):
-                core_registry.record_preview_skip(node.core_id, node.node_id, "node_state_changed")
-                return
-            if task_center.is_maintenance_target(node.key):
-                return
-            previous_status = core_registry.get_preview_status(node.core_id, node.node_id)
+            latest = core_registry.get_preview_status(core_id, node.node_id).get("latest_captured_at")
+            if latest and (captured_at := datetime.fromisoformat(latest)).tzinfo is None:
+                latest = captured_at.astimezone().isoformat()
+            interval = _preview_interval_seconds()
+            reuse_age = min(interval, 30) if _viewer_is_active() else min(115, max(30, interval - 10))
+            request_id = uuid4().hex
+            active_preview_requests[request_id] = (context, time.monotonic() + PREVIEW_COMMAND_TIMEOUT_SECONDS)
             try:
-                core_registry.record_preview_request(node.core_id, node.node_id)
+                core_registry.record_preview_request(core_id, node.node_id)
                 requested += 1
                 preview_round_cursors[core_id] = node.node_id
                 result = await remote_commands.capture_preview(
-                    node.node_id,
-                    quality=quality,
-                    core_id=core_id,
-                    compression_mode=compression_mode,
-                    timeout_seconds=PREVIEW_COMMAND_TIMEOUT_SECONDS,
+                    node.node_id, quality=quality, core_id=core_id, compression_mode=compression_mode,
+                    timeout_seconds=PREVIEW_COMMAND_TIMEOUT_SECONDS, expected_connection=context.connection,
+                    request_id=request_id, reuse_inspect_max_age_seconds=reuse_age,
+                    latest_captured_at=latest,
                 )
+                reason = result.get("reason_code") if isinstance(result, dict) else None
                 failure = _preview_upload_failure_message(result)
-                if failure:
-                    raise RuntimeError(failure)
-                if previous_status.get("last_error"):
-                    _record_event(
-                        category="preview",
-                        action="recovered",
-                        message=f"preview recovered for {node.key}",
-                        core_id=node.core_id,
-                        node_id=node.node_id,
-                        node_key_value=node.key,
-                    )
             except Exception as error:
-                last_error = str(error)
-                core_registry.record_preview_error(node.core_id, node.node_id, error)
-                if previous_status.get("last_error") != str(error):
+                reason = getattr(error, "error_code", None)
+                failure = str(error) or type(error).__name__
+            finally:
+                active_preview_requests.pop(request_id, None)
+            if stale():
+                return
+            if reason in {"capture_cancelled", "capture_expired", "node_not_running"}:
+                core_registry.record_preview_skip(core_id, node.node_id, reason)
+                skipped_stale += 1
+                return
+            if failure:
+                reason = reason or "capture_failed"
+                if core_registry.record_preview_error(core_id, node.node_id, failure, reason):
                     _record_event(
-                        category="preview",
-                        action="error",
-                        message=f"preview failed for {node.key}: {error}",
-                        severity="warning",
-                        core_id=node.core_id,
-                        node_id=node.node_id,
-                        node_key_value=node.key,
+                        category="preview", action="error", message=f"preview failed for {node.key}: {failure[:512]}",
+                        severity="warning", core_id=core_id, node_id=node.node_id, node_key_value=node.key,
+                        payload={"reason_code": reason},
                     )
 
     await asyncio.gather(*(request_node_preview(node) for node in nodes))
     return {
         "requested": requested,
         "skipped_stale": skipped_stale,
-        "last_error": last_error,
     }
 
 

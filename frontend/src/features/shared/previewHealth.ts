@@ -16,7 +16,7 @@ export function previewHealthText(state: string): string {
     fresh: "预览正常",
     stale: "预览过期",
     missing: "暂无预览",
-    error: "预览错误",
+    error: "预览暂不可用",
     core_offline: "核心离线",
     not_running: "未运行",
     startup_warmup: "启动保护",
@@ -28,6 +28,7 @@ export function previewHealthText(state: string): string {
 }
 
 export function previewHealthTone(state: string): string {
+  if (state === "error") return "idle";
   if (state === "fresh" || state === "live") return "healthy";
   if (state === "not_running" || state === "startup_warmup" || state === "not_running_on_core" || state === "refresh_pending" || state === "live_paused") return "idle";
   if (state === "stale" || state === "missing") return "warning";

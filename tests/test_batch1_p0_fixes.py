@@ -580,6 +580,7 @@ class BackendBatch1Tests(unittest.IsolatedAsyncioTestCase):
             }} for avail, seq in ((3300, 1), (6000, 1), (6000, 2))
         ]
         ws = SimpleNamespace(accept=AsyncMock(), send_json=AsyncMock(), close=AsyncMock(),
+                             client=SimpleNamespace(host="127.0.0.1"), url=SimpleNamespace(scheme="ws"),
                              receive_json=AsyncMock(side_effect=[hello, *heartbeat, WebSocketDisconnect()]))
         with (patch.object(api, "config", self.config), patch.object(api, "task_center", center),
               patch.object(api, "core_registry", registry), patch.object(api, "ops_runtime", None),
@@ -739,6 +740,7 @@ class BackendBatch1Tests(unittest.IsolatedAsyncioTestCase):
                                 "ok": True, "payload": payload})
 
         ws = SimpleNamespace(accept=AsyncMock(), close=AsyncMock(), receive_json=receive_json,
+                             client=SimpleNamespace(host="127.0.0.1"), url=SimpleNamespace(scheme="ws"),
                              send_json=outgoing.put, send_text=send_text)
         path = self.root / "config.json"
         path.write_text(json.dumps(raw), encoding="utf-8")

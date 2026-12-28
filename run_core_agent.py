@@ -51,7 +51,6 @@ from ldplayer2_core.diagnostics import CoreDiagnosticsForwarder, Redactor, TRACE
 from ldplayer2_core.detection import inspect_screenshot_images_detailed
 from ldplayer2_core.h264_fmp4 import LDMP_DELTA, LDMP_INIT, LDMP_KEYFRAME, Fmp4Muxer, pack_ldmp_packet
 from ldplayer2_core.identity import validate_core_id
-from ldplayer2_core.image_hash import read_screenshot_image
 from ldplayer2_core.guest_maintenance import validate_core_transport
 from ldplayer2_core.logger import diagnostic_logging
 from ldplayer2_core.live_capture import (
@@ -66,6 +65,8 @@ from ldplayer2_core.live_capture import (
     compute_h264_dimensions,
     compute_motion_thumb,
     decode_raw_screencap_view,
+    HOST_SHM_WAIT_TIMEOUT_SECONDS,
+    validate_png_ihdr_dimensions,
     encode_bgr_frame,
     h264_target_bitrate,
     is_frame_static,
@@ -80,9 +81,10 @@ from ldplayer2_core.safe_command_api import LDPlayerCommandAPI
 from ldplayer2_core.screenshot_paths import resolve_screenshot_path, validate_screenshot_name
 from ldplayer2_core.ops_executor import DONE, OPS_COMMANDS, OpsExecutor
 from ldplayer2_core.ops_kit import OpsKit
-from ldplayer2_core.ld5_headless import load_states
+from ldplayer2_core.ld5_headless import load_state
 from ldplayer2_core.ld5_runtime import HostCpuSampler, LD5Runtime, call_fresh_list2, host_memory_snapshot
 from ldplayer2_core.guest_memory import (
+    _lmk_signature,
     GUEST_MEMORY_SAMPLE_CMD,
     MemoryPressureTracker,
     diff_guest_memory_samples,
@@ -134,7 +136,38 @@ UNVALIDATED_SCREENSHOT_LOG_KEYS = {"screenshot_name", "previous_screenshot_name"
 LOG_PREVIEW_LIMIT = 200
 DEFAULT_LOG_MAX_BYTES = 20 * 1024 * 1024
 DEFAULT_LOG_BACKUP_COUNT = 10
-HIGH_FREQUENCY_SUCCESS_COMMANDS = {"capture_preview", "capture_live_preview", "publish_screenshot_preview"}
+PREVIEW_COMMANDS = {"capture_preview", "capture_live_preview", "publish_screenshot_preview"}
+CAPTURE_COMMANDS = PREVIEW_COMMANDS | {"screenshot_inspect"}
+HIGH_FREQUENCY_SUCCESS_COMMANDS = CAPTURE_COMMANDS
+CAPTURE_IO_ERRORS = (HostShmCaptureError, AdbRawCaptureError, CommandExecutionError, OSError, TimeoutError, ValueError, cv2.error)
+SINGLE_FRAME_WAIT_SECONDS = 1.2
+EVIDENCE_TIMEOUT_SECONDS = 1.2
+EVIDENCE_COMMAND = (
+    "echo sf=$(pidof surfaceflinger) display=$(dumpsys display | grep -m1 mScreenState | cut -c1-80); "
+    "dmesg | grep -Ei 'lowmemorykiller|oom-killer|out of memory|killed process' | tail -n 3"
+)
+
+
+def _capture_reason(error: Exception) -> str:
+    if isinstance(error, CommandCancelledError):
+        return "capture_cancelled"
+    if isinstance(error, CommandDeadlineExceededError):
+        return "capture_expired"
+    if isinstance(error, PreviewCommandError):
+        return error.status["reason_code"]
+    if isinstance(error, CommandExecutionError) and re.fullmatch(r"headless instance \d+ is not running", str(error)):
+        return "node_not_running"
+    return "capture_internal_error"
+
+
+def _decode_png(data: bytes) -> np.ndarray:
+    validate_png_ihdr_dimensions(data)
+    image = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if image is None or not image.size:
+        raise ValueError("invalid PNG")
+    return image
+
+
 COMMAND_PRIORITY_INSPECTION = 0
 COMMAND_PRIORITY_NORMAL = 1
 COMMAND_PRIORITY_LIVE = 2
@@ -662,6 +695,13 @@ class BootReloginClient:
                                 connection_token=connection_token, retries=2)
 
 
+@dataclass
+class _LiveInputs:
+    viewer_gen: int = 0
+    input_seq: int = 0
+    wake_event: asyncio.Event = field(default_factory=asyncio.Event)
+
+
 class CoreAgent:
     MEMORY_RUN_RETRY_WAIT_SECONDS = 4.0
     MEMORY_RUN_RETRY_POLL_INTERVAL_SECONDS = 0.4
@@ -754,14 +794,18 @@ class CoreAgent:
         # A mock with an LDPlayerCommandAPI spec passes isinstance without using real commands.
         if raw_live_capturer is None and not self.test_mode and issubclass(type(self.commands), safe_command_api.LDPlayerCommandAPI):
             server_coordinator = self._adb_coordinator
+            server_coordinator.on_serial_cleared = self.runtime.forget_adb_connection
             self.raw_live_capturer = AdbRawScreencapCapturer(
                 adb_executable=lambda: getattr(self.commands.paths, "adb", None),
                 server_coordinator=server_coordinator,
+                prefer_network_serial=self._network_adb,
             )
+            self.runtime.adb_read = self.raw_live_capturer.run_exec_output
             if h264_live_capturer is None:
                 self.h264_live_capturer = AdbH264StreamCapturer(
                     adb_executable=lambda: getattr(self.commands.paths, "adb", None),
                     server_coordinator=server_coordinator,
+                    prefer_network_serial=self._network_adb,
                 )
             self._raw_live_commands = self.commands
         self._live_stream_task: asyncio.Task | None = None
@@ -796,7 +840,8 @@ class CoreAgent:
         self._command_sequence = count()
         self._pending_commands: dict[str, PendingCommand] = {}
         self._idempotency_results: OrderedDict[str, tuple[str, dict[str, Any]]] = OrderedDict()
-        self._inspect_frame_cache: OrderedDict[int, tuple[str, np.ndarray, int, str]] = OrderedDict()
+        self._inspect_frame_cache: OrderedDict[int, tuple[str, np.ndarray, int, str, float]] = OrderedDict()
+        self._evidence_lock = asyncio.Lock()
         self._inspect_cache_epochs: dict[int, int] = {}
         self._inspect_cache_global_epoch = 0
         self._capture_gate = _AsyncSharedExclusiveGate()
@@ -1012,6 +1057,7 @@ class CoreAgent:
                     await asyncio.gather(*patrol_tasks, return_exceptions=True)
                 self._invalidate_all_inspect_cache()
                 self._vbox_pids.invalidate()
+                self._clear_adb_serial_caches()
                 await self._stop_live_stream()
                 if self.host_shm_capturer is not None:
                     self.host_shm_capturer.release_all()
@@ -1200,9 +1246,8 @@ class CoreAgent:
 
                 send_lock = asyncio.Lock()
                 inputs: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=2)
-                current_viewer_gen = 0
+                live_inputs = _LiveInputs()
                 display_state: dict[str, tuple[int, int] | None] = {"display": None, "sent_frame": None}
-                force_next_frame = asyncio.Event()
 
                 async def send(data: str | bytes) -> None:
                     async with send_lock:
@@ -1218,7 +1263,6 @@ class CoreAgent:
                         self.logger.warning("live input ack failed node_id=%s: %s", node_id, error)
 
                 async def receive_until_closed() -> None:
-                    nonlocal current_viewer_gen
                     async for message in websocket:
                         if not isinstance(message, str) or len(message) > LIVE_INPUT_TEXT_MAX_BYTES:
                             continue
@@ -1231,17 +1275,17 @@ class CoreAgent:
                         if not isinstance(payload, dict):
                             continue
                         if payload.get("type") == "live.viewer_gen":
-                            current_viewer_gen = self._advance_live_viewer_generation(
-                                inputs, current_viewer_gen, payload.get("viewer_gen"),
+                            live_inputs.viewer_gen = self._advance_live_viewer_generation(
+                                inputs, live_inputs.viewer_gen, payload.get("viewer_gen"),
                             )
                             continue
                         if payload.get("type") != "live.input":
                             continue
-                        current_viewer_gen = self._advance_live_viewer_generation(
-                            inputs, current_viewer_gen, payload.get("viewer_gen"),
+                        live_inputs.viewer_gen = self._advance_live_viewer_generation(
+                            inputs, live_inputs.viewer_gen, payload.get("viewer_gen"),
                         )
                         viewer_gen = payload.get("viewer_gen")
-                        if type(viewer_gen) is int and viewer_gen < current_viewer_gen:
+                        if type(viewer_gen) is int and viewer_gen < live_inputs.viewer_gen:
                             continue
                         try:
                             inputs.put_nowait(payload)
@@ -1249,15 +1293,15 @@ class CoreAgent:
                             await send_ack(self._live_input_ack(payload, ok=False, error="操作队列繁忙，请稍候"))
 
                 async def process_inputs() -> None:
-                    nonlocal current_viewer_gen
                     while True:
                         payload = await inputs.get()
-                        if type(payload.get("viewer_gen")) is int and payload["viewer_gen"] < current_viewer_gen:
+                        if type(payload.get("viewer_gen")) is int and payload["viewer_gen"] < live_inputs.viewer_gen:
                             continue
                         try:
-                            ack = await self._execute_live_input(node_id, payload, display_state)
+                            ack = await self._execute_live_input(node_id, payload, display_state, live_inputs)
                             if ack["ok"]:
-                                force_next_frame.set()
+                                live_inputs.input_seq += 1
+                                live_inputs.wake_event.set()
                         except Exception as error:
                             if payload.get("action") == "text":
                                 self.logger.warning("live keyboard input failed node_id=%s", node_id)
@@ -1280,7 +1324,7 @@ class CoreAgent:
                     await self._send_live_frames(
                         send, node_id, max_edge, quality, compression_mode, fps, display_state, session_id=session_id,
                         force_codec_meta="jpeg" if codec == "h264" else None,
-                        force_next_frame=force_next_frame,
+                        live_inputs=live_inputs,
                     )
 
                 recv_task = asyncio.create_task(receive_until_closed())
@@ -1367,6 +1411,7 @@ class CoreAgent:
 
     async def _execute_live_input(
         self, node_id: int, payload: dict[str, Any], display_state: dict[str, tuple[int, int] | None],
+        live_inputs: _LiveInputs | None = None,
     ) -> dict[str, Any]:
         action = payload.get("action")
         if action not in ("tap", "swipe", "key", "switch_app", "script", "text"):
@@ -1385,6 +1430,15 @@ class CoreAgent:
         method = getattr(capturer, method_name, None)
         if not callable(method):
             return self._live_input_ack(payload, ok=False, error="当前连接不支持实时操控")
+        viewer_gen = live_inputs.viewer_gen if live_inputs else 0
+        generation = self._vbox_pids.generation(node_id)
+
+        async def check_target(identity):
+            if await self._probe_identity(node_id) != identity:
+                raise ValueError("无头实例已更换")
+            if generation != self._vbox_pids.generation(node_id) or (live_inputs and live_inputs.viewer_gen != viewer_gen):
+                raise ValueError("画面切换中，请稍候")
+
         try:
             if action == "text":
                 if not is_valid_live_input_text(payload.get("text")):
@@ -1397,7 +1451,9 @@ class CoreAgent:
                 return self._live_input_ack(payload, ok=True, key=key)
             if action == "switch_app":
                 target = payload["target"]
+                identity = await self._probe_identity(node_id)
                 package_name, activity = await self._resolve_live_app_target(node_id, target, capturer)
+                await check_target(identity)
                 await method(node_id, package_name, activity)
                 return self._live_input_ack(payload, ok=True, target=target)
             if action == "script":
@@ -1411,7 +1467,9 @@ class CoreAgent:
             if display_state["display"] is None:
                 probe = getattr(capturer, "probe_display_size", None)
                 if callable(probe):
+                    identity = await self._probe_identity(node_id)
                     probed = await probe(node_id)
+                    await check_target(identity)
                     # A full-resolution JPEG frame may have supplied dimensions during the probe.
                     if display_state["display"] is None:
                         display_state["display"] = probed
@@ -1464,9 +1522,21 @@ class CoreAgent:
         rows = await self.runtime.list2()
         return {node_id: row.vbox_pid for node_id, row in rows.items() if (row.vbox_pid or 0) > 0 and is_non_idle(row)}
 
+    def _network_adb(self, node_id: int) -> bool:
+        return self.config.ops.launch_mode == "headless" or node_id in self.runtime.headless_nodes
+
+    async def _probe_identity(self, node_id: int):
+        if not self._network_adb(node_id):
+            return None
+        identity = await self.runtime.headless_identity(node_id)
+        if identity is None:
+            raise ValueError("无法确认无头实例身份")
+        return identity
+
     def _clear_adb_serial_caches(
         self, node_id: int | None = None, *, reset_server_cooldown: bool = False,
     ) -> None:
+        self.runtime.forget_adb_connection(node_id)
         for capturer in (self.raw_live_capturer, self.h264_live_capturer):
             clear = getattr(capturer, "clear_serial_cache", None)
             if callable(clear):
@@ -1498,7 +1568,11 @@ class CoreAgent:
             display_state["sent_frame"] = None
             segment_sent = False
             try:
+                generation = self._vbox_pids.generation(node_id)
+                identity = await self._probe_identity(node_id)
                 probed = await capturer.probe_display_size(node_id)
+                if identity != await self._probe_identity(node_id) or generation != self._vbox_pids.generation(node_id):
+                    raise AdbH264CaptureError("emulator changed during display probe")
                 if probed is None:
                     raise AdbH264CaptureError("unable to determine emulator display size")
                 display_state["display"] = probed
@@ -1580,7 +1654,7 @@ class CoreAgent:
         self, send: Callable[[str | bytes], Awaitable[None]], node_id: int, max_edge: int, quality: int,
         compression_mode: str, fps: float, display_state: dict[str, tuple[int, int] | None],
         *, session_id: str | None = None, force_codec_meta: str | None = None,
-        force_next_frame: asyncio.Event | None = None,
+        live_inputs: _LiveInputs | None = None,
     ) -> None:
         capturer = self._active_raw_capturer()
         previous_thumb = None
@@ -1589,8 +1663,8 @@ class CoreAgent:
         static_since = None
         last_sent_at = 0.0
         last_frame_sent_at = 0.0
-        if force_next_frame is None:
-            force_next_frame = asyncio.Event()
+        live_inputs = live_inputs or _LiveInputs()
+        acked_seq = 0
         reported_capture_mode: str | None = None
         first_raw_succeeded = False
         raw_retry_after = 0.0
@@ -1611,15 +1685,15 @@ class CoreAgent:
             frame_capture_mode: str,
             frame_capture_ms: float,
             frame_tick: float,
+            capture_seq: int,
         ) -> None:
             nonlocal previous_thumb, previous_size, width, height
             nonlocal static_since, last_sent_at, reported_capture_mode
-            nonlocal last_frame_sent_at, failures
+            nonlocal last_frame_sent_at, failures, acked_seq
             nonlocal stats_window_started, stat_captured, stat_sent, stat_skipped
             nonlocal stat_capture_ms, stat_encode_ms, stat_send_ms, stat_bytes
 
-            forced = force_next_frame.is_set() or frame_tick - last_frame_sent_at >= 10.0
-            force_next_frame.clear()
+            forced = capture_seq > acked_seq or frame_tick - last_frame_sent_at >= 10.0
 
             def _prepare_frame() -> tuple[bool, np.ndarray, tuple[int, int], bytes | None, int, int]:
                 thumb = compute_motion_thumb(frame_view, channels_order=frame_order)
@@ -1665,6 +1739,7 @@ class CoreAgent:
                 t_send0 = perf_counter()
                 assert data is not None
                 await send(data)
+                acked_seq = max(acked_seq, capture_seq)
                 raw_h, raw_w = source_size
                 if frame_capture_mode != "host_shm":
                     display_state["display"] = (raw_w, raw_h)
@@ -1708,8 +1783,7 @@ class CoreAgent:
                 raw_available = capturer is not None and tick >= raw_retry_after
                 capture_mode = "host_shm" if host_capturer is not None else ("raw" if raw_available else "fallback_png")
                 interval = 1.0 / (min(fps, 2.0) if host_capturer is None and not raw_available else fps)
-                if static_since is not None and tick - static_since >= 1.5:
-                    interval = max(interval, 0.5)
+                capture_seq = live_inputs.input_seq
                 try:
                     t_cap0 = perf_counter()
                     view: np.ndarray | None = None
@@ -1744,7 +1818,7 @@ class CoreAgent:
                             order = "rgb" if pixel_format == 3 else "rgba"
                             capture_mode = "raw"
                         except (NotImplementedError, OSError, TimeoutError, ValueError, RuntimeError) as raw_error:
-                            self.logger.warning(
+                            self.logger.debug(
                                 "live raw capture unavailable node_id=%s, switching to fallback_png: %s",
                                 node_id,
                                 raw_error,
@@ -1762,10 +1836,10 @@ class CoreAgent:
                         await in_flight
                         in_flight = None
                     if static_since is not None:
-                        await process_and_send(view, pixel_format, order, capture_mode, capture_ms, tick)
+                        await process_and_send(view, pixel_format, order, capture_mode, capture_ms, tick, capture_seq)
                     else:
                         in_flight = asyncio.create_task(
-                            process_and_send(view, pixel_format, order, capture_mode, capture_ms, tick)
+                            process_and_send(view, pixel_format, order, capture_mode, capture_ms, tick, capture_seq)
                         )
                 except (CommandExecutionError, OSError, TimeoutError, ValueError, RuntimeError, cv2.error) as error:
                     if in_flight is not None:
@@ -1777,9 +1851,15 @@ class CoreAgent:
                     await send(json.dumps({"type": "live.error", "error": str(error)[:512]}, ensure_ascii=False))
                     if failures >= 5:
                         return
-                if static_since is not None and perf_counter() - static_since >= 1.5:
-                    interval = max(interval, 0.5)
                 await asyncio.sleep(max(0.0, tick + interval - perf_counter()))
+                now = perf_counter()
+                if (static_since is not None and now - static_since >= 1.5 and now < tick + 0.5
+                        and live_inputs.input_seq == acked_seq):
+                    live_inputs.wake_event.clear()
+                    try:
+                        await asyncio.wait_for(live_inputs.wake_event.wait(), tick + 0.5 - now)
+                    except TimeoutError:
+                        pass
         finally:
             if in_flight is not None:
                 in_flight.cancel()
@@ -1832,7 +1912,7 @@ class CoreAgent:
             return await asyncio.to_thread(png_path.read_bytes)
 
         try:
-            await self.commands.screencap_to_shared_pictures(node_id, screenshot_name)
+            await self._capture_shared_png(node_id, screenshot_name, status["capture_details"] if status is not None else {})
             read = asyncio.create_task(move_and_read())
             try:
                 return await asyncio.shield(read)
@@ -2194,13 +2274,14 @@ class CoreAgent:
         except Exception as error:
             execution_error = error
             duration_ms = round((perf_counter() - started_monotonic) * 1000, 2)
-            self.logger.error(
+            reason = _capture_reason(error) if command in CAPTURE_COMMANDS else None
+            severe = reason in (None, "upload_auth_failed", "capture_internal_error")
+            node_id = payload.get("node_id")
+            self.logger.log(
+                logging.ERROR if severe else logging.DEBUG,
                 "command failed request_id=%s command=%s duration_ms=%s error=%s",
-                request_id,
-                command,
-                duration_ms,
-                error,
-                exc_info=True,
+                request_id, command, duration_ms, error, exc_info=severe,
+                extra={"node_id": node_id, "error_code": f"{command}:{node_id}:{reason}"} if reason else {},
             )
             result_message = {
                 "type": "command.result",
@@ -2208,6 +2289,8 @@ class CoreAgent:
                 "ok": False,
                 "error": str(error),
             }
+            if reason:
+                result_message["error_code"] = reason
             if isinstance(error, ConfigGuardError):
                 result_message.update(error_code=error.error_code, vm_touched=error.vm_touched)
             elif (
@@ -2251,19 +2334,21 @@ class CoreAgent:
                 "ok": False,
                 "error": str(error),
             })
+            node_id = payload.get("node_id")
             self.logger.error(
                 "command result send failed request_id=%s command=%s error=%s",
                 request_id,
                 command,
                 error,
                 exc_info=True,
+                extra={"error_code": "command_result_send_failed", "node_id": node_id if type(node_id) is int else None},
             )
             raise error from send_error
 
         if result_message.get("ok"):
             success_log("command.result sent request_id=%s command=%s ok=True", request_id, command)
         else:
-            self.logger.warning(
+            (self.logger.debug if command in CAPTURE_COMMANDS else self.logger.warning)(
                 "command.result sent request_id=%s command=%s ok=False error=%s replayed=%s",
                 request_id,
                 command,
@@ -2473,6 +2558,8 @@ class CoreAgent:
         if not self.test_mode and now >= self._next_vm_ownership_probe:
             # Gate changes also send heartbeats; share one probe per interval.
             self._next_vm_ownership_probe = now + HEARTBEAT_INTERVAL_SECONDS
+            if self.host_shm_capturer is not None:
+                await asyncio.to_thread(self.host_shm_capturer.reclaim_idle_sessions)
             self._unknown_running_vms = None
             try:
                 async with asyncio.timeout(5):
@@ -2642,6 +2729,11 @@ class CoreAgent:
                 self._persist_config_cache(next_config)
             else:
                 self.logger.info("test-mode config update applied in memory only")
+            if changed_paths or next_config.ops.launch_mode != self.config.ops.launch_mode:
+                self._clear_adb_serial_caches(reset_server_cooldown=True)
+                self.runtime._boot_cache.clear()
+                if changed_paths:
+                    self.runtime.headless_nodes.clear()
             self.config = next_config
             if self.host_shm_capturer is not None and (changed_paths or not next_config.ops.performance_mode.enabled):
                 self.host_shm_capturer.close()
@@ -2821,17 +2913,22 @@ class CoreAgent:
 
     async def _read_memory_probe_snapshot(self, node_id: int, semaphore: asyncio.Semaphore) -> dict[str, Any]:
         async with semaphore:
+            generation = self._vbox_pids.generation(node_id)
+            identity = await self._probe_identity(node_id)
             sample = await self._read_guest_memory_sample(node_id)
-            pid = await self.cpu_affinity.current_vbox_pid(node_id, self.commands.paths.ldconsole)
+            pid = identity[0] if identity else await self.cpu_affinity.current_vbox_pid(node_id, self.commands.paths.ldconsole)
             if pid is None:
                 raise RuntimeError("VM host process PID unavailable")
-            host_ws_mib, host_cpu_seconds = read_host_process_memory_cpu(pid)
+            host_ws_mib, host_cpu_seconds = await asyncio.to_thread(read_host_process_memory_cpu, pid)
+            ram_size_mb = await asyncio.to_thread(self._read_vm_ram_size, node_id)
+            if identity != await self._probe_identity(node_id) or generation != self._vbox_pids.generation(node_id):
+                raise RuntimeError("VM changed during memory probe")
             return {
                 "sample": sample,
                 "pid": pid,
                 "host_ws_mib": host_ws_mib,
                 "host_cpu_seconds": host_cpu_seconds,
-                "ram_size_mb": self._read_vm_ram_size(node_id),
+                "ram_size_mb": ram_size_mb,
             }
 
     async def _memory_probe(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -2924,9 +3021,12 @@ class CoreAgent:
             return
         if pid is None:
             return
+        identity = await self._probe_identity(node_id)
+        if identity and identity[0] != pid:
+            return
         sample = await self._read_guest_memory_sample(node_id)
         host_ws_mib, _ = await asyncio.to_thread(read_host_process_memory_cpu, pid)
-        if generation != self._vbox_pids.generation(node_id):
+        if identity != await self._probe_identity(node_id) or generation != self._vbox_pids.generation(node_id):
             return
         update = self.memory_pressure_tracker.update(
             node_id, pid, sample,
@@ -3031,7 +3131,8 @@ class CoreAgent:
                     await asyncio.sleep(min(self.MEMORY_RUN_RETRY_POLL_INTERVAL_SECONDS, remaining))
                     kit = self.runtime.kit()
                     exclude_mtime_ns = self._memory_run_log_mtimes.get(node_id)
-                    candidate = find_best_vbox_log_summary(
+                    candidate = await asyncio.to_thread(
+                        find_best_vbox_log_summary,
                         node_id,
                         headless_root=Path(kit.work) / "headless",
                         install_dir=Path(kit.install),
@@ -3502,7 +3603,7 @@ class CoreAgent:
             self._cancel_memory_patrol(node_id)
             self._invalidate_inspect_cache_node(node_id)
             try:
-                self.runtime._collect_vm_memory_log(node_id)
+                await self.runtime._collect_vm_memory_log(node_id)
             except Exception as error:
                 self.logger.debug("post-quit memory log read failed node_id=%s error_type=%s",
                                   node_id, type(error).__name__)
@@ -3525,7 +3626,7 @@ class CoreAgent:
             self._invalidate_all_inspect_cache()
             for stopped_node in stopped_nodes:
                 try:
-                    self.runtime._collect_vm_memory_log(stopped_node)
+                    await self.runtime._collect_vm_memory_log(stopped_node)
                 except Exception as error:
                     self.logger.debug("post-quitall memory log read failed node_id=%s error_type=%s",
                                       stopped_node, type(error).__name__)
@@ -3576,7 +3677,7 @@ class CoreAgent:
             self._cancel_memory_patrol(node_id)
             self._invalidate_inspect_cache_node(node_id)
             try:
-                self.runtime._collect_vm_memory_log(node_id, include_rotated=True)
+                await self.runtime._collect_vm_memory_log(node_id, include_rotated=True)
             except Exception as error:
                 self.logger.debug("post-reboot memory log read failed node_id=%s error_type=%s",
                                   node_id, type(error).__name__)
@@ -3609,7 +3710,7 @@ class CoreAgent:
             self.logger.info("screenshot request received node_id=%s screenshot_name=%s", node_id, screenshot_name)
             try:
                 async with self._capture_gate.shared(), self._disk_capture_lock:
-                    output = await self.commands.screencap_to_shared_pictures(node_id, screenshot_name)
+                    output = await self._capture_shared_png(node_id, screenshot_name, {})
                     self.logger.info("screenshot command finished node_id=%s screenshot_name=%s output=%s", node_id, screenshot_name, _safe_log_value(output))
                     moved = await self._shielded_move_shared_screenshot(screenshot_name)
             except Exception as error:
@@ -3629,7 +3730,7 @@ class CoreAgent:
             return result
         if command == "screenshot_inspect":
             screenshot_name = str(payload["screenshot_name"])
-            self.logger.info(
+            self.logger.debug(
                 "screenshot_inspect request received node_id=%s screenshot_name=%s previous_screenshot_name=%s",
                 node_id,
                 screenshot_name,
@@ -3645,14 +3746,8 @@ class CoreAgent:
             try:
                 result = await self._screenshot_inspect(node_id, payload)
             except Exception as error:
-                self._record_screenshot_status(command, node_id, screenshot_name, False, 0, str(error))
-                self.logger.error(
-                    "screenshot_inspect failed node_id=%s screenshot_name=%s error=%s",
-                    node_id,
-                    screenshot_name,
-                    error,
-                    exc_info=True,
-                )
+                self._record_screenshot_status(command, node_id, screenshot_name, False, 0, str(error),
+                                               frame_valid=False, reason_code=_capture_reason(error))
                 raise
             actions = result.get("actions") if isinstance(result.get("actions"), list) else []
             self._record_screenshot_status(
@@ -3661,9 +3756,10 @@ class CoreAgent:
                 str(result.get("screenshot_name") or screenshot_name),
                 bool(result.get("moved_to_host") or result.get("moved")),
                 len(actions),
-                None,
+                None, frame_valid=result.get("frame_valid"),
+                reason_code=result.get("inspection", {}).get("details", {}).get("reason_code"),
             )
-            self.logger.info(
+            self.logger.debug(
                 "screenshot_inspect finished node_id=%s screenshot_name=%s moved_to_host=%s actions_count=%s",
                 node_id,
                 result.get("screenshot_name") or screenshot_name,
@@ -3673,63 +3769,29 @@ class CoreAgent:
             if result.get("inspection", {}).get("skipped_reason") != "node_state_changed":
                 self._schedule_memory_pressure_sample(node_id)
             return result
-        if command in {"capture_preview", "capture_live_preview"}:
+        if command in PREVIEW_COMMANDS:
             capture_id = str(payload.get("capture_id") or "") if command == "capture_live_preview" else None
-            live_session_id = (str(payload.get("session_id") or "") or None) if command == "capture_live_preview" else None
-            if command == "capture_live_preview" and not capture_id:
+            if capture_id == "":
                 raise ValueError("live preview capture id is required")
             self.logger.debug("%s request received node_id=%s payload=%s", command, node_id, _summarize_command_payload(payload))
             try:
-                result = await self._capture_preview(
-                    node_id,
-                    payload,
-                    capture_id=capture_id,
-                    live_session_id=live_session_id,
-                )
+                if command == "publish_screenshot_preview":
+                    result = await self._publish_screenshot_preview(node_id, payload)
+                else:
+                    result = await self._capture_preview(
+                        node_id, payload, capture_id=capture_id, live_session_id=payload.get("session_id") or None,
+                    )
             except Exception as error:
-                status = getattr(error, "status", {})
                 self.last_preview_status = {
-                    **(status if isinstance(status, dict) else {}),
-                    "uploaded": False,
-                    "node_id": node_id,
-                    "timestamp": self._timestamp(),
-                    "error": str(error),
+                    **getattr(error, "status", {}), "uploaded": False, "node_id": node_id,
+                    "timestamp": self._timestamp(), "error": str(error)[:512], "reason_code": _capture_reason(error),
                 }
-                self.logger.error("%s command failed node_id=%s error=%s", command, node_id, error, exc_info=True)
-                raise
-            else:
-                self.last_preview_status = {
-                    **result,
-                    "node_id": node_id,
-                    "timestamp": self._timestamp(),
-                    "error": None,
-                }
-                log_method = self.logger.debug if result.get("uploaded") else self.logger.warning
-                log_method("%s command finished node_id=%s status=%s", command, node_id, _safe_log_value(result))
-                return result
-        if command == "publish_screenshot_preview":
-            self.logger.debug("publish preview request received node_id=%s payload=%s", node_id, _summarize_command_payload(payload))
-            try:
-                result = await self._publish_screenshot_preview(node_id, payload)
-            except Exception as error:
-                status = getattr(error, "status", {})
-                self.last_preview_status = {
-                    **(status if isinstance(status, dict) else {}),
-                    "uploaded": False,
-                    "node_id": node_id,
-                    "timestamp": self._timestamp(),
-                    "error": str(error),
-                }
-                self.logger.error("publish preview command failed node_id=%s error=%s", node_id, error, exc_info=True)
                 raise
             self.last_preview_status = {
-                **result,
-                "node_id": node_id,
-                "timestamp": self._timestamp(),
-                "error": None,
+                **result, "node_id": node_id, "timestamp": self._timestamp(),
+                "error": None if result.get("uploaded") else result.get("error"),
             }
-            log_method = self.logger.debug if result.get("uploaded") else self.logger.warning
-            log_method("publish preview command finished node_id=%s status=%s", node_id, _safe_log_value(result))
+            self.logger.debug("%s command finished node_id=%s status=%s", command, node_id, _safe_log_value(result))
             return result
         if command == "adb_restart":
             self.logger.info("executing command adb_restart")
@@ -3950,7 +4012,7 @@ class CoreAgent:
                         pid = await self._vbox_pids.get(idx)
                         alive = pid is not None
                         if alive and os.name == "nt":
-                            alive = any(row["pid"] == pid for row in await self.runtime.processes())
+                            alive = await self.runtime.process_by_pid(pid) is not None
                     except (CommandExecutionError, OSError, TimeoutError, ValueError):
                         alive = True  # A failed observation does not prove that the VM exited.
                     if not alive:
@@ -3980,7 +4042,7 @@ class CoreAgent:
         try:
             async with asyncio.timeout(1.0):
                 kit = self.runtime.kit()
-                state = (await asyncio.to_thread(load_states, kit.work)).get(node_id)
+                state = await asyncio.to_thread(load_state, kit.work, node_id)
                 if state is None:
                     return "headless_state=missing"
                 summary = "headless_state=registered"
@@ -4063,7 +4125,7 @@ class CoreAgent:
             return raw_view_to_bgr(view, pixel_format)
 
         async with self._capture_gate.shared():
-            captured = await self._try_capture_raw(node_id, 8.0, decode)
+            captured = await self._try_capture_raw(node_id, 8.0, decode, from_bgr=lambda pair: pair[0])
         if captured is None:
             raise ValueError("无法取得托管启动就绪检测截图")
         return captured[0]
@@ -4103,37 +4165,102 @@ class CoreAgent:
 
     async def _try_capture_raw(
         self, node_id: int, timeout: float, convert: Callable[[bytes], T], *,
+        from_bgr: Callable[[tuple[np.ndarray, int]], T] | None = None,
         accept_host_frame: Callable[[T], bool] | None = None,
+        capture_details: dict[str, Any] | None = None, frame_timeout_seconds: float = SINGLE_FRAME_WAIT_SECONDS,
     ) -> tuple[T, str] | None:
-        host_capturer = self._active_host_shm_capturer()
-        if host_capturer is not None:
+        details = capture_details if capture_details is not None else {}
+        deadline = perf_counter() + timeout
+        host = self._active_host_shm_capturer()
+        if host is not None:
+            started = perf_counter()
             try:
                 async with asyncio.timeout(timeout):
                     async with self._node_capture_lock(node_id):
-                        raw = await host_capturer.capture_raw(node_id)
-                    converted = await self._encode_capture(convert, raw)
+                        remaining = deadline - perf_counter()
+                        if remaining <= 0:
+                            raise TimeoutError
+                        direct = from_bgr is not None and hasattr(host, "capture_bgr")
+                        capture = host.capture_bgr if direct else host.capture_raw
+                        raw = await capture(node_id, frame_timeout_seconds=min(frame_timeout_seconds, remaining))
+                    details["host_shm_wait_ms"] = round((perf_counter() - started) * 1000)
+                    converted = await self._encode_capture(from_bgr if direct else convert, raw)
                 if accept_host_frame is None or accept_host_frame(converted):
                     return converted, "host_shm"
-            except (HostShmCaptureError, OSError, TimeoutError, ValueError, RuntimeError, cv2.error):
-                pass
+                details["host_shm_reason"] = "shm_dimensions"
+            except CAPTURE_IO_ERRORS as error:
+                if _capture_reason(error) == "node_not_running":
+                    raise
+                details.setdefault("host_shm_wait_ms", round((perf_counter() - started) * 1000))
+                details["host_shm_reason"] = getattr(error, "reason", "shm_timeout" if isinstance(error, TimeoutError) else "shm_failed")[:64]
         capturer = self._active_raw_capturer()
-        if capturer is None:
+        remaining = deadline - perf_counter()
+        if capturer is None or remaining <= 0:
             return None
         try:
-            async with asyncio.timeout(timeout):
+            async with asyncio.timeout(remaining):
                 async with self._node_capture_lock(node_id):
                     raw = await capturer.capture_raw(node_id)
+                details["raw_bytes"] = len(raw)
                 return await self._encode_capture(convert, raw), "raw"
-        except (OSError, ValueError, RuntimeError, cv2.error) as error:
+        except CAPTURE_IO_ERRORS as error:
+            if _capture_reason(error) == "node_not_running":
+                raise
+            details["raw_reason"] = getattr(error, "reason", "raw_timeout" if isinstance(error, TimeoutError) else "raw_failed")[:64]
+            details.setdefault("raw_bytes", getattr(error, "received_bytes", None))
             clear = getattr(capturer, "clear_serial_cache", None)
             if callable(clear):
                 clear(node_id)
-            self.logger.warning("raw screenshot failed; using shared PNG node_id=%s error=%s", node_id, error)
             return None
 
+    async def _capture_shared_png(self, node_id: int, name: str, details: dict[str, Any]) -> str | None:
+        output = await self.commands.screencap_to_shared_pictures(node_id, name)
+        if isinstance(output, str) and (match := re.search(r"__png_bytes=\s*(\d+)\s*$", output)):
+            details["png_guest_bytes"] = int(match[1])
+            return output[:match.start()].rstrip()
+        return output
+
     async def _screenshot_inspect(self, node_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+        epoch = (self._inspect_cache_global_epoch, self._inspect_cache_epochs.get(node_id, 0))
         async with self._capture_gate.shared():
-            return await self._screenshot_inspect_shared(node_id, payload)
+            result = await self._screenshot_inspect_shared(node_id, payload)
+        if (payload.get("collect_evidence_on_invalid") is True and result.get("frame_valid") is False
+                and result["inspection"]["skipped_reason"] != "node_state_changed"):
+            details = result["inspection"]["details"]
+            details["vbox_pid"] = self._vbox_pids.cached_pid(node_id)
+            details.update(await self._inspection_evidence(node_id))
+            if epoch != (self._inspect_cache_global_epoch, self._inspect_cache_epochs.get(node_id, 0)):
+                result["inspection"]["skipped_reason"] = "node_state_changed"
+                details["reason_code"] = "capture_expired"
+        return result
+
+    async def _inspection_evidence(self, node_id: int) -> dict[str, Any]:
+        adb = self._active_raw_capturer()
+        if adb is None:
+            return {"evidence_status": "unavailable"}
+        if self._evidence_lock.locked():
+            return {"evidence_status": "busy"}
+        async with self._evidence_lock:
+            try:
+                async with asyncio.timeout(EVIDENCE_TIMEOUT_SECONDS):
+                    output = await adb.run_exec_output(
+                        node_id, EVIDENCE_COMMAND, timeout=EVIDENCE_TIMEOUT_SECONDS, max_bytes=2048,
+                    )
+            except TimeoutError:
+                return {"evidence_status": "timeout"}
+            except CAPTURE_IO_ERRORS:
+                return {"evidence_status": "unavailable"}
+        lines = output.splitlines()
+        if not lines or lines == ["sf= display="]:
+            return {"evidence_status": "empty"}
+        lmk = [summary for line in lines if (summary := _lmk_signature(line))]
+        evidence = {"display": lines[0][:120], "lmk": [line[:160] for line in lmk[-3:]]}
+        while len(json.dumps(evidence).encode()) > 1024:
+            if evidence["lmk"]:
+                evidence["lmk"].pop(0)
+            else:
+                evidence["display"] = evidence["display"][:64]
+        return {"evidence_status": "ok", "evidence": evidence}
 
     async def _screenshot_inspect_shared(self, node_id: int, payload: dict[str, Any]) -> dict[str, Any]:
         cache_global_epoch = self._inspect_cache_global_epoch
@@ -4143,7 +4270,7 @@ class CoreAgent:
             return (cache_global_epoch == self._inspect_cache_global_epoch
                     and cache_node_epoch == self._inspect_cache_epochs.get(node_id, 0))
 
-        screenshot_name, _ = self._resolve_screenshot_target(payload["screenshot_name"])
+        screenshot_name, now_path = self._resolve_screenshot_target(payload["screenshot_name"])
         previous_name = payload.get("previous_screenshot_name")
         if previous_name is not None:
             previous_name, _ = self._resolve_existing_screenshot(previous_name)
@@ -4162,7 +4289,7 @@ class CoreAgent:
         previous_exists_for_capture = previous_frame is not None
         if previous_name and not previous_exists_for_capture:
             _, previous_path = self._resolve_existing_screenshot(previous_name)
-            previous_exists_for_capture = previous_path.exists()
+            previous_exists_for_capture = await asyncio.to_thread(previous_path.exists)
         if payload.get("detection") is not None or previous_exists_for_capture:
             raw_hash_list = payload.get("hash_list") if isinstance(payload.get("hash_list"), dict) else {}
             hash_list = {str(key): str(value) for key, value in raw_hash_list.items()}
@@ -4186,113 +4313,91 @@ class CoreAgent:
                 return False
             return previous_frame is None or image.shape[:2] == previous_frame[1].shape[:2]
 
+        capture = {}
         frame = await self._try_capture_raw(
-            node_id, 8.0, decode_frame, accept_host_frame=host_frame_is_usable,
+            node_id, 8.0, decode_frame, from_bgr=lambda pair: pair,
+            accept_host_frame=host_frame_is_usable, capture_details=capture,
         )
+        output, moved, now_size, now_image = None, False, None, None
+        min_bytes = int(payload.get("min_screenshot_bytes") or 0)
         if frame is not None:
             (now_image, now_size), capture_mode = frame
-            output, moved = None, True
+            moved = True
         else:
-            now_image, now_size = None, 0
             capture_mode = "fallback_png"
-            async with self._disk_capture_lock:
-                output = await self.commands.screencap_to_shared_pictures(node_id, screenshot_name)
-                self.logger.info("screenshot_inspect capture finished node_id=%s screenshot_name=%s output=%s", node_id, screenshot_name, _safe_log_value(output))
-                moved = await self._shielded_move_shared_screenshot(screenshot_name)
-        captured_at = self._timestamp() if moved else None
-        log_method = self.logger.info if moved else self.logger.warning
-        log_method("screenshot_inspect moved node_id=%s screenshot_name=%s moved_to_host=%s", node_id, screenshot_name, bool(moved))
-        result: dict[str, Any] = {
-            "output": output,
-            "moved_to_host": moved,
-            "screenshot_name": screenshot_name,
-            "captured_at": captured_at,
-            "capture_mode": capture_mode,
-            "actions": [],
-            "inspection": {
-                "status": "skipped",
-                "actions": [],
-                "matches": [],
-                "matched_rule_id": None,
-                "matched_action": None,
-                "skipped_reason": None,
-                "details": {"capture_mode": capture_mode},
-            },
-        }
-        try:
-            if not moved or not previous_name:
-                reason = "not_moved" if not moved else "missing_previous_screenshot"
-                result["inspection"]["skipped_reason"] = reason
-                self.logger.info(
-                    "screenshot_inspect skipped node_id=%s screenshot_name=%s reason=%s", node_id, screenshot_name, reason,
-                )
-                return result
-            previous_is_raw = previous_frame is not None and previous_frame[0] == previous_name
-            if previous_is_raw:
-                _, before, previous_size, _ = previous_frame
-                previous_exists = True
-            else:
-                _, previous_path = self._resolve_existing_screenshot(previous_name)
-                previous_exists = previous_path.exists()
-                previous_size = previous_path.stat().st_size if previous_exists else 0
-                before = (lambda: read_screenshot_image(str(previous_path))) if previous_exists else None
-            if now_image is None:
-                _, now_path = self._resolve_existing_screenshot(screenshot_name)
-                now_exists = now_path.exists()
-                now_size = now_path.stat().st_size if now_exists else 0
-                now = lambda: read_screenshot_image(str(now_path))
-            else:
-                now_exists = True
-                now = now_image
-            min_bytes = int(payload.get("min_screenshot_bytes") or 0)
-            details = result["inspection"]["details"]
-            details.update(
-                previous_exists=previous_exists, now_exists=now_exists, previous_size=previous_size,
-                now_size=now_size, min_screenshot_bytes=min_bytes,
-            )
-            valid_sizes = (
-                now_exists and (now_image is not None or now_size > min_bytes)
-                and (not previous_exists or previous_is_raw or previous_size > min_bytes)
-            )
-            if not valid_sizes or (not previous_exists and payload.get("detection") is None):
-                result["inspection"]["skipped_reason"] = "invalid_screenshot"
-                self.logger.warning(
-                    "screenshot_inspect invalid screenshot node_id=%s screenshot_name=%s previous_name=%s details=%s",
-                    node_id, screenshot_name, previous_name, details,
-                )
-                return result
-            if not previous_exists and not any(
+            try:
+                async with self._disk_capture_lock:
+                    output = await self._capture_shared_png(node_id, screenshot_name, capture)
+                    moved = await self._shielded_move_shared_screenshot(screenshot_name)
+                if moved:
+                    now_size = capture["png_host_bytes"] = (await asyncio.to_thread(now_path.stat)).st_size
+                    if now_size > min_bytes:
+                        data = await asyncio.to_thread(now_path.read_bytes)
+                        capture["png_decode_ok"] = False
+                        now_image = await self._encode_capture(_decode_png, data)
+                        capture["png_decode_ok"] = True
+                    else:
+                        capture["final_reason"] = "png_empty" if not now_size else "png_too_small"
+                else:
+                    capture["final_reason"] = "not_moved"
+            except CAPTURE_IO_ERRORS as error:
+                if _capture_reason(error) == "node_not_running":
+                    raise
+                if moved:
+                    capture["final_reason"] = "png_invalid"
+                elif isinstance(error, CommandExecutionError):
+                    message = f"{error} {getattr(error, 'stderr', '')}".lower()
+                    capture["final_reason"] = "adb_offline" if "offline" in message else "screencap_failed"
+                else:
+                    capture["final_reason"] = "png_capture_failed"
+        captured_at, captured_monotonic = self._timestamp(), perf_counter()
+        valid = now_image is not None
+        details = dict(capture_mode=capture_mode, capture_details=capture, previous_exists=previous_exists_for_capture,
+                       now_exists=now_size is not None, now_size=now_size, min_screenshot_bytes=min_bytes)
+        inspection = dict(status="skipped", actions=[], matches=[], matched_rule_id=None,
+                          matched_action=None, skipped_reason=None)
+        if not valid:
+            details["reason_code"] = "invalid_frame" if moved else "capture_failed"
+            inspection["skipped_reason"] = "invalid_screenshot" if moved else "not_moved"
+        elif not previous_name:
+            inspection["skipped_reason"] = "missing_previous_screenshot"
+        else:
+            before = None
+            if previous_frame is not None:
+                before, details["previous_size"] = previous_frame[1:3]
+            elif previous_exists_for_capture:
+                try:
+                    details["previous_size"] = (await asyncio.to_thread(previous_path.stat)).st_size
+                    if details["previous_size"] > min_bytes:
+                        before = await self._encode_capture(_decode_png, await asyncio.to_thread(previous_path.read_bytes))
+                except (ValueError, cv2.error, OSError):
+                    details["previous_exists"] = False
+            if before is None and (detection is None or not any(
                 rule.enabled and all(c.type == "hash_match" and c.image != "before" for c in rule.conditions)
                 for rule in detection.rules
-            ):
-                result["inspection"]["skipped_reason"] = "invalid_screenshot"
-                self.logger.warning("screenshot_inspect missing baseline node_id=%s previous_name=%s", node_id, previous_name)
-                return result
-            inspection = await self._encode_capture(
-                inspect_screenshot_images_detailed, before, now, detection, hash_list, click_targets,
-            )
-            result["inspection"] = {**inspection, "details": details}
-            result["actions"] = inspection["actions"]
-            self.logger.info(
-                "screenshot_inspect actions evaluated node_id=%s screenshot_name=%s status=%s matched_rule=%s matched_action=%s actions_count=%s",
-                node_id, screenshot_name, inspection["status"], inspection["matched_rule_id"],
-                inspection["matched_action"], len(result["actions"]),
-            )
-            return result
-        finally:
-            if not cache_is_current():
-                result["actions"] = []
-                result["inspection"].update(
-                    status="skipped", actions=[], matches=[], matched_rule_id=None,
-                    matched_action=None, skipped_reason="node_state_changed",
+            )):
+                inspection["skipped_reason"] = "baseline_unavailable"
+            else:
+                inspection = await self._encode_capture(
+                    inspect_screenshot_images_detailed, before, now_image, detection, hash_list, click_targets,
                 )
-            elif captured_at is not None:
-                if now_image is None:
-                    self._inspect_frame_cache.pop(node_id, None)
-                else:
-                    self._inspect_frame_cache[node_id] = (screenshot_name, now_image, now_size, captured_at)
-                    self._inspect_frame_cache.move_to_end(node_id)
-                    self._trim_inspect_frame_cache()
+        if not cache_is_current():
+            valid = False
+            details["reason_code"] = "capture_expired"
+            inspection.update(status="skipped", actions=[], matches=[], matched_rule_id=None,
+                              matched_action=None, skipped_reason="node_state_changed")
+        elif valid:
+            if capture_mode == "fallback_png":
+                self._inspect_frame_cache.pop(node_id, None)
+            else:
+                self._inspect_frame_cache[node_id] = (screenshot_name, now_image, now_size, captured_at, captured_monotonic)
+                self._inspect_frame_cache.move_to_end(node_id)
+                self._trim_inspect_frame_cache()
+        return {
+            "output": output, "moved_to_host": moved, "frame_valid": valid, "screenshot_name": screenshot_name,
+            "captured_at": captured_at if moved else None, "capture_mode": capture_mode,
+            "actions": inspection["actions"], "inspection": {**inspection, "details": details},
+        }
 
     def _trim_inspect_frame_cache(self) -> None:
         limit = min(INSPECT_FRAME_CACHE_MAX_LIMIT, max(INSPECT_FRAME_CACHE_MIN_LIMIT, self._online_node_count))
@@ -4315,7 +4420,7 @@ class CoreAgent:
         screenshot_name: str,
         moved_to_host: bool,
         actions_count: int,
-        error: str | None,
+        error: str | None, *, frame_valid: bool | None = None, reason_code: str | None = None,
     ) -> None:
         self.last_screenshot_status = {
             "command": command,
@@ -4323,6 +4428,7 @@ class CoreAgent:
             "screenshot_name": screenshot_name,
             "moved_to_host": moved_to_host,
             "actions_count": actions_count,
+            "frame_valid": frame_valid, "reason_code": reason_code,
             "timestamp": self._timestamp(),
             "error": error,
         }
@@ -4346,17 +4452,6 @@ class CoreAgent:
             screenshot_name_value = f"{self.config.core_id}_{node_id}_{screenshot_kind}"
         screenshot_name, _ = self._resolve_screenshot_target(screenshot_name_value)
         capture_deadline = float(payload.get("_capture_deadline_monotonic") or 0)
-        remaining = capture_deadline - perf_counter() if capture_id and capture_deadline else None
-        if remaining is not None and remaining <= 0:
-            return {
-                "uploaded": False,
-                "expired": True,
-                "moved_to_host": False,
-                "encoded": False,
-                "compression_mode": compression_mode,
-                "screenshot_name": screenshot_name,
-                "error": "preview capture expired before execution",
-            }
         self.logger.debug(
             "preview capture started node_id=%s screenshot_name=%s quality=%s max_edge=%s compression_mode=%s live=%s",
             node_id,
@@ -4366,7 +4461,9 @@ class CoreAgent:
             compression_mode,
             bool(capture_id),
         )
+        capture = {}
         status = {
+            "capture_details": capture,
             "uploaded": False,
             "moved_to_host": False,
             "compression_mode": compression_mode,
@@ -4383,58 +4480,69 @@ class CoreAgent:
             return encode_bgr_frame(bgr, compression_mode=compression_mode, quality=quality, max_edge=0)[0]
 
         async with self._capture_gate.shared():
+            remaining = capture_deadline - perf_counter() if capture_id and capture_deadline else None
+            if remaining is not None and remaining <= 0:
+                return {**status, "expired": True, "encoded": False, "reason_code": "capture_expired",
+                        "error": "preview capture expired before execution"}
+            cached = self._inspect_frame_cache.get(node_id) if not capture_id else None
+            max_age = float(payload.get("reuse_inspect_max_age_seconds") or 0)
+            latest = payload.get("latest_captured_at")
             captured = None
-            if remaining is None or remaining >= 2.5:
+            if (cached and max_age > 0 and perf_counter() - cached[4] <= max_age
+                    and (not latest or datetime.fromisoformat(cached[3])
+                         > datetime.fromisoformat(latest).astimezone(timezone.utc))):
+                image_bytes, _, _ = await self._encode_capture(
+                    encode_bgr_frame, cached[1], compression_mode=compression_mode, quality=quality,
+                    max_edge=max_edge if encoded else 0,
+                )
+                if self._inspect_frame_cache.get(node_id) is not cached:
+                    return {**status, "expired": True, "reason_code": "capture_expired", "error": "node state changed"}
+                status["captured_at"] = cached[3]
+                captured = image_bytes, "inspect_cache"
+            elif remaining is None or remaining >= 2.5:
                 raw_timeout = 8.0 if remaining is None else min(3.0, remaining * 0.5)
-                captured = await self._try_capture_raw(node_id, raw_timeout, encode_raw)
+                captured = await self._try_capture_raw(
+                    node_id, raw_timeout, encode_raw, capture_details=capture,
+                    from_bgr=lambda pair: encode_bgr_frame(
+                        pair[0], compression_mode=compression_mode, quality=quality, max_edge=max_edge if encoded else 0,
+                    )[0],
+                    frame_timeout_seconds=HOST_SHM_WAIT_TIMEOUT_SECONDS if live_session_id else SINGLE_FRAME_WAIT_SECONDS,
+                )
             if captured is not None:
                 image_bytes, capture_mode = captured
                 status.update(moved_to_host=True, capture_mode=capture_mode)
             else:
                 try:
-                    png_bytes = await self._capture_temporary_png(node_id, screenshot_name, status=status)
-                except OSError as error:
-                    if not status["moved_to_host"]:
+                    image_bytes = await self._capture_temporary_png(node_id, screenshot_name, status=status)
+                    if image_bytes is None:
+                        capture["final_reason"] = "not_moved"
+                        return {**status, "reason_code": "capture_failed",
+                                "error": "screenshot was not moved from shared pictures to temp"}
+                    capture["png_host_bytes"] = len(image_bytes)
+                    if encoded:
+                        capture["png_decode_ok"] = False
+                        image_bytes = await self._encode_capture(self._encode_preview_jpeg, image_bytes, quality, max_edge)
+                        capture["png_decode_ok"] = True
+                    else:
+                        validate_png_ihdr_dimensions(image_bytes)
+                except CAPTURE_IO_ERRORS as error:
+                    if _capture_reason(error) == "node_not_running":
                         raise
-                    return {**status, "encoded": False, "error": str(error)}
-                if png_bytes is None:
-                    return {**status, "error": "screenshot was not moved from shared pictures to temp"}
-                image_bytes = png_bytes
-                if encoded:
-                    try:
-                        image_bytes = await self._encode_capture(self._encode_preview_jpeg, png_bytes, quality, max_edge)
-                    except ValueError as error:
-                        return {**status, "encoded": False, "error": str(error)}
+                    code = "invalid_frame" if status["moved_to_host"] else "capture_failed"
+                    capture["final_reason"] = code
+                    return {**status, "reason_code": code, "encoded": False, "error": str(error)[:512]}
+            if capture_id and capture_deadline and perf_counter() >= capture_deadline:
+                return {**status, "expired": True, "reason_code": "capture_expired", "error": "preview capture expired"}
+            status.setdefault("captured_at", self._timestamp())
         if encoded:
             self.logger.debug("preview jpg encoded node_id=%s screenshot_name=%s quality=%s bytes=%s", node_id, screenshot_name, quality, len(image_bytes))
         content_type = "image/jpeg" if encoded else "image/png"
         status.update(encoded=encoded, quality=quality, max_edge=max_edge, uploaded_format=content_type)
-        try:
-            self.logger.debug(
-                "preview upload starting node_id=%s screenshot_name=%s bytes=%s content_type=%s",
-                node_id,
-                screenshot_name,
-                len(image_bytes),
-                content_type,
-            )
-            if capture_id:
-                await asyncio.to_thread(
-                    self._upload_live_preview,
-                    node_id,
-                    image_bytes,
-                    capture_id,
-                    live_session_id,
-                    content_type,
-                )
-            elif encoded:
-                await asyncio.to_thread(self._upload_preview, node_id, image_bytes)
-            else:
-                await asyncio.to_thread(self._upload_preview, node_id, image_bytes, content_type)
-        except Exception as error:
-            self.logger.error("preview upload failed node_id=%s screenshot_name=%s error=%s", node_id, screenshot_name, error, exc_info=True)
-            raise PreviewCommandError(str(error), {**status, "error": str(error)}) from error
-        self.logger.debug("preview upload succeeded node_id=%s screenshot_name=%s", node_id, screenshot_name)
-        return {**status, "uploaded": True}
+        if capture_id:
+            return await self._finish_preview(status, self._upload_live_preview, node_id, image_bytes,
+                                              capture_id, live_session_id, content_type)
+        return await self._finish_preview(status, self._upload_preview, node_id, image_bytes, content_type,
+                                          status["captured_at"], False, payload.get("request_id"))
 
     def _remove_capture_pngs(self, paths: EmulatorPaths, screenshot_name: str) -> None:
         for directory in (paths.temp_screenshots, paths.temp_folder):
@@ -4477,9 +4585,10 @@ class CoreAgent:
                 "publish preview started node_id=%s screenshot_name=%s path=%s quality=%s compression_mode=%s captured_at=%s",
                 node_id, screenshot_name, png_path, quality, compression_mode, captured_at,
             )
+            capture = status["capture_details"] = {}
             if not status["moved_to_host"]:
-                self.logger.warning("publish preview source missing node_id=%s screenshot_name=%s path=%s", node_id, screenshot_name, png_path)
-                return {**status, "error": "source screenshot png not found"}
+                capture["final_reason"] = "not_moved"
+                return {**status, "reason_code": "capture_failed", "error": "source screenshot png not found"}
             try:
                 if frame is not None:
                     if encoded:
@@ -4490,19 +4599,39 @@ class CoreAgent:
                         )
                 else:
                     image_bytes = await asyncio.to_thread(png_path.read_bytes)
+                    capture["png_host_bytes"] = len(image_bytes)
+                    validate_png_ihdr_dimensions(image_bytes)
                     if encoded:
+                        capture["png_decode_ok"] = False
                         image_bytes = await self._encode_capture(self._encode_preview_jpeg, image_bytes, quality, max_edge)
+                        capture["png_decode_ok"] = True
             except (OSError, ValueError, cv2.error) as error:
-                self.logger.warning("publish preview encoding failed node_id=%s screenshot_name=%s: %s", node_id, screenshot_name, error)
-                return {**status, "encoded": False, "error": str(error)}
+                capture["final_reason"] = "invalid_frame"
+                return {**status, "encoded": False, "reason_code": "invalid_frame", "error": str(error)[:512]}
         status.update(encoded=encoded, uploaded_format=content_type)
+        return await self._finish_preview(status, self._upload_preview, node_id, image_bytes, content_type,
+                                          captured_at, event_preview)
+
+    async def _finish_preview(self, status: dict[str, Any], upload: Callable, *args: Any) -> dict[str, Any]:
         try:
-            self.logger.debug("publish preview upload starting node_id=%s screenshot_name=%s bytes=%s content_type=%s", node_id, screenshot_name, len(image_bytes), content_type)
-            await asyncio.to_thread(self._upload_preview, node_id, image_bytes, content_type, captured_at, event_preview)
-        except Exception as error:
-            self.logger.error("publish preview upload failed node_id=%s screenshot_name=%s error=%s", node_id, screenshot_name, error, exc_info=True)
-            raise PreviewCommandError(str(error), {**status, "error": str(error)}) from error
-        self.logger.debug("publish preview upload succeeded node_id=%s screenshot_name=%s content_type=%s", node_id, screenshot_name, content_type)
+            await asyncio.to_thread(upload, *args)
+        except (RuntimeError, OSError, httpx.HTTPError) as error:
+            if isinstance(error, (CommandCancelledError, CommandDeadlineExceededError)):
+                raise
+            message = str(error)[:512]
+            if re.search(r"HTTP (?:Error )?410\b", message):
+                status["capture_details"]["final_reason"] = "capture_expired"
+                return {**status, "expired": True, "reason_code": "capture_expired", "error": message}
+            if re.search(r"HTTP (?:Error )?40[13]\b", message):
+                reason = "upload_auth_failed"
+            elif isinstance(error, (OSError, httpx.HTTPError)) or "upload failed" in message:
+                reason = "upload_failed"
+            else:
+                reason = "capture_internal_error"
+            status["capture_details"]["final_reason"] = reason
+            self.logger.debug("preview upload failed: %s", message,
+                              extra={"node_id": args[0], "error_code": f"preview:{args[0]}:{reason}"})
+            raise PreviewCommandError(message, {**status, "error": message, "reason_code": reason}) from error
         return {**status, "uploaded": True}
 
     def _upload_preview(
@@ -4512,6 +4641,7 @@ class CoreAgent:
         content_type: str = "image/jpeg",
         captured_at: str | None = None,
         event_preview: bool = False,
+        request_id: str | None = None,
     ) -> None:
         url = f"{self.config.backend_http_url}/cores/{self.config.core_id}/nodes/{node_id}/preview"
         self.logger.debug(
@@ -4528,6 +4658,8 @@ class CoreAgent:
         }
         if captured_at:
             headers["X-Preview-Captured-At"] = captured_at
+        if request_id:
+            headers["X-Preview-Request-Id"] = request_id
         if event_preview:
             headers["X-Preview-Kind"] = "event"
         self._post_preview(url, data, headers, error_prefix="preview upload failed")

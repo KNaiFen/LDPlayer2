@@ -268,6 +268,16 @@ def save_state(work_dir: Path, state: dict) -> None:
     atomic_write_bytes(_state_path(work_dir, int(state["index"])), serialize_json(state))
 
 
+def load_state(work_dir: Path, index: int) -> dict | None:
+    try:
+        raw = json.loads(_state_path(work_dir, index).read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if isinstance(raw, dict) and type(raw.get("index")) is int and raw["index"] == index:
+        return raw
+    return None
+
+
 def load_states(work_dir: Path) -> dict[int, dict]:
     root = Path(work_dir) / "headless"
     states = {}

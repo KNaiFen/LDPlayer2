@@ -1147,6 +1147,12 @@ export type NodeInfo = {
   current_action: string | null;
   last_error: string | null;
   next_screenshot_at: string | null;
+  last_inspection_attempt_at?: string | null;
+  last_valid_inspection_at?: string | null;
+  inspection_failures?: number;
+  blind_empty_since?: string | null;
+  blind_empty_streak?: number;
+  blind_recovery_attempted?: boolean;
   screenshot_detection_paused_reason: string | null;
   cooldown_until: string | null;
   pending_events: number;
@@ -1722,6 +1728,10 @@ export type NodePreviewHealth = {
   last_skip_reason?: string | null;
   last_size: number | null;
   latest_file_mtime: string | null;
+  latest_captured_at?: string | null;
+  last_error_code?: string | null;
+  consecutive_failures?: number;
+  next_retry_at?: string | null;
   age_seconds: number | null;
   stale_after_seconds: number;
   current_run_started_at?: string | null;

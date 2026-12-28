@@ -1013,6 +1013,28 @@ class OperationalDashboardApiTests(unittest.TestCase):
         self.assertEqual(body["start_at"], "2026-06-01T12:00:00")
         self.assertEqual(body["end_at"], "2026-06-01T13:00:00")
 
+    def test_detection_timeline_keeps_first_invalid_frame_and_legacy_events(self):
+        significant = api._timeline_queries()._is_significant_detection_event
+        event = {"result": "skipped", "skipped_reason": "invalid_screenshot"}
+        self.assertTrue(significant(event))
+        for failures in (1, 2, 3):
+            self.assertEqual(significant({**event, "details": {"inspection_failures": failures}}), failures == 1)
+
+    def test_dashboard_excludes_only_routine_preview_before_pagination_and_count(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = api.OperationalEventStore(Path(folder) / "events.sqlite")
+            for category, action in (("node", "error"), ("preview", "index_rebuilt"),
+                                     ("preview", "error"), ("preview", "recovered")):
+                store.record(category=category, action=action, message=action)
+            with patch.object(api, "operational_events", store):
+                first = asyncio.run(api.dashboard_events(limit=1, exclude_routine_preview=True))
+                second = asyncio.run(api.dashboard_events(limit=1, cursor=first["next_cursor"], exclude_routine_preview=True))
+                history = asyncio.run(api.dashboard_events())
+        self.assertEqual(first["events"][0]["action"], "index_rebuilt")
+        self.assertEqual(second["events"][0]["category"], "node")
+        self.assertEqual((first["total_count"], second["total_count"], history["total_count"]), (2, 2, 4))
+        self.assertFalse(second["has_more"])
+
     def test_events_cursor_probes_past_max_page_and_breaks_timestamp_ties(self) -> None:
         from ldplayer2_core.operational_events import OperationalEventStore
 
@@ -2205,20 +2227,25 @@ class PreviewHealthClassificationTests(unittest.TestCase):
             node = task_center.nodes["default:1"]
             node.status = True
             node.start_times = datetime.now().timestamp() - 300
-            api.core_registry.preview_status["default:1"] = {
-                "last_success_at": datetime.now().isoformat(),
-                "last_size": 123,
-            }
-            try:
-                with (
-                    patch.object(api, "task_center", task_center),
-                    patch.object(api.core_registry, "connected_cores", return_value=[{"core_id": "default"}]),
-                    patch.object(api.core_registry, "is_test_mode", return_value=False),
-                    patch.object(api.core_registry, "preview_path", side_effect=AssertionError("preview health should use metadata")),
-                ):
-                    body = asyncio.run(api.dashboard_preview_health())
-            finally:
-                api.core_registry.preview_status.pop("default:1", None)
+            cache = {key: {"last_success_at": datetime.now().isoformat(), "last_size": 123}
+                     for key in task_center.nodes}
+            with (
+                patch.dict(api.core_registry.preview_status, cache, clear=True),
+                patch.object(api, "task_center", task_center),
+                patch.object(api.core_registry, "connected_cores", return_value=[{"core_id": "default"}]),
+                patch.object(api.core_registry, "is_test_mode", return_value=False),
+                patch.object(api.core_registry, "preview_path", side_effect=AssertionError("preview health should use metadata")),
+            ):
+                body = asyncio.run(api.dashboard_preview_health())
+                self.assertEqual({item["node_key"] for item in body["nodes"]}, set(cache))
+                del api.core_registry.preview_status["default:2"]
+                with patch.object(api.core_registry, "preview_path", return_value=Path(temp_dir) / "missing") as path:
+                    mixed = asyncio.run(api.dashboard_preview_health())
+                path.assert_called_once_with("default", 2)
+                by_key = {item["node_key"]: item for item in mixed["nodes"]}
+                self.assertEqual(set(by_key), set(cache))
+                self.assertEqual(by_key["default:1"]["last_size"], 123)
+                self.assertIsNone(by_key["default:2"]["latest_file_mtime"])
 
         health = next(item for item in body["nodes"] if item["node_key"] == "default:1")
         self.assertEqual(health["state"], "fresh")
@@ -2292,6 +2319,7 @@ class PreviewHealthClassificationTests(unittest.TestCase):
                 core_id: str | None = None,
                 compression_mode: str = "core",
                 timeout_seconds: int | None = None,
+                **_context,
             ) -> dict[str, object]:
                 nonlocal active, max_active
                 _ = quality
@@ -2351,6 +2379,7 @@ class PreviewHealthClassificationTests(unittest.TestCase):
                 core_id: str | None = None,
                 compression_mode: str = "core",
                 timeout_seconds: int | None = None,
+                **_context,
             ) -> dict[str, object]:
                 _ = quality
                 _ = screenshot_name

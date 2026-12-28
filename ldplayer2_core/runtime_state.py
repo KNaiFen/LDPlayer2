@@ -351,6 +351,7 @@ def _snapshot_from_payload(payload: dict[str, Any]) -> TaskCenterRuntimeSnapshot
         for field in (
             "death_time",
             "last_screen_time",
+            "last_inspection_attempt_at", "last_valid_inspection_at", "blind_empty_since",
             "last_end_time",
             "last_reboot_time",
             "run_action_epoch_started_at",

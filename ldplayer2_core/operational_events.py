@@ -188,9 +188,12 @@ class OperationalEventStore:
         node_keys: Iterable[str] | None = None,
         start_at: datetime | str | None = None,
         end_at: datetime | str | None = None,
+        exclude_routine_preview: bool = False,
     ) -> tuple[list[str], list[Any]]:
         clauses: list[str] = []
         params: list[Any] = []
+        if exclude_routine_preview:
+            clauses.append("NOT (category = 'preview' AND action IN ('error','recovered'))")
         if category:
             clauses.append("category = ?")
             params.append(category)
@@ -231,6 +234,7 @@ class OperationalEventStore:
         node_keys: Iterable[str] | None = None,
         start_at: datetime | str | None = None,
         end_at: datetime | str | None = None,
+        exclude_routine_preview: bool = False,
         before: datetime | str | None = None,
         before_id: int | None = None,
         include_equal_created_at: bool = False,
@@ -239,7 +243,22 @@ class OperationalEventStore:
         clauses, params = self._scope_filters(
             category=category, severity=severity, core_id=core_id, node_id=node_id,
             actions=actions, node_keys=node_keys, start_at=start_at, end_at=end_at,
+            exclude_routine_preview=exclude_routine_preview,
         )
+        return self._page(clauses, params, limit, max_limit, before, before_id, include_equal_created_at,
+                          with_count=False)[0]
+
+    def list_and_count(
+        self, *, limit: int = 100, max_limit: int = 200, before: datetime | str | None = None,
+        before_id: int | None = None, include_equal_created_at: bool = False, **filters,
+    ) -> tuple[list[dict[str, Any]], int]:
+        clauses, params = self._scope_filters(**filters)
+        return self._page(clauses, params, limit, max_limit, before, before_id, include_equal_created_at,
+                          with_count=True)
+
+    def _page(self, clauses, params, limit, max_limit, before, before_id, include_equal_created_at, *, with_count):
+        scope = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        scope_params = tuple(params)
         if before is not None:
             before_text = before.isoformat() if isinstance(before, datetime) else str(before)
             if before_id is not None:
@@ -253,8 +272,11 @@ class OperationalEventStore:
                 params.append(before_text)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         safe_limit = max(1, min(max(1, int(max_limit)), int(limit)))
-        def _list(conn: sqlite3.Connection) -> list[sqlite3.Row]:
-            return conn.execute(
+
+        def _list(conn: sqlite3.Connection):
+            if with_count:
+                conn.execute("BEGIN")
+            rows = conn.execute(
                 f"""
                 SELECT *
                 FROM operational_events
@@ -264,8 +286,13 @@ class OperationalEventStore:
                 """,
                 (*params, safe_limit),
             ).fetchall()
-        rows = self._read("list operational events", _list)
-        return [self._row_to_event(row) for row in rows]
+            total = conn.execute(
+                f"SELECT COUNT(*) FROM operational_events {scope}", scope_params,
+            ).fetchone()[0] if with_count else 0
+            return rows, total
+
+        rows, total = self._read("list operational events", _list)
+        return [self._row_to_event(row) for row in rows], total
 
     def count(
         self,
@@ -278,10 +305,12 @@ class OperationalEventStore:
         node_keys: Iterable[str] | None = None,
         start_at: datetime | str | None = None,
         end_at: datetime | str | None = None,
+        exclude_routine_preview: bool = False,
     ) -> int:
         rows = self._count_rows(
             category=category, severity=severity, core_id=core_id, node_id=node_id,
             actions=actions, node_keys=node_keys, start_at=start_at, end_at=end_at,
+            exclude_routine_preview=exclude_routine_preview,
         )
         return int(rows[0]["count"])
 
@@ -306,11 +335,13 @@ class OperationalEventStore:
         node_keys: Iterable[str] | None = None,
         start_at: datetime | str | None = None,
         end_at: datetime | str | None = None,
+        exclude_routine_preview: bool = False,
         grouped: bool = False,
     ) -> list[sqlite3.Row]:
         clauses, params = self._scope_filters(
             category=category, severity=severity, core_id=core_id, node_id=node_id,
             actions=actions, node_keys=node_keys, start_at=start_at, end_at=end_at,
+            exclude_routine_preview=exclude_routine_preview,
         )
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         columns = "node_key, action, COUNT(*) AS count" if grouped else "COUNT(*) AS count"

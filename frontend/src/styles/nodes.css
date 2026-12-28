@@ -723,6 +723,15 @@
   height: 8px;
 }
 
+.node-actions.preview-refresh {
+  right: 40px;
+}
+
+.preview-refresh button:disabled {
+  opacity: .55;
+  cursor: default;
+}
+
 .node-actions.open.popover-up::before {
   top: auto;
   bottom: 100%;

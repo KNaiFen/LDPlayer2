@@ -172,8 +172,8 @@ class NodeActor:
         screenshot_detection_paused_reason = None
         if self.node.status and self.node.run_require_success is False:
             screenshot_detection_paused_reason = "当前轮次不要求成功"
-        elif self.node.status and self.node.last_screen_time:
-            next_screenshot_at = self.node.last_screen_time + timedelta(seconds=self.runtime.screenshot_interval_seconds)
+        else:
+            next_screenshot_at = self.node.inspection_due_at(self.runtime.screenshot_interval_seconds)
         return {
             "state": self.state.value,
             "health": self._resolve_health().value,
@@ -505,7 +505,9 @@ class NodeActor:
 
         deferred = await self.node.reboot(
             self.commands, mode=mode, runtime=self.runtime, on_confirmed=confirmed,
-            extend_deadline=event.payload.get("reason") not in {"boot_flow_failed", "script_login_network_error"},
+            extend_deadline=event.payload.get("reason") not in {
+                "boot_flow_failed", "script_login_network_error", "inspection_blind_recovery",
+            },
         )
         if deferred:
             self.state = previous_state
@@ -623,6 +625,6 @@ class NodeActor:
             return NodeHealth.CRITICAL
         if not self.node.status:
             return NodeHealth.IDLE
-        if self.node.current_reboot_count >= 2 or (self.node.screenshot_warn or 0) > 0:
+        if self.node.inspection_unavailable() or self.node.current_reboot_count >= 2 or (self.node.screenshot_warn or 0) > 0:
             return NodeHealth.WARNING
         return NodeHealth.HEALTHY

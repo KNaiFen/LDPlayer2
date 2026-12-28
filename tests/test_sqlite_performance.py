@@ -23,6 +23,28 @@ from tests.helpers import FakeCommands, auth_headers, make_config
 
 
 class SQLiteBackgroundWriterContractTests(unittest.TestCase):
+    def test_event_page_and_total_share_snapshot_and_release_database(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = OperationalEventStore(Path(tmp) / "events.sqlite3")
+            when = datetime.now()
+            for action in ("first", "second"):
+                newest = store.record(category="task", action=action, message=action, when=when)
+            store.record(category="preview", action="error", message="skip", when=when)
+            statements = []
+            open_connection = store._sqlite._connect_once
+
+            def connect():
+                conn = open_connection()
+                conn.set_trace_callback(statements.append)
+                return conn
+
+            with patch.object(store._sqlite, "_connect_once", side_effect=connect) as opened:
+                rows, total = store.list_and_count(before=when, before_id=newest["id"], exclude_routine_preview=True)
+                opened.assert_called_once()
+            self.assertEqual(([row["action"] for row in rows], total), (["first"], 2))
+            self.assertEqual([sql.strip().split()[0] for sql in statements], ["BEGIN", "SELECT", "SELECT", "COMMIT"])
+            store.db_path.unlink()
+
     def test_writer_is_bounded_ordered_and_flushable(self) -> None:
         writer_type = getattr(sqlite_helpers, "SQLiteBackgroundWriter", None)
         self.assertIsNotNone(writer_type, "a bounded process-level SQLite writer is required")

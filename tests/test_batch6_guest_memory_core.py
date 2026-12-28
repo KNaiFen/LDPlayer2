@@ -58,6 +58,21 @@ def _guest_sample(*, available_kb: int = 300000, low_free_kb: int = 60000,
 
 
 class VBoxLogTests(unittest.TestCase):
+    def test_streamed_middle_peak_cached_until_log_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "VBox.log"
+            filler = "00:00:00.000 filler\n" * 2048
+            path.write_text(filler + "/PGM/Page/cPrivatePages 65536 count\n" + filler
+                            + "00:00:06.000 TERMINATED\n00:00:09.000 /PGM/Page/cPrivatePages 3 count\n")
+            with patch.object(Path, "read_text", side_effect=AssertionError):
+                first = parse_vbox_log_memory_summary(path)
+                self.assertEqual((first.guest_phys_peak_mib, first.vbox_duration_sec), (256.0, 6.0))
+                with patch.object(Path, "open", side_effect=AssertionError):
+                    self.assertIs(parse_vbox_log_memory_summary(path), first)
+                with path.open("a") as stream:
+                    stream.write("/PGM/Page/cPrivatePages 131072 count\n")
+                self.assertEqual(parse_vbox_log_memory_summary(path).guest_phys_peak_mib, 512.0)
+
     def test_real_ram_sizes_private_pages_duration_and_truncated_logs(self):
         values = (("0x0000000060000000", 1536), ("0x0000000050000000", 1280),
                   ("0x0000000048000000", 1152), ("0x0000000100000000", 4096))
@@ -495,7 +510,7 @@ class MetricsAndRuntimeTests(unittest.IsolatedAsyncioTestCase):
         runtime.hidden = lambda: False
         runtime.is_headless_instance = AsyncMock(return_value=False)
         runtime._launch_locked = AsyncMock(return_value="rebooted")
-        runtime._collect_vm_memory_log = Mock()
+        runtime._collect_vm_memory_log = AsyncMock()
         self.assertEqual(await runtime.reboot(3), "rebooted")
         runtime._collect_vm_memory_log.assert_called_once_with(3, include_rotated=True)
 

@@ -25,7 +25,7 @@ from ldplayer2_core.config import (
     parse_core_ops,
 )
 from ldplayer2_core.cpu_affinity import CPUAffinityController, LDPlayerProcessRecord
-from ldplayer2_core.ld5_headless import load_states, prepare_ephemeral_vbox, save_state
+from ldplayer2_core.ld5_headless import load_state, load_states, prepare_ephemeral_vbox, save_state
 from ldplayer2_core.ld5_runtime import LD5Runtime
 from ldplayer2_core.remote_commands import RemoteCoreRegistry
 from ldplayer2_core.safe_command_api import LDPlayerCommandAPI
@@ -262,6 +262,75 @@ class HeadlessRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.run = AsyncMock(return_value="")
         self.runtime = LD5Runtime(test_paths, lambda: self.ops, lambda: self.kit,
                                   global_settings=lambda: SimpleNamespace(fps=27), run=self.run)
+
+    async def test_single_identity_requires_exact_comment_and_registered_process(self):
+        state = dict(index=1, headless_pid=91, headless_start_ticks=123, install_dir=str(self.kit.install))
+        save_state(self.work, state)
+        row = dict(name="LdVBoxHeadless.exe", pid=91, start_ticks=123,
+                   path=str(self.kit.root / "runtime" / "LdVBoxHeadless.exe"))
+        self.runtime.processes = AsyncMock(return_value=[row])
+        with patch("ldplayer2_core.ld5_runtime.load_states", side_effect=AssertionError):
+            for comment in ("leidian10", "leidian1-extra", "leidian11"):
+                row["command_line"] = f"--comment {comment}"
+                self.assertFalse(await self.runtime.is_headless_instance(1))
+            row["command_line"] = '"--COMMENT" "LeiDian1" --vrde off'
+            self.assertEqual(await self.runtime.headless_identity(1), (91, 123, self.kit.install))
+            row["start_ticks"] += 1
+            self.assertFalse(await self.runtime.is_headless_instance(1))
+        (self.work / "headless/leidian1/state.json").write_text("{")
+        self.assertIsNone(load_state(self.work, 1))
+        self.assertIsNone(load_state(self.work, 10))
+
+    async def test_tcp_boot_success_only_cache_and_refused_fallback(self):
+        self.runtime.adb_read = AsyncMock(side_effect=["0", "1\n", ConnectionRefusedError()])
+        state = {"headless_pid": 42}
+        for expected in (False, True, True):
+            _, record = await self.runtime._probe_headless_record(1, state, "adb")
+            self.assertEqual(record.android_started, expected)
+            self.assertEqual(self.runtime._boot_cache, {(1, 42): "1"} if expected else {})
+        self.run.assert_not_awaited()
+        self.runtime.is_headless_instance = AsyncMock(return_value=True)
+        self.run.return_value = "1"
+        self.assertTrue(await self.runtime.is_booted(1))
+        self.assertEqual([c.args[0][1] for c in self.run.await_args_list], ["connect", "-s"])
+        self.assertTrue(all(c.kwargs["prefer_network_serial"] for c in self.runtime.adb_read.await_args_list))
+
+    async def test_tcp_boot_post_submit_error_wraps_as_command_execution_error(self):
+        from ldplayer2_core.live_capture import AdbRawCaptureError
+
+        self.runtime.is_headless_instance = AsyncMock(return_value=True)
+        self.runtime.adb_read = AsyncMock(side_effect=AdbRawCaptureError("ADB read command timed out"))
+        with self.assertRaisesRegex(CommandExecutionError, "timed out"):
+            await self.runtime.is_booted(1)
+        self.run.assert_not_awaited()
+        _, record = await self.runtime._probe_headless_record(1, {"headless_pid": 42}, "adb")
+        self.assertFalse(record.android_started)
+        self.assertEqual(self.runtime._boot_cache, {})
+
+    async def test_warm_headless_command_reconnects_only_after_failure_or_restart(self):
+        commands = object.__new__(LDPlayerCommandAPI)
+        commands.paths, commands.runtime = test_paths(), self.runtime
+        self.runtime.headless_identity = AsyncMock(return_value=(91, 123, self.kit.install))
+        await commands.tap(1, 2, 3)
+        await commands.start_app(1, "app")
+        self.run.side_effect = [CommandExecutionError("offline"), "", "", "ok"]
+        with self.assertRaisesRegex(CommandExecutionError, "offline"):
+            await commands.tap(1, 4, 5)
+        await commands.tap(1, 6, 7)
+        self.runtime.headless_identity.return_value = (91, 124, self.kit.install)
+        self.run.side_effect = None
+        await commands.tap(1, 2, 3)
+        self.assertEqual([c.args[0][1] for c in self.run.await_args_list],
+                         ["connect", "-s", "-s", "-s", "disconnect", "connect", "-s", "connect", "-s"])
+        self.run.reset_mock()
+        self.run.side_effect = [CommandExecutionError("offline"), "", "", "ok"]
+        self.assertEqual(await commands.screencap_to_shared_pictures(1, "shot"), "ok")
+        self.assertEqual([c.args[0][1] for c in self.run.await_args_list], ["-s", "disconnect", "connect", "-s"])
+        self.run.reset_mock(side_effect=True)
+        self.runtime.headless_identity.side_effect = [(92, 125, self.kit.install), (93, 126, self.kit.install)]
+        with self.assertRaisesRegex(CommandExecutionError, "changed"):
+            await commands.screencap_to_shared_pictures(1, "shot")
+        self.assertEqual([c.args[0][1] for c in self.run.await_args_list], ["connect"])
 
     async def test_headless_gates_and_launch_persist_state(self):
         self.runtime._prepare_launch = AsyncMock(return_value=True)
@@ -1101,9 +1170,16 @@ class SharedRuntimeConsumersTests(unittest.IsolatedAsyncioTestCase):
         run = AsyncMock(side_effect=["", CommandExecutionError("offline"), "", "", "captured"])
         commands.runtime = SimpleNamespace(ops=lambda: CoreOpsConfig(launch_mode="headless"),
                                            is_headless_instance=AsyncMock(return_value=True), run=run)
-        self.assertEqual(await commands.screencap_to_shared_pictures(0, "shot"), "captured")
+        with patch("ldplayer2_core.safe_command_api.async_run_exec", run):
+            self.assertEqual(await commands.screencap_to_shared_pictures(0, "shot"), "captured")
         self.assertEqual([call.args[0][1] for call in run.await_args_list],
                          ["connect", "-s", "disconnect", "connect", "-s"])
+        for attempt in (run.await_args_list[1], run.await_args_list[-1]):
+            shell = attempt.args[0][-1]
+            self.assertIn("rc=$?", shell)
+            self.assertIn("wc -c", shell)
+            self.assertTrue(shell.endswith('exit "$rc"'))
+            self.assertFalse(attempt.kwargs["log_error"])
 
         run.reset_mock()
         run.side_effect = ["", CommandExecutionError("offline"), ""]

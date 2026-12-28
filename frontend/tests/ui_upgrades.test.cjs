@@ -18,6 +18,74 @@ function mockGlobal(t, name, value) {
   });
 }
 
+test("card preview rejects old generations and older decodes, preserving the last good frame", async (t) => {
+  const { decodeCurrentPreview, isCurrentRunPreviewAvailable } = loadTsModule("features/nodes/logic.ts");
+  assert.equal(isCurrentRunPreviewAvailable(
+    { state: "running", current_run_started_at: "2026-12-26T01:00:00Z" },
+    { is_current_run_preview: true, current_run_started_at: "2026-12-26T00:00:00Z" },
+  ), false);
+  const pending = new Map();
+  const revoked = [];
+  mockGlobal(t, "Image", class {
+    decode() { return new Promise((resolve, reject) => pending.set(this.src, { resolve, reject })); }
+  });
+  mockGlobal(t, "URL", { revokeObjectURL: (url) => revoked.push(url) });
+  let generation = 1;
+  let version = 0;
+  let displayed = "baseline";
+  function load(url) {
+    const run = generation;
+    const request = ++version;
+    return decodeCurrentPreview(url, () => run === generation && request === version, () => { displayed = url; });
+  }
+  const previous = load("old-latest");
+  generation++;
+  pending.get("old-latest").resolve();
+  await previous;
+  assert.equal(displayed, "baseline");
+  const manual = load("manual");
+  const latest = load("new-latest");
+  pending.get("new-latest").resolve();
+  await latest;
+  pending.get("manual").resolve();
+  await manual;
+  const failed = load("broken");
+  pending.get("broken").reject(new Error("decode failed"));
+  await assert.rejects(failed, /decode failed/);
+  assert.equal(displayed, "new-latest");
+  assert.deepEqual(revoked, ["old-latest", "manual", "broken"]);
+});
+
+test("routine preview errors remain discoverable without a critical badge or automatic card captures", () => {
+  const { previewHealthText, previewHealthTone, previewHealthNeedsAttention } = loadTsModule("features/shared/previewHealth.ts");
+  assert.equal(previewHealthText("error"), "预览暂不可用");
+  assert.equal(previewHealthTone("error"), "idle");
+  assert.equal(previewHealthNeedsAttention("error"), true);
+  assert.equal(previewHealthTone("core_offline"), "critical");
+  for (const state of ["missing", "stale"]) assert.equal(previewHealthTone(state), "warning");
+  const card = readSrc("features/nodes/NodeCard.tsx");
+  assert.doesNotMatch(card, /computeCardPreviewInitialDelayMs|setInterval\(|imageSourceRef/);
+  assert.match(card, /aria-label=\{.*刷新节点/);
+  assert.equal(card.match(/cardPreviewScheduler\.schedule\(/g).length, 1);
+});
+
+test("card preview rejects a stopped health snapshot until the new run catches up", () => {
+  const { isCurrentRunPreviewAvailable } = loadTsModule("features/nodes/logic.ts");
+  const node = { state: "running", current_run_started_at: "2026-12-26T01:00:00Z" };
+  const stopped = {
+    running: false, state: "not_running", is_current_run_preview: true,
+    current_run_started_at: null, latest_file_mtime: "2026-12-26T00:59:00Z",
+  };
+  assert.equal(isCurrentRunPreviewAvailable({ state: "idle" }, stopped), true);
+  assert.equal(isCurrentRunPreviewAvailable(node, stopped), false);
+  const current = { ...stopped, running: true, state: "fresh", current_run_started_at: node.current_run_started_at };
+  for (const lag of [{ running: false }, { state: "not_running" }, { current_run_started_at: null }]) {
+    assert.equal(isCurrentRunPreviewAvailable(node, { ...current, ...lag }), false);
+  }
+  assert.equal(isCurrentRunPreviewAvailable(node, current), true);
+  assert.match(readSrc("features/nodes/NodeCard.tsx"), /if \(activeNode && !canShowPersistentPreview\) releaseImageUrl\("persistent"\)/);
+});
+
 test("isCurrentRunPreviewAvailable gates pre-launch stale previews on active nodes only", () => {
   const { isCurrentRunPreviewAvailable, formatAutoRebootBackoff } = loadTsModule("features/nodes/logic.ts");
 
@@ -30,19 +98,19 @@ test("isCurrentRunPreviewAvailable gates pre-launch stale previews on active nod
     );
   }
 
-  // Active nodes respect explicit backend boolean first.
+  // Active nodes respect the backend flag for the same generation.
   for (const state of ["starting", "running", "screenshotting", "rebooting", "stopping"]) {
     assert.equal(
       isCurrentRunPreviewAvailable(
         { state, current_run_started_at: "2026-12-26T00:00:00Z" },
-        { is_current_run_preview: true, latest_file_mtime: "2026-12-25T00:00:00Z" },
+        { is_current_run_preview: true, current_run_started_at: "2026-12-26T00:00:00Z", latest_file_mtime: "2026-12-25T00:00:00Z" },
       ),
       true,
     );
     assert.equal(
       isCurrentRunPreviewAvailable(
         { state, current_run_started_at: "2026-12-26T00:00:00Z" },
-        { is_current_run_preview: false, latest_file_mtime: "2026-12-26T01:00:00Z" },
+        { is_current_run_preview: false, current_run_started_at: "2026-12-26T00:00:00Z", latest_file_mtime: "2026-12-26T01:00:00Z" },
       ),
       false,
     );
@@ -52,14 +120,14 @@ test("isCurrentRunPreviewAvailable gates pre-launch stale previews on active nod
   assert.equal(
     isCurrentRunPreviewAvailable(
       { state: "running", current_run_started_at: "2026-12-26T01:00:00Z" },
-      { latest_file_mtime: "2026-12-26T00:59:59Z" },
+      { current_run_started_at: "2026-12-26T01:00:00Z", latest_file_mtime: "2026-12-26T00:59:59Z" },
     ),
     false,
   );
   assert.equal(
     isCurrentRunPreviewAvailable(
       { state: "running", current_run_started_at: "2026-12-26T01:00:00Z" },
-      { latest_file_mtime: "2026-12-26T01:00:00Z" },
+      { current_run_started_at: "2026-12-26T01:00:00Z", latest_file_mtime: "2026-12-26T01:00:00Z" },
     ),
     true,
   );

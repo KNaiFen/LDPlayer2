@@ -83,7 +83,10 @@ HOST_SHM_WAIT_TIMEOUT_SECONDS = 0.4
 
 
 class HostShmCaptureError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, reason: str = "shm_unavailable", received_bytes: int | None = None):
+        super().__init__(message)
+        self.reason = reason
+        self.received_bytes = received_bytes
 
 
 class HostShmTimeoutError(HostShmCaptureError):
@@ -105,6 +108,9 @@ class VBoxPidSnapshot:
 
     def generation(self, node_id: int) -> tuple[int, int]:
         return self._global_generation, self._node_generations.get(node_id, 0)
+
+    def cached_pid(self, node_id: int) -> int | None:
+        return self._pids.get(node_id) if time.monotonic() < self._until else None
 
     def invalidate(self, node_id: int | None = None) -> None:
         if node_id is None:
@@ -237,7 +243,8 @@ class HostShmFrameCapturer:
             if len(view) < HOST_SHM_HEADER_SIZE + capacity:
                 raise HostShmCaptureError("host SHM v1 mapping is shorter than its capacity")
             return {"pid": pid, "process": process, "mapping": mapping, "request": request,
-                    "ready": ready, "view": view, "capacity": capacity}
+                    "ready": ready, "view": view, "capacity": capacity,
+                    "last_used_monotonic": time.monotonic()}
         except BaseException:
             if view is not None:
                 view.close()
@@ -251,7 +258,8 @@ class HostShmFrameCapturer:
         for key in ("ready", "request", "mapping", "process"):
             self._api["kernel32"].CloseHandle(session[key])
 
-    def _capture_session_pixels(self, session: dict[str, object], pid: int) -> tuple[np.ndarray, int]:
+    def _capture_session_pixels(self, session: dict[str, object], pid: int, *,
+                                frame_timeout_seconds: float | None = None) -> tuple[np.ndarray, int]:
         import ctypes
 
         api = self._api
@@ -270,13 +278,13 @@ class HostShmFrameCapturer:
         if not kernel32.SetEvent(session["request"]):
             raise HostShmCaptureError("could not signal host SHM frame request")
 
-        deadline = time.monotonic() + self.timeout_seconds
+        deadline = time.monotonic() + (self.timeout_seconds if frame_timeout_seconds is None else frame_timeout_seconds)
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 if process and kernel32.WaitForSingleObject(process, 0) != api["WAIT_TIMEOUT"]:
                     raise HostShmCaptureError("target VBox process exited")
-                raise HostShmTimeoutError("host SHM frame request timed out")
+                raise HostShmTimeoutError("host SHM frame request timed out", reason="shm_timeout")
             wait_ms = max(1, int(remaining * 1000 + 0.999))
             if wait_handles is None:
                 wait_result = kernel32.WaitForSingleObject(session["ready"], wait_ms)
@@ -287,7 +295,7 @@ class HostShmFrameCapturer:
             if wait_result == api["WAIT_TIMEOUT"]:
                 if process and kernel32.WaitForSingleObject(process, 0) != api["WAIT_TIMEOUT"]:
                     raise HostShmCaptureError("target VBox process exited")
-                raise HostShmTimeoutError("host SHM frame request timed out")
+                raise HostShmTimeoutError("host SHM frame request timed out", reason="shm_timeout")
             if wait_result != api["WAIT_OBJECT_0"]:
                 raise HostShmCaptureError("waiting for the host SHM frame failed")
             fields = HOST_SHM_HEADER.unpack_from(view)
@@ -311,7 +319,8 @@ class HostShmFrameCapturer:
                 frame = frame[::-1]
             return frame, pixel_format
 
-    def _capture_sync(self, node_id: int, pid: int, *, live_max_edge: int | None = None) -> bytes | np.ndarray:
+    def _capture_sync(self, node_id: int, pid: int, *, live_max_edge: int | None = None,
+                      frame_timeout_seconds: float | None = None) -> bytes | np.ndarray:
         with self._sessions_lock:
             if self._closed or self._node_pids.get(node_id) != pid:
                 raise HostShmCaptureError("host SHM capture was released")
@@ -330,7 +339,7 @@ class HostShmFrameCapturer:
                         if not process or self._api["kernel32"].WaitForSingleObject(
                             process, 0,
                         ) == self._api["WAIT_TIMEOUT"]:
-                            raise HostShmTimeoutError("host SHM frame request is cooling down")
+                            raise HostShmTimeoutError("host SHM frame request is cooling down", reason="shm_cooldown")
                     else:
                         raise HostShmCaptureError("host SHM v1 objects are unavailable")
                 if session is None:
@@ -344,7 +353,9 @@ class HostShmFrameCapturer:
                         self._sessions[pid] = session
                         self._unavailable_until.pop(pid, None)
                 try:
-                    frame, pixel_format = self._capture_session_pixels(session, pid)
+                    frame, pixel_format = self._capture_session_pixels(
+                        session, pid, frame_timeout_seconds=frame_timeout_seconds,
+                    )
                     if live_max_edge is not None:
                         frame = resize_image_to_max_edge(frame, live_max_edge)
                         conversion = cv2.COLOR_RGBA2BGR if pixel_format == HOST_SHM_FMT_RGBA8888 else cv2.COLOR_BGRA2BGR
@@ -364,12 +375,24 @@ class HostShmFrameCapturer:
                     raise
         finally:
             with self._sessions_lock:
+                if pid in self._sessions:
+                    self._sessions[pid]["last_used_monotonic"] = time.monotonic()
                 self._pid_users[pid] -= 1
                 if self._pid_users[pid] == 0:
                     del self._pid_users[pid]
                 retired = self._retire_unreferenced_pid_locked(pid)
             if retired is not None:
                 self._dispose_session(retired)
+
+    def reclaim_idle_sessions(self, max_idle_seconds: float = 180.0) -> int:
+        cutoff = time.monotonic() - max_idle_seconds
+        with self._sessions_lock:
+            idle = [pid for pid, session in self._sessions.items()
+                    if self._pid_users.get(pid, 0) == 0 and session["last_used_monotonic"] <= cutoff]
+            retired = [self._sessions.pop(pid) for pid in idle]
+        for session in retired:
+            self._dispose_session(session)
+        return len(retired)
 
     def _retire_unreferenced_pid_locked(self, pid: int) -> dict[str, object] | None:
         if pid in self._pid_users or pid in self._node_pids.values():
@@ -378,7 +401,8 @@ class HostShmFrameCapturer:
         self._unavailable_until.pop(pid, None)
         return self._sessions.pop(pid, None)
 
-    async def _capture(self, node_id: int, *, live_max_edge: int | None = None) -> bytes | np.ndarray:
+    async def _capture(self, node_id: int, *, live_max_edge: int | None = None,
+                      frame_timeout_seconds: float | None = None) -> bytes | np.ndarray:
         token = object()
         batch = self._batch_pids
         generation = batch.generation(node_id) if batch is not None else None
@@ -419,7 +443,9 @@ class HostShmFrameCapturer:
                     if not pending and self._resolving.get(node_id) is pending:
                         del self._resolving[node_id]
         try:
-            frame = await asyncio.to_thread(self._capture_sync, node_id, pid, live_max_edge=live_max_edge)
+            frame = await asyncio.to_thread(
+                self._capture_sync, node_id, pid, live_max_edge=live_max_edge, frame_timeout_seconds=frame_timeout_seconds,
+            )
             if batch is not None and batch.generation(node_id) != generation:
                 raise HostShmCaptureError("host SHM capture was released")
             return frame
@@ -433,8 +459,12 @@ class HostShmFrameCapturer:
                         batch.invalidate(node_id)
             raise
 
-    async def capture_raw(self, node_id: int) -> bytes:
-        return await self._capture(node_id)
+    async def capture_raw(self, node_id: int, *, frame_timeout_seconds: float | None = None) -> bytes:
+        return await self._capture(node_id, frame_timeout_seconds=frame_timeout_seconds)
+
+    async def capture_bgr(self, node_id: int, *, frame_timeout_seconds: float | None = None) -> tuple[np.ndarray, int]:
+        frame = await self._capture(node_id, live_max_edge=0, frame_timeout_seconds=frame_timeout_seconds)
+        return frame, 12 + frame.nbytes
 
     async def capture_live_frame(self, node_id: int, max_edge: int) -> np.ndarray:
         """Capture one SHM frame directly as BGR for the live encoder."""
@@ -530,7 +560,10 @@ def validate_png_ihdr_dimensions(
 
 
 class AdbRawCaptureError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, reason: str = "adb_failed", received_bytes: int | None = None):
+        super().__init__(message)
+        self.reason = reason
+        self.received_bytes = received_bytes
 
 
 class AdbH264CaptureError(AdbRawCaptureError):
@@ -552,6 +585,7 @@ class AdbServerCoordinator:
         self._lock = asyncio.Lock()
         self._last_start_server_attempt: float | None = None
         self._last_start_server_succeeded_at: float | None = None
+        self.on_serial_cleared: Callable[[int | None], None] | None = None
 
     def lock(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
@@ -571,6 +605,7 @@ class AdbRawScreencapCapturer:
         timeout_seconds: float = 4.0, max_bytes: int = 32 * 1024 * 1024,
         adb_executable: str | Callable[[], str | None] | None = None,
         server_coordinator: AdbServerCoordinator | None = None,
+        prefer_network_serial: bool | Callable[[int], bool] = False,
     ) -> None:
         self.host = host
         self.port = port
@@ -579,12 +614,15 @@ class AdbRawScreencapCapturer:
         self._adb_executable = adb_executable
         self._server_coordinator = server_coordinator or AdbServerCoordinator()
         self._serial_cache: dict[int, str] = {}
+        self.prefer_network_serial = prefer_network_serial
 
     def clear_serial_cache(self, node_id: int | None = None, *, reset_server_cooldown: bool = False) -> None:
         if node_id is None:
             self._serial_cache.clear()
         else:
             self._serial_cache.pop(node_id, None)
+        if self._server_coordinator.on_serial_cleared is not None:
+            self._server_coordinator.on_serial_cleared(node_id)
         if reset_server_cooldown:
             self._server_coordinator.reset()
 
@@ -703,16 +741,22 @@ class AdbRawScreencapCapturer:
             with suppress(OSError, RuntimeError):
                 writer.close()
 
-    async def _find_serial(self, node_id: int) -> str:
+    def _network_only(self, node_id: int) -> bool:
+        prefer = self.prefer_network_serial
+        return prefer(node_id) if callable(prefer) else prefer
+
+    async def _find_serial(self, node_id: int, *, prefer_network_serial: bool = False) -> str:
         emulator_serial = f"emulator-{5554 + node_id * 2}"
         network_serial = f"127.0.0.1:{5555 + node_id * 2}"
-        candidates = (emulator_serial, network_serial)
+        candidates = ((network_serial,) if prefer_network_serial or self._network_only(node_id)
+                      else (emulator_serial, network_serial))
         devices = await self._list_online_devices()
         for serial in candidates:
             if f"{serial}\tdevice" in devices:
                 self._serial_cache[node_id] = serial
                 return serial
         if f"{network_serial}\toffline" in devices:
+            self.clear_serial_cache(node_id)
             await self._try_disconnect_network_serial(network_serial)
         # ADB auto-scans only ports 5555..5585 (indices 0..15); connect higher LDPlayer indices explicitly.
         if await self._try_connect_network_serial(network_serial):
@@ -724,10 +768,11 @@ class AdbRawScreencapCapturer:
                         return serial
                 if attempt < 2:
                     await asyncio.sleep(0.15)
-        raise AdbRawCaptureError("target emulator adb serial not found")
+        raise AdbRawCaptureError("target emulator adb serial not found", reason="serial_not_found")
 
     async def capture_raw(self, node_id: int) -> bytes:
         success = False
+        size = None
         try:
             async with asyncio.timeout(self.timeout_seconds) as deadline:
                 reader, writer = await self._open_device_service(
@@ -739,29 +784,31 @@ class AdbRawScreencapCapturer:
                     while chunk := await reader.read(262144):
                         size += len(chunk)
                         if size > self.max_bytes:
-                            raise AdbRawCaptureError("raw screencap exceeds the byte limit")
+                            raise AdbRawCaptureError("raw screencap exceeds the byte limit", reason="raw_too_large", received_bytes=size)
                         chunks.append(chunk)
                 finally:
                     writer.close()
             success = True
             return b"".join(chunks)
         except TimeoutError as error:
-            raise AdbRawCaptureError("ADB raw screencap timed out") from error
+            raise AdbRawCaptureError("ADB raw screencap timed out", reason="raw_timeout", received_bytes=size) from error
         except (OSError, EOFError, ValueError) as error:
-            raise AdbRawCaptureError(f"ADB raw screencap failed: {error}") from error
+            raise AdbRawCaptureError(f"ADB raw screencap failed: {error}", received_bytes=size) from error
         finally:
             if not success:
-                self._serial_cache.pop(node_id, None)
+                self.clear_serial_cache(node_id)
 
 
     async def run_exec_output(
         self, node_id: int, shell_command: str, *, timeout: float = 6.0, max_bytes: int = 512 * 1024,
+        prefer_network_serial: bool = False,
     ) -> str:
         success = False
         try:
-            async with asyncio.timeout(timeout):
+            async with asyncio.timeout(timeout) as deadline:
                 reader, writer = await self._open_device_service(
                     node_id, f"exec:{shell_command}", retry_on_refused=False,
+                    **({"prefer_network_serial": True, "capture_deadline": deadline} if prefer_network_serial else {}),
                 )
                 try:
                     output = bytearray()
@@ -784,7 +831,7 @@ class AdbRawScreencapCapturer:
 
     async def _open_device_service(
         self, node_id: int, service: str, *, retry_on_refused: bool = False,
-        capture_deadline: asyncio.Timeout | None = None,
+        capture_deadline: asyncio.Timeout | None = None, prefer_network_serial: bool = False,
     ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         loop = asyncio.get_running_loop()
         capture_budget = capture_deadline.when() - loop.time() if capture_deadline is not None else None
@@ -792,7 +839,10 @@ class AdbRawScreencapCapturer:
             writer = None
             submitted = False
             try:
-                serial = self._serial_cache.get(node_id) or await self._find_serial(node_id)
+                network = prefer_network_serial or self._network_only(node_id)
+                serial = self._serial_cache.get(node_id)
+                if not serial or (network and serial != f"127.0.0.1:{5555 + node_id * 2}"):
+                    serial = await self._find_serial(node_id, prefer_network_serial=network)
                 reader, writer = await asyncio.open_connection(self.host, self.port)
                 self._configure_socket(writer)
                 await self._request(reader, writer, f"host:transport:{serial}")
@@ -803,6 +853,11 @@ class AdbRawScreencapCapturer:
             except (asyncio.CancelledError, AdbRawCaptureError, OSError, EOFError, ValueError) as error:
                 if writer is not None:
                     writer.close()
+                if prefer_network_serial and not submitted and (
+                    not isinstance(error, asyncio.CancelledError)
+                    or capture_deadline is not None and capture_deadline.expired()
+                ):
+                    raise AdbRawCaptureError(str(error), reason="transport_unavailable") from error
                 if submitted or not retry_on_refused or not isinstance(error, ConnectionRefusedError):
                     raise
                 self.clear_serial_cache(node_id)
@@ -1022,7 +1077,7 @@ class AdbH264StreamCapturer(AdbRawScreencapCapturer):
             if not started and (cancel_event is None or not cancel_event.is_set()):
                 raise AdbRawCaptureError("screenrecord did not produce a first H.264 IDR")
         except (AdbRawCaptureError, OSError, EOFError, ValueError) as error:
-            self._serial_cache.pop(node_id, None)
+            self.clear_serial_cache(node_id)
             detail = str(error) or "screenrecord first frame timed out"
             raise AdbH264CaptureError(f"ADB H.264 capture failed: {detail}") from error
         finally:

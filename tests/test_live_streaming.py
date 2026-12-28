@@ -49,7 +49,7 @@ from ldplayer2_core.live_capture import (
     resolve_live_input_dimensions,
 )
 from ldplayer2_core.safe_command_api import LDPlayerCommandAPI
-from run_core_agent import CoreAgent
+from run_core_agent import CoreAgent, _LiveInputs
 from tests.helpers import preview_jpeg, preview_png
 from tests.test_core_agent_test_mode import test_config as agent_config
 
@@ -347,6 +347,27 @@ class LiveInputCoordinatesTests(unittest.TestCase):
 
 
 class AdbScreencapTests(unittest.IsolatedAsyncioTestCase):
+    async def test_headless_transport_ignores_warm_emulator_serial(self):
+        self.devices = b"emulator-5556\tdevice\n"
+        self.capture._serial_cache[1] = "emulator-5556"
+        self.connectable_serials.add("127.0.0.1:5557")
+        self.capture.prefer_network_serial = True
+        self.assertEqual(await self.capture.probe_display_size(1), (960, 540))
+        self.assertIn("host:connect:127.0.0.1:5557", self.services)
+        self.assertIn("host:transport:127.0.0.1:5557", self.services)
+        self.assertNotIn("host:transport:emulator-5556", self.services)
+
+    async def test_boot_read_only_falls_back_before_transport_submission(self):
+        self.devices_delay = 1
+        with self.assertRaises(AdbRawCaptureError) as early:
+            await self.capture.run_exec_output(1, "getprop sys.boot_completed", timeout=0.08, prefer_network_serial=True)
+        self.assertEqual(early.exception.reason, "transport_unavailable")
+        self.devices_delay = 0
+        with self.assertRaisesRegex(AdbRawCaptureError, "denied") as submitted:
+            await self.capture.run_exec_output(1, "getprop sys.boot_completed", timeout=1, prefer_network_serial=True)
+        self.assertNotEqual(submitted.exception.reason, "transport_unavailable")
+        self.assertEqual(self.services.count("exec:getprop sys.boot_completed"), 1)
+
     async def asyncSetUp(self):
         self.devices = b"emulator-5556\toffline\nemulator-5558\tdevice\n127.0.0.1:5557\tdevice\n"
         self.connectable_serials: set[str] = set()
@@ -410,6 +431,9 @@ class AdbScreencapTests(unittest.IsolatedAsyncioTestCase):
                     await self.send_frame(reader, writer)
                 elif command == "exec:wm size":
                     writer.write(b"OKAY" + self.display_response)
+                    await writer.drain()
+                elif command == "exec:getprop sys.boot_completed":
+                    writer.write(b"FAIL0006denied")
                     await writer.drain()
                 elif command.startswith(("exec:input ", "exec:{ input ", "exec:am ", "exec:comp=")):
                     writer.write(b"OKAY")
@@ -705,6 +729,56 @@ class AdbScreencapTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CoreLiveStreamingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_static_wake_and_input_during_capture_survive_old_frame(self):
+        inputs = _LiveInputs()
+        waiting, sent = asyncio.Event(), asyncio.Queue()
+        original_wait = inputs.wake_event.wait
+
+        async def idle():
+            waiting.set()
+            return await original_wait()
+
+        inputs.wake_event.wait = idle
+        captured = []
+
+        async def capture(node_id):
+            captured.append(inputs.input_seq)
+            if inputs.input_seq == 1:
+                inputs.input_seq += 1
+                inputs.wake_event.set()
+            return raw_frame(42)
+
+        async def send(data):
+            if isinstance(data, bytes):
+                sent.put_nowait(captured[-1])
+
+        agent = CoreAgent(agent_config(), raw_live_capturer=SimpleNamespace(capture_raw=capture))
+        task = asyncio.create_task(agent._send_live_frames(send, 1, 480, 65, "core", 8, {}, live_inputs=inputs))
+        try:
+            self.assertEqual(await asyncio.wait_for(sent.get(), 1), 0)
+            await asyncio.wait_for(waiting.wait(), 3)
+            inputs.input_seq += 1
+            inputs.wake_event.set()
+            self.assertEqual(await asyncio.wait_for(sent.get(), 0.3), 1)
+            self.assertEqual(await asyncio.wait_for(sent.get(), 0.3), 2)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def test_viewer_change_during_size_probe_blocks_tap(self):
+        inputs = _LiveInputs(viewer_gen=1)
+        async def probe(node_id):
+            inputs.viewer_gen += 1
+            return (1280, 720)
+        adb = SimpleNamespace(probe_display_size=probe, input_tap=AsyncMock())
+        agent = CoreAgent(agent_config(), raw_live_capturer=adb)
+        ack = await agent._execute_live_input(
+            1, {"viewer_gen": 1, "action": "tap", "x": 0.5, "y": 0.5},
+            {"sent_frame": (640, 360), "display": None}, inputs,
+        )
+        self.assertFalse(ack["ok"])
+        adb.input_tap.assert_not_awaited()
+
     async def test_host_shm_frame_preserves_display_dimensions_and_falls_back_to_adb(self):
         def make_frame(width, height, value=0):
             return struct.pack("<III", width, height, 3) + bytes([value]) * (width * height * 3)
@@ -743,6 +817,9 @@ class CoreLiveStreamingTests(unittest.IsolatedAsyncioTestCase):
         raw, h264 = agent.raw_live_capturer, agent.h264_live_capturer
         coordinator = raw._server_coordinator
         self.assertIs(coordinator, h264._server_coordinator)
+        agent.runtime.connected_adb["127.0.0.1:5557"] = (91, 123, Path("test"))
+        raw.clear_serial_cache(1)
+        self.assertEqual(agent.runtime.connected_adb, {})
         agent.commands = SimpleNamespace(**{
             name: AsyncMock() for name in ("launch", "quit", "reboot", "quitall", "adb_restart")
         })

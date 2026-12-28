@@ -28,8 +28,10 @@ from ldplayer2_core.config_recovery import (
 )
 from ldplayer2_core.detection import inspect_screenshot_pair_detailed
 from ldplayer2_core.image_hash import phash_image, read_screenshot_image
-from ldplayer2_core.live_capture import AdbRawCaptureError
+from ldplayer2_core.live_capture import AdbRawCaptureError, HostShmCaptureError
+from ldplayer2_core.utils import CommandExecutionError
 from run_core_agent import (
+    CommandCancelledError,
     CoreAgent,
     CoreAgentConfig,
     core_agent_config_to_raw,
@@ -225,6 +227,165 @@ class FakeAffinityController:
         if self.error is not None:
             raise self.error
         return {**self.result, "node_id": node_id}
+
+
+class InspectionFrameContractTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        paths = replace(test_paths(), temp_folder=str(self.root), temp_screenshots=str(self.root / "shared"))
+        self.adb = SimpleNamespace(capture_raw=AsyncMock(side_effect=AdbRawCaptureError("offline", reason="adb_offline")),
+                                   run_exec_output=AsyncMock(return_value="sf=10 display=ON"))
+        self.agent = CoreAgent(replace(test_config(), paths=paths), raw_live_capturer=self.adb)
+        self.agent.commands = PreviewFakeCommands(paths)
+        self.agent._active_host_shm_capturer = Mock(return_value=None)
+        self.agent._send_json = AsyncMock()
+        self.agent._post_preview = Mock()
+        self.agent._schedule_memory_pressure_sample = Mock()
+        self.bgr, self.raw, self.png = detailed_test_frame()
+        self.payload = {"node_id": 1, "screenshot_name": "now", "min_screenshot_bytes": 12}
+
+    async def process(self, command):
+        await self.agent._process_command_message(None, {
+            "request_id": "random-req", "command": command, "payload": self.payload,
+        })
+        return self.agent._send_json.await_args.args[1]
+
+    async def test_invalid_first_png_and_decode_failure_preserve_last_raw_and_age(self):
+        agent = self.agent
+        saved = ("good", self.bgr, len(self.raw), agent._timestamp(), perf_counter())
+        agent._inspect_frame_cache[1] = saved
+        self.payload["detection"] = {
+            "regions": {"detail": [3, 2, 38, 21]},
+            "rules": [{"id": "same", "conditions": [{"type": "image_distance", "region": "detail", "max_distance": 0}],
+                       "action": {"type": "reboot"}}],
+        }
+        agent.commands.move_shared_screenshot_to_temp = AsyncMock(return_value=True)
+        for prior in (None, "good"):
+            for data in (b"", b"x" * 12, b"x" * 80, self.png[:34]):
+                with self.subTest(prior=prior, size=len(data)):
+                    (self.root / "now.png").write_bytes(data)
+                    self.payload["previous_screenshot_name"] = prior
+                    result = await self.process("screenshot_inspect")
+                    self.assertTrue(result["ok"], result)
+                    payload = result["payload"]
+                    self.assertTrue(payload["moved_to_host"])
+                    self.assertFalse(payload["frame_valid"])
+                    self.assertEqual(payload["actions"], [])
+                    self.assertEqual(payload["inspection"]["skipped_reason"], "invalid_screenshot")
+                    self.assertEqual(payload["inspection"]["details"]["capture_details"]["png_host_bytes"], len(data))
+                    self.assertEqual(agent.last_screenshot_status["reason_code"], "invalid_frame")
+                    self.assertIs(agent._inspect_frame_cache[1], saved)
+        (self.root / "now.png").write_bytes(self.png)
+        self.payload["previous_screenshot_name"] = None
+        with patch("run_core_agent.cv2.imdecode", wraps=cv2.imdecode) as decode:
+            valid = await agent._screenshot_inspect(1, self.payload)
+            decode.assert_called_once()
+        self.assertTrue(valid["frame_valid"])
+        self.assertEqual(valid["inspection"]["skipped_reason"], "missing_previous_screenshot")
+        self.assertNotIn(1, agent._inspect_frame_cache)
+
+    async def test_screencap_device_offline_in_stderr_is_classified(self):
+        self.agent.commands.screencap_to_shared_pictures = AsyncMock(
+            side_effect=CommandExecutionError("exit code 1", stderr="adb: error: device offline"),
+        )
+        result = await self.process("screenshot_inspect")
+        self.assertEqual(result["payload"]["inspection"]["details"]["capture_details"]["final_reason"], "adb_offline")
+
+    async def test_command_classification_keeps_offline_observable_and_logs_only_once(self):
+        agent = self.agent
+        agent.commands.screencap_to_shared_pictures = capture = AsyncMock()
+        with self.assertLogs(agent.logger, level="DEBUG") as entries:
+            for message in ("adb serial not found", "adb offline", "screencap exit 1", "headless instance 1 is not running!"):
+                capture.side_effect = CommandExecutionError(message)
+                result = await self.process("screenshot_inspect")
+                self.assertTrue(result["ok"], result)
+                self.assertFalse(result["payload"]["frame_valid"])
+                self.assertEqual(result["payload"]["inspection"]["skipped_reason"], "not_moved")
+            for error, reason in ((CommandExecutionError("headless instance 1 is not running"), "node_not_running"),
+                                  (CommandCancelledError("cancelled"), "capture_cancelled"),
+                                  (RuntimeError("internal"), "capture_internal_error")):
+                capture.side_effect = error
+                result = await self.process("screenshot_inspect")
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["error_code"], reason)
+            capture.side_effect = None
+            agent._post_preview.side_effect = RuntimeError("preview upload failed: HTTP 410")
+            self.assertEqual((await self.process("capture_preview"))["payload"]["reason_code"], "capture_expired")
+            self.assertTrue(agent.last_preview_status["error"])
+            agent._post_preview.side_effect = RuntimeError("preview upload failed: HTTP 401")
+            self.assertEqual((await self.process("capture_preview"))["error_code"], "upload_auth_failed")
+        severe = [r for r in entries.records if r.levelno >= logging.WARNING]
+        self.assertEqual([(r.levelname, r.node_id, r.error_code) for r in severe], [
+            ("ERROR", 1, "screenshot_inspect:1:capture_internal_error"),
+            ("ERROR", 1, "capture_preview:1:upload_auth_failed"),
+        ])
+        capture.side_effect = asyncio.CancelledError()
+        with self.assertRaises(asyncio.CancelledError):
+            await self.process("screenshot_inspect")
+
+    async def test_evidence_only_on_prompted_failure_and_outside_capture_gate(self):
+        agent = self.agent
+        self.payload["collect_evidence_on_invalid"] = True
+        await agent._screenshot_inspect(1, self.payload)
+        self.adb.run_exec_output.assert_not_awaited()
+        agent.commands.move_shared_screenshot_to_temp = AsyncMock(return_value=False)
+        async def observe(*args, **kwargs):
+            async with agent._capture_gate.exclusive():
+                return "sf=7 display=OFF\n" + "Out of memory: Killed process 10 (game)\n" * 6
+        self.adb.run_exec_output.side_effect = observe
+        result = await agent._screenshot_inspect(1, self.payload)
+        details = result["inspection"]["details"]
+        self.assertEqual(details["evidence_status"], "ok")
+        self.assertLessEqual(len(json.dumps(details["evidence"]).encode()), 1024)
+        self.assertLessEqual(len(details["evidence"]["lmk"]), 3)
+        self.assertEqual(self.adb.run_exec_output.await_args.kwargs, {"timeout": 1.2, "max_bytes": 2048})
+        async with agent._evidence_lock:
+            self.assertEqual((await agent._inspection_evidence(1))["evidence_status"], "busy")
+        self.adb.run_exec_output.assert_awaited_once()
+        async def hang(*args, **kwargs):
+            await asyncio.Future()
+        self.adb.run_exec_output.side_effect = hang
+        with patch("run_core_agent.EVIDENCE_TIMEOUT_SECONDS", 0.01):
+            self.assertEqual((await agent._inspection_evidence(1))["evidence_status"], "timeout")
+
+    async def test_inspect_cache_preserves_time_and_format_but_never_serves_duplicates_or_live_cards(self):
+        agent = self.agent
+        self.adb.capture_raw.side_effect = None
+        self.adb.capture_raw.return_value = self.raw
+        first = await agent._screenshot_inspect(1, self.payload)
+        captured = first["captured_at"]
+        self.adb.capture_raw.reset_mock()
+        options = {"request_id": "ws-1", "max_edge": 20, "reuse_inspect_max_age_seconds": 30}
+        for mode, shape in (("core", (10, 20)), ("backend", self.bgr.shape[:2])):
+            result = await agent._capture_preview(1, {**options, "compression_mode": mode})
+            self.assertEqual(result["capture_mode"], "inspect_cache")
+            _, data, headers = agent._post_preview.call_args.args
+            self.assertEqual(headers["X-Preview-Request-Id"], "ws-1")
+            self.assertEqual(headers["X-Preview-Captured-At"], captured)
+            self.assertEqual(headers["Content-Type"], "image/jpeg" if mode == "core" else "image/png")
+            decoded = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+            self.assertEqual(decoded.shape[:2], shape)
+        self.adb.capture_raw.assert_not_awaited()
+        for latest in (captured, "2099-01-01T00:00:00+00:00"):
+            self.assertEqual((await agent._capture_preview(1, {**options, "latest_captured_at": latest}))["capture_mode"], "raw")
+        await agent._capture_preview(1, options, capture_id="card")
+        agent._inspect_frame_cache[1] = (*agent._inspect_frame_cache[1][:4], perf_counter()-31)
+        self.assertEqual((await agent._capture_preview(1, options))["capture_mode"], "raw")
+        self.assertEqual(self.adb.capture_raw.await_count, 4)
+
+    async def test_shm_and_adb_consume_only_one_budget(self):
+        host = SimpleNamespace(capture_raw=AsyncMock(side_effect=HostShmCaptureError("not ready")))
+        self.agent._active_host_shm_capturer.return_value = host
+        details = {}
+        await self.agent._try_capture_raw(1, 8, bytes, capture_details=details)
+        host.capture_raw.assert_awaited_once_with(1, frame_timeout_seconds=1.2)
+        self.assertEqual(details["raw_reason"], "adb_offline")
+        self.assertIsNone(details["raw_bytes"])
+        self.adb.capture_raw.reset_mock()
+        with patch("run_core_agent.perf_counter", side_effect=[0, 0, 0.2, 1, 1.01]):
+            self.assertIsNone(await self.agent._try_capture_raw(1, 1, bytes))
+        self.assertAlmostEqual(host.capture_raw.await_args.kwargs["frame_timeout_seconds"], 0.8)
+        self.adb.capture_raw.assert_not_awaited()
 
 
 class CoreAgentTestModeTests(unittest.IsolatedAsyncioTestCase):
@@ -788,7 +949,7 @@ class CoreAgentTestModeTests(unittest.IsolatedAsyncioTestCase):
             agent = CoreAgent(config)
             agent.commands = PreviewFakeCommands(paths)  # type: ignore[assignment]
 
-            def fail_upload(_node_id: int, _data: bytes) -> None:
+            def fail_upload(_node_id: int, _data: bytes, *_metadata) -> None:
                 raise RuntimeError("preview upload failed: HTTP Error 401: Unauthorized")
 
             agent._upload_preview = fail_upload  # type: ignore[method-assign]
@@ -829,7 +990,7 @@ class CoreAgentTestModeTests(unittest.IsolatedAsyncioTestCase):
             leftover = shared / "backend_preview.png"
             leftover.write_bytes(b"temporary screenshot in shared pictures")
 
-            def capture_upload(_node_id: int, data: bytes, content_type: str = "image/jpeg") -> None:
+            def capture_upload(_node_id: int, data: bytes, content_type: str = "image/jpeg", *_metadata) -> None:
                 uploaded["data"] = data
                 uploaded["content_type"] = content_type
 
@@ -1164,7 +1325,7 @@ class CoreAgentTestModeTests(unittest.IsolatedAsyncioTestCase):
             agent.commands = SimpleNamespace(paths=paths)
             agent._active_host_shm_capturer = Mock(return_value=host)
             full_image = np.zeros((720, 1280, 3), dtype=np.uint8)
-            agent._inspect_frame_cache[1] = ("baseline", full_image, len(full_raw), "captured")
+            agent._inspect_frame_cache[1] = ("baseline", full_image, len(full_raw), "captured", perf_counter())
             detection = {
                 "regions": {"full": [0, 0, 1279, 719]},
                 "rules": [{
@@ -1180,12 +1341,12 @@ class CoreAgentTestModeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(host.capture_raw.await_count, 1)
             self.assertEqual(adb.capture_raw.await_count, 1)
 
-            agent._inspect_frame_cache[1] = ("baseline", full_image, len(full_raw), "captured")
+            agent._inspect_frame_cache[1] = ("baseline", full_image, len(full_raw), "captured", perf_counter())
             accepted = await agent._screenshot_inspect(1, {**payload, "screenshot_name": "full_accepted"})
             self.assertEqual(accepted["capture_mode"], "host_shm")
             self.assertEqual(adb.capture_raw.await_count, 1)
 
-            agent._inspect_frame_cache[1] = ("baseline", full_image, len(full_raw), "captured")
+            agent._inspect_frame_cache[1] = ("baseline", full_image, len(full_raw), "captured", perf_counter())
             small_region = {
                 "regions": {"window": [0, 0, 509, 286]},
                 "rules": [{
@@ -1226,7 +1387,8 @@ class CoreAgentTestModeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(first["capture_mode"], "raw")
             self.assertEqual(first["inspection"]["skipped_reason"], "missing_previous_screenshot")
             self.assertFalse((Path(temp_dir) / "first.png").exists())
-            name, memory_image, size, captured_at = agent._inspect_frame_cache[1]
+            name, memory_image, size, captured_at, captured_monotonic = agent._inspect_frame_cache[1]
+            self.assertGreater(captured_monotonic, 0)
             self.assertEqual((name, size, captured_at), ("first", len(raw), first["captured_at"]))
             second = await agent._handle_command("screenshot_inspect", {
                 **payload, "screenshot_name": "second", "previous_screenshot_name": "first",
@@ -1273,7 +1435,8 @@ class CoreAgentTestModeTests(unittest.IsolatedAsyncioTestCase):
                     result = await agent._handle_command("screenshot_inspect", {
                         "node_id": 33, "screenshot_name": "33_new", "previous_screenshot_name": "33_old",
                     })
-                    self.assertEqual(result["inspection"]["skipped_reason"], "invalid_screenshot")
+                    self.assertTrue(result["frame_valid"])
+                    self.assertEqual(result["inspection"]["skipped_reason"], "baseline_unavailable")
                     self.assertFalse(result["inspection"]["details"]["previous_exists"])
                     if command in {"quitall", "delete_all_temp_files"}:
                         self.assertEqual(list(agent._inspect_frame_cache), [33])

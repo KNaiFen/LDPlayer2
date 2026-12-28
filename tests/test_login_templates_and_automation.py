@@ -18,6 +18,7 @@ from ldplayer2_core.admission import UnifiedAdmission
 from ldplayer2_core.login_automation import (
     LoginAutomationError,
     LoginAutomationRunner,
+    capture_ui_snapshot,
     _encode_android_input_text,
     match_template_image,
     match_ui_nodes,
@@ -165,6 +166,36 @@ class LoginCredentialVaultTests(unittest.TestCase):
 
 
 class LoginVisionAndRunnerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_runner_prefers_direct_bgr_capture(self) -> None:
+        image = np.full((24, 32, 3), 127, dtype=np.uint8)
+        capture_png = AsyncMock(side_effect=AssertionError("PNG capture should not run"))
+        runner = LoginAutomationRunner(
+            "adb", 1, {"base_width": 32, "base_height": 24}, {}, {},
+            capture_bgr=AsyncMock(return_value=image), capture_png=capture_png,
+        )
+        result = await runner._take_screen_bgr()
+        self.assertIs(result, image)
+        self.assertEqual((runner.screen_width, runner.screen_height), (32, 24))
+        capture_png.assert_not_awaited()
+
+    async def test_ui_snapshot_uses_bgr_and_tcp_shell_without_adb_process(self) -> None:
+        from ldplayer2_core.utils import async_run_exec
+
+        image = np.full((24, 32, 3), 127, dtype=np.uint8)
+        transport = SimpleNamespace(
+            ensure_network_serial=AsyncMock(return_value=True),
+            run_shell_checked=AsyncMock(return_value=("", 0)),
+        )
+        with patch("ldplayer2_core.login_automation.decode_png_bgr",
+                   side_effect=AssertionError("BGR dimensions should skip PNG decode")):
+            result = await capture_ui_snapshot(
+                "adb.exe", 1, run=async_run_exec, include_ui_tree=False,
+                capture_bgr=AsyncMock(return_value=image), adb_transport=transport,
+            )
+        self.assertEqual((result["width"], result["height"]), (32, 24))
+        self.assertEqual(base64.b64decode(result["screenshot_png_base64"])[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertGreaterEqual(transport.run_shell_checked.await_count, 1)
+
     async def test_ui_and_image_offsets_scale_with_sign_then_clamp(self) -> None:
         png = _make_png_bytes(80, 40, marker=(8, 6, 70, 34))
         runner = LoginAutomationRunner("adb", 1, {}, {"button": base64.b64encode(png).decode("ascii")}, {})

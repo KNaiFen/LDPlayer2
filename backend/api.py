@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 import hashlib
+import gzip
 import ipaddress
 import inspect
 import json
@@ -421,11 +422,13 @@ config_apply_lock = AsyncThreadLock()
 live_session_lock = AsyncThreadLock()
 read_snapshot_cache = ReadSnapshotCache(READ_SNAPSHOT_TTL_SECONDS)
 runtime_metrics_cache = ReadSnapshotCache(5.0)
+stuck_preview_summary_cache = ReadSnapshotCache(3.0)
 
 
 def _invalidate_read_snapshot_cache() -> None:
     read_snapshot_cache.invalidate()
     runtime_metrics_cache.invalidate()
+    stuck_preview_summary_cache.invalidate()
 
 
 def _preview_event() -> asyncio.Event:
@@ -810,6 +813,98 @@ class RuntimeCORSMiddleware(CORSMiddleware):
         return "*" in configured_origins or origin in configured_origins
 
 
+class SelectiveGZipMiddleware:
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        request_headers = {key.lower(): value for key, value in scope.get("headers", ())}
+        accepts_gzip = False
+        for token in request_headers.get(b"accept-encoding", b"").decode("latin1").split(","):
+            encoding, *parameters = token.split(";")
+            if encoding.strip().lower() != "gzip":
+                continue
+            quality = next((parameter.strip()[2:] for parameter in parameters
+                            if parameter.strip().lower().startswith("q=")), "1")
+            try:
+                enabled = float(quality) > 0
+            except ValueError:
+                enabled = False
+            if enabled:
+                accepts_gzip = True
+                break
+        response_start = None
+        body_messages: list[dict[str, Any]] = []
+        passthrough = False
+
+        async def collect(message: dict[str, Any]) -> None:
+            nonlocal response_start, passthrough
+            if message["type"] == "http.response.start":
+                response_start = message
+                headers = {key.lower(): value for key, value in message.get("headers", ())}
+                content_type = headers.get(b"content-type", b"").split(b";", 1)[0].strip().lower()
+                text_response = content_type == b"application/json" or content_type.startswith(b"text/")
+                path = scope.get("path", "")
+                passthrough = (
+                    not text_response or path == "/ops/artifacts" or path.startswith("/ops/artifacts/")
+                    or b"content-disposition" in headers or b"content-encoding" in headers
+                    or b"content-range" in headers
+                    or not 200 <= int(message["status"]) < 300 or int(message["status"]) in (204, 206, 304)
+                    or bool(message.get("trailers"))
+                )
+                if passthrough:
+                    await send(message)
+            elif message["type"] == "http.response.body":
+                if passthrough:
+                    await send(message)
+                elif message.get("more_body", False):
+                    passthrough = True
+                    await send(response_start)
+                    await send(message)
+                else:
+                    body_messages.append(message)
+            else:
+                passthrough = True
+                if response_start is not None and not body_messages:
+                    await send(response_start)
+                await send(message)
+
+        await self.app(scope, receive, collect)
+        if response_start is None or passthrough:
+            return
+        headers = list(response_start.get("headers", ()))
+        header_map = {key.lower(): value for key, value in headers}
+        content_type = header_map.get(b"content-type", b"").split(b";", 1)[0].strip().lower()
+        text_response = content_type == b"application/json" or content_type.startswith(b"text/")
+        vary_values = [value for key, value in headers if key.lower() == b"vary"]
+        vary_tokens = {part.strip().lower() for value in vary_values for part in value.split(b",")}
+        if text_response and b"accept-encoding" not in vary_tokens:
+            existing = b", ".join(vary_values)
+            headers = [(key, value) for key, value in headers if key.lower() != b"vary"]
+            headers.append((b"vary", (existing + b", " if existing else b"") + b"Accept-Encoding"))
+        body = b"".join(item.get("body", b"") for item in body_messages)
+        status = int(response_start["status"])
+        no_content_encoding = b"content-encoding" not in header_map
+        compress = (
+            accepts_gzip and text_response and len(body_messages) == 1 and len(body) >= 1024
+            and 200 <= status < 300 and status not in (204, 206, 304) and no_content_encoding
+            and b"content-range" not in header_map
+            and scope.get("path", "") != "/ops/artifacts"
+            and not scope.get("path", "").startswith("/ops/artifacts/")
+            and not any(key.lower() == b"content-disposition" for key, _ in headers)
+        )
+        if compress:
+            body = gzip.compress(body, mtime=0)
+            headers = [(key, value) for key, value in headers if key.lower() != b"content-length"]
+            headers.extend(((b"content-encoding", b"gzip"), (b"content-length", str(len(body)).encode("ascii"))))
+        response_start["headers"] = headers
+        await send(response_start)
+        await send({"type": "http.response.body", "body": body})
+
+
 def _runtime_cors_origins() -> tuple[str, ...]:
     runtime_config = globals().get("config")
     if not isinstance(runtime_config, AppConfig):
@@ -982,6 +1077,11 @@ def _mark_event_store_healthy() -> None:
         event_store_health_state["consecutive_failures"] = 0
 
 
+def _event_store_write_succeeded() -> None:
+    _mark_event_store_healthy()
+    _invalidate_read_snapshot_cache()
+
+
 def _mark_event_store_unhealthy(error: Exception) -> None:
     now = datetime.now()
     error_message = str(error) or error.__class__.__name__
@@ -1025,9 +1125,9 @@ def _record_event(
         code = f"preview:{node_id}:{payload['reason_code']}" if category == "preview" and payload and "reason_code" in payload else action
         log.bind(subsystem=category, core_id=core_id or "", node_id=node_id, error_code=code).log(severity.upper(), message)
     try:
-        asyncio.get_running_loop()
+        running_loop = asyncio.get_running_loop()
     except RuntimeError:
-        pass
+        running_loop = None
     else:
         record_background = getattr(operational_events, "record_background", None)
         if callable(record_background):
@@ -1041,7 +1141,10 @@ def _record_event(
                     node_id=node_id,
                     node_key=node_key_value,
                     payload=payload,
-                    on_success=_mark_event_store_healthy,
+                    on_success=lambda: (
+                        running_loop.call_soon_threadsafe(_event_store_write_succeeded)
+                        if not running_loop.is_closed() else None
+                    ),
                     on_error=_mark_event_store_unhealthy,
                 )
             except Exception as error:
@@ -1058,7 +1161,7 @@ def _record_event(
             node_key=node_key_value,
             payload=payload,
         )
-        _mark_event_store_healthy()
+        _event_store_write_succeeded()
     except Exception as error:
         _mark_event_store_unhealthy(error)
 
@@ -1265,6 +1368,7 @@ def _initialize_backend_runtime() -> None:
             commands=next_remote_commands, config=next_config, proxy_route_resolver=_resolve_proxy_route,
             admission=UnifiedAdmission(),
         )
+        next_task_center.metrics.on_detection_event_written = _invalidate_read_snapshot_cache
         next_task_center.script_trace_store = next_script_trace_store
         next_operational_events = OperationalEventStore(
             legacy_db_path=next_config.console.metrics_db,
@@ -3408,7 +3512,10 @@ def _copy_node_card(node: dict) -> dict:
 
 
 @router.get("/dashboard/status")
-async def dashboard_status(_: None = Depends(_require_auth)) -> dict[str, Any]:
+async def dashboard_status(
+    include_nodes: bool = True,
+    _: None = Depends(_require_auth),
+) -> dict[str, Any]:
     async def build_snapshot() -> dict[str, Any]:
         daily = await _poll_daily()
         return task_center.get_dashboard_status(daily=daily)
@@ -3417,8 +3524,12 @@ async def dashboard_status(_: None = Depends(_require_auth)) -> dict[str, Any]:
         "dashboard_status",
         lambda: read_snapshot_cache.shared("dashboard", build_snapshot),
     )
-    response = {key: [_copy_node_card(node) for node in value] if key == "nodes" else deepcopy(value)
+    response = {
+        key: ([_copy_node_card(node) for node in value] if include_nodes else [])
+        if key == "nodes" else deepcopy(value)
                 for key, value in status.items()}
+    if not include_nodes and "nodes" not in response:
+        response["nodes"] = []
     response["event_store_healthy"] = bool(_event_store_health_snapshot()["healthy"])
     response["poll_interval_seconds"] = config.console.poll_interval_seconds
     response["proxy_summary"] = build_dashboard_proxy_summary(config, core_registry)
@@ -3467,8 +3578,23 @@ async def dashboard_stuck_previews(
     node_key: str | None = None,
     _: None = Depends(_require_auth),
 ) -> dict[str, Any]:
+    if summary:
+        cache_key = json.dumps(
+            [day, start_day, end_day, event_types, node_key], ensure_ascii=False, separators=(",", ":"),
+        )
+        result = await read_aggregation_limiter.run(
+            "stuck_previews_summary",
+            lambda: stuck_preview_summary_cache.shared(
+                cache_key,
+                lambda: asyncio.to_thread(
+                    _stuck_preview_dashboard_response,
+                    day, start_day, end_day, summary, limit, cursor, event_types, node_key,
+                ),
+            ),
+        )
+        return deepcopy(result)
     return await read_aggregation_limiter.run(
-        "stuck_previews_summary" if summary else "stuck_previews",
+        "stuck_previews",
         lambda: asyncio.to_thread(
             _stuck_preview_dashboard_response,
             day,
@@ -6777,6 +6903,7 @@ def create_app() -> FastAPI:
         version="0.1.0",
         lifespan=_backend_lifespan,
     )
+    application.add_middleware(SelectiveGZipMiddleware)
     application.middleware("http")(require_management_auth)
     application.add_middleware(RuntimeCORSMiddleware, origins_provider=_runtime_cors_origins)
 

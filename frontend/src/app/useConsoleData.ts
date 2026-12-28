@@ -196,15 +196,17 @@ export function useConsoleData(page: Page, options: UseConsoleDataOptions = {}) 
     lastAutoRefreshAtRef.current = Date.now();
     setRefreshing(true);
     try {
+      const includeNodes = currentPage === "dashboard";
+      const loadCanonicalNodes = currentPage === "nodes" || currentPage === "proxy";
       const [dashboardResult, nodesResult] = await Promise.allSettled([
-        fetchDashboard(signal),
-        fetchNodes(signal),
+        fetchDashboard(signal, includeNodes),
+        loadCanonicalNodes ? fetchNodes(signal) : Promise.resolve(null),
       ]);
       if (signal.aborted) return;
 
       const coreErrors: string[] = [];
       let dashboardSucceeded = false;
-      let nodesSucceeded = false;
+      let nodesSucceeded = !loadCanonicalNodes;
 
       if (dashboardResult.status === "fulfilled") {
         dashboardSucceeded = true;
@@ -218,12 +220,12 @@ export function useConsoleData(page: Page, options: UseConsoleDataOptions = {}) 
         coreErrors.push(message);
       }
 
-      if (nodesResult.status === "fulfilled") {
+      if (nodesResult.status === "fulfilled" && nodesResult.value !== null) {
         nodesSucceeded = true;
         setNodes(nodesResult.value.nodes);
         setNodesLoaded(true);
         setNodesError("");
-      } else if (!isAbortError(nodesResult.reason)) {
+      } else if (nodesResult.status === "rejected" && !isAbortError(nodesResult.reason)) {
         const message = nodesResult.reason instanceof Error ? nodesResult.reason.message : "节点列表加载失败";
         setNodesError(message);
         coreErrors.push(message);
@@ -344,7 +346,7 @@ export function useConsoleData(page: Page, options: UseConsoleDataOptions = {}) 
   }, [autoRefreshPaused, pollIntervalSeconds, refresh]);
 
   useEffect(() => {
-    if (viewerPingPaused) return undefined;
+    if (page !== "nodes" || viewerPingPaused) return undefined;
     const controller = new AbortController();
     viewerControllerRef.current = controller;
     void pingViewerIfVisible();
@@ -360,7 +362,7 @@ export function useConsoleData(page: Page, options: UseConsoleDataOptions = {}) 
       window.clearInterval(viewerTimer);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [pingViewerIfVisible, viewerPingPaused]);
+  }, [page, pingViewerIfVisible, viewerPingPaused]);
 
   return {
     dashboard,

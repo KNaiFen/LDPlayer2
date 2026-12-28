@@ -5,12 +5,14 @@ from contextlib import suppress
 import mmap
 import os
 import re
+import shlex
 import socket
 import struct
 import subprocess
 import threading
 import time
 from typing import AsyncIterator, Awaitable, Callable
+from uuid import uuid4
 
 import cv2
 import numpy as np
@@ -560,10 +562,14 @@ def validate_png_ihdr_dimensions(
 
 
 class AdbRawCaptureError(RuntimeError):
-    def __init__(self, message: str, *, reason: str = "adb_failed", received_bytes: int | None = None):
+    def __init__(
+        self, message: str, *, reason: str = "adb_failed", received_bytes: int | None = None,
+        submitted: bool = False,
+    ):
         super().__init__(message)
         self.reason = reason
         self.received_bytes = received_bytes
+        self.submitted = submitted
 
 
 class AdbH264CaptureError(AdbRawCaptureError):
@@ -741,6 +747,48 @@ class AdbRawScreencapCapturer:
             with suppress(OSError, RuntimeError):
                 writer.close()
 
+    async def disconnect_network_serial(self, node_id: int, *, timeout: float = 3.0) -> None:
+        serial = f"127.0.0.1:{5555 + 2 * int(node_id)}"
+        self.clear_serial_cache(int(node_id))
+        try:
+            async with asyncio.timeout(timeout):
+                await self._try_disconnect_network_serial(serial)
+        except (TimeoutError, OSError, AdbRawCaptureError):
+            pass
+
+    async def ensure_network_serial(self, node_id: int, *, timeout: float = 5.0) -> bool:
+        serial = f"127.0.0.1:{5555 + 2 * int(node_id)}"
+        try:
+            async with asyncio.timeout(timeout):
+                try:
+                    devices = await self._list_online_devices()
+                except ConnectionRefusedError:
+                    if not await self._ensure_adb_server():
+                        raise
+                    devices = await self._list_online_devices()
+                if f"{serial}\tdevice" in devices:
+                    self._serial_cache[int(node_id)] = serial
+                    return True
+                if f"{serial}\toffline" in devices:
+                    self.clear_serial_cache(int(node_id))
+                    await self._try_disconnect_network_serial(serial)
+                if not await self._try_connect_network_serial(serial):
+                    return False
+                for attempt in range(3):
+                    devices = await self._list_online_devices()
+                    if f"{serial}\tdevice" in devices:
+                        self._serial_cache[int(node_id)] = serial
+                        return True
+                    if attempt < 2:
+                        await asyncio.sleep(0.15)
+                return False
+        except ConnectionRefusedError:
+            self.clear_serial_cache(int(node_id))
+            raise
+        except (TimeoutError, AdbRawCaptureError, OSError, EOFError, ValueError):
+            self.clear_serial_cache(int(node_id))
+            return False
+
     def _network_only(self, node_id: int) -> bool:
         prefer = self.prefer_network_serial
         return prefer(node_id) if callable(prefer) else prefer
@@ -804,12 +852,15 @@ class AdbRawScreencapCapturer:
         prefer_network_serial: bool = False,
     ) -> str:
         success = False
+        submitted = False
+        max_bytes = max(1, int(max_bytes))
         try:
             async with asyncio.timeout(timeout) as deadline:
                 reader, writer = await self._open_device_service(
                     node_id, f"exec:{shell_command}", retry_on_refused=False,
                     **({"prefer_network_serial": True, "capture_deadline": deadline} if prefer_network_serial else {}),
                 )
+                submitted = True
                 try:
                     output = bytearray()
                     while len(output) < max_bytes:
@@ -817,14 +868,74 @@ class AdbRawScreencapCapturer:
                         if not chunk:
                             break
                         output.extend(chunk)
+                    if len(output) == max_bytes and await reader.read(1):
+                        raise AdbRawCaptureError(
+                            "ADB read command exceeds the byte limit", reason="output_too_large", submitted=True,
+                        )
                 finally:
                     writer.close()
             success = True
             return output.decode("utf-8", errors="replace")
         except TimeoutError as error:
-            raise AdbRawCaptureError("ADB read command timed out") from error
+            raise AdbRawCaptureError("ADB read command timed out", submitted=submitted) from error
         except (OSError, EOFError, ValueError) as error:
-            raise AdbRawCaptureError(f"ADB read command failed: {error}") from error
+            raise AdbRawCaptureError(f"ADB read command failed: {error}", submitted=submitted) from error
+        finally:
+            if not success:
+                self.clear_serial_cache(node_id)
+
+    async def run_shell_checked(
+        self,
+        node_id: int,
+        shell_command: str,
+        *,
+        timeout: float = 6.0,
+        max_bytes: int = 4 * 1024 * 1024,
+        prefer_network_serial: bool = True,
+    ) -> tuple[str, int]:
+        max_bytes = max(1, int(max_bytes))
+        marker = f"__LDP_RC_{uuid4().hex}__"
+        script = f'{shell_command}; __ldp_rc=$?; printf "\\n{marker}:%s\\n" "$__ldp_rc"'
+        service = f"exec:/system/bin/sh -c {shlex.quote(script)}"
+        success = False
+        submitted = False
+        try:
+            async with asyncio.timeout(timeout):
+                reader, writer = await self._open_device_service(
+                    node_id,
+                    service,
+                    retry_on_refused=not prefer_network_serial,
+                    prefer_network_serial=prefer_network_serial,
+                )
+                submitted = True
+                try:
+                    output = bytearray()
+                    limit = max_bytes + len(marker) + 16
+                    while len(output) < limit:
+                        chunk = await reader.read(min(65536, limit - len(output)))
+                        if not chunk:
+                            break
+                        output.extend(chunk)
+                    if len(output) == limit and await reader.read(1):
+                        raise AdbRawCaptureError(
+                            "ADB shell output exceeds the byte limit", reason="output_too_large", submitted=True,
+                        )
+                finally:
+                    writer.close()
+            match = re.search(rb"\n" + marker.encode("ascii") + rb":(\d+)\n$", bytes(output))
+            if match is None:
+                raise AdbRawCaptureError("ADB shell exit status is missing", submitted=True)
+            stdout_bytes = bytes(output[:match.start()])
+            if len(stdout_bytes) > max_bytes:
+                raise AdbRawCaptureError(
+                    "ADB shell output exceeds the byte limit", reason="output_too_large", submitted=True,
+                )
+            success = True
+            return stdout_bytes.decode("utf-8", errors="replace"), int(match.group(1))
+        except TimeoutError as error:
+            raise AdbRawCaptureError("ADB shell command timed out", submitted=submitted) from error
+        except (OSError, EOFError, ValueError) as error:
+            raise AdbRawCaptureError(f"ADB shell command failed: {error}", submitted=submitted) from error
         finally:
             if not success:
                 self.clear_serial_cache(node_id)
@@ -853,6 +964,8 @@ class AdbRawScreencapCapturer:
             except (asyncio.CancelledError, AdbRawCaptureError, OSError, EOFError, ValueError) as error:
                 if writer is not None:
                     writer.close()
+                if isinstance(error, AdbRawCaptureError):
+                    error.submitted = submitted
                 if prefer_network_serial and not submitted and (
                     not isinstance(error, asyncio.CancelledError)
                     or capture_deadline is not None and capture_deadline.expired()
@@ -888,24 +1001,37 @@ class AdbRawScreencapCapturer:
             self.clear_serial_cache(node_id)
         return size
 
-    async def _run_exec_ok(self, node_id: int, shell_command: str, timeout: float, *, label: str = "ADB command") -> None:
+    async def _run_exec_ok(
+        self,
+        node_id: int,
+        shell_command: str,
+        timeout: float,
+        *,
+        label: str = "ADB command",
+        prefer_network_serial: bool = False,
+    ) -> None:
         success = False
+        submitted = False
         try:
             async with asyncio.timeout(timeout):
                 reader, writer = await self._open_device_service(
-                    node_id, f"exec:{shell_command} >/dev/null 2>&1 && printf OK", retry_on_refused=True,
+                    node_id,
+                    f"exec:{shell_command} >/dev/null 2>&1 && printf OK",
+                    retry_on_refused=not prefer_network_serial,
+                    prefer_network_serial=prefer_network_serial,
                 )
+                submitted = True
                 try:
                     response = await reader.read()
                 finally:
                     writer.close()
             if response.strip() != b"OK":
-                raise AdbRawCaptureError(f"{label} did not report success")
+                raise AdbRawCaptureError(f"{label} did not report success", submitted=True)
             success = True
         except TimeoutError as error:
-            raise AdbRawCaptureError(f"{label} timed out") from error
+            raise AdbRawCaptureError(f"{label} timed out", submitted=submitted) from error
         except (OSError, EOFError, ValueError) as error:
-            raise AdbRawCaptureError(f"{label} failed: {error}") from error
+            raise AdbRawCaptureError(f"{label} failed: {error}", submitted=submitted) from error
         finally:
             if not success:
                 self.clear_serial_cache(node_id)

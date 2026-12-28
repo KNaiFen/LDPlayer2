@@ -184,11 +184,14 @@ def sanitize_live_stream_stats(payload: dict[str, Any]) -> dict[str, Any] | None
     sent = _non_neg_int("sent")
     skipped_static = _non_neg_int("skipped_static")
     bitrate_kb_s = _non_neg_float("bitrate_kb_s", limit=100_000.0)
+    encode_lock_wait_ms = _non_neg_float("encode_lock_wait_ms")
     if None in (capture_ms, encode_ms, send_ms, avg_kb, captured, sent, skipped_static):
         return None
     if "bitrate_kb_s" in payload and bitrate_kb_s is None:
         return None
-    return {
+    if "encode_lock_wait_ms" in payload and encode_lock_wait_ms is None:
+        return None
+    result = {
         "capture_ms": capture_ms,
         "encode_ms": encode_ms,
         "send_ms": send_ms,
@@ -198,6 +201,9 @@ def sanitize_live_stream_stats(payload: dict[str, Any]) -> dict[str, Any] | None
         "avg_kb": avg_kb,
         "bitrate_kb_s": bitrate_kb_s,
     }
+    if "encode_lock_wait_ms" in payload:
+        result["encode_lock_wait_ms"] = encode_lock_wait_ms
+    return result
 
 
 def mark_live_frame(

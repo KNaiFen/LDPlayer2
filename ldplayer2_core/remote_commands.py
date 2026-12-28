@@ -7,6 +7,7 @@ import hashlib
 from itertools import count
 import json
 import math
+import os
 import re
 import sqlite3
 from stat import S_ISREG
@@ -26,7 +27,6 @@ import numpy as np
 
 from .config import AppConfig, PROJECT_ROOT, core_ops_to_raw, load_config
 from .events import LaunchDeferred
-from .config_recovery import atomic_write_bytes
 from .identity import validate_core_id
 from .ld5_runtime import validated_host_memory
 from .live_capture import validate_png_ihdr_dimensions
@@ -872,7 +872,7 @@ class PreviewHistoryStore:
         node_id: int,
         *,
         normal_limit: int,
-        event_cutoff: datetime,
+        event_cutoff: datetime | None = None,
     ) -> list[str]:
         def _prune_candidates(conn: sqlite3.Connection) -> list[str]:
             normal_rows = conn.execute(
@@ -885,14 +885,16 @@ class PreviewHistoryStore:
                 """,
                 (str(core_id), int(node_id), max(1, int(normal_limit))),
             ).fetchall()
-            event_rows = conn.execute(
-                """
-                SELECT image_id
-                FROM preview_history
-                WHERE core_id = ? AND node_id = ? AND event_preview = 1 AND captured_at < ?
-                """,
-                (str(core_id), int(node_id), _as_local_naive_datetime(event_cutoff).isoformat()),
-            ).fetchall()
+            event_rows = []
+            if event_cutoff is not None:
+                event_rows = conn.execute(
+                    """
+                    SELECT image_id
+                    FROM preview_history
+                    WHERE core_id = ? AND node_id = ? AND event_preview = 1 AND captured_at < ?
+                    """,
+                    (str(core_id), int(node_id), _as_local_naive_datetime(event_cutoff).isoformat()),
+                ).fetchall()
             return [str(row[0]) for row in normal_rows + event_rows]
         return self._read("list preview prune candidates", _prune_candidates)
 
@@ -1918,7 +1920,7 @@ class RemoteCoreRegistry:
             core_id, node_id, data if event_png else preview_data, captured_at,
             event_preview=event_preview, image=image, extension=".png" if event_png else ".jpg",
         )
-        self._prune_preview_history(core_id, node_id)
+        self._prune_preview_history(core_id, node_id, prune_expired_events=event_preview)
         return path
 
     def _save_preview_history_only_sync(
@@ -1940,7 +1942,7 @@ class RemoteCoreRegistry:
             core_id, node_id, data if event_png else preview_data, captured_at,
             event_preview=event_preview, image=image, extension=".png" if event_png else ".jpg",
         )
-        self._prune_preview_history(core_id, node_id)
+        self._prune_preview_history(core_id, node_id, prune_expired_events=event_preview)
         return self.preview_path(core_id, node_id)
 
     def _normalize_preview_jpeg(
@@ -2247,10 +2249,12 @@ class RemoteCoreRegistry:
             raise
         return path
 
-    def _prune_preview_history(self, core_id: str, node_id: int) -> None:
+    def _prune_preview_history(self, core_id: str, node_id: int, *, prune_expired_events: bool = True) -> None:
         limit = max(1, int(getattr(self.config.console, "preview_history_limit", 360)))
-        event_retention_days = max(1, int(getattr(self.config.console, "preview_event_retention_days", 7)))
-        event_cutoff = datetime.now() - timedelta(days=event_retention_days)
+        event_cutoff = None
+        if prune_expired_events:
+            event_retention_days = max(1, int(getattr(self.config.console, "preview_event_retention_days", 7)))
+            event_cutoff = datetime.now() - timedelta(days=event_retention_days)
         expired_image_ids = self.preview_history_store.prune_candidates(
             validate_core_id(core_id),
             int(node_id),
@@ -2692,7 +2696,15 @@ class RemoteCoreRegistry:
 
     @staticmethod
     def _write_bytes_atomically(path: Path, data: bytes) -> None:
-        atomic_write_bytes(path, data)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            with temporary.open("xb") as file:
+                file.write(data)
+                file.flush()
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def record_preview_request(self, core_id: str, node_id: int) -> None:
         key = f"{validate_core_id(core_id)}:{int(node_id)}"

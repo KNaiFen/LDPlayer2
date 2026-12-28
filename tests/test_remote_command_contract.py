@@ -9,12 +9,13 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from ldplayer2_core import utils
 from ldplayer2_core.remote_commands import RemoteCoreError, RemoteCoreRegistry
-from run_core_agent import CoreAgent
+from run_core_agent import CoreAgent, IdempotencyConflictError, OPS_COMMANDS
 from tests.test_core_agent_test_mode import test_config
 from tests.helpers import make_config
 
@@ -596,6 +597,183 @@ class CoreAgentCommandContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(handled, ["diagnostic_ping"])
         self.assertEqual([message["request_id"] for message in websocket.sent], ["duplicate-1", "duplicate-2"])
         self.assertEqual(websocket.sent[0]["payload"], websocket.sent[1]["payload"])
+
+    async def test_control_worker_runs_different_nodes_concurrently(self) -> None:
+        agent = CoreAgent(test_config(), test_mode=True)
+        queue: asyncio.PriorityQueue[tuple[int, int, dict[str, object] | None]] = asyncio.PriorityQueue()
+        for sequence, node_id in enumerate((1, 2, 3, 4, 5)):
+            queue.put_nowait((1, sequence, {
+                "request_id": f"concurrent-{node_id}", "idempotency_key": f"concurrent-key-{node_id}",
+                "command": "tap", "payload": {"node_id": node_id},
+            }))
+        queue.put_nowait((3, 5, None))
+        completed: dict[int, float] = {}
+        active = peak = 0
+
+        async def process(_websocket: object, message: dict[str, object]) -> None:
+            nonlocal active, peak
+            node_id = int(message["payload"]["node_id"])
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0.2 if node_id == 1 else 0.01)
+            completed[node_id] = time.perf_counter()
+            active -= 1
+
+        with patch.object(agent, "_process_command_message", side_effect=process):
+            await asyncio.wait_for(agent._command_worker(CoreRecordingWebSocket(), queue), timeout=1)
+
+        self.assertEqual(peak, 4)
+        self.assertTrue(all(completed[node_id] < completed[1] for node_id in (2, 3, 4, 5)))
+
+    async def test_control_worker_preserves_same_node_order(self) -> None:
+        agent = CoreAgent(test_config(), test_mode=True)
+        queue: asyncio.PriorityQueue[tuple[int, int, dict[str, object] | None]] = asyncio.PriorityQueue()
+        for sequence, value in enumerate((1, 2)):
+            queue.put_nowait((1, sequence, {
+                "request_id": f"serial-{value}", "idempotency_key": f"serial-key-{value}",
+                "command": "tap", "payload": {"node_id": 3, "value": value},
+            }))
+        queue.put_nowait((3, 2, None))
+        events: list[tuple[str, int]] = []
+
+        async def process(_websocket: object, message: dict[str, object]) -> None:
+            value = int(message["payload"]["value"])
+            events.append(("start", value))
+            await asyncio.sleep(0.01)
+            events.append(("end", value))
+
+        with patch.object(agent, "_process_command_message", side_effect=process):
+            await asyncio.wait_for(agent._command_worker(CoreRecordingWebSocket(), queue), timeout=1)
+
+        self.assertEqual(events, [("start", 1), ("end", 1), ("start", 2), ("end", 2)])
+
+    async def test_control_worker_serializes_inflight_idempotency_key_and_replays(self) -> None:
+        agent = CoreAgent(test_config(), test_mode=True)
+        websocket = CoreRecordingWebSocket()
+        queue: asyncio.PriorityQueue[tuple[int, int, dict[str, object] | None]] = asyncio.PriorityQueue()
+        deadline = int((time.time() + 5) * 1000)
+        for sequence, request_id in enumerate(("duplicate-control-1", "duplicate-control-2")):
+            queue.put_nowait((1, sequence, {
+                "request_id": request_id, "idempotency_key": "same-control-operation", "deadline_unix_ms": deadline,
+                "command": "tap", "payload": {"node_id": 5, "x": 10, "y": 20},
+            }))
+        queue.put_nowait((3, 2, None))
+        calls = 0
+
+        async def handle(_command: str, _payload: dict[str, object]) -> dict[str, object]:
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(0.03)
+            return {"calls": calls}
+
+        with patch.object(agent, "_handle_command", side_effect=handle):
+            await asyncio.wait_for(agent._command_worker(websocket, queue), timeout=1)
+
+        self.assertEqual(calls, 1)
+        self.assertEqual([result["request_id"] for result in websocket.sent], ["duplicate-control-1", "duplicate-control-2"])
+        self.assertEqual(websocket.sent[0]["payload"], websocket.sent[1]["payload"])
+
+    async def test_control_queue_rejects_inflight_key_payload_conflict_at_enqueue(self) -> None:
+        agent = CoreAgent(test_config(), test_mode=True)
+        queue: asyncio.PriorityQueue[tuple[int, int, dict[str, object] | None]] = asyncio.PriorityQueue()
+        first = {
+            "request_id": "control-first", "idempotency_key": "control-conflict",
+            "deadline_unix_ms": int((time.time() + 5) * 1000),
+            "command": "tap", "payload": {"node_id": 2, "x": 1, "y": 1},
+        }
+        second = {**first, "request_id": "control-second", "payload": {"node_id": 3, "x": 2, "y": 2}}
+        await agent._enqueue_command(queue, first)
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def handle(_command, _payload):
+            started.set()
+            await release.wait()
+            return {"ok": True}
+
+        with patch.object(agent, "_handle_command", side_effect=handle):
+            worker = asyncio.create_task(agent._command_worker(CoreRecordingWebSocket(), queue))
+            await asyncio.wait_for(started.wait(), 1)
+            with self.assertRaisesRegex(IdempotencyConflictError, "different command or payload"):
+                await agent._enqueue_command(queue, second)
+            release.set()
+            await agent._enqueue_command(queue, None)
+            await asyncio.wait_for(worker, 1)
+        self.assertFalse(agent._pending_commands)
+
+    async def test_control_worker_restart_rejects_running_and_queued_commands(self) -> None:
+        agent = CoreAgent(test_config(), test_mode=True)
+        agent._connection_supervisor = SimpleNamespace(progress=lambda _name: None)
+        websocket = CoreRecordingWebSocket()
+        queue: asyncio.PriorityQueue[tuple[int, int, dict[str, object] | None]] = asyncio.PriorityQueue()
+        started = asyncio.Event()
+        for request, node_id in enumerate((1, 1, 2, 3, 4, 5), 1):
+            await agent._enqueue_command(queue, {
+                "request_id": f"restart-{request}", "idempotency_key": f"restart-key-{request}",
+                "deadline_unix_ms": int((time.time() + 5) * 1000), "command": "tap",
+                "payload": {"node_id": node_id},
+            })
+
+        async def block(_command: str, _payload: dict[str, object]) -> dict[str, object]:
+            started.set()
+            await asyncio.Event().wait()
+            return {"ok": True}
+
+        with patch.object(agent, "_handle_command", side_effect=block):
+            worker = asyncio.create_task(agent._command_worker(websocket, queue))
+            await asyncio.wait_for(started.wait(), timeout=1)
+            worker.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(worker, timeout=1)
+
+        await asyncio.wait_for(queue.join(), 1)
+        self.assertEqual(len(websocket.sent), 6)
+        self.assertTrue(all(result["error"] == "command worker restarted" for result in websocket.sent))
+        self.assertEqual(agent._pending_commands, {})
+        self.assertEqual(queue.qsize(), 0)
+
+    def test_control_worker_classifies_global_and_config_guard_commands(self) -> None:
+        classify = CoreAgent._control_command_node
+        for command in ("globalsetting", "quitall", "delete_all_temp_files", "adb_restart", "sort_window", *OPS_COMMANDS):
+            self.assertIsNone(classify({"command": command, "payload": {"node_id": 5}}))
+        for invalid in (-1, True, "2", 2.0, None):
+            self.assertIsNone(classify({"command": "launch", "payload": {"node_id": invalid}}))
+        for ids in ([], [1, 2], [True], [-1]):
+            self.assertIsNone(classify({"command": "config_guard_mutate", "payload": {"node_ids": ids}}))
+        self.assertEqual(classify({"command": "config_guard_mutate", "payload": {"node_ids": [0]}}), 0)
+
+    async def test_control_worker_barrier_waits_for_nodes_and_blocks_later_work(self) -> None:
+        agent = CoreAgent(test_config(), test_mode=True)
+        queue: asyncio.PriorityQueue[tuple[int, int, dict[str, object] | None]] = asyncio.PriorityQueue()
+        messages = [
+            (1, "tap", {"node_id": 1, "delay": 0.06}),
+            (4, "quit", {"node_id": 1, "delay": 0.01}),
+            (5, "tap", {"node_id": 3, "delay": 0.0}),
+            (2, "globalsetting", {"delay": 0.03}),
+            (3, "tap", {"node_id": 2, "delay": 0.0}),
+        ]
+        for sequence, (order, command, payload) in enumerate(messages):
+            queue.put_nowait((1, sequence, {
+                "request_id": f"barrier-{order}", "idempotency_key": f"barrier-key-{order}",
+                "command": command, "payload": payload,
+            }))
+        queue.put_nowait((3, len(messages), None))
+        events: list[tuple[str, float]] = []
+
+        async def process(_websocket: object, message: dict[str, object]) -> None:
+            command = str(message["command"])
+            suffix = str(message["payload"].get("node_id", "global"))
+            events.append((f"start:{command}:{suffix}", time.perf_counter()))
+            await asyncio.sleep(float(message["payload"].get("delay", 0)))
+            events.append((f"end:{command}:{suffix}", time.perf_counter()))
+
+        with patch.object(agent, "_process_command_message", side_effect=process):
+            await asyncio.wait_for(agent._command_worker(CoreRecordingWebSocket(), queue), timeout=1)
+
+        times = dict(events)
+        self.assertLess(times["end:tap:3"], times["end:tap:1"])
+        self.assertLess(times["end:tap:1"], times["start:quit:1"])
+        self.assertLess(times["end:quit:1"], times["start:globalsetting:global"])
+        self.assertLess(times["end:globalsetting:global"], times["start:tap:2"])
 
     async def test_quit_reports_and_replays_emulator_not_found_without_changing_failure(self) -> None:
         agent = CoreAgent(test_config(), test_mode=True)

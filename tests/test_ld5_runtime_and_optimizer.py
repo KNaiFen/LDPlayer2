@@ -401,6 +401,47 @@ class LD5RuntimeTests(unittest.IsolatedAsyncioTestCase):
         logger.warning.assert_called_once()
         self.run.assert_not_awaited()
 
+    async def test_headless_tune_waits_on_identity_and_adb_without_list2(self):
+        identity = (123, 456, self.kit.install)
+        self.runtime.headless_identity = AsyncMock(return_value=identity)
+        self.runtime._headless_boot_completed = AsyncMock(side_effect=[False] * 5 + [True])
+        self.runtime.list2 = AsyncMock(side_effect=AssertionError("headless tuning must not poll list2"))
+        self.runtime.ops = lambda: SimpleNamespace(performance_mode=SimpleNamespace(affinity_mode="none"))
+        self.runtime.paths = test_paths
+        self.run.reset_mock()
+
+        with patch("ldplayer2_core.ld5_runtime.asyncio.sleep", new=AsyncMock()) as sleep:
+            await self.runtime._tune(self.kit, 7, headless_identity=identity)
+
+        self.assertEqual(self.runtime.headless_identity.await_count, 7)
+        self.assertEqual(self.runtime._headless_boot_completed.await_count, 6)
+        self.assertEqual(sleep.await_count, 5)
+        self.runtime.list2.assert_not_awaited()
+        self.run.assert_awaited_once()
+
+    async def test_headless_tune_exits_when_instance_identity_changes(self):
+        identity = (123, 456, self.kit.install)
+        self.runtime.headless_identity = AsyncMock(return_value=None)
+        self.runtime._headless_boot_completed = AsyncMock()
+        self.runtime.list2 = AsyncMock(side_effect=AssertionError("headless tuning must not poll list2"))
+        self.run.reset_mock()
+
+        await self.runtime._tune(self.kit, 7, headless_identity=identity)
+
+        self.runtime._headless_boot_completed.assert_not_awaited()
+        self.runtime.list2.assert_not_awaited()
+        self.run.assert_not_awaited()
+
+    async def test_headless_tune_rechecks_after_transient_probe_failure_and_ready(self):
+        identity = (123, 456, self.kit.install)
+        self.runtime.headless_identity = AsyncMock(side_effect=[identity, identity, (124, 789, self.kit.install)])
+        self.runtime._headless_boot_completed = AsyncMock(side_effect=[TimeoutError(), True])
+        self.run.reset_mock()
+        with patch("ldplayer2_core.ld5_runtime.asyncio.sleep", new=AsyncMock()):
+            await self.runtime._tune(self.kit, 7, headless_identity=identity)
+        self.assertEqual(self.runtime._headless_boot_completed.await_count, 2)
+        self.run.assert_not_awaited()
+
     async def test_shutdown_cancels_pending_tune_and_timeout_logs_non_empty_reason(self):
         # 1. TimeoutError with empty str() must still log non-empty reason ("TimeoutError")
         self.runtime.list2 = AsyncMock(return_value={0: self.active})

@@ -23,6 +23,7 @@ import httpx
 from .android_sdk import AndroidSDK, ArtifactError, PACKAGE_NAME
 from .config_recovery import atomic_write_bytes, serialize_json
 from .cpu_affinity import is_non_idle
+from .live_capture import AdbRawCaptureError
 from .script_config import validate_config_filename
 from .utils import CommandExecutionError, CommandTimeoutError, async_run_exec
 from .vm_config_guard import decode_ld_config_bytes, serialize_ld_config
@@ -163,13 +164,25 @@ class ArtifactCache:
 
 
 class GuestMaintenance:
-    def __init__(self, adb, node, run):
+    def __init__(self, adb, node, run, *, adb_transport=None):
         self.adb = [adb.strip('"'), "-H", "127.0.0.1", "-P", "5037"]
-        self.serial = f"127.0.0.1:{5555 + 2 * node}"
+        self.node = int(node)
+        self.serial = f"127.0.0.1:{5555 + 2 * self.node}"
         self.run = run
+        self.adb_transport = adb_transport
         self.selinux_mode = "unknown"
 
     async def connect(self):
+        if self.adb_transport is not None:
+            while True:
+                try:
+                    if await self.adb_transport.ensure_network_serial(self.node):
+                        return
+                except ConnectionRefusedError:
+                    break
+                except (AdbRawCaptureError, OSError, TimeoutError):
+                    pass
+                await asyncio.sleep(0.5)
         await self.run([self.adb[0], "start-server"], timeout=10, log_output=False,
                        detach_stdio=True, inherit_job=True)
         quiet = {"log_error": False} if self.run is async_run_exec else {}
@@ -186,17 +199,37 @@ class GuestMaintenance:
                 await self.run([*self.adb, "disconnect", self.serial], timeout=5, log_output=False, **quiet)
             await asyncio.sleep(0.5)
 
-    async def command(self, *args, timeout=10, log_output=False):
+    async def command(self, *args, timeout=10, log_output=False, max_bytes=4 * 1024 * 1024):
+        if self.adb_transport is not None and args and args[0] == "shell":
+            shell_command = str(args[1]) if len(args) == 2 else shlex.join(map(str, args[1:]))
+            try:
+                output, returncode = await self.adb_transport.run_shell_checked(
+                    self.node, shell_command, timeout=timeout, max_bytes=max_bytes,
+                    prefer_network_serial=True,
+                )
+            except (AdbRawCaptureError, ConnectionError) as error:
+                if (getattr(error, "reason", None) != "transport_unavailable"
+                        and not isinstance(error, ConnectionError)) or getattr(error, "submitted", False):
+                    raise CommandExecutionError(f"ADB TCP shell failed: {error}") from error
+            else:
+                if returncode != 0:
+                    raise CommandExecutionError(
+                        f"ADB TCP shell exited with {returncode}", signed_return_code=returncode, stdout=output,
+                    )
+                return output.strip()
         return (await self.run([*self.adb, "-s", self.serial, *args], timeout=timeout, log_output=log_output)).strip()
 
-    async def shell(self, *args, timeout=10, log_output=False):
-        return await self.command("shell", shlex.join(map(str, args)), timeout=timeout, log_output=log_output)
+    async def shell(self, *args, timeout=10, log_output=False, max_bytes=4 * 1024 * 1024):
+        return await self.command(
+            "shell", shlex.join(map(str, args)), timeout=timeout, log_output=log_output, max_bytes=max_bytes,
+        )
 
     async def read_script_trace(self, *, executor_package: str = EXECUTOR, max_bytes: int = 1048576,
                                  timeout_seconds: float = 8.0) -> dict[str, Any]:
         if not re.fullmatch(r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+", executor_package):
             raise ValueError("executor_package 无效")
         max_bytes = max(1024, min(4194304, int(max_bytes)))
+        tail_limit = max_bytes
         public = f"/storage/emulated/0/Android/data/{executor_package}/files/public"
         private = f"/data/user/0/{executor_package}/files/public"
         script = (f"if [ -d {shlex.quote(public)} ]; then d={shlex.quote(public)}; "
@@ -207,8 +240,10 @@ class GuestMaintenance:
                   f"sz=$(wc -c < \"$d/script_trace_$i.jsonl\" 2>/dev/null || echo 0); fi; "
                   f"printf '__SLOT%s_SIZE__%s__\\n' \"$i\" \"$sz\"; "
                   f"if [ -n \"$d\" ] && [ -f \"$d/script_trace_$i.jsonl\" ]; then "
-                  f"tail -c {max_bytes} \"$d/script_trace_$i.jsonl\"; fi; printf '\\n__END_SLOT__\\n'; done")
-        output = (await self.command("shell", script, timeout=timeout_seconds, log_output=False)).replace("\r\n", "\n")
+                  f"tail -c {tail_limit} \"$d/script_trace_$i.jsonl\"; fi; printf '\\n__END_SLOT__\\n'; done")
+        output = (await self.command(
+            "shell", script, timeout=timeout_seconds, log_output=False, max_bytes=max_bytes * 2 + 4096,
+        )).replace("\r\n", "\n")
         dir_match = re.search(r"__DIR__(.*?)(?:__SLOT|$)", output, re.S)
         public_dir = dir_match.group(1).strip() if dir_match else ""
         slot_records: list[tuple[int, bool, list[tuple[dict[str, Any], str, int]]]] = []
@@ -219,7 +254,7 @@ class GuestMaintenance:
             reported_size = int(match.group(1)) if match and match.group(1) else None
             raw = match.group(2).strip("\n").encode("utf-8") if match else b""
             total_bytes += len(raw)
-            slot_truncated = (reported_size > max_bytes) if reported_size is not None else (len(raw) >= max_bytes)
+            slot_truncated = (reported_size > tail_limit) if reported_size is not None else (len(raw) >= tail_limit)
             rows = raw.splitlines()
             if slot_truncated and rows:
                 rows = rows[1:]

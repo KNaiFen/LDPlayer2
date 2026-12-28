@@ -5,7 +5,7 @@ import sqlite3
 import threading
 import json
 import math
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -95,6 +95,7 @@ class DailyMetricsStore:
         self._last_health_warning_at: datetime | None = None
         self._detection_event_writes_since_prune = 0
         self._detection_event_prune_nodes: set[str] = set()
+        self.on_detection_event_written: Callable[[], None] | None = None
         self._last_vm_memory_prune_at = 0.0
         self._last_host_resource_prune_at = float("-inf")
         self._sqlite = SQLiteAccess(self.db_path, label="daily_metrics")
@@ -498,7 +499,7 @@ class DailyMetricsStore:
                     self._prune_detection_events(conn, prune_node_key)
                 self._detection_event_writes_since_prune = 0
                 self._detection_event_prune_nodes.clear()
-        self._write_telemetry("record detection event", _record)
+        self._write_telemetry("record detection event", _record, on_success=self.on_detection_event_written)
 
     def list_recent_detection_events(
         self,
@@ -1589,12 +1590,28 @@ class DailyMetricsStore:
         with self._lock:
             return self._sqlite.run(operation, action=action, write=True)
 
-    def _write_telemetry(self, action: str, operation: Callable[[sqlite3.Connection], None]) -> bool:
-        if self._has_running_event_loop():
+    def _write_telemetry(
+        self,
+        action: str,
+        operation: Callable[[sqlite3.Connection], None],
+        *,
+        on_success: Callable[[], None] | None = None,
+    ) -> bool:
+        try:
+            event_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            event_loop = None
+        if event_loop is not None:
+            def succeeded() -> None:
+                self._mark_telemetry_success()
+                if on_success is not None and not event_loop.is_closed():
+                    with suppress(RuntimeError):
+                        event_loop.call_soon_threadsafe(on_success)
+
             return self._background_writer.submit(
                 lambda: self._write_now(action, operation),
                 action=action,
-                on_success=self._mark_telemetry_success,
+                on_success=succeeded,
                 on_error=lambda error: self._mark_telemetry_failure(action, error),
             )
         try:
@@ -1603,6 +1620,8 @@ class DailyMetricsStore:
             self._mark_telemetry_failure(action, error)
             return False
         self._mark_telemetry_success()
+        if on_success is not None:
+            on_success()
         return True
 
     def flush_pending_writes(self, timeout: float | None = None) -> bool:

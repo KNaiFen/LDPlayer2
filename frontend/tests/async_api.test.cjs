@@ -59,6 +59,8 @@ test("poll deadline aborts fetch and response body and releases timers", { timeo
 
   fetch.mock.mockImplementation(async () => ({ ok: true, json: async () => ({ nodes: [] }) }));
   assert.deepStrictEqual(await moduleUnderTest.fetchNodes(), { nodes: [] });
+  await moduleUnderTest.fetchDashboard(undefined, false);
+  assert.match(fetch.mock.calls.at(-1).arguments[0], /include_nodes=false/);
   await moduleUnderTest.setNodeWindows({ index: 1 }, null);
   assert.strictEqual(timers.size, 0);
 });

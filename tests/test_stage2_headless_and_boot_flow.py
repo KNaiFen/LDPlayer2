@@ -602,6 +602,52 @@ class HeadlessRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
 
 class BootFlowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_managed_boot_uses_tcp_for_boot_and_activity_polling(self):
+        run = AsyncMock()
+        transport = SimpleNamespace(ensure_network_serial=AsyncMock(return_value=True))
+
+        async def checked(_node, command, **_kwargs):
+            if command == "getprop sys.boot_completed":
+                return "1", 0
+            if command == "service check activity":
+                return "Service activity: found", 0
+            raise AssertionError(command)
+
+        flow = parse_boot_flow({"mode": "managed", "proxy_enabled": False,
+                                "executor_enabled": False, "game_package": ""})
+        result = await BootFlowRunner(
+            "adb.exe", run=run, adb_shell=checked, adb_transport=transport, sleep=AsyncMock(),
+        ).run_for_node(0, flow)
+        self.assertTrue(result["ok"])
+        self.assertEqual(len(run.await_args_list), 1)
+        self.assertEqual(run.await_args_list[0].args[0][4:6], ["am", "startservice"])
+        transport.ensure_network_serial.assert_awaited_once_with(0)
+
+    async def test_managed_boot_tcp_retry_disconnects_via_tcp_and_skips_cli_connect(self):
+        run = AsyncMock()
+        transport = SimpleNamespace(
+            ensure_network_serial=AsyncMock(side_effect=[False, True]),
+            disconnect_network_serial=AsyncMock(),
+        )
+
+        async def checked(_node, command, **_kwargs):
+            if command == "getprop sys.boot_completed":
+                return "1", 0
+            if command == "service check activity":
+                return "Service activity: found", 0
+            raise AssertionError(command)
+
+        flow = parse_boot_flow({"mode": "managed", "proxy_enabled": False,
+                                "executor_enabled": False, "game_package": ""})
+        result = await BootFlowRunner(
+            "adb.exe", run=run, adb_shell=checked, adb_transport=transport, sleep=AsyncMock(),
+        ).run_for_node(0, flow)
+        self.assertTrue(result["ok"])
+        self.assertEqual(transport.ensure_network_serial.await_count, 2)
+        transport.disconnect_network_serial.assert_awaited_once_with(0)
+        self.assertEqual(len(run.await_args_list), 1)
+        self.assertEqual(run.await_args_list[0].args[0][4:6], ["am", "startservice"])
+
     async def test_tun0_unknown_is_never_toggled_and_reconnect_can_confirm_up(self):
         offline = CommandExecutionError("ADB failed", stderr="error: device offline")
         for probes, ok, toggles, reconnects in (
@@ -1151,6 +1197,67 @@ class BootFlowTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SharedRuntimeConsumersTests(unittest.IsolatedAsyncioTestCase):
+    async def test_headless_tap_and_start_app_use_tcp_without_adb_subprocess(self):
+        from ldplayer2_core.live_capture import AdbRawCaptureError
+        from ldplayer2_core.utils import async_run_exec
+
+        commands = object.__new__(LDPlayerCommandAPI)
+        tcp = SimpleNamespace(_run_exec_ok=AsyncMock())
+        runtime = SimpleNamespace(
+            ops=lambda: CoreOpsConfig(launch_mode="headless"),
+            headless_identity=AsyncMock(return_value=(10, 20)), run=async_run_exec,
+            adb_raw_capturer=tcp, connected_adb={},
+        )
+        commands.runtime = runtime
+        await commands.tap(2, 12, 34)
+        await commands.start_app(2, "com.example.game", "com.example.game.MainActivity")
+        self.assertEqual(
+            [call.args[1] for call in tcp._run_exec_ok.await_args_list],
+            ["input tap 12 34", "am start -n com.example.game/com.example.game.MainActivity"],
+        )
+        self.assertEqual(runtime.run, async_run_exec)
+        self.assertEqual(runtime.connected_adb["127.0.0.1:5559"], (10, 20))
+
+    async def test_headless_submitted_tcp_failure_never_replays_command(self):
+        from ldplayer2_core.live_capture import AdbRawCaptureError
+        from ldplayer2_core.utils import async_run_exec
+
+        commands = object.__new__(LDPlayerCommandAPI)
+        tcp = SimpleNamespace(_run_exec_ok=AsyncMock(side_effect=AdbRawCaptureError(
+            "unknown result", reason="adb_failed", submitted=True,
+        )), clear_serial_cache=Mock())
+        runtime = SimpleNamespace(
+            ops=lambda: CoreOpsConfig(launch_mode="headless"),
+            headless_identity=AsyncMock(return_value=(10, 20)), run=async_run_exec,
+            adb_raw_capturer=tcp, connected_adb={"127.0.0.1:5559": (10, 20)},
+        )
+        commands.runtime = runtime
+        with self.assertRaisesRegex(CommandExecutionError, "failed"):
+            await commands.tap(2, 12, 34)
+        tcp.clear_serial_cache.assert_called_once_with(2)
+
+    async def test_headless_unsubmitted_tcp_failure_falls_back_once(self):
+        from ldplayer2_core.live_capture import AdbRawCaptureError
+
+        commands = object.__new__(LDPlayerCommandAPI)
+        tcp = SimpleNamespace(_run_exec_ok=AsyncMock(side_effect=AdbRawCaptureError(
+            "connection failed", reason="transport_unavailable", submitted=False,
+        )))
+        fallback_run = AsyncMock(return_value="ok")
+        runtime = SimpleNamespace(
+            ops=lambda: CoreOpsConfig(launch_mode="headless"),
+            headless_identity=AsyncMock(return_value=(10, 20)), run=fallback_run,
+            adb_raw_capturer=tcp, connected_adb={},
+        )
+        commands.runtime = runtime
+        commands.paths = SimpleNamespace(adb="adb.exe")
+        with patch("ldplayer2_core.safe_command_api.async_run_exec", fallback_run):
+            self.assertEqual(await commands.tap(2, 12, 34), "ok")
+        tcp._run_exec_ok.assert_awaited_once()
+        self.assertEqual(runtime.run.await_count, 2)
+        self.assertEqual(runtime.run.await_args_list[0].args[0][1], "connect")
+        self.assertEqual(runtime.run.await_args_list[1].args[0][-3:], ["tap", "12", "34"])
+
     async def test_headless_missing_never_falls_back_to_ld_exe(self):
         commands = object.__new__(LDPlayerCommandAPI)
         commands.runtime = SimpleNamespace(ops=lambda: CoreOpsConfig(launch_mode="headless"),

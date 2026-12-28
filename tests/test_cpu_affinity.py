@@ -369,6 +369,45 @@ class CpuAffinityControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(process_api.set_calls, [(100, 0)])
         self.assertEqual(outputs, [])
 
+    async def test_known_pid_skips_polling_and_takes_one_load_balance_snapshot(self) -> None:
+        process_api = FakeProcessAPI()
+        process_api.snapshots = {
+            100: snapshot(100, 0xF),
+            101: snapshot(101, 0x1),
+        }
+        calls = 0
+
+        async def run_list2(_path: str, _timeout: float) -> str:
+            nonlocal calls
+            calls += 1
+            return "1,target,10,20,2,200,100,1280,720,240\n2,other,10,20,2,201,101,1280,720,240"
+
+        controller = CPUAffinityController(process_api, list2_runner=run_list2)
+        result = await controller.apply_after_start(1, "ldconsole.exe", previous_pid=90, known_pid=100)
+
+        self.assertEqual(result["status"], "applied")
+        self.assertEqual(result["pid"], 100)
+        self.assertEqual(result["cpu_index"], 1)
+        self.assertEqual(calls, 1)
+
+    async def test_known_pid_already_bound_skips_snapshot_and_failure_uses_tracked_load(self) -> None:
+        api = FakeProcessAPI()
+        api.snapshots = {100: snapshot(100, 0x1), 101: snapshot(101, 0xF)}
+        calls = 0
+
+        async def unavailable(_timeout):
+            nonlocal calls
+            calls += 1
+            raise TimeoutError("list2")
+
+        controller = CPUAffinityController(api, records_provider=unavailable)
+        first = await controller.apply_after_start(1, "ldconsole.exe", known_pid=100)
+        self.assertEqual(first["status"], "already_bound")
+        self.assertEqual(calls, 0)
+        second = await controller.apply_after_start(2, "ldconsole.exe", known_pid=101)
+        self.assertEqual(second["cpu_index"], 1)
+        self.assertEqual(calls, 1)
+
     async def test_reboot_binds_same_pid_after_poll_window(self) -> None:
         process_api = FakeProcessAPI()
         process_api.snapshots[90] = snapshot(90, 0xF)

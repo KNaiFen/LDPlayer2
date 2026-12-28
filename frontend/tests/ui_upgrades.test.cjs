@@ -646,6 +646,10 @@ test("Wave 1-B CSS tokens, locked UI contracts, node cards, modals, lightbox, an
   assert.match(consoleDataSrc, /dashboardError/);
   assert.match(consoleDataSrc, /nodesError/);
   assert.match(consoleDataSrc, /pollIntervalSeconds/);
+  assert.match(consoleDataSrc, /const includeNodes = currentPage === "dashboard"/);
+  assert.match(consoleDataSrc, /const loadCanonicalNodes = currentPage === "nodes" || currentPage === "proxy"/);
+  assert.match(consoleDataSrc, /if \(page !== "nodes" \|\| viewerPingPaused\) return undefined/);
+  assert.match(consoleAppSrc, /nodes=\{dashboard\?\.nodes \?\? \[\]\}/);
 
   const runtimeSectionSrc = readSrc("features/nodes/NodeRuntimeMetricsSection.tsx");
   assert.match(runtimeSectionSrc, /aria-pressed=\{range === item\.value\}/);

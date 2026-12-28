@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 
 from backend import api
 from ldplayer2_core.remote_commands import PreviewHistoryStore, RemoteCoreRegistry
+from ldplayer2_core.metrics import DailyMetricsStore
 from tests.helpers import auth_headers, preview_jpeg
 
 
@@ -423,6 +424,20 @@ class ReadSnapshotCacheTests(unittest.TestCase):
 
 
 class AsyncReadSnapshotCacheTests(unittest.IsolatedAsyncioTestCase):
+    async def test_detection_write_completion_invalidates_on_event_loop(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = DailyMetricsStore(Path(temp_dir) / "metrics.sqlite3")
+            written = asyncio.Event()
+            store.on_detection_event_written = written.set
+            store.record_detection_event(
+                core_id="default", node_id=1, node_key="default:1", screenshot_name=None,
+                previous_screenshot_name=None, result="skipped", matched_rule_id=None,
+                matched_action=None, warning_before=None, warning_after=None, need_quit=False,
+                need_reboot=False, need_click=None, skipped_reason="invalid_frame",
+            )
+            self.assertTrue(await asyncio.to_thread(store.flush_pending_writes, 2.0))
+            await asyncio.wait_for(written.wait(), 1.0)
+
     async def test_daily_singleflight_and_response_mutations_are_isolated(self):
         node = dict(core_id="default", node_id=1, daily_metrics={"reboot_count": 2}, attention_reasons=["a"],
                     run_active_task_results={"a": {"done": False}})

@@ -5,6 +5,7 @@ import asyncio
 from fnmatch import fnmatchcase
 from pathlib import Path
 import re
+import shlex
 from time import monotonic
 from typing import Any, Awaitable, Callable
 
@@ -12,6 +13,7 @@ import numpy as np
 
 from .config import _ANDROID_ACTIVITY_RE, _ANDROID_PACKAGE_RE, BootFlowConfig, parse_game_package_patterns
 from .image_hash import get_hanming, phash_image
+from .live_capture import AdbRawCaptureError
 from .utils import CommandExecutionError, CommandTimeoutError, async_run_exec
 
 DEFAULT_EXECUTOR_PACKAGE = "com.xxexecutor.app"
@@ -80,10 +82,13 @@ def _resolve_game_package(
 class BootFlowRunner:
     def __init__(self, adb_path: str | Path | Callable[[], str], *, run=async_run_exec,
                  capture_frame: Callable[[int], Awaitable[np.ndarray]] | None = None,
+                 adb_shell: Callable[..., Awaitable[tuple[str, int]]] | None = None,
+                 adb_transport=None,
                  sleep=asyncio.sleep, clock=monotonic,
                  post_boot_settle_seconds: float = POST_BOOT_SETTLE_SECONDS,
                  boot_relogin_hook=None):
         self.adb_path, self.run, self.capture_frame = adb_path, run, capture_frame
+        self.adb_shell, self.adb_transport = adb_shell, adb_transport
         self.sleep, self.clock = sleep, clock
         self.post_boot_settle_seconds = max(0.0, float(post_boot_settle_seconds))
         self.boot_relogin_hook = boot_relogin_hook
@@ -102,18 +107,67 @@ class BootFlowRunner:
         memory_trim_applied = False
 
         async def command(*args: str, quiet: bool = False, timeout: float = 15) -> str:
+            parts = tuple(map(str, args))
+            safe_tcp = (
+                parts[:2] == ("getprop", "sys.boot_completed")
+                or parts[:3] == ("service", "check", "activity")
+                or parts == ("id", "-u")
+                or parts[:4] == ("ip", "link", "show", "tun0")
+                or parts[:3] == ("pm", "list", "packages") and "-3" in parts
+                or parts[:3] == ("cmd", "package", "resolve-activity")
+                or parts[:2] == ("rm", "-f") and "ldp_signal.json" in parts[-1]
+            )
+            if safe_tcp and self.adb_shell is not None:
+                shell_command = str(args[0]) if len(args) == 1 else shlex.join(parts)
+                try:
+                    output, returncode = await self.adb_shell(
+                        node_id, shell_command, timeout=timeout, max_bytes=4 * 1024 * 1024,
+                        prefer_network_serial=True,
+                    )
+                except Exception as error:
+                    if ((getattr(error, "reason", None) != "transport_unavailable"
+                         and not isinstance(error, ConnectionError)) or getattr(error, "submitted", False)):
+                        raise CommandExecutionError(f"ADB TCP command failed: {error}") from error
+                else:
+                    if returncode != 0:
+                        raise CommandExecutionError(
+                            f"ADB TCP command exited with {returncode}",
+                            signed_return_code=returncode, stdout=output,
+                        )
+                    return output
             kwargs = {"timeout": timeout, "log_output": False}
             if quiet and self.run is async_run_exec:
                 kwargs["log_error"] = False
             return await self.run([adb, "-s", serial, "shell", *args], **kwargs)
 
         async def connect() -> None:
+            if self.adb_transport is not None:
+                try:
+                    if await self.adb_transport.ensure_network_serial(int(node_id)):
+                        return
+                    raise CommandExecutionError(f"ADB TCP connect failed for {serial}")
+                except ConnectionRefusedError:
+                    pass
+                except (AdbRawCaptureError, OSError, TimeoutError) as error:
+                    raise CommandExecutionError(f"ADB TCP connect failed: {error}") from error
             kwargs = {"timeout": 5, "log_output": False}
             if self.run is async_run_exec:
                 kwargs["log_error"] = False
             await self.run([adb, "connect", serial], **kwargs)
 
         async def disconnect() -> None:
+            if self.adb_transport is not None:
+                disconnect_fn = getattr(self.adb_transport, "disconnect_network_serial", None)
+                if callable(disconnect_fn):
+                    try:
+                        await disconnect_fn(int(node_id))
+                    except (AdbRawCaptureError, ConnectionError, OSError, TimeoutError):
+                        pass
+                else:
+                    clear_fn = getattr(self.adb_transport, "clear_serial_cache", None)
+                    if callable(clear_fn):
+                        clear_fn(int(node_id))
+                return
             kwargs = {"timeout": 3, "log_output": False}
             if self.run is async_run_exec:
                 kwargs["log_error"] = False
@@ -488,7 +542,11 @@ class BootFlowRunner:
             detection = plan["relogin_detection"]
             await self.sleep(3)
             try:
-                runner = LoginAutomationRunner(self._adb(), node_id, plan, plan["assets_b64"], {}, run=self.run)
+                runner = LoginAutomationRunner(
+                    self._adb(), node_id, plan, plan["assets_b64"], {}, run=self.run,
+                    capture_bgr=(lambda: self.capture_frame(node_id)) if self.capture_frame is not None else None,
+                    adb_transport=self.adb_transport,
+                )
                 state = (await runner.detect_login_state(detection))["state"]
             except (LoginAutomationError, CommandExecutionError, OSError, TimeoutError, ValueError):
                 state = "timeout"
@@ -517,6 +575,8 @@ class BootFlowRunner:
                 async with asyncio.timeout(90):
                     runner = LoginAutomationRunner(
                         self._adb(), node_id, acquired["template"], acquired["assets_b64"], credentials, run=self.run,
+                        capture_bgr=(lambda: self.capture_frame(node_id)) if self.capture_frame is not None else None,
+                        adb_transport=self.adb_transport,
                     )
                     result = await runner.run_flow(skip_launch_game=True, unattended=True)
             except TimeoutError:

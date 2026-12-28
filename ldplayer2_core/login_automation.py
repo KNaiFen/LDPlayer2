@@ -260,6 +260,8 @@ async def dump_uiautomator_xml(guest: GuestMaintenance, *, timeout: float = 12.0
     remote_tmp = f"/data/local/tmp/ldp_ui_{uuid4().hex[:8]}.xml"
     try:
         await guest.shell("uiautomator", "dump", remote_tmp, timeout=timeout)
+        if guest.adb_transport is not None:
+            return await guest.shell("cat", remote_tmp, timeout=timeout)
         if guest.run is async_run_exec:
             return (await guest.run([*guest.adb, "-s", guest.serial, "shell", f"cat {remote_tmp}"],
                                     timeout=timeout, log_output=False, log_error=False)).strip()
@@ -283,17 +285,31 @@ async def capture_ui_snapshot(
     include_screenshot: bool = True,
     include_ui_tree: bool = True,
     configured_game_packages: str = "",
+    capture_bgr: Callable[[], Awaitable[np.ndarray]] | None = None,
+    adb_transport=None,
 ) -> dict[str, Any]:
     """Capture a live node's PNG screenshot, uiautomator control list, and top activity."""
-    guest = GuestMaintenance(adb_path, node_id, run)
+    guest = GuestMaintenance(adb_path, node_id, run, adb_transport=adb_transport)
     await guest.connect()
     png_bytes = b""
     width, height = 0, 0
     if include_screenshot:
-        png_bytes = await capture_screencap_png(adb_path, guest.serial)
-        decoded = decode_png_bgr(png_bytes)
-        if decoded is not None:
-            height, width = int(decoded.shape[0]), int(decoded.shape[1])
+        if capture_bgr is not None:
+            try:
+                image = await capture_bgr()
+                if isinstance(image, np.ndarray) and image.ndim == 3 and image.shape[2] == 3:
+                    encoded, png = await asyncio.to_thread(cv2.imencode, ".png", image)
+                    if encoded:
+                        png_bytes = png.tobytes()
+                        height, width = int(image.shape[0]), int(image.shape[1])
+            except (cv2.error, OSError, RuntimeError, TimeoutError, ValueError):
+                png_bytes = b""
+        if not png_bytes:
+            png_bytes = await capture_screencap_png(adb_path, guest.serial)
+        if width == 0 or height == 0:
+            decoded = decode_png_bgr(png_bytes)
+            if decoded is not None:
+                height, width = int(decoded.shape[0]), int(decoded.shape[1])
 
     ui_nodes: list[dict[str, Any]] = []
     if include_ui_tree:
@@ -369,6 +385,8 @@ class LoginAutomationRunner:
         game_package_override: str | None = None,
         run=async_run_exec,
         capture_png: Callable[[], Awaitable[bytes]] | None = None,
+        capture_bgr: Callable[[], Awaitable[np.ndarray]] | None = None,
+        adb_transport=None,
         dump_ui: Callable[[], Awaitable[str]] | None = None,
         get_top_activity: Callable[[], Awaitable[str]] | None = None,
         cancelled: Callable[[], bool] = lambda: False,
@@ -382,8 +400,9 @@ class LoginAutomationRunner:
         self.game_packages = game_packages
         self.game_package_override = str(game_package_override or "").strip() or None
         self.run = run
-        self.guest = GuestMaintenance(adb_path, node_id, run)
+        self.guest = GuestMaintenance(adb_path, node_id, run, adb_transport=adb_transport)
         self._capture_png = capture_png
+        self._capture_bgr = capture_bgr
         self._dump_ui = dump_ui
         self._get_top_activity = get_top_activity
         self.cancelled = cancelled
@@ -439,6 +458,14 @@ class LoginAutomationRunner:
         return self.screen_width, self.screen_height
 
     async def _take_screen_bgr(self) -> np.ndarray | None:
+        if self._capture_bgr is not None:
+            try:
+                img = await self._capture_bgr()
+            except (OSError, RuntimeError, TimeoutError, ValueError):
+                img = None
+            if isinstance(img, np.ndarray) and img.ndim == 3 and img.shape[2] == 3:
+                self.screen_height, self.screen_width = int(img.shape[0]), int(img.shape[1])
+                return img
         if self._capture_png is not None:
             raw = await self._capture_png()
         else:
@@ -980,11 +1007,14 @@ async def test_locator_on_device(
     base_height: int = 720,
     assets_b64: dict[str, str] | None = None,
     run=async_run_exec,
+    capture_bgr: Callable[[], Awaitable[np.ndarray]] | None = None,
+    adb_transport=None,
 ) -> dict[str, Any]:
     """Evaluate one locator with the same matching rules as a login step."""
     started = monotonic()
     runner = LoginAutomationRunner(
         adb_path, node_id, {"base_width": base_width, "base_height": base_height}, assets_b64 or {}, {}, run=run,
+        capture_bgr=capture_bgr, adb_transport=adb_transport,
     )
     await runner.guest.connect()
     ltype = locator["type"]

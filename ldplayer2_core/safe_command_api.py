@@ -58,6 +58,36 @@ class LDPlayerCommandAPI(_BaseLDPlayerCommandAPI):
                 retry_once = False
         raise CommandExecutionError(f"headless instance {index} changed")
 
+    async def _headless_adb_tcp(self, index, shell_command, identity):
+        if self.runtime.run is not async_run_exec:
+            return False
+        capturer = getattr(self.runtime, "adb_raw_capturer", None)
+        if capturer is None:
+            return False
+        if await self.runtime.headless_identity(index) != identity:
+            raise CommandExecutionError(f"headless instance {index} changed")
+        serial = f"127.0.0.1:{5555 + 2 * int(index)}"
+        try:
+            await capturer._run_exec_ok(
+                int(index), shell_command, 10.0, label="headless ADB command", prefer_network_serial=True,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            if (
+                getattr(error, "reason", None) == "transport_unavailable" or isinstance(error, ConnectionError)
+            ) and not getattr(error, "submitted", False):
+                return False
+            capturer.clear_serial_cache(int(index))
+            self.runtime.connected_adb.pop(serial, None)
+            raise CommandExecutionError(f"headless ADB command failed: {error}") from error
+        if await self.runtime.headless_identity(index) != identity:
+            capturer.clear_serial_cache(int(index))
+            self.runtime.connected_adb.pop(serial, None)
+            raise CommandExecutionError(f"headless instance {index} changed during ADB command")
+        self.runtime.connected_adb[serial] = identity
+        return True
+
     async def launch(self, index, core_id=None):
         if self.runtime is not None and (os.name == "nt" or self.runtime.ops().vm_config_guard_enabled):
             return await self.runtime.launch(index)
@@ -153,6 +183,10 @@ class LDPlayerCommandAPI(_BaseLDPlayerCommandAPI):
         if self.runtime is not None:
             headless_mode = self.runtime.ops().launch_mode == "headless"
             if identity := await self._headless_identity(index):
+                if await self._headless_adb_tcp(
+                    index, shlex.join(("input", "tap", str(x), str(y))), identity,
+                ):
+                    return None
                 return await self._headless_adb(index, "shell", "input", "tap", str(x), str(y), identity=identity)
             if headless_mode:
                 raise CommandExecutionError(f"headless instance {index} is not running")
@@ -165,7 +199,17 @@ class LDPlayerCommandAPI(_BaseLDPlayerCommandAPI):
                 package = str(package_name).strip()
                 if activity:
                     component = activity if "/" in activity else f"{package}/{activity}"
+                    if await self._headless_adb_tcp(
+                        index, shlex.join(("am", "start", "-n", component)), identity,
+                    ):
+                        return None
                     return await self._headless_adb(index, "shell", "am", "start", "-n", component, identity=identity)
+                if await self._headless_adb_tcp(
+                    index,
+                    shlex.join(("monkey", "-p", package, "-c", "android.intent.category.LAUNCHER", "1")),
+                    identity,
+                ):
+                    return None
                 return await self._headless_adb(index, "shell", "monkey", "-p", package,
                                                 "-c", "android.intent.category.LAUNCHER", "1", identity=identity)
             if headless_mode:

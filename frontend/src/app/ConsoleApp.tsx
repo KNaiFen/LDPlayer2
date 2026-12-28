@@ -1,6 +1,6 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Eye, EyeOff, LogOut, MoonStar, RefreshCw, Sun, X } from "lucide-react";
-import { pauseTaskCenter, resumeTaskCenter, startTaskCenter, stopTaskCenter } from "../api";
+import { fetchNode, pauseTaskCenter, resumeTaskCenter, startTaskCenter, stopTaskCenter } from "../api";
 import { DashboardPage } from "../features/dashboard/DashboardPage";
 import {
   collectNodeProxyEgressOptions,
@@ -132,9 +132,7 @@ export function ConsoleApp({
     setPage(nextPage);
     window.scrollTo({ top: 0, left: 0 });
     void opsHealth.refreshHealth();
-    if (nextPage !== "ops") {
-      void refresh({ force: true }, nextPage);
-    }
+    void refresh({ force: true }, nextPage);
   }
 
   function applyPageIntent(intent?: {
@@ -324,8 +322,9 @@ export function ConsoleApp({
     setBatchOpen(false);
   }, []);
 
-  const openNodeByKey = useCallback((nodeKey: string) => {
-    const matched = nodesRef.current.find((item) => nodeIdentity(item) === nodeKey);
+  const openNodeByKey = useCallback(async (nodeKey: string) => {
+    const matched = nodesRef.current.find((item) => nodeIdentity(item) === nodeKey)
+      ?? dashboard?.nodes.find((item) => nodeIdentity(item) === nodeKey);
     if (matched) {
       setDockNotice("");
       if (dockNoticeTimerRef.current !== null) {
@@ -335,13 +334,23 @@ export function ConsoleApp({
       openNodeModal(matched);
       return;
     }
-    setDockNotice("节点列表尚未就绪或节点已移除");
+    const [coreId, rawNodeId] = nodeKey.split(":");
+    const nodeId = Number(rawNodeId);
+    if (coreId && Number.isInteger(nodeId) && nodeId >= 0) {
+      try {
+        openNodeModal(await fetchNode({ core_id: coreId, node_id: nodeId, index: nodeId }));
+        return;
+      } catch {
+        // The node may be a deleted tombstone or no longer available.
+      }
+    }
+    setDockNotice("节点已移除或无法读取详情");
     if (dockNoticeTimerRef.current !== null) window.clearTimeout(dockNoticeTimerRef.current);
     dockNoticeTimerRef.current = window.setTimeout(() => {
       dockNoticeTimerRef.current = null;
       setDockNotice("");
     }, 3500);
-  }, [openNodeModal]);
+  }, [dashboard?.nodes, openNodeModal]);
 
   const closeNodeModal = useCallback(() => {
     setSelectedNodeKey(null);
@@ -497,7 +506,7 @@ export function ConsoleApp({
           ) : page === "dashboard" ? (
             <DashboardPage
               dashboard={dashboard}
-              nodes={nodes}
+              nodes={dashboard?.nodes ?? []}
               schedulerPreview={schedulerPreview}
               previewHealth={previewHealth}
               stuckPreviews={stuckPreviews}

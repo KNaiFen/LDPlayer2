@@ -36,17 +36,25 @@ def _make_xsp_bytes(ui_obj: dict) -> bytes:
 
 
 class ScriptConfigSchemaTests(unittest.TestCase):
-    def test_default_schema_resolves_all_94_controls_and_fallback_labels(self):
+    def test_default_schema_resolves_all_96_controls_and_fallback_labels(self):
         schema = resolve_script_ui_schema()
         self.assertEqual(schema["config_file"], "save_超进化物语.dat")
-        self.assertEqual(len(schema["controls"]), 94)
+        self.assertEqual(len(schema["controls"]), 96)
         self.assertEqual(len(schema["pages"]), 8)
         by_id = {c["id"]: c for c in schema["controls"]}
         self.assertEqual(by_id["yhyj"]["label"], "暴走一号援军")
         self.assertEqual(by_id["buluoyuanjunyihaoui"]["label"], "部落BOSS一号援军")
         self.assertEqual(by_id["dsqdxsui"]["type"], "Edit")
         self.assertEqual(by_id["dsqdxsui"]["default_value"], "0")
+        self.assertEqual(by_id["sjgqyltl"]["type"], "Edit")
+        self.assertEqual(by_id["sjgqyltl"]["default_value"], "180")
+        self.assertEqual(by_id["sfykqdrtg"]["type"], "ComboBox")
+        self.assertEqual(by_id["sfykqdrtg"]["default_value"], "1")
         self.assertTrue(schema["version"])
+        with patch("ldplayer2_core.script_config._sibling_script_ui_path", return_value=None):
+            bundled = resolve_script_ui_schema()
+        self.assertEqual(len(bundled["controls"]), 96)
+        self.assertEqual(bundled["ui_sha256"], schema["ui_sha256"])
 
     def test_extract_ui_json_from_xsp_bytes_validates_header_and_contents(self):
         ui_obj = {
@@ -71,7 +79,7 @@ class ScriptConfigSchemaTests(unittest.TestCase):
             schema["controls"],
             {**schema["defaults"], "xmzr": "4", "sdnrui": "0", "dsqdxsui": "8"},
         )
-        self.assertEqual(count_full, 94)
+        self.assertEqual(count_full, 96)
         parsed_raw = json.loads(full_bytes.decode("utf-8"))
         by_id = {entry["id"]: entry["value"] for entry in parsed_raw}
         self.assertIs(type(by_id["xmzr"]), int)
@@ -272,7 +280,7 @@ class ScriptConfigOpsAndApiTests(unittest.TestCase):
             self.assertEqual(resp.status_code, 200)
             body = resp.json()
             self.assertEqual(body["config_file"], "save_超进化物语.dat")
-            self.assertEqual(len(body["controls"]), 94)
+            self.assertEqual(len(body["controls"]), 96)
 
             html_resp = client.get("/ops/script-config/standalone.html", headers=headers)
             self.assertEqual(html_resp.status_code, 200)
@@ -372,7 +380,7 @@ class ExecutorConfigPushDispatchTests(unittest.IsolatedAsyncioTestCase):
                              {"Core_1": "com.xxexecutor.app", "Core_2": "com.example.other"})
             for row in sent:
                 params = row["payload"]["params"]
-                self.assertEqual(len(params["controls"]), 94)
+                self.assertEqual(len(params["controls"]), 96)
                 self.assertEqual(params["values"], {"xmzr": "2"})
                 self.assertEqual(params["ui_sha256"], digest)
 

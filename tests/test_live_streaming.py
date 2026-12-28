@@ -1251,6 +1251,8 @@ class CoreLiveStreamingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(received_stats[0]["sent"], 1)
         self.assertEqual(received_stats[0]["skipped_static"], 0)
         self.assertGreaterEqual(received_stats[0]["capture_ms"], 0.0)
+        self.assertGreaterEqual(received_stats[0]["encode_ms"], 0.0)
+        self.assertGreaterEqual(received_stats[0]["encode_lock_wait_ms"], 0.0)
         self.assertGreater(received_stats[0]["avg_kb"], 0.0)
 
         # Verify live data websocket disables permessage-deflate compression.
@@ -2426,5 +2428,7 @@ class BackendLiveRaceTests(unittest.IsolatedAsyncioTestCase):
         base = {"capture_ms": 0, "encode_ms": 0, "send_ms": 0.12, "captured": 24, "sent": 24, "skipped_static": 0, "avg_kb": 5.1}
         self.assertIsNone(api._sanitize_live_stream_stats(base)["bitrate_kb_s"])
         self.assertEqual(api._sanitize_live_stream_stats({**base, "bitrate_kb_s": 196.43})["bitrate_kb_s"], 196.4)
+        self.assertEqual(api._sanitize_live_stream_stats({**base, "encode_lock_wait_ms": 12.34})["encode_lock_wait_ms"], 12.3)
         for invalid in (False, -1, float("nan"), float("inf"), 100001):
             self.assertIsNone(api._sanitize_live_stream_stats({**base, "bitrate_kb_s": invalid}))
+            self.assertIsNone(api._sanitize_live_stream_stats({**base, "encode_lock_wait_ms": invalid}))

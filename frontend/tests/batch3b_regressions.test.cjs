@@ -78,7 +78,7 @@ test("#121/#124/#125/#126/#127/#128/#95/#97 component wiring and CSS invariants"
 
   const consoleAppSrc = readSrc("app/ConsoleApp.tsx");
   assert.match(consoleAppSrc, /cardPreviewPaused = selectedNodeKey !== null \|\| livePreviewActive/);
-  assert.match(consoleAppSrc, /节点列表尚未就绪或节点已移除/);
+  assert.match(consoleAppSrc, /节点已移除或无法读取详情/);
   assert.match(consoleAppSrc, /const openNodeModal = useCallback/);
   assert.match(consoleAppSrc, /const openBatchModal = useCallback/);
 

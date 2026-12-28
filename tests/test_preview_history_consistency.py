@@ -114,15 +114,40 @@ class PreviewHistoryAtomicPersistenceTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
 
-    @unittest.skipIf(os.name == "nt", "directory fsync is a POSIX durability contract")
-    def test_atomic_write_fsyncs_file_and_parent_directory(self) -> None:
+    def test_preview_write_does_not_fsync_and_config_write_still_does(self) -> None:
         path = self.root / "atomic" / "preview.jpg"
 
         with patch("ldplayer2_core.config_recovery.os.fsync", wraps=os.fsync) as fsync:
             self.registry._write_bytes_atomically(path, self.data)
+            self.assertEqual(fsync.call_count, 0)
 
         self.assertEqual(path.read_bytes(), self.data)
-        self.assertGreaterEqual(fsync.call_count, 2)
+
+        from ldplayer2_core.config_recovery import atomic_write_bytes
+
+        with patch("ldplayer2_core.config_recovery.os.fsync", wraps=os.fsync) as fsync:
+            atomic_write_bytes(self.root / "config.json", self.data)
+        self.assertGreaterEqual(fsync.call_count, 1 if os.name == "nt" else 2)
+
+    def test_normal_upload_defers_event_pruning_until_list(self) -> None:
+        expired = datetime.now() - timedelta(days=api.config.console.preview_event_retention_days + 1)
+        self.registry._save_preview_sync(self.core_id, self.node_id, self.data, "image/jpeg", datetime.now(), True)
+        with patch("ldplayer2_core.remote_commands.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.now() + (datetime.now() - expired)
+            self.registry._save_preview_sync(self.core_id, self.node_id, self.data, "image/jpeg", clock.now(), False)
+            self.assertEqual(self.registry.preview_history_store.count(), 2)
+            history = self.registry.list_preview_history(self.core_id, self.node_id)
+        self.assertEqual([item["event_preview"] for item in history], [False])
+
+    def test_save_preview_writes_latest_history_and_thumbnail_without_fsync(self) -> None:
+        with patch("ldplayer2_core.config_recovery.os.fsync", wraps=os.fsync) as fsync:
+            self.registry._save_preview_sync(
+                self.core_id, self.node_id, self.data, "image/jpeg", self.captured_at, False,
+            )
+
+        self.assertEqual(fsync.call_count, 0)
+        self.assertTrue(self.registry.preview_path(self.core_id, self.node_id).is_file())
+        self.assertEqual(self.registry.preview_history_store.count(), 1)
 
     def test_atomic_replace_failure_preserves_existing_file_and_cleans_temp(self) -> None:
         path = self.root / "atomic" / "preview.jpg"

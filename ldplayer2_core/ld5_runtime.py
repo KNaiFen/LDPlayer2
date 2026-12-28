@@ -521,10 +521,10 @@ class LD5Runtime:
         if task is not None and not task.done():
             task.cancel()
 
-    def _schedule_tune(self, kit, index: int) -> None:
+    def _schedule_tune(self, kit, index: int, *, headless_identity: tuple[int, int, Path] | None = None) -> None:
         idx = int(index)
         self._cancel_tune(idx)
-        task = asyncio.create_task(self._tune(kit, idx))
+        task = asyncio.create_task(self._tune(kit, idx, headless_identity=headless_identity))
         self.tuning.add(task)
         self._tuning_by_index[idx] = task
 
@@ -1090,7 +1090,7 @@ class LD5Runtime:
                         error.add_note(f"headless launch rollback failed: {rollback_error}")
                 raise
             if ops.performance_mode.tune_running:
-                self._schedule_tune(kit, index)
+                self._schedule_tune(kit, index, headless_identity=(headless_pid, headless_ticks, kit.install))
             return None
         vulkan = ops.performance_mode.enabled and (
             await self._try_fast_verified_vulkan(kit, ops.performance_mode, require_headless=False)
@@ -1105,14 +1105,27 @@ class LD5Runtime:
             self._schedule_tune(kit, index)
         return output
 
-    async def _tune(self, kit, index):
+    async def _tune(self, kit, index, *, headless_identity: tuple[int, int, Path] | None = None):
         try:
             async with asyncio.timeout(90):
-                while not (row := (await self.list2()).get(index)) or not row.android_started:
-                    await asyncio.sleep(1)
+                if headless_identity is not None:
+                    while True:
+                        if await self.headless_identity(index) != headless_identity:
+                            return
+                        try:
+                            if await self._headless_boot_completed(index, self.paths().adb.strip('"'), 5):
+                                if await self.headless_identity(index) != headless_identity:
+                                    return
+                                break
+                        except (CommandExecutionError, OSError, TimeoutError):
+                            pass
+                        await asyncio.sleep(1)
+                    row = None
+                else:
+                    while not (row := (await self.list2()).get(index)) or not row.android_started:
+                        await asyncio.sleep(1)
                 affinity_mode = self.ops().performance_mode.affinity_mode
-                headless = await self.is_headless_instance(index)
-                if headless or row.dnplayer_pid is None:
+                if row is None or await self.is_headless_instance(index) or row.dnplayer_pid is None:
                     flags = ["--apply", "--only-index", str(index)]
                     if affinity_mode != "none":
                         flags += ["--affinity", affinity_mode]

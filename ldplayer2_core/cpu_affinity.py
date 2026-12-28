@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from dataclasses import dataclass
 from pathlib import PureWindowsPath
@@ -364,15 +365,13 @@ class CPUAffinityController:
             self._process_api = WindowsProcessAffinityAPI()
         return self._process_api
 
-    async def current_vbox_pid(self, node_id: int, ldconsole_path: str) -> int | None:
+    async def _records(self, ldconsole_path: str, timeout: float) -> dict[int, LDPlayerProcessRecord]:
         if self._records_provider is not None:
-            record = (await self._records_provider(self.list2_timeout_seconds)).get(int(node_id))
-            return record.vbox_pid if record is not None else None
-        output = await self._list2_runner(
-            str(ldconsole_path),
-            self.list2_timeout_seconds,
-        )
-        record = parse_ldplayer_list2(output).get(int(node_id))
+            return await self._records_provider(timeout)
+        return parse_ldplayer_list2(await self._list2_runner(str(ldconsole_path), timeout))
+
+    async def current_vbox_pid(self, node_id: int, ldconsole_path: str) -> int | None:
+        record = (await self._records(ldconsole_path, self.list2_timeout_seconds)).get(int(node_id))
         return record.vbox_pid if record is not None else None
 
     @staticmethod
@@ -434,6 +433,7 @@ class CPUAffinityController:
         ldconsole_path: str,
         *,
         previous_pid: int | None = None,
+        known_pid: int | None = None,
     ) -> dict[str, Any]:
         logical_count: int | None = None
         target_pid: int | None = None
@@ -459,17 +459,13 @@ class CPUAffinityController:
             records: dict[int, LDPlayerProcessRecord] = {}
             fallback_pid: int | None = None
             last_error: Exception | None = None
-            while self._clock() < deadline:
+            use_known_pid = type(known_pid) is int and known_pid > 0 and known_pid != previous_pid
+            if use_known_pid:
+                target_pid = known_pid
+            while target_pid is None and self._clock() < deadline:
                 remaining = max(0.01, deadline - self._clock())
                 try:
-                    if self._records_provider is not None:
-                        records = await self._records_provider(min(self.list2_timeout_seconds, remaining))
-                    else:
-                        output = await self._list2_runner(
-                            str(ldconsole_path),
-                            min(self.list2_timeout_seconds, remaining),
-                        )
-                        records = parse_ldplayer_list2(output)
+                    records = await self._records(ldconsole_path, min(self.list2_timeout_seconds, remaining))
                     record = records.get(int(node_id))
                     observed_pid = record.vbox_pid if record is not None else None
                     if observed_pid is not None and observed_pid != previous_pid:
@@ -523,6 +519,15 @@ class CPUAffinityController:
                         logical_processor_count=logical_count,
                         available_processor_count=available_count,
                     )
+
+                if use_known_pid:
+                    try:
+                        async with asyncio.timeout(self.list2_timeout_seconds):
+                            records = await self._records(ldconsole_path, self.list2_timeout_seconds)
+                    except (OSError, RuntimeError, ValueError) as error:
+                        logging.getLogger(__name__).warning(
+                            "CPU affinity using tracked PIDs after list2 failed: %s", type(error).__name__,
+                        )
 
                 candidate_pids: list[int] = []
                 seen_pids: set[int] = {target_pid}

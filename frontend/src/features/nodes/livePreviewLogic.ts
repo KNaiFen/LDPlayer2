@@ -332,6 +332,7 @@ export function formatLiveStreamPipelineStats(
   stats: {
     capture_ms: number;
     encode_ms: number;
+    encode_lock_wait_ms?: number | null;
     send_ms: number;
     captured: number;
     sent: number;

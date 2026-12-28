@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from functools import cache
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 import numpy as np
 
@@ -50,6 +50,10 @@ def inspect_screenshot_images_detailed(
     detection: ScreenshotDetectionConfig,
     hash_list: dict[str, str],
     click_targets: dict[str, tuple[int, int]] | dict[str, list[int]],
+    *,
+    before_shape: tuple[int, int] | None = None,
+    before_region_hashes: Mapping[tuple[str, tuple[int, int, int, int]], str] | None = None,
+    now_region_hashes_out: dict[tuple[str, tuple[int, int, int, int]], str] | None = None,
 ) -> dict[str, Any]:
     actions: list[dict[str, Any]] = []
     matches: list[dict[str, Any]] = []
@@ -60,16 +64,29 @@ def inspect_screenshot_images_detailed(
         return image() if callable(image) else image
 
     @cache
-    def phash(image: str, region: str) -> str | None:
+    def phash(image: str, region: str, require_matching_shape: bool) -> str | None:
         coords = detection.regions.get(region)
         if coords is None:
             return None
-        return phash_image(load_image(image), *coords)
+        now = load_image("now") if require_matching_shape else None
+        if image == "before" and before_region_hashes is not None:
+            if not require_matching_shape or (now is not None and before_shape == now.shape[:2]):
+                if cached := before_region_hashes.get((region, tuple(coords))):
+                    return cached
+        source = load_image(image)
+        if require_matching_shape and (source is None or now is None or source.shape[:2] != now.shape[:2]):
+            return None
+        return phash_image(source, *coords)
+
+    if now_region_hashes_out is not None:
+        for region, coords in detection.regions.items():
+            if (region_hash := phash("now", region, False)) is not None:
+                now_region_hashes_out[(region, tuple(coords))] = region_hash
 
     for rule in detection.rules:
         if not rule.enabled:
             continue
-        if not all(_condition_matches(condition, hash_list, phash, load_image) for condition in rule.conditions):
+        if not all(_condition_matches(condition, hash_list, phash) for condition in rule.conditions):
             continue
         action = _action_to_result(rule, click_targets)
         matches.append(
@@ -99,11 +116,10 @@ def inspect_screenshot_images_detailed(
 def _condition_matches(
     condition: ScreenshotDetectionCondition,
     hash_list: dict[str, str],
-    phash: Callable[[str, str], str | None],
-    load_image: Callable[[str], np.ndarray | None],
+    phash: Callable[[str, str, bool], str | None],
 ) -> bool:
     if condition.type == "hash_match":
-        actual_hash = phash(condition.image or "now", condition.region)
+        actual_hash = phash(condition.image or "now", condition.region, False)
         if actual_hash is None:
             return False
         for hash_key in condition.hashes:
@@ -114,13 +130,10 @@ def _condition_matches(
                 return True
         return False
     if condition.type == "image_distance":
-        before, now = load_image("before"), load_image("now")
-        if before is None or now is None or before.shape[:2] != now.shape[:2]:
-            return False
-        before_hash = phash("before", condition.region)
+        before_hash = phash("before", condition.region, True)
         if before_hash is None:
             return False
-        now_hash = phash("now", condition.region)
+        now_hash = phash("now", condition.region, False)
         return now_hash is not None and _distance_matches(get_hanming(before_hash, now_hash), condition)
     return False
 

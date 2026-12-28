@@ -10,7 +10,8 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from time import perf_counter
+from time import perf_counter, sleep
+import weakref
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
@@ -26,7 +27,7 @@ from ldplayer2_core.config_recovery import (
     last_good_config_path,
     serialize_json,
 )
-from ldplayer2_core.detection import inspect_screenshot_pair_detailed
+from ldplayer2_core.detection import inspect_screenshot_images_detailed, inspect_screenshot_pair_detailed
 from ldplayer2_core.image_hash import phash_image, read_screenshot_image
 from ldplayer2_core.live_capture import AdbRawCaptureError, HostShmCaptureError
 from ldplayer2_core.utils import CommandExecutionError
@@ -372,6 +373,30 @@ class InspectionFrameContractTests(unittest.IsolatedAsyncioTestCase):
         agent._inspect_frame_cache[1] = (*agent._inspect_frame_cache[1][:4], perf_counter()-31)
         self.assertEqual((await agent._capture_preview(1, options))["capture_mode"], "raw")
         self.assertEqual(self.adb.capture_raw.await_count, 4)
+
+    async def test_action_frame_survives_budget_until_event_publication(self):
+        agent = self.agent
+        agent.inspect_frame_cache_max_bytes = self.bgr.nbytes
+        self.adb.capture_raw.side_effect = None
+        self.adb.capture_raw.return_value = self.raw
+        payload = {**self.payload, "detection": {
+            "regions": {"detail": [3, 2, 38, 21]},
+            "rules": [{"id": "same", "conditions": [{"type": "image_distance", "region": "detail", "max_distance": 0}],
+                       "action": {"type": "reboot"}}],
+        }}
+        await agent._screenshot_inspect(1, payload)
+        result = await agent._screenshot_inspect(1, {
+            **payload, "screenshot_name": "event", "previous_screenshot_name": "now",
+        })
+        self.assertTrue(result["actions"])
+        await agent._screenshot_inspect(2, {**payload, "node_id": 2, "screenshot_name": "other"})
+        self.assertEqual(list(agent._inspect_frame_cache), [1])
+        event = await agent._publish_screenshot_preview(1, {"screenshot_name": "event", "event_preview": True})
+        self.assertTrue(event["uploaded"])
+        self.assertEqual(event["uploaded_format"], "image/png")
+        await agent._screenshot_inspect(3, {**payload, "node_id": 3, "screenshot_name": "new"})
+        self.assertEqual(list(agent._inspect_frame_cache), [3])
+        self.assertEqual(list(agent._inspect_baseline_cache), [1, 2, 3])
 
     async def test_shm_and_adb_consume_only_one_budget(self):
         host = SimpleNamespace(capture_raw=AsyncMock(side_effect=HostShmCaptureError("not ready")))
@@ -774,6 +799,57 @@ class CoreAgentTestModeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(agent._cpu_affinity_tasks, {})
         self.assertIsNotNone(agent.last_cpu_affinity_status)
         self.assertEqual(agent.last_cpu_affinity_status["status"], "applied")
+
+    async def test_concurrent_affinity_results_update_each_command_status(self) -> None:
+        agent = CoreAgent(replace(test_config(), cpu_affinity_enabled=True))
+        agent.commands = LaunchFakeCommands()
+        agent.ops.gate.list2 = AsyncMock(return_value={})
+        agent.runtime.list2 = AsyncMock(return_value={})
+        agent.runtime.headless_nodes.update({1, 2})
+        agent.runtime.headless_identity = AsyncMock(side_effect=lambda node: (100 + node, 42, Path(".")))
+        websocket = SimpleNamespace(send=AsyncMock())
+        started, release = asyncio.Event(), asyncio.Event()
+        statuses = {}
+
+        async def launch(node_id):
+            statuses[node_id] = agent.last_command_status
+            if node_id == 1:
+                started.set()
+                await release.wait()
+            return "launched"
+
+        async def apply(node_id, _path, *, previous_pid, known_pid):
+            return {"status": "applied", "node_id": node_id, "pid": known_pid}
+
+        agent.commands.launch = launch
+        agent.cpu_affinity.apply_after_start = apply
+
+        async def request(node_id):
+            await agent._process_command_message(websocket, {
+                "request_id": f"launch-{node_id}", "command": "launch", "payload": {"node_id": node_id},
+            })
+
+        first = asyncio.create_task(request(1))
+        await asyncio.wait_for(started.wait(), 1)
+        await asyncio.wait_for(request(2), 1)
+        release.set()
+        await asyncio.wait_for(first, 1)
+        await asyncio.gather(*tuple(agent._cpu_affinity_tasks.values()))
+        for node in (1, 2):
+            self.assertEqual(statuses[node]["request_id"], f"launch-{node}")
+            self.assertEqual(statuses[node]["cpu_affinity"]["pid"], 100 + node)
+        self.assertIs(agent.last_command_status, statuses[2])
+
+    async def test_encode_capture_timed_separates_lock_wait_from_work(self) -> None:
+        agent = CoreAgent(test_config(), test_mode=True)
+        async with agent._encode_lock:
+            task = asyncio.create_task(agent._encode_capture_timed(lambda: sleep(0.01) or "done"))
+            await asyncio.sleep(0.01)
+        result, lock_wait_ms, work_ms = await task
+
+        self.assertEqual(result, "done")
+        self.assertGreaterEqual(lock_wait_ms, 5)
+        self.assertGreaterEqual(work_ms, 5)
 
     async def test_quit_quitall_and_disable_cancel_pending_background_affinity(self) -> None:
         started = asyncio.Event()
@@ -1474,6 +1550,88 @@ class CoreAgentTestModeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["inspection"]["details"]["previous_size"], len(raw))
             self.assertEqual(await agent._handle_command("get_running_list", {}), {"running": []})
             self.assertEqual(list(agent._inspect_frame_cache), nodes[-32:])
+
+    async def test_inspection_baseline_survives_bgr_ttl_and_region_changes_fail_closed(self) -> None:
+        _, raw, png = detailed_test_frame()
+        detection = {
+            "regions": {"detail": [3, 2, 38, 21]},
+            "rules": [{
+                "id": "same_detail", "conditions": [{"type": "image_distance", "region": "detail", "max_distance": 0}],
+                "action": {"type": "reboot"},
+            }],
+        }
+        with tempfile.TemporaryDirectory() as root:
+            paths = replace(test_paths(), temp_folder=root, temp_screenshots=str(Path(root) / "shared"))
+            agent = CoreAgent(
+                replace(test_config(), paths=paths),
+                raw_live_capturer=SimpleNamespace(capture_raw=AsyncMock(return_value=raw)),
+            )
+            agent.commands = SimpleNamespace(paths=paths)
+            first = await agent._handle_command("screenshot_inspect", {
+                "node_id": 1, "screenshot_name": "baseline-first", "detection": detection,
+            })
+            self.assertTrue(first["frame_valid"])
+            self.assertTrue(agent._inspect_baseline_cache[1]["region_hashes"])
+
+            disk = Path(root) / "reference.png"
+            disk.write_bytes(png)
+            rules = parse_screenshot_detection(detection, hash_list={}, click_targets={})
+            reference = inspect_screenshot_pair_detailed(str(disk), str(disk), rules, {}, {})
+            pixels = weakref.ref(agent._inspect_frame_cache[1][1])
+            agent._inspect_frame_cache[1] = (*agent._inspect_frame_cache[1][:4], perf_counter() - 61)
+            agent._maintain_inspect_frame_cache()
+            self.assertIsNone(pixels())
+            self.assertIn(1, agent._inspect_baseline_cache)
+            with patch("ldplayer2_core.detection.phash_image", wraps=phash_image) as hashes:
+                second = await agent._handle_command("screenshot_inspect", {
+                    "node_id": 1, "screenshot_name": "baseline-second", "previous_screenshot_name": "baseline-first",
+                    "detection": detection,
+                })
+            self.assertEqual(hashes.call_count, 1)
+            self.assertEqual({key: second["inspection"][key] for key in reference}, reference)
+            self.assertEqual(second["actions"], [{"type": "reboot", "rule_id": "same_detail"}])
+            self.assertTrue(second["inspection"]["details"]["previous_exists"])
+            self.assertEqual(second["inspection"]["details"]["previous_size"], len(raw))
+            agent._inspect_frame_cache[1] = (*agent._inspect_frame_cache[1][:4], perf_counter() - 61)
+            agent._maintain_inspect_frame_cache()
+            changed = {**detection, "regions": {"detail": [2, 2, 38, 21]}}
+            third = await agent._handle_command("screenshot_inspect", {
+                "node_id": 1, "screenshot_name": "baseline-third", "previous_screenshot_name": "baseline-second",
+                "detection": changed,
+            })
+            self.assertEqual(third["inspection"]["skipped_reason"], "baseline_unavailable")
+            agent.commands.reboot = AsyncMock()
+            agent.ops.gate.list2 = AsyncMock(return_value={})
+            agent.runtime.list2 = AsyncMock(return_value={})
+            agent.runtime._collect_vm_memory_log = AsyncMock()
+            await agent._handle_command("reboot", {"node_id": 1})
+            self.assertNotIn(1, agent._inspect_baseline_cache)
+            self.assertNotIn(1, agent._inspect_frame_cache)
+
+    async def test_detection_reuses_cached_before_phash_without_loading_before_image(self) -> None:
+        bgr, _, _ = detailed_test_frame()
+        region = (3, 2, 38, 21)
+        expected = phash_image(bgr, *region)
+        detection = parse_screenshot_detection({
+            "regions": {"detail": list(region)},
+            "rules": [{
+                "id": "cached_before", "conditions": [{
+                    "type": "hash_match", "image": "before", "region": "detail", "hashes": ["expected"],
+                    "max_distance": 0,
+                }], "action": {"type": "warn", "amount": 1},
+            }],
+        }, hash_list={"expected": expected}, click_targets={})
+        before = Mock(side_effect=AssertionError("cached pHash should avoid loading the before image"))
+        current_hashes: dict[tuple[str, tuple[int, int, int, int]], str] = {}
+
+        result = inspect_screenshot_images_detailed(
+            before, bgr, detection, {"expected": expected}, {}, before_shape=bgr.shape[:2],
+            before_region_hashes={("detail", region): expected}, now_region_hashes_out=current_hashes,
+        )
+
+        before.assert_not_called()
+        self.assertEqual(result["actions"], [{"type": "warn", "rule_id": "cached_before", "amount": 1}])
+        self.assertEqual(current_hashes[("detail", region)], expected)
 
     async def test_inspection_missing_baseline_only_matches_current_frame_rules_and_rejects_invalid_regions(self) -> None:
         bgr, raw, _ = detailed_test_frame()

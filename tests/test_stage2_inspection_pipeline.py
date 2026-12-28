@@ -813,9 +813,11 @@ class CoreInspectionTests(unittest.IsolatedAsyncioTestCase):
         capturer = AdbRawScreencapCapturer()
         reader = asyncio.StreamReader()
         reader.feed_data(b"success-and-extra")
+        reader.feed_eof()
         writer = Mock()
         capturer._open_device_service = AsyncMock(return_value=(reader, writer))
-        self.assertEqual(await capturer.run_exec_output(3, "cat marker", max_bytes=7), "success")
+        with self.assertRaisesRegex(AdbRawCaptureError, "byte limit"):
+            await capturer.run_exec_output(3, "cat marker", max_bytes=7)
         capturer._open_device_service.assert_awaited_once_with(3, "exec:cat marker", retry_on_refused=False)
         writer.close.assert_called_once()
         capturer._serial_cache[3] = "stale"
@@ -834,6 +836,27 @@ class CoreInspectionTests(unittest.IsolatedAsyncioTestCase):
                 await capturer.run_exec_output(3, "cat marker")
         connect.assert_awaited_once()
         start.assert_not_awaited()
+
+    async def test_checked_tcp_shell_returns_exit_code_and_rejects_truncated_output(self):
+        capturer = AdbRawScreencapCapturer()
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"hello\n__LDP_RC_test__:7\n")
+        reader.feed_eof()
+        writer = Mock()
+        capturer._open_device_service = AsyncMock(return_value=(reader, writer))
+        with patch("ldplayer2_core.live_capture.uuid4", return_value=SimpleNamespace(hex="test")):
+            self.assertEqual(await capturer.run_shell_checked(3, "false", max_bytes=16), ("hello", 7))
+        self.assertTrue(capturer._open_device_service.await_args.kwargs["prefer_network_serial"])
+        writer.close.assert_called_once()
+
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"12345\n__LDP_RC_test__:0\n")
+        reader.feed_eof()
+        capturer._open_device_service = AsyncMock(return_value=(reader, writer))
+        with patch("ldplayer2_core.live_capture.uuid4", return_value=SimpleNamespace(hex="test")):
+            with self.assertRaisesRegex(AdbRawCaptureError, "byte limit") as caught:
+                await capturer.run_shell_checked(3, "cat large", max_bytes=4)
+        self.assertTrue(caught.exception.submitted)
 
     async def test_memory_patrol_returns_immediately_deduplicates_and_stops_at_shutdown(self):
         agent = self.agent(test_mode=False, patrol=True)

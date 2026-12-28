@@ -17,6 +17,36 @@ from ldplayer2_core.utils import CommandExecutionError
 
 
 class GuestMaintenanceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_tcp_guest_shell_and_connect_skip_adb_cli(self):
+        from ldplayer2_core.live_capture import AdbRawCaptureError
+
+        transport = SimpleNamespace(
+            ensure_network_serial=AsyncMock(return_value=True),
+            run_shell_checked=AsyncMock(return_value=("value", 0)),
+        )
+        run = AsyncMock()
+        guest = GuestMaintenance("adb.exe", 3, run, adb_transport=transport)
+        await guest.connect()
+        self.assertEqual(await guest.shell("getprop", "ro.product.model"), "value")
+        transport.ensure_network_serial.assert_awaited_once_with(3)
+        self.assertTrue(transport.run_shell_checked.await_args.kwargs["prefer_network_serial"])
+        run.assert_not_awaited()
+
+        transport.run_shell_checked.side_effect = AdbRawCaptureError(
+            "connection failed before submission", reason="transport_unavailable", submitted=False,
+        )
+        run.return_value = "fallback"
+        self.assertEqual(await guest.shell("getprop", "ro.product.model"), "fallback")
+        self.assertEqual(run.await_count, 1)
+
+        run.reset_mock()
+        transport.run_shell_checked.side_effect = AdbRawCaptureError(
+            "submitted result unknown", reason="transport_unavailable", submitted=True,
+        )
+        with self.assertRaises(CommandExecutionError):
+            await guest.shell("input", "tap", 2, 3)
+        run.assert_not_awaited()
+
     async def asyncSetUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.guest = GuestMaintenance("adb", 0, AsyncMock())

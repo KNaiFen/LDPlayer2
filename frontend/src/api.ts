@@ -172,8 +172,8 @@ export async function authedFetch(path: string, init?: RequestInit): Promise<Res
   return response;
 }
 
-export function fetchDashboard(signal?: AbortSignal): Promise<DashboardStatus> {
-  return request<DashboardStatus>("/dashboard/status", { signal });
+export function fetchDashboard(signal?: AbortSignal, includeNodes = true): Promise<DashboardStatus> {
+  return request<DashboardStatus>(`/dashboard/status?include_nodes=${includeNodes}`, { signal });
 }
 
 export function fetchNodes(signal?: AbortSignal): Promise<NodesResponse> {

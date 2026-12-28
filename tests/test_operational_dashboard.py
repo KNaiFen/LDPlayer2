@@ -53,6 +53,129 @@ class OperationalDashboardApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["poll_interval_seconds"], 17)
 
+    def test_dashboard_include_nodes_false_preserves_summary(self) -> None:
+        api._invalidate_read_snapshot_cache()
+        self.addCleanup(api._invalidate_read_snapshot_cache)
+        with patch.object(api.task_center, "get_dashboard_status", return_value={
+            "nodes": [{"core_id": "default", "node_id": 1, "daily_metrics": {"total_runs": 2}}],
+            "summary": {"running": 1},
+        }):
+            with TestClient(api.app, raise_server_exceptions=False) as client:
+                headers = auth_headers(client)
+                full = client.get("/dashboard/status", headers=headers)
+                light = client.get("/dashboard/status?include_nodes=false", headers=headers)
+        self.assertEqual(full.status_code, 200, full.text)
+        self.assertEqual(light.status_code, 200, light.text)
+        self.assertEqual(len(full.json()["nodes"]), 1)
+        self.assertEqual(light.json()["nodes"], [])
+        self.assertEqual({key: value for key, value in full.json().items() if key != "nodes"},
+                         {key: value for key, value in light.json().items() if key != "nodes"})
+
+    def test_stuck_preview_summary_is_cached_and_event_write_invalidates_it(self) -> None:
+        api._invalidate_read_snapshot_cache()
+        self.addCleanup(api._invalidate_read_snapshot_cache)
+        calls = 0
+
+        def build(*_args):
+            nonlocal calls
+            calls += 1
+            return {"summary_only": True, "total_events": calls}
+
+        with patch.object(api, "_stuck_preview_dashboard_response", side_effect=build):
+            with TestClient(api.app, raise_server_exceptions=False) as client:
+                headers = auth_headers(client)
+                path = "/dashboard/stuck-previews?summary=true&day=2026-12-28"
+                first = client.get(path, headers=headers)
+                second = client.get(path, headers=headers)
+                second.json()["total_events"] = 999
+                third = client.get(path, headers=headers)
+                api._event_store_write_succeeded()
+                fourth = client.get(path, headers=headers)
+        self.assertEqual([item.status_code for item in (first, second, third, fourth)], [200] * 4)
+        self.assertEqual(calls, 2)
+        self.assertEqual([first.json()["total_events"], third.json()["total_events"],
+                          fourth.json()["total_events"]], [1, 1, 2])
+
+    def test_selective_gzip_compresses_complete_json_only(self) -> None:
+        async def invoke(scope_type="http", path="/dashboard/status", status=200, content_type=b"application/json",
+                         body=b"x" * 2048, extra_headers=(), chunks=None, other_message=None):
+            output = []
+
+            async def app(_scope, _receive, send):
+                await send({"type": f"{scope_type}.response.start", "status": status,
+                            "headers": [(b"content-type", content_type), *extra_headers]})
+                if not other_message or other_message["type"] != "http.response.pathsend":
+                    values = chunks if chunks is not None else [body]
+                    for index, part in enumerate(values):
+                        await send({"type": f"{scope_type}.response.body", "body": part,
+                                    "more_body": index < len(values) - 1})
+                if other_message is not None:
+                    await send(other_message)
+
+            async def receive():
+                return {"type": f"{scope_type}.request"}
+
+            async def send(message):
+                output.append(message)
+
+            scope = {"type": scope_type, "path": path,
+                     "headers": [(b"accept-encoding", b"gzip")]}
+            await api.SelectiveGZipMiddleware(app)(scope, receive, send)
+            return output
+
+        import gzip
+        json_body = b'{"nodes":[' + b",".join(
+            b'{"name":"LDPlayer node","state":"running","core_id":"default"}' for _ in range(32)
+        ) + b']}'
+        compressed = asyncio.run(invoke(body=json_body))
+        start = compressed[0]
+        compressed_body = compressed[1]["body"]
+        self.assertEqual(dict(start["headers"])[b"content-encoding"], b"gzip")
+        self.assertEqual(gzip.decompress(compressed_body), json_body)
+        self.assertLessEqual(len(compressed_body), len(json_body) * 0.75)
+        self.assertEqual(int(dict(start["headers"])[b"content-length"]), len(compressed_body))
+        self.assertIn(b"accept-encoding", dict(start["headers"])[b"vary"].lower())
+
+        image = asyncio.run(invoke(content_type=b"image/jpeg"))
+        png_image = asyncio.run(invoke(content_type=b"image/png"))
+        artifact = asyncio.run(invoke(path="/ops/artifacts/abc", content_type=b"text/plain",
+                                      extra_headers=((b"content-disposition", b"attachment"),)))
+        streamed = asyncio.run(invoke(chunks=[b"x" * 1024, b"y" * 1024]))
+        empty = asyncio.run(invoke(status=204))
+        file_pathsend = asyncio.run(invoke(
+            content_type=b"application/json",
+            other_message={"type": "http.response.pathsend", "path": "fixture"},
+        ))
+        websocket = asyncio.run(invoke(scope_type="websocket"))
+        for response in (image, png_image, artifact, streamed, empty, file_pathsend, websocket):
+            self.assertNotIn(b"content-encoding", {
+                key.lower() for key, _ in response[0].get("headers", [])
+            })
+        self.assertEqual(len(streamed), 3)
+        self.assertEqual(file_pathsend[-1]["type"], "http.response.pathsend")
+
+    def test_app_compresses_real_dashboard_json_through_auth_middleware(self) -> None:
+        api._invalidate_read_snapshot_cache()
+        self.addCleanup(api._invalidate_read_snapshot_cache)
+        payload = {
+            "nodes": [
+                {"core_id": "default", "node_id": idx, "name": f"node-{idx}", "status": "running"}
+                for idx in range(1, 33)
+            ],
+            "summary": {"running": 32},
+        }
+        with patch.object(api.task_center, "get_dashboard_status", return_value=payload):
+            with TestClient(api.app, raise_server_exceptions=False) as client:
+                headers = auth_headers(client)
+                compressed = client.get("/dashboard/status", headers={**headers, "Accept-Encoding": "gzip"})
+                plain = client.get("/dashboard/status", headers={**headers, "Accept-Encoding": "identity"})
+        self.assertEqual(compressed.status_code, 200, compressed.text)
+        self.assertEqual(compressed.headers.get("content-encoding"), "gzip")
+        self.assertIn("accept-encoding", compressed.headers.get("vary", "").lower())
+        self.assertEqual(compressed.json(), plain.json())
+        self.assertNotIn("content-encoding", plain.headers)
+        self.assertIn("accept-encoding", plain.headers.get("vary", "").lower())
+
     def test_action_impact_warns_manual_quit_may_be_relaunched(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             config = make_config(str(Path(temp_dir) / "metrics.sqlite3"))

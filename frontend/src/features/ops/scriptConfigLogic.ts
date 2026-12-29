@@ -788,10 +788,180 @@ export function resolveEffectiveVmCloneAutoRelogin(params: {
   return Boolean(params.saveToVaultEnabled && params.canVaultAutoRelogin && params.vaultAutoReloginEnabled);
 }
 
+export const VM_CLONE_BATCH_MAX = 20;
+export const DEFAULT_VM_CLONE_NAME_TEMPLATE = "{id:03}节点_{number:02}";
+
+const VM_CLONE_ID_PLACEHOLDER_CHECK_RE = /\{id(?::0([1-9]))?\}/i;
+const VM_CLONE_ID_PLACEHOLDER_REPLACE_RE = /\{id(?::0([1-9]))?\}/gi;
+const VM_CLONE_NUMBER_PLACEHOLDER_CHECK_RE = /\{(?:number|num)(?::0([1-9]))?\}/i;
+const VM_CLONE_NUMBER_PLACEHOLDER_REPLACE_RE = /\{(?:number|num)(?::0([1-9]))?\}/gi;
+
+export function hasBatchVmCloneIdPlaceholder(template: string): boolean {
+  return VM_CLONE_ID_PLACEHOLDER_CHECK_RE.test(template);
+}
+
+export function hasBatchVmCloneNumberPlaceholder(template: string): boolean {
+  return VM_CLONE_NUMBER_PLACEHOLDER_CHECK_RE.test(template);
+}
+
+export function predictNextVmCloneIds(existingNodeIds: readonly number[], count: number): number[] {
+  const safeCount = Math.max(1, Math.min(VM_CLONE_BATCH_MAX, Math.trunc(Number.isFinite(count) ? count : 1)));
+  const used = new Set<number>();
+  for (const id of existingNodeIds) {
+    if (Number.isInteger(id) && id >= 0) used.add(id);
+  }
+  const predicted: number[] = [];
+  let candidate = 1;
+  while (predicted.length < safeCount) {
+    if (!used.has(candidate)) {
+      predicted.push(candidate);
+    }
+    candidate += 1;
+  }
+  return predicted;
+}
+
+export function renderVmCloneNameTemplate(
+  template: string,
+  values: { id?: number | null; number?: number | null },
+): string {
+  let rendered = template;
+  if (values.number !== undefined && values.number !== null && Number.isFinite(values.number)) {
+    const seqDigits = String(Math.trunc(values.number));
+    rendered = rendered.replace(VM_CLONE_NUMBER_PLACEHOLDER_REPLACE_RE, (_match, padDigits?: string) => {
+      const pad = padDigits ? Number(padDigits) : 0;
+      return pad > 0 ? seqDigits.padStart(pad, "0") : seqDigits;
+    });
+  }
+  if (values.id !== undefined && values.id !== null && Number.isFinite(values.id)) {
+    const idDigits = String(Math.trunc(values.id));
+    rendered = rendered.replace(VM_CLONE_ID_PLACEHOLDER_REPLACE_RE, (_match, padDigits?: string) => {
+      const pad = padDigits ? Number(padDigits) : 0;
+      return pad > 0 ? idDigits.padStart(pad, "0") : idDigits;
+    });
+  }
+  return rendered.trim().slice(0, 60);
+}
+
+export type BatchVmCloneEntry = {
+  predictedId: number;
+  sequenceNumber: number;
+  vmPayloadName: string;
+  vmPreviewName: string;
+  nodePayloadName: string | null;
+  nodePreviewName: string;
+};
+
+export function buildBatchVmCloneEntries(params: {
+  vmNameTemplate: string;
+  nodeNameTemplate?: string;
+  predictedIds?: readonly number[];
+  numberStart: number;
+  count: number;
+  includeNodeName?: boolean;
+}): BatchVmCloneEntry[] {
+  const safeCount = Math.max(1, Math.min(VM_CLONE_BATCH_MAX, Math.trunc(Number.isFinite(params.count) ? params.count : 1)));
+  const safeNumberStart = Math.max(0, Math.min(9999, Math.trunc(Number.isFinite(params.numberStart) ? params.numberStart : 1)));
+  const rawVmTemplate = params.vmNameTemplate.trim() || DEFAULT_VM_CLONE_NAME_TEMPLATE;
+  const rawNodeTemplate = params.includeNodeName === false ? "" : (params.nodeNameTemplate ?? "").trim();
+  const entries: BatchVmCloneEntry[] = [];
+  for (let i = 0; i < safeCount; i += 1) {
+    const sequenceNumber = safeNumberStart + i;
+    const predictedId = params.predictedIds && Number.isInteger(params.predictedIds[i])
+      ? params.predictedIds[i]
+      : i + 1;
+    // Keep {id} unresolved in payload so Core stamps the exact allocated VM node_id;
+    // bake {number} per item so retries preserve deterministic business sequence numbers.
+    const vmPayloadName = renderVmCloneNameTemplate(rawVmTemplate, { number: sequenceNumber }) || `节点 ${sequenceNumber}`;
+    const vmPreviewName = renderVmCloneNameTemplate(rawVmTemplate, { id: predictedId, number: sequenceNumber }) || `节点 ${predictedId}`;
+    const nodePayloadName = rawNodeTemplate
+      ? (renderVmCloneNameTemplate(rawNodeTemplate, { number: sequenceNumber }) || null)
+      : null;
+    const nodePreviewName = rawNodeTemplate
+      ? (renderVmCloneNameTemplate(rawNodeTemplate, { id: predictedId, number: sequenceNumber }) || vmPreviewName)
+      : vmPreviewName;
+    entries.push({
+      predictedId,
+      sequenceNumber,
+      vmPayloadName,
+      vmPreviewName,
+      nodePayloadName,
+      nodePreviewName,
+    });
+  }
+  return entries;
+}
+
+export function buildQuickBatchVmClonePayload(params: {
+  coreId: string;
+  templateNodeId: number;
+  vmNameTemplate: string;
+  nodeNameTemplate?: string;
+  numberStart: number;
+  count: number;
+  planId: string;
+  automationEnabled: boolean;
+  autoEnrollConfigGuard: boolean;
+  autoRegisterNodes: boolean;
+  autoPushScriptConfig: boolean;
+  presetValues?: Record<string, string> | null;
+  schema?: ScriptUiSchema | null;
+  pushConcurrency?: number;
+}): {
+  kind: "vm_clone_batch";
+  core_ids: string[];
+  params: Record<string, unknown>;
+} {
+  const entries = buildBatchVmCloneEntries({
+    vmNameTemplate: params.vmNameTemplate,
+    nodeNameTemplate: params.nodeNameTemplate,
+    numberStart: params.numberStart,
+    count: params.count,
+    includeNodeName: params.autoRegisterNodes,
+  });
+  const safeTemplate = Math.max(0, Math.min(999, Math.trunc(params.templateNodeId)));
+  const trimmedPlan = params.planId.trim();
+  if (params.autoPushScriptConfig && params.presetValues && params.schema) {
+    return buildVmCloneBatchPayload({
+      coreId: params.coreId,
+      templateNodeId: safeTemplate,
+      profiles: entries.map((entry, idx) => createScriptProfile(params.schema!, idx + 1, {
+        node_name: entry.vmPayloadName,
+        plan_id: trimmedPlan,
+        automation_enabled: Boolean(params.automationEnabled),
+        script_ui: params.presetValues!,
+      })),
+      nodeNames: entries.map((entry) => entry.nodePayloadName),
+      schema: params.schema,
+      autoEnrollConfigGuard: params.autoEnrollConfigGuard,
+      autoRegisterNodes: params.autoRegisterNodes,
+      autoPushScriptConfig: true,
+      pushConcurrency: params.pushConcurrency,
+    });
+  }
+  return {
+    kind: "vm_clone_batch",
+    core_ids: [params.coreId],
+    params: {
+      template_node_id: safeTemplate,
+      nodes: entries.map((entry) => ({
+        name: entry.vmPayloadName,
+        ...(entry.nodePayloadName ? { node_name: entry.nodePayloadName } : {}),
+        plan_id: trimmedPlan || null,
+        automation_enabled: Boolean(params.automationEnabled),
+      })),
+      auto_enroll_config_guard: Boolean(params.autoEnrollConfigGuard),
+      auto_register_nodes: Boolean(params.autoRegisterNodes),
+      auto_push_script_config: false,
+    },
+  };
+}
+
 export function buildVmCloneBatchPayload(params: {
   coreId: string;
   templateNodeId: number;
   profiles: readonly ScriptProfileEntry[];
+  nodeNames?: readonly (string | null | undefined)[];
   schema: ScriptUiSchema;
   autoEnrollConfigGuard: boolean;
   autoRegisterNodes: boolean;
@@ -804,15 +974,19 @@ export function buildVmCloneBatchPayload(params: {
 } {
   const safeTemplate = Math.max(0, Math.min(999, Math.trunc(params.templateNodeId)));
   const safeConcurrency = Math.max(1, Math.min(12, Math.trunc(params.pushConcurrency ?? 4)));
-  const nodes = params.profiles.slice(0, 20).map((profile, idx) => ({
-    name: (profile.node_name || `节点 ${idx + 1}`).trim().slice(0, 60) || `节点 ${idx + 1}`,
-    plan_id: profile.plan_id.trim() || null,
-    automation_enabled: Boolean(profile.automation_enabled),
-    // Credentials are intentionally stripped; never persist account passwords into ops jobs.
-    ...(params.autoPushScriptConfig
-      ? { script_ui: normalizeValuesForSchema(params.schema, profile.script_ui) }
-      : {}),
-  }));
+  const nodes = params.profiles.slice(0, 20).map((profile, idx) => {
+    const customNodeName = (params.nodeNames?.[idx] ?? "").trim().slice(0, 60);
+    return {
+      name: (profile.node_name || `节点 ${idx + 1}`).trim().slice(0, 60) || `节点 ${idx + 1}`,
+      ...(customNodeName ? { node_name: customNodeName } : {}),
+      plan_id: profile.plan_id.trim() || null,
+      automation_enabled: Boolean(profile.automation_enabled),
+      // Credentials are intentionally stripped; never persist account passwords into ops jobs.
+      ...(params.autoPushScriptConfig
+        ? { script_ui: normalizeValuesForSchema(params.schema, profile.script_ui) }
+        : {}),
+    };
+  });
   return {
     kind: "vm_clone_batch",
     core_ids: [params.coreId],

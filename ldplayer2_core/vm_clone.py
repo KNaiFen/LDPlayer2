@@ -25,7 +25,26 @@ from .vm_config_guard import (
 )
 
 _INSTANCE_NAME_BAD_RE = re.compile(r'[\x00-\x1f\x7f"\\<>|*?/:]')
+_ID_PLACEHOLDER_RE = re.compile(r"\{id(?::0([1-9]))?\}", re.IGNORECASE)
 _MIN_FREE_RESERVE_BYTES = 2 * 1024**3
+
+
+def render_clone_id_placeholders(template: str | None, node_id: int) -> str:
+    raw = str(template or "")
+    if not raw:
+        return ""
+    digits = str(int(node_id))
+
+    def _replace(match: re.Match[str]) -> str:
+        pad = int(match.group(1)) if match.group(1) else 0
+        return digits.zfill(pad) if pad > 0 else digits
+
+    return _ID_PLACEHOLDER_RE.sub(_replace, raw)
+
+
+def _initial_copy_name(raw_name: str | None, fallback: str) -> str:
+    stripped = _ID_PLACEHOLDER_RE.sub("", str(raw_name or "")).strip()
+    return sanitize_instance_name(stripped, fallback)
 
 
 def sanitize_instance_name(name: str | None, fallback: str) -> str:
@@ -240,13 +259,16 @@ async def clone_instances_from_template(
                 if cancelled():
                     break
                 fallback_name = f"LDNode_{idx + 1}"
-                player_name = sanitize_instance_name(spec.get("name"), fallback_name)
+                raw_name = spec.get("name")
+                raw_node_name = spec.get("node_name")
+                initial_name = _initial_copy_name(raw_name, fallback_name)
+                player_name = initial_name
                 try:
                     before = set((await call_fresh_list2(runtime)).keys())
                     copy_error: CommandExecutionError | None = None
                     try:
                         await run(
-                            runtime.console("copy", "--name", player_name, "--from", str(template_node_id)),
+                            runtime.console("copy", "--name", initial_name, "--from", str(template_node_id)),
                             timeout=180,
                             log_output=False,
                         )
@@ -266,6 +288,15 @@ async def clone_instances_from_template(
                     if len(diff) != 1:
                         raise ValueError(f"克隆后无法唯一识别新实例编号（新增集合：{diff}）")
                     new_node_id = int(diff[0])
+                    player_name = sanitize_instance_name(
+                        render_clone_id_placeholders(raw_name, new_node_id),
+                        fallback_name,
+                    )
+                    resolved_node_name = (
+                        render_clone_id_placeholders(raw_node_name, new_node_id).strip()[:60]
+                        if isinstance(raw_node_name, str) and raw_node_name.strip()
+                        else ""
+                    )
                     try:
                         await run(
                             runtime.console(
@@ -301,7 +332,7 @@ async def clone_instances_from_template(
                         enroll_rows = config_guard.enroll([new_node_id], adopt=True)
                         enrolled = bool(enroll_rows and enroll_rows[0].get("ok"))
 
-                    created.append({
+                    created_entry: dict[str, Any] = {
                         "node_id": new_node_id,
                         "name": player_name,
                         "plan_id": spec.get("plan_id") or None,
@@ -310,7 +341,10 @@ async def clone_instances_from_template(
                         "vm_uuid": new_uuid,
                         "config_guard_enrolled": enrolled,
                         "refreshed_fields": identity_info["refreshed_fields"],
-                    })
+                    }
+                    if resolved_node_name:
+                        created_entry["node_name"] = resolved_node_name
+                    created.append(created_entry)
                 except Exception as error:
                     failed.append({
                         "profile_index": spec.get("profile_index", idx),

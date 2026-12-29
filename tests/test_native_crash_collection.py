@@ -6,12 +6,13 @@ from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
 import tempfile
+from time import perf_counter, time as wall_time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from backend import api
-from backend.native_crash import NativeCrashCollector, build_recent_mass_drops
+from backend.native_crash import NativeCrashCollector, _node_hits, build_recent_mass_drops
 from ldplayer2_core.diagnostics import DiagnosticStore, Redactor
 from ldplayer2_core.guest_memory import inspect_vbox_crash_log
 from ldplayer2_core.operational_events import OperationalEventStore
@@ -45,6 +46,120 @@ class NativeCrashCollectionTests(unittest.IsolatedAsyncioTestCase):
             old = rotated.stat().st_mtime - 600
             os.utime(rotated, (old, old))
             self.assertIsNone(inspect_vbox_crash_log(2, headless_root=root / "headless", fresh_window_seconds=300))
+
+    async def test_real_layout_reads_512k_tail_and_prefers_xcpt_pc_module(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        total = 336 * 1024
+        marker_offset = total - 264 * 1024
+        pc_offset = total - 145 * 1024
+        header = b"00:09:16.206155 !!! rtR3WinUnhandledXcptFilter caught an exception on thread 1df4!!!\n00:09:16.206165 ExceptionCode=0xc0000005\n"
+        stack = b"00:09:16.206208 Stack 00000000a34eaa40, dumping 0x55c0 bytes\n" + b"00:09:16.206212 00007ffbf933bee6 libGLESv2.DLL\n" * 2400
+        modules = (b"00:09:16.207733 Loaded Modules:\n"
+                   b"00:09:16.208100 00007ffb00000000..00007ffb00ffffff  11111111  <DIR>\\ntdll.dll\n"
+                   b"00:09:16.208171 00007ffb01000000..00007ffb01ffffff  22222222  <DIR>\\libGLESv2.DLL\n"
+                   b"00:09:16.208177 00007ffbf9070000..00007ffbfee95fff*  66c7eb9c  <DIR>\\starred_fallback.dll\n")
+        prefix = b"P" * marker_offset + header + stack + modules
+        self.assertLess(len(prefix), pc_offset)
+        pad = b"Q" * (pc_offset - len(prefix) - 1) + b"\n"
+        pc_line = (b"00:09:16.208264 Xcpt PC         : 00007ffbf933bee6 - 0x002cbee6 bytes into "
+                   b"<DIR>\\amdvlk64.dll\n")
+        suffix_size = total - len(prefix) - len(pad) - len(pc_line)
+        suffix = b"Stack return addresses\n" + b"00007ffbf933bee6 libGLESv2.DLL\n" * 6000
+        suffix = (suffix + b"Z" * suffix_size)[:suffix_size]
+        realistic = prefix + pad + pc_line + suffix
+        self.assertEqual(len(realistic), total)
+
+        headless = root / "headless"
+        now = wall_time()
+        for index in range(5):
+            node_logs = headless / f"leidian{index}" / "Logs"
+            node_logs.mkdir(parents=True, exist_ok=True)
+            (node_logs / "VBox.log").write_text("normal shutdown\n", encoding="utf-8")
+            (node_logs / "VBox.log.1").write_text("normal rotated log\n", encoding="utf-8")
+            (node_logs / "VBox.log.2").write_bytes(realistic)
+            os.utime(node_logs / "VBox.log", (now, now))
+            os.utime(node_logs / "VBox.log.1", (now - 10, now - 10))
+            os.utime(node_logs / "VBox.log.2", (now - 20, now - 20))
+
+        agent = SimpleNamespace(test_mode=False, runtime=SimpleNamespace(kit=lambda: SimpleNamespace(
+            work=root, install=root / "install")))
+        started = perf_counter()
+        result = await CoreAgent._handle_command(
+            agent, "inspect_vbox_crash_logs", {"node_ids": list(range(5))},
+        )
+        elapsed = perf_counter() - started
+        self.offline_sample_elapsed_seconds = elapsed
+        self.assertLess(elapsed, 3.0)
+        self.assertEqual(len(result["items"]), 5)
+        for item in result["items"]:
+            self.assertTrue(item.get("crashed"), item)
+            self.assertEqual(item["exception_code"], "0xc0000005")
+            self.assertEqual(item["xcpt_pc"], "00007ffbf933bee6")
+            self.assertEqual(item["fault_module"], "amdvlk64.dll")
+            self.assertEqual(item["log_name"], "VBox.log.2")
+        self.assertNotIn(str(root), str(result))
+        self.assertNotIn("Stack return addresses", str(result))
+
+    def test_fault_module_fallback_is_limited_to_starred_module_or_crash_header(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        log = root / "vms/leidian2/Logs/VBox.log"
+        log.parent.mkdir(parents=True)
+        log.write_text(
+            "00:09:16.206155 !!! rtR3WinUnhandledXcptFilter caught an exception!!!\n"
+            "00:09:16.206165 ExceptionCode=0xc0000005\n"
+            "00:09:16.206208 Stack 00000000a34eaa40, dumping 0x55c0 bytes\n"
+            "00:09:16.207733 Loaded Modules:\n"
+            "00:09:16.208100 00000000..00001000  11111111  <DIR>\\ntdll.dll\n"
+            "00:09:16.208177 00002000..00003000* 22222222  <DIR>\\amdvlk64.dll\n"
+            "00:09:16.208262 Potential code addresses on the stack:\n"
+            "00:09:16.208274 00004000 libGLESv2.DLL\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(inspect_vbox_crash_log(2, install_dir=root).fault_module, "amdvlk64.dll")
+
+        log.write_text(
+            "FatalError in legacy.dll\nLoaded Modules:\n"
+            "00000000..00001000  11111111 <DIR>\\ntdll.dll\n"
+            "Stack return addresses\n00004000 libGLESv2.DLL\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(inspect_vbox_crash_log(2, install_dir=root).fault_module, "legacy.dll")
+
+        log.write_text(
+            "00:09:16.206155 rtR3WinUnhandledXcptFilter: ExceptionCode=0xc0000005\n"
+            "00:09:16.207733 Loaded Modules:\n"
+            "00:09:16.208100 00000000..00001000  11111111 <DIR>\\ntdll.dll\n"
+            "00:09:16.208262 Potential code addresses on the stack:\n"
+            "00:09:16.208274 00004000 libGLESv2.DLL\n",
+            encoding="utf-8",
+        )
+        self.assertIsNone(inspect_vbox_crash_log(2, install_dir=root).fault_module)
+
+    def test_stale_rotated_log_and_older_runtime_directory_are_not_fallbacks(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        headless_log = root / "headless/leidian2/Logs/VBox.log"
+        stale_rotated = root / "headless/leidian2/Logs/VBox.log.2"
+        old_runtime = root / "vms/leidian2/Logs/VBox.log.2"
+        headless_log.parent.mkdir(parents=True)
+        old_runtime.parent.mkdir(parents=True)
+        headless_log.write_text("normal shutdown", encoding="utf-8")
+        stale_rotated.write_text("FatalError in stale.dll", encoding="utf-8")
+        old_runtime.write_text("FatalError in old-runtime.dll", encoding="utf-8")
+        now = wall_time()
+        os.utime(headless_log, (now, now))
+        os.utime(stale_rotated, (now - 600, now - 600))
+        os.utime(old_runtime, (now - 1, now - 1))
+        self.assertIsNone(inspect_vbox_crash_log(2, headless_root=root / "headless", install_dir=root))
+
+    def test_backend_node_hits_keeps_rotated_name_without_paths_or_stack(self):
+        hit, = _node_hits([{"node_id": 2, "crashed": True, "fault_module": "amdvlk64.dll",
+                            "exception_code": "0xc0000005", "xcpt_pc": "0x1234",
+                            "queue_serial_index": "7", "log_name": "VBox.log.2", "log_path": "private",
+                            "summary_line": "private stack"}], [2])
+        self.assertEqual(hit["log_name"], "VBox.log.2")
+        self.assertNotIn("log_path", hit)
+        self.assertNotIn("summary_line", hit)
+        self.assertNotIn("private", str(hit))
 
     def test_only_fresh_logs_from_the_latest_runtime_directory_can_match(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

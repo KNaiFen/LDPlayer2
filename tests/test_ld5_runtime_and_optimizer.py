@@ -22,7 +22,7 @@ from ldplayer2_core.cpu_affinity import LDPlayerProcessRecord
 from ldplayer2_core.diagnostics import Redactor
 from ldplayer2_core.ld5_runtime import LD5Runtime
 from ldplayer2_core.ld5_headless import save_state
-from ldplayer2_core.ops_kit import FLEET
+from ldplayer2_core.ops_kit import FLEET, HeadlessIdentityError
 from ldplayer2_core.ops_executor import OpsExecutor
 from ldplayer2_core.remote_commands import RemoteCommandAPI, RemoteCoreRegistry
 from ldplayer2_core.safe_command_api import LDPlayerCommandAPI
@@ -149,6 +149,18 @@ class LD5RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.runtime._prepare_launch(self.kit, mode, probe=probe))
         self.runtime.wait_idle_service.assert_awaited_once_with(self.kit, stock=False, timeout=8)
         self.runtime._start.assert_awaited_once_with(self.kit, mode)
+
+    async def test_prepare_launch_rejects_failed_headless_identity_before_stock_fallback(self):
+        mode = PerformanceModeConfig(enabled=True)
+        probe = {"headless_identity_failed": True,
+                 "features": {"runtime_vulkan": {"available": False, "reason": "identity unresolved"}},
+                 "active_service": None, "running_instances": []}
+        self.runtime.processes = AsyncMock(return_value=[])
+        self.runtime._start = AsyncMock()
+        with self.assertRaisesRegex(HeadlessIdentityError, "identity unresolved"):
+            await self.runtime._prepare_launch(self.kit, mode, probe=probe)
+        self.runtime.processes.assert_not_awaited()
+        self.runtime._start.assert_not_awaited()
 
     async def test_warm_verified_vulkan_fast_path_reuses_probe_status_and_invalidates_safely(self):
         mode = PerformanceModeConfig(enabled=True, hidden_active_fps=12, hidden_idle_fps=6)

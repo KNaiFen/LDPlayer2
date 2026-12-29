@@ -266,6 +266,97 @@ class TaskCenterInspectionTests(unittest.IsolatedAsyncioTestCase):
         await self._evaluate_blind(sample)
         self.assertEqual(center._execute_or_fuse_auto_reboot.await_args.kwargs["reason"], "inspection_blind_recovery")
 
+    async def test_maintenance_waiting_blind_nodes_yield_without_reboot_budget_or_lock(self):
+        sample = await self._prepare_blind_trial(10)
+        center, node = self.center, self.node
+        settle = AsyncMock()
+        center._settle_scheduled_quit = settle
+        center._emit_node_operational_event = Mock()
+        other = center.nodes["default:2"]
+        limit = center.runtime.max_auto_reboots_per_run
+
+        for scenario in ("queued_intercept", "host_drain", "all_peers_blind", "other_lock", "already_attempted",
+                         "budget_exhausted"):
+            with self.subTest(scenario=scenario):
+                center.admission.set_intercept(node.key, False)
+                if center.admission.host_is_draining("default"):
+                    center.admission.release_host_exclusive("default")
+                center._blind_recovery_locks.clear()
+                for peer in center.nodes.values():
+                    peer.blind_recovery_attempted = False
+                    peer.inspection_failures = 0
+                    peer.last_valid_inspection_at = datetime.now()
+                node.inspection_failures, node.blind_empty_streak = 3, 4
+                node.blind_empty_since = datetime.now() - timedelta(minutes=10)
+                node.last_inspection_attempt_at = datetime.now()
+                node.core_auto_reboot_run_identity = None
+                node.core_auto_reboot_count = 0
+                node.core_auto_reboot_fused = False
+                center.admission.set_intercept(node.key, ready=False)
+                if scenario == "host_drain":
+                    center.admission.set_intercept(node.key, False)
+                    center.admission.register_host_exclusive("default")
+                elif scenario == "all_peers_blind":
+                    for peer in center.nodes.values():
+                        peer.inspection_failures, peer.blind_empty_streak = 3, 4
+                        peer.blind_empty_since = datetime.now() - timedelta(minutes=10)
+                        peer.last_valid_inspection_at = datetime.now() - timedelta(hours=1)
+                elif scenario == "other_lock":
+                    other.blind_recovery_attempted = True
+                    center._blind_recovery_locks["default"] = (other, other.last_reboot_time)
+                elif scenario == "already_attempted":
+                    node.blind_recovery_attempted = True
+                elif scenario == "budget_exhausted":
+                    node.core_auto_reboot_run_identity = (node.initial_death_time or node.death_time).isoformat()
+                    node.core_auto_reboot_count = limit
+
+                self.assertTrue(center._maintenance_awaiting_node_exit(node))
+                self.assertTrue(center._blind_local_evidence_ready(node, datetime.now()))
+                await self._evaluate_blind(sample)
+
+                self.assertEqual(settle.await_count, 1)
+                self.assertEqual(settle.await_args.args[3], "maintenance_yield")
+                self.assertFalse(any(call[0] == "reboot" for call in self.commands.calls))
+                self.assertEqual(node.core_auto_reboot_count, limit if scenario == "budget_exhausted" else 0)
+                self.assertFalse(node.core_auto_reboot_fused)
+                if scenario == "other_lock":
+                    self.assertIs(center._blind_recovery_locks["default"][0], other)
+                else:
+                    self.assertNotIn("default", center._blind_recovery_locks)
+                self.assertFalse(any(call.kwargs.get("action") == "auto_reboot_limit_reached"
+                                     for call in center._emit_node_operational_event.call_args_list))
+                settle.reset_mock()
+                center._emit_node_operational_event.reset_mock()
+
+        center.admission.set_intercept(node.key, ready=False)
+        await self._evaluate_blind(sample, {"default:3"})
+        settle.assert_not_awaited()
+        with patch.object(center.admission, "unavailable_cores", return_value=["default"]):
+            self.assertFalse(center._blind_local_evidence_ready(node, datetime.now()))
+            await self._evaluate_blind(sample)
+        settle.assert_not_awaited()
+
+    async def test_blind_maintenance_yield_cancels_if_waiting_state_disappears_before_lock(self):
+        sample = await self._prepare_blind_trial(10)
+        center, node = self.center, self.node
+        center.admission.set_intercept(node.key, ready=False)
+        center._settle_scheduled_quit = AsyncMock()
+        lock = center._node_decision_locks.setdefault(node.key, asyncio.Lock())
+        await lock.acquire()
+        task = asyncio.create_task(center._execute_or_fuse_auto_reboot(
+            node, center.actors[node.key].state_version, source="detection", reason="inspection_blind_recovery",
+            blind_running=sample["default"], blind_yield_only=True,
+        ))
+        await asyncio.sleep(0)
+        self.assertFalse(task.done())
+        center.admission.set_intercept(node.key, False)
+        lock.release()
+        self.assertFalse(await task)
+        center._settle_scheduled_quit.assert_not_awaited()
+        self.assertFalse(any(call[0] == "reboot" for call in self.commands.calls))
+        self.assertFalse(node.blind_recovery_attempted)
+        self.assertNotIn("default", center._blind_recovery_locks)
+
     async def test_blind_trial_does_not_bypass_budget_or_running_sample(self):
         sample = await self._prepare_blind_trial(10)
         node, center = self.node, self.center

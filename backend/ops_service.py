@@ -197,11 +197,14 @@ class OpsRequest(BaseModel):
                     raise ValueError(f"第 {idx + 1} 项节点规格无效")
                 if "password" in item or (isinstance(item.get("account"), dict) and item["account"].get("password")):
                     raise ValueError("克隆任务参数禁止携带明文账号密码")
-                if item.keys() - {"name", "plan_id", "automation_enabled", "script_ui", "profile_index"}:
+                if item.keys() - {"name", "node_name", "plan_id", "automation_enabled", "script_ui", "profile_index"}:
                     raise ValueError(f"第 {idx + 1} 项包含不支持的字段")
                 name = item.get("name")
                 if name is not None and (not isinstance(name, str) or len(name.strip()) > 60):
                     raise ValueError(f"第 {idx + 1} 项节点名称无效")
+                node_name = item.get("node_name")
+                if node_name is not None and (not isinstance(node_name, str) or len(node_name.strip()) > 60):
+                    raise ValueError(f"第 {idx + 1} 项 LDP 节点名称无效")
                 plan_id = item.get("plan_id")
                 if plan_id is not None and (not isinstance(plan_id, str) or len(plan_id) > 128):
                     raise ValueError(f"第 {idx + 1} 项 plan_id 无效")

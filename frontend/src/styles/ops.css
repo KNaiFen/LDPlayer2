@@ -9267,6 +9267,129 @@
   gap: 10px 14px;
 }
 
+.ops-vm-batch-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ops-vm-batch-templates-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+  gap: 10px 14px;
+}
+
+.ops-vm-batch-count-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ops-vm-batch-count-row > input[type="number"] {
+  width: 72px;
+  flex: 0 0 72px;
+}
+
+.ops-vm-batch-template-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.ops-vm-batch-template-row > input[type="text"] {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.ops-vm-batch-presets {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.ops-vm-batch-chip {
+  min-width: 30px;
+  height: 28px;
+  padding: 0 7px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-xs);
+  background: var(--bg-secondary);
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+}
+
+.ops-vm-batch-chip:hover:not(:disabled) {
+  border-color: var(--foreground);
+  color: var(--foreground);
+}
+
+.ops-vm-batch-chip.is-active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.ops-vm-batch-auto-cell .switch-row {
+  min-height: 30px;
+  align-items: center;
+}
+
+.ops-vm-batch-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-xs);
+  background: var(--bg-secondary);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.ops-vm-batch-preview-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+}
+
+.ops-vm-batch-preview-count {
+  color: var(--foreground);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.ops-vm-batch-preview-hint {
+  color: var(--faint);
+  font-size: 11px;
+}
+
+.ops-vm-batch-preview-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ops-vm-batch-preview-tag {
+  flex: 0 0 auto;
+  color: var(--foreground);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.ops-vm-batch-preview-names {
+  color: var(--muted);
+  min-width: 0;
+  word-break: break-word;
+}
+
 .ops-vm-bundle-box {
   display: flex;
   flex-direction: column;

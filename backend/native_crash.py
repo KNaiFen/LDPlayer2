@@ -131,7 +131,7 @@ def _node_hits(items: list, sampled: list[int]) -> list[dict]:
             value = item.get(field)
             hit[field] = value if isinstance(value, str) and re.fullmatch(pattern, value, re.I) else None
         name, mtime = item.get("log_name"), item.get("log_mtime_ns")
-        hit["log_name"] = name if name in ("VBox.log", "VBox.log.1") else None
+        hit["log_name"] = name if name in ("VBox.log", "VBox.log.1", "VBox.log.2") else None
         hit["log_mtime_ns"] = mtime if type(mtime) is int else None
         hits[node] = hit
     return list(hits.values())

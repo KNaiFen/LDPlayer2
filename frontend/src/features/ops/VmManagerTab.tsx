@@ -7,6 +7,7 @@ import {
   EyeOff,
   FileJson,
   KeyRound,
+  Layers,
   RefreshCw,
   Search,
   SlidersHorizontal,
@@ -53,12 +54,19 @@ import {
   type VmManagerFilter,
 } from "./logic";
 import {
+  DEFAULT_VM_CLONE_NAME_TEMPLATE,
+  VM_CLONE_BATCH_MAX,
+  buildBatchVmCloneEntries,
+  buildQuickBatchVmClonePayload,
   buildVmCloneBatchPayload,
   countModifiedControls,
   createScriptProfile,
+  hasBatchVmCloneIdPlaceholder,
+  hasBatchVmCloneNumberPlaceholder,
   loadLocalScriptPresets,
   normalizeValuesForSchema,
   parseImportedProfileBundle,
+  predictNextVmCloneIds,
   resolveCloneSourceNodeId,
   resolveEffectiveVmCloneAutoRelogin,
   type ScriptConfigPreset,
@@ -109,9 +117,22 @@ export type VmManagerCloneHandoff = {
   nonce: number;
 };
 
+type VmCloneMode = "single" | "batch" | "bundle";
+
+const BATCH_COUNT_PRESETS = [3, 5, 10, 20] as const;
+
+function formatBatchPreviewSeries(names: readonly string[], hasDynamicToken: boolean): string {
+  if (names.length === 0) return "";
+  if (names.length > 1 && !hasDynamicToken) {
+    return `全部命名为「${names[0]}」（未含 {id}/{number}，不会自动编号）`;
+  }
+  if (names.length <= 5) return names.join("、");
+  return `${names.slice(0, 3).join("、")} … ${names[names.length - 1]}`;
+}
+
 function suggestNextVmName(items: ReadonlyArray<VmConfigGuardItem>): string {
-  const maxId = items.reduce((max, item) => Math.max(max, item.node_id), 0);
-  return `节点 ${maxId + 1}`;
+  const nextId = predictNextVmCloneIds(items.map((item) => item.node_id), 1)[0] ?? 1;
+  return `节点 ${nextId}`;
 }
 
 export function VmManagerTab({
@@ -144,6 +165,7 @@ export function VmManagerTab({
   const [editItems, setEditItems] = useState<ConfigGuardEditModalItem[] | null>(null);
   const [cloneModalState, setCloneModalState] = useState<{
     preferredSourceNodeId: number | null;
+    initialMode?: VmCloneMode;
     fromHandoff?: boolean;
     initialProfiles?: ScriptProfileEntry[] | null;
     initialSchema?: ScriptUiSchema | null;
@@ -429,10 +451,19 @@ export function VmManagerTab({
             className="primary-button ops-compact-btn"
             type="button"
             disabled={!canOperate || cloneableItems.length === 0}
-            onClick={() => setCloneModalState({ preferredSourceNodeId: defaultSourceNodeId })}
+            onClick={() => setCloneModalState({ preferredSourceNodeId: defaultSourceNodeId, initialMode: "single" })}
           >
             <Copy size={13} aria-hidden="true" />
             <span>复制虚拟机</span>
+          </button>
+          <button
+            className="secondary-button ops-compact-btn"
+            type="button"
+            disabled={!canOperate || cloneableItems.length === 0}
+            onClick={() => setCloneModalState({ preferredSourceNodeId: defaultSourceNodeId, initialMode: "batch" })}
+          >
+            <Layers size={13} aria-hidden="true" />
+            <span>批量复制</span>
           </button>
           <button
             className={`secondary-button ops-compact-btn ${loading ? "is-refreshing" : ""}`.trim()}
@@ -817,6 +848,7 @@ export function VmManagerTab({
           scanError={error}
           onRetryScan={() => void loadInspect(selectedCoreId)}
           preferredSourceNodeId={cloneModalState.preferredSourceNodeId}
+          initialMode={cloneModalState.initialMode}
           initialProfiles={cloneModalState.initialProfiles ?? null}
           initialSchema={cloneModalState.initialSchema ?? null}
           plans={plans}
@@ -928,6 +960,7 @@ function VmCloneModal({
   scanError,
   onRetryScan,
   preferredSourceNodeId,
+  initialMode,
   initialProfiles,
   initialSchema,
   plans,
@@ -944,6 +977,7 @@ function VmCloneModal({
   scanError: string;
   onRetryScan: () => void;
   preferredSourceNodeId: number | null;
+  initialMode?: VmCloneMode;
   initialProfiles: ScriptProfileEntry[] | null;
   initialSchema: ScriptUiSchema | null;
   plans: SchedulePlanConfig[];
@@ -962,9 +996,11 @@ function VmCloneModal({
   const [sourceNodeId, setSourceNodeId] = useState<number | null>(() => (
     canUseSource ? resolveCloneSourceNodeId(items, preferredSourceNodeId) : null
   ));
-  const [mode, setMode] = useState<"single" | "bundle">(
-    initialProfiles && initialProfiles.length > 0 ? "bundle" : "single",
-  );
+  const [mode, setMode] = useState<VmCloneMode>(() => (
+    initialProfiles && initialProfiles.length > 0
+      ? "bundle"
+      : initialMode ?? "single"
+  ));
 
   // Sync sourceNodeId whenever target Core scan completes or cloneable list changes.
   useEffect(() => {
@@ -977,11 +1013,21 @@ function VmCloneModal({
 
   // Single-copy state
   const [singleName, setSingleName] = useState<string>(() => suggestNextVmName(items));
+  const [singleNodeName, setSingleNodeName] = useState<string>("");
   const [singlePlanId, setSinglePlanId] = useState<string>("");
   const [singlePresetName, setSinglePresetName] = useState<string>("");
   const [singleAccount, setSingleAccount] = useState<string>("");
   const [singlePassword, setSinglePassword] = useState<string>("");
   const [showSinglePassword, setShowSinglePassword] = useState(false);
+
+  // Batch-copy state
+  const [batchCountText, setBatchCountText] = useState<string>("5");
+  const [batchVmTemplate, setBatchVmTemplate] = useState<string>(DEFAULT_VM_CLONE_NAME_TEMPLATE);
+  const [batchNodeTemplate, setBatchNodeTemplate] = useState<string>("");
+  const [batchNumberStartText, setBatchNumberStartText] = useState<string>("1");
+  const [batchPlanId, setBatchPlanId] = useState<string>("");
+  const [batchPresetName, setBatchPresetName] = useState<string>("");
+  const [batchAutomationEnabled, setBatchAutomationEnabled] = useState<boolean>(false);
 
   // Imported / handoff bundle rows
   const [bundleRows, setBundleRows] = useState<VmCloneDraftRow[]>(() => (
@@ -1034,6 +1080,8 @@ function VmCloneModal({
   const [submitError, setSubmitError] = useState("");
 
   const importInputRef = useRef<HTMLInputElement | null>(null);
+  const batchVmTemplateInputRef = useRef<HTMLInputElement | null>(null);
+  const batchNodeTemplateInputRef = useRef<HTMLInputElement | null>(null);
   const mountedRef = useRef(true);
   const submitLockRef = useRef(false);
   const activeSessionRef = useRef<string | null>(null);
@@ -1233,17 +1281,86 @@ function VmCloneModal({
 
   const hasAnyScriptConfig = useMemo(() => {
     if (mode === "single") return Boolean(singlePresetName);
+    if (mode === "batch") return Boolean(batchPresetName);
     return bundleRows.some((row) => Boolean(row.script_ui));
-  }, [bundleRows, mode, singlePresetName]);
+  }, [batchPresetName, bundleRows, mode, singlePresetName]);
 
-  const effectiveVaultTemplateId = vaultTemplateId || (autoLoginEnabled ? autoLoginTemplateId : "");
+  const parsedBatchCount = /^\d+$/.test(batchCountText.trim()) ? Number(batchCountText.trim()) : Number.NaN;
+  const parsedBatchNumberStart = /^\d+$/.test(batchNumberStartText.trim()) ? Number(batchNumberStartText.trim()) : Number.NaN;
+  const batchVmHasId = hasBatchVmCloneIdPlaceholder(batchVmTemplate);
+  const batchVmHasNumber = hasBatchVmCloneNumberPlaceholder(batchVmTemplate);
+  const batchNodeHasId = autoRegisterNodes && hasBatchVmCloneIdPlaceholder(batchNodeTemplate);
+  const batchNodeHasNumber = autoRegisterNodes && hasBatchVmCloneNumberPlaceholder(batchNodeTemplate);
+  const batchNeedsNumberStart = batchVmHasNumber || batchNodeHasNumber;
+  const batchUsesIdPlaceholder = batchVmHasId || batchNodeHasId;
+  const isBatchInputValid = Boolean(
+    batchVmTemplate.trim()
+    && Number.isInteger(parsedBatchCount)
+    && parsedBatchCount >= 1
+    && parsedBatchCount <= VM_CLONE_BATCH_MAX
+    && (!batchNeedsNumberStart || (Number.isInteger(parsedBatchNumberStart) && parsedBatchNumberStart >= 0 && parsedBatchNumberStart <= 9999)),
+  );
+  const canProceedNext = !modalBusy
+    && canUseSource
+    && sourceNodeId !== null
+    && (
+      mode === "single"
+        ? Boolean(singleName.trim())
+        : mode === "batch"
+          ? isBatchInputValid
+          : bundleRows.length > 0
+    );
+  const predictedBatchIds = useMemo(
+    () => predictNextVmCloneIds(
+      items.map((item) => item.node_id),
+      Number.isInteger(parsedBatchCount) ? parsedBatchCount : 1,
+    ),
+    [items, parsedBatchCount],
+  );
+  const batchPreviewEntries = useMemo(
+    () => (batchVmTemplate.trim()
+      ? buildBatchVmCloneEntries({
+          vmNameTemplate: batchVmTemplate,
+          nodeNameTemplate: batchNodeTemplate,
+          predictedIds: predictedBatchIds,
+          numberStart: Number.isInteger(parsedBatchNumberStart) ? parsedBatchNumberStart : 1,
+          count: Number.isInteger(parsedBatchCount) ? parsedBatchCount : 1,
+          includeNodeName: autoRegisterNodes,
+        })
+      : []),
+    [autoRegisterNodes, batchNodeTemplate, batchVmTemplate, parsedBatchCount, parsedBatchNumberStart, predictedBatchIds],
+  );
+
+  function handleInsertBatchToken(target: "vm" | "node", token: string) {
+    if (modalBusy) return;
+    if (target === "node" && !autoRegisterNodes) return;
+    const input = target === "vm" ? batchVmTemplateInputRef.current : batchNodeTemplateInputRef.current;
+    const current = target === "vm" ? batchVmTemplate : batchNodeTemplate;
+    const setter = target === "vm" ? setBatchVmTemplate : setBatchNodeTemplate;
+    const start = input?.selectionStart ?? current.length;
+    const end = input?.selectionEnd ?? current.length;
+    const nextValue = `${current.slice(0, start)}${token}${current.slice(end)}`.slice(0, 60);
+    setter(nextValue);
+    const nextCaret = Math.min(start + token.length, nextValue.length);
+    requestAnimationFrame(() => {
+      const el = target === "vm" ? batchVmTemplateInputRef.current : batchNodeTemplateInputRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(nextCaret, nextCaret);
+    });
+  }
+  const allowCredentials = mode !== "batch";
+  const effectiveSaveToVault = allowCredentials && saveToVaultEnabled;
+  const effectiveAutoLogin = allowCredentials && autoLoginEnabled;
+
+  const effectiveVaultTemplateId = vaultTemplateId || (effectiveAutoLogin ? autoLoginTemplateId : "");
   const effectiveVaultTemplate = useMemo(
     () => loginTemplates.find((tpl) => tpl.id === effectiveVaultTemplateId) ?? null,
     [effectiveVaultTemplateId, loginTemplates],
   );
-  const canVaultAutoRelogin = saveToVaultEnabled && isTemplateUnattendedReady(effectiveVaultTemplate);
+  const canVaultAutoRelogin = effectiveSaveToVault && isTemplateUnattendedReady(effectiveVaultTemplate);
   const effectiveAutoReloginEnabled = resolveEffectiveVmCloneAutoRelogin({
-    saveToVaultEnabled,
+    saveToVaultEnabled: effectiveSaveToVault,
     canVaultAutoRelogin,
     vaultAutoReloginEnabled,
   });
@@ -1301,6 +1418,8 @@ function VmCloneModal({
           setFeedback({ tone: "warning", text: "请输入新虚拟机名称" });
           return;
         }
+        const willRegister = autoRegisterNodes || effectiveAutoLogin;
+        const cleanedNodeName = willRegister ? singleNodeName.trim().slice(0, 60) : "";
         const preset = singlePresetName ? presets.find((p) => p.name === singlePresetName) ?? null : null;
         const payload: OpsRequest = resolvedSchema && shouldPush && preset
           ? buildVmCloneBatchPayload({
@@ -1315,9 +1434,10 @@ function VmCloneModal({
                   script_ui: preset.values,
                 }),
               ],
+              nodeNames: [cleanedNodeName || null],
               schema: resolvedSchema,
               autoEnrollConfigGuard: autoEnrollGuard,
-              autoRegisterNodes,
+              autoRegisterNodes: willRegister,
               autoPushScriptConfig: true,
               pushConcurrency,
             })
@@ -1329,12 +1449,13 @@ function VmCloneModal({
                 nodes: [
                   {
                     name: cleanedName.slice(0, 60),
+                    ...(cleanedNodeName ? { node_name: cleanedNodeName } : {}),
                     plan_id: singlePlanId || null,
                     automation_enabled: false,
                   },
                 ],
                 auto_enroll_config_guard: autoEnrollGuard,
-                auto_register_nodes: autoRegisterNodes,
+                auto_register_nodes: willRegister,
                 auto_push_script_config: false,
               },
             };
@@ -1374,6 +1495,7 @@ function VmCloneModal({
           `目标核心：${coreId}`,
           `源虚拟机：#${activeSourceNodeId}`,
           `新虚拟机：${cleanedName}`,
+          ...(cleanedNodeName ? [`LDP 节点：${cleanedNodeName}`] : []),
           shouldPush && preset ? `克隆后自动写入预设「${preset.name}」` : "仅复制虚拟机（保持源机脚本存档原样）",
         ];
         if (saveToVaultEnabled && autoLoginEnabled && ephemeralSessionId) {
@@ -1395,6 +1517,82 @@ function VmCloneModal({
           payload,
           ephemeralSessionId,
           hadCredentials: needCredentials,
+        });
+        setStep("preview");
+        return;
+      }
+
+      if (mode === "batch") {
+        const cleanedVmTemplate = batchVmTemplate.trim();
+        const cleanedNodeTemplate = autoRegisterNodes ? batchNodeTemplate.trim() : "";
+        if (!cleanedVmTemplate) {
+          setFeedback({ tone: "warning", text: "请输入虚拟机名称模板（可用 {id} 与 {number} 占位符）" });
+          return;
+        }
+        if (!Number.isInteger(parsedBatchCount) || parsedBatchCount < 1 || parsedBatchCount > VM_CLONE_BATCH_MAX) {
+          setFeedback({ tone: "warning", text: `复制数量须为 1–${VM_CLONE_BATCH_MAX} 的整数` });
+          return;
+        }
+        const safeNumberStart = Number.isInteger(parsedBatchNumberStart) ? parsedBatchNumberStart : 1;
+        if (batchNeedsNumberStart && (!Number.isInteger(parsedBatchNumberStart) || parsedBatchNumberStart < 0 || parsedBatchNumberStart > 9999)) {
+          setFeedback({ tone: "warning", text: "编号起点须为 0–9999 的整数" });
+          return;
+        }
+        const preset = batchPresetName ? presets.find((p) => p.name === batchPresetName) ?? null : null;
+        if (shouldPush && preset && !resolvedSchema) {
+          setFeedback({ tone: "error", text: "脚本 Schema 未就绪，无法附带写入脚本配置" });
+          return;
+        }
+        const entries = buildBatchVmCloneEntries({
+          vmNameTemplate: cleanedVmTemplate,
+          nodeNameTemplate: cleanedNodeTemplate,
+          predictedIds: predictedBatchIds,
+          numberStart: safeNumberStart,
+          count: parsedBatchCount,
+          includeNodeName: autoRegisterNodes,
+        });
+        const payload: OpsRequest = buildQuickBatchVmClonePayload({
+          coreId,
+          templateNodeId: activeSourceNodeId,
+          vmNameTemplate: cleanedVmTemplate,
+          nodeNameTemplate: cleanedNodeTemplate,
+          numberStart: safeNumberStart,
+          count: parsedBatchCount,
+          planId: batchPlanId,
+          automationEnabled: batchAutomationEnabled,
+          autoEnrollConfigGuard: autoEnrollGuard,
+          autoRegisterNodes,
+          autoPushScriptConfig: Boolean(shouldPush && preset),
+          presetValues: preset?.values ?? null,
+          schema: resolvedSchema,
+          pushConcurrency,
+        });
+        const vmPreviews = entries.map((e) => e.vmPreviewName);
+        const vmRangeLabel = vmPreviews.length <= 1
+          ? vmPreviews[0]
+          : vmPreviews[0] === vmPreviews[vmPreviews.length - 1]
+            ? `${vmPreviews[0]}（共 ${vmPreviews.length} 台同名）`
+            : `${vmPreviews[0]} ~ ${vmPreviews[vmPreviews.length - 1]}（共 ${vmPreviews.length} 台）`;
+        const nodePreviews = entries.map((e) => e.nodePreviewName);
+        const nodeRangeLabel = nodePreviews.length <= 1
+          ? nodePreviews[0]
+          : nodePreviews[0] === nodePreviews[nodePreviews.length - 1]
+            ? `${nodePreviews[0]}（同名）`
+            : `${nodePreviews[0]} ~ ${nodePreviews[nodePreviews.length - 1]}`;
+        const descParts = [
+          `目标核心：${coreId}`,
+          `源虚拟机：#${activeSourceNodeId}`,
+          `虚拟机名称：${vmRangeLabel}`,
+          ...(autoRegisterNodes && cleanedNodeTemplate ? [`LDP 节点名称：${nodeRangeLabel}`] : []),
+          `自动调度：${batchAutomationEnabled ? "开启" : "关闭"}`,
+          shouldPush && preset ? `克隆后自动写入预设「${preset.name}」` : "仅复制虚拟机（保持源机脚本存档原样）",
+        ];
+        setPreviewState({
+          title: `从 #${activeSourceNodeId} 批量复制 ${entries.length} 台虚拟机`,
+          description: descParts.join(" · "),
+          payload,
+          ephemeralSessionId: null,
+          hadCredentials: false,
         });
         setStep("preview");
         return;
@@ -1686,12 +1884,22 @@ function VmCloneModal({
                   <button
                     type="button"
                     role="tab"
+                    aria-selected={mode === "batch"}
+                    disabled={modalBusy}
+                    className={mode === "batch" ? "is-active" : ""}
+                    onClick={() => setMode("batch")}
+                  >
+                    批量复制
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
                     aria-selected={mode === "bundle"}
                     disabled={modalBusy}
                     className={mode === "bundle" ? "is-active" : ""}
                     onClick={() => setMode("bundle")}
                   >
-                    导入脚本配置 / 预设（{bundleRows.length}）
+                    导入配置 / 预设（{bundleRows.length}）
                   </button>
                 </div>
               </div>
@@ -1700,16 +1908,29 @@ function VmCloneModal({
         {mode === "single" ? (
           <div className="ops-vm-single-grid">
             <label className="sc-field-row">
-              <span className="sc-field-label">新虚拟机名称</span>
+              <span className="sc-field-label">新虚拟机名称（支持 {"{id:03}"}）</span>
               <input
                 type="text"
                 maxLength={60}
                 disabled={modalBusy}
                 value={singleName}
-                placeholder="例如：大号 12"
+                placeholder="例如：082模板_官服 或 {id:03}模板_官服"
                 onChange={(event) => setSingleName(event.target.value)}
               />
             </label>
+            {(autoRegisterNodes || effectiveAutoLogin) && (
+              <label className="sc-field-row">
+                <span className="sc-field-label">LDP 节点名称（留空同虚拟机名）</span>
+                <input
+                  type="text"
+                  maxLength={60}
+                  disabled={modalBusy}
+                  value={singleNodeName}
+                  placeholder="例如：模板_官服"
+                  onChange={(event) => setSingleNodeName(event.target.value)}
+                />
+              </label>
+            )}
             <label className="sc-field-row">
               <span className="sc-field-label">运行计划（登记后生效，可选）</span>
               <select
@@ -1774,6 +1995,215 @@ function VmCloneModal({
                 </div>
               </label>
             )}
+          </div>
+        ) : mode === "batch" ? (
+          <div className="ops-vm-batch-box">
+            <div className="ops-vm-batch-templates-grid">
+              <div className="sc-field-row">
+                <span className="sc-field-label">虚拟机名称模板（支持 {"{id:03}"}、{"{number:02}"}）</span>
+                <div className="ops-vm-batch-template-row">
+                  <input
+                    ref={batchVmTemplateInputRef}
+                    type="text"
+                    aria-label="批量复制虚拟机名称模板"
+                    maxLength={60}
+                    disabled={modalBusy}
+                    value={batchVmTemplate}
+                    placeholder="例如：{id:03}对外_官服_{number:02}"
+                    onChange={(event) => setBatchVmTemplate(event.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="ops-vm-batch-chip mono"
+                    title="插入实际虚拟机号 {id}（可写 {id:03} 补零）"
+                    disabled={modalBusy}
+                    onClick={() => handleInsertBatchToken("vm", "{id}")}
+                  >
+                    +{"{id}"}
+                  </button>
+                  <button
+                    type="button"
+                    className="ops-vm-batch-chip mono"
+                    title="插入顺序编号 {number}（可写 {number:02} 补零）"
+                    disabled={modalBusy}
+                    onClick={() => handleInsertBatchToken("vm", "{number}")}
+                  >
+                    +{"{number}"}
+                  </button>
+                </div>
+              </div>
+              <div className="sc-field-row">
+                <span className="sc-field-label">
+                  LDP 节点名称模板（{autoRegisterNodes ? "留空同虚拟机名" : "勾选自动登记后生效"}）
+                </span>
+                <div className="ops-vm-batch-template-row">
+                  <input
+                    ref={batchNodeTemplateInputRef}
+                    type="text"
+                    aria-label="批量复制 LDP 节点名称模板"
+                    maxLength={60}
+                    disabled={modalBusy || !autoRegisterNodes}
+                    value={batchNodeTemplate}
+                    placeholder={autoRegisterNodes ? "留空同虚拟机名，如：对外_官服_{number:02}" : "勾选下方「自动登记到 LDP 节点列表」后可填写"}
+                    onChange={(event) => setBatchNodeTemplate(event.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="ops-vm-batch-chip mono"
+                    title="插入实际虚拟机号 {id}（可写 {id:03} 补零）"
+                    disabled={modalBusy || !autoRegisterNodes}
+                    onClick={() => handleInsertBatchToken("node", "{id}")}
+                  >
+                    +{"{id}"}
+                  </button>
+                  <button
+                    type="button"
+                    className="ops-vm-batch-chip mono"
+                    title="插入顺序编号 {number}（可写 {number:02} 补零）"
+                    disabled={modalBusy || !autoRegisterNodes}
+                    onClick={() => handleInsertBatchToken("node", "{number}")}
+                  >
+                    +{"{number}"}
+                  </button>
+                </div>
+              </div>
+            </div>
+            <div className="ops-vm-single-grid">
+              <div className="sc-field-row">
+                <span className="sc-field-label">复制数量（1–{VM_CLONE_BATCH_MAX} 台）</span>
+                <div className="ops-vm-batch-count-row">
+                  <input
+                    type="number"
+                    aria-label="批量复制数量"
+                    className="tabular-nums"
+                    min={1}
+                    max={VM_CLONE_BATCH_MAX}
+                    disabled={modalBusy}
+                    value={batchCountText}
+                    onChange={(event) => setBatchCountText(event.target.value)}
+                    onBlur={() => {
+                      const trimmed = batchCountText.trim();
+                      if (!/^\d+$/.test(trimmed)) return;
+                      const clamped = Math.max(1, Math.min(VM_CLONE_BATCH_MAX, Number(trimmed)));
+                      setBatchCountText(String(clamped));
+                    }}
+                  />
+                  <div className="ops-vm-batch-presets" role="group" aria-label="快捷数量">
+                    {BATCH_COUNT_PRESETS.map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        disabled={modalBusy}
+                        aria-pressed={parsedBatchCount === n}
+                        className={`ops-vm-batch-chip mono tabular-nums${parsedBatchCount === n ? " is-active" : ""}`}
+                        onClick={() => setBatchCountText(String(n))}
+                      >
+                        {n}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+              <label className="sc-field-row">
+                <span className="sc-field-label">编号起点（{"{number}"} 从此递增）</span>
+                <input
+                  type="number"
+                  aria-label="批量复制编号起点"
+                  className="tabular-nums"
+                  min={0}
+                  max={9999}
+                  disabled={modalBusy}
+                  value={batchNumberStartText}
+                  onChange={(event) => setBatchNumberStartText(event.target.value)}
+                  onBlur={() => {
+                    const trimmed = batchNumberStartText.trim();
+                    if (!/^\d+$/.test(trimmed)) return;
+                    const clamped = Math.max(0, Math.min(9999, Number(trimmed)));
+                    setBatchNumberStartText(String(clamped));
+                  }}
+                />
+              </label>
+              <label className="sc-field-row">
+                <span className="sc-field-label">运行计划（登记后生效，可选）</span>
+                <select
+                  aria-label="选择批量运行计划"
+                  disabled={modalBusy}
+                  value={batchPlanId}
+                  onChange={(event) => setBatchPlanId(event.target.value)}
+                >
+                  <option value="">不分配计划</option>
+                  {plans.map((plan) => (
+                    <option key={plan.id} value={plan.id}>{plan.name} ({plan.id})</option>
+                  ))}
+                </select>
+              </label>
+              <label className="sc-field-row">
+                <span className="sc-field-label">套用脚本配置预设（可选）</span>
+                <select
+                  aria-label="选择批量脚本配置预设"
+                  disabled={modalBusy}
+                  value={batchPresetName}
+                  onChange={(event) => setBatchPresetName(event.target.value)}
+                >
+                  <option value="">不写入（保留源虚拟机原样）</option>
+                  {presets.map((preset) => (
+                    <option key={preset.name} value={preset.name}>{preset.name}</option>
+                  ))}
+                </select>
+              </label>
+              <div className="sc-field-row ops-vm-batch-auto-cell">
+                <span className="sc-field-label">登记后调度状态</span>
+                <label className="switch-row">
+                  <input
+                    type="checkbox"
+                    checked={batchAutomationEnabled}
+                    disabled={modalBusy}
+                    onChange={(event) => setBatchAutomationEnabled(event.target.checked)}
+                  />
+                  <span>默认开启自动调度</span>
+                </label>
+              </div>
+            </div>
+            <div className="ops-vm-batch-preview mono tabular-nums">
+              {batchPreviewEntries.length === 0 ? (
+                <span className="ops-vm-batch-preview-names">
+                  请输入虚拟机名称模板（例如：{"{id:03}"}对外_官服_{"{number:02}"}）
+                </span>
+              ) : (
+                <>
+                  <div className="ops-vm-batch-preview-head">
+                    <span className="ops-vm-batch-preview-count">共 {batchPreviewEntries.length} 台</span>
+                    {batchUsesIdPlaceholder && (
+                      <span className="ops-vm-batch-preview-hint">
+                        {"{id}"} 按实际分配虚拟机号填入（预计从 #{predictedBatchIds[0]} 起）
+                      </span>
+                    )}
+                  </div>
+                  <div className="ops-vm-batch-preview-line">
+                    <span className="ops-vm-batch-preview-tag">虚拟机</span>
+                    <span className="ops-vm-batch-preview-names">
+                      {formatBatchPreviewSeries(
+                        batchPreviewEntries.map((entry) => entry.vmPreviewName),
+                        batchVmHasId || batchVmHasNumber,
+                      )}
+                    </span>
+                  </div>
+                  {autoRegisterNodes && (
+                    <div className="ops-vm-batch-preview-line">
+                      <span className="ops-vm-batch-preview-tag">LDP 节点</span>
+                      <span className="ops-vm-batch-preview-names">
+                        {batchNodeTemplate.trim()
+                          ? formatBatchPreviewSeries(
+                              batchPreviewEntries.map((entry) => entry.nodePreviewName),
+                              batchNodeHasId || batchNodeHasNumber,
+                            )
+                          : "同虚拟机名称"}
+                      </span>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
           </div>
         ) : (
           <div className="ops-vm-bundle-box">
@@ -1923,13 +2353,13 @@ function VmCloneModal({
             <label className="switch-row">
               <input
                 type="checkbox"
-                checked={autoRegisterNodes || autoLoginEnabled}
-                disabled={autoLoginEnabled || modalBusy}
+                checked={autoRegisterNodes || effectiveAutoLogin}
+                disabled={effectiveAutoLogin || modalBusy}
                 onChange={(event) => setAutoRegisterNodes(event.target.checked)}
               />
               <span>
                 自动登记到 LDP 节点列表
-                {autoLoginEnabled ? "（自动登号与直播接管必需）" : ""}
+                {effectiveAutoLogin ? "（自动登号与直播接管必需）" : ""}
               </span>
             </label>
             <label className="switch-row">
@@ -1941,40 +2371,44 @@ function VmCloneModal({
               />
               <span>克隆后自动排队写入各自脚本配置</span>
             </label>
-            <label className="switch-row">
-              <input
-                type="checkbox"
-                checked={saveToVaultEnabled}
-                disabled={modalBusy}
-                onChange={(event) => {
-                  const next = event.target.checked;
-                  setSaveToVaultEnabled(next);
-                  if (!next) setVaultAutoReloginEnabled(false);
-                }}
-              />
-              <span>
-                加密保存账号密码到新节点安全凭据库
-                {mode === "bundle" && bundleRows.length > 0 ? `（当前 ${bundleCompleteCredCount} 条含完整账密）` : ""}
-              </span>
-            </label>
-            <label className="switch-row">
-              <input
-                type="checkbox"
-                checked={autoLoginEnabled}
-                disabled={loginTemplates.length === 0 || modalBusy}
-                onChange={(event) => {
-                  const next = event.target.checked;
-                  setAutoLoginEnabled(next);
-                  if (next) setAutoRegisterNodes(true);
-                }}
-              />
-              <span>
-                克隆与配置完成后立即自动登号
-                {loginTemplates.length === 0 ? "（请先在「登号模板」创建模板）" : ""}
-              </span>
-            </label>
+            {allowCredentials && (
+              <>
+                <label className="switch-row">
+                  <input
+                    type="checkbox"
+                    checked={saveToVaultEnabled}
+                    disabled={modalBusy}
+                    onChange={(event) => {
+                      const next = event.target.checked;
+                      setSaveToVaultEnabled(next);
+                      if (!next) setVaultAutoReloginEnabled(false);
+                    }}
+                  />
+                  <span>
+                    加密保存账号密码到新节点安全凭据库
+                    {mode === "bundle" && bundleRows.length > 0 ? `（当前 ${bundleCompleteCredCount} 条含完整账密）` : ""}
+                  </span>
+                </label>
+                <label className="switch-row">
+                  <input
+                    type="checkbox"
+                    checked={autoLoginEnabled}
+                    disabled={loginTemplates.length === 0 || modalBusy}
+                    onChange={(event) => {
+                      const next = event.target.checked;
+                      setAutoLoginEnabled(next);
+                      if (next) setAutoRegisterNodes(true);
+                    }}
+                  />
+                  <span>
+                    克隆与配置完成后立即自动登号
+                    {loginTemplates.length === 0 ? "（请先在「登号模板」创建模板）" : ""}
+                  </span>
+                </label>
+              </>
+            )}
           </div>
-          {saveToVaultEnabled && (
+          {effectiveSaveToVault && (
             <div className="lt-clone-login-row">
               <label className="sc-field-row">
                 <span className="sc-field-label">凭据库绑定模板（可选）</span>
@@ -1986,12 +2420,12 @@ function VmCloneModal({
                     const nextId = event.target.value;
                     setVaultTemplateId(nextId);
                     const nextTpl = loginTemplates.find((tpl) => tpl.id === nextId) ?? null;
-                    if (!isTemplateUnattendedReady(nextTpl) && !(autoLoginEnabled && !nextId)) {
+                    if (!isTemplateUnattendedReady(nextTpl) && !(effectiveAutoLogin && !nextId)) {
                       setVaultAutoReloginEnabled(false);
                     }
                   }}
                 >
-                  <option value="">{autoLoginEnabled ? "跟随立即登号模板" : "暂不绑定模板"}</option>
+                  <option value="">{effectiveAutoLogin ? "跟随立即登号模板" : "暂不绑定模板"}</option>
                   {loginTemplates.map((tpl) => (
                     <option key={tpl.id} value={tpl.id}>
                       {tpl.name}{isTemplateUnattendedReady(tpl) ? "（已开检测）" : "（未开检测）"}
@@ -2013,7 +2447,7 @@ function VmCloneModal({
               </label>
             </div>
           )}
-          {autoLoginEnabled && loginTemplates.length > 0 && (
+          {effectiveAutoLogin && loginTemplates.length > 0 && (
             <div className="lt-clone-login-row">
               <label className="sc-field-row">
                 <span className="sc-field-label">立即登号动作模板</span>
@@ -2064,12 +2498,7 @@ function VmCloneModal({
         <button
           type="button"
           className="primary-button"
-          disabled={
-            modalBusy
-            || !canUseSource
-            || sourceNodeId === null
-            || (mode === "single" ? !singleName.trim() : bundleRows.length === 0)
-          }
+          disabled={!canProceedNext}
           onClick={() => void handleNextPreview()}
         >
           <Copy size={14} aria-hidden="true" />

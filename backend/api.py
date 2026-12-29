@@ -5337,11 +5337,14 @@ async def _register_cloned_nodes(core_id: str, created_nodes: list[dict[str, Any
             plan_id = entry.get("plan_id")
             if not isinstance(plan_id, str) or plan_id not in valid_plan_ids:
                 plan_id = None
+            registered_name = str(entry.get("node_name") or entry.get("name") or f"LDPlayer {node_id}").strip()[:60]
+            if not registered_name:
+                registered_name = f"LDPlayer {node_id}"
             nodes_list.append({
                 "core_id": core_id,
                 "node_id": node_id,
                 "id": node_id,
-                "name": str(entry.get("name") or f"LDPlayer {node_id}").strip()[:60],
+                "name": registered_name,
                 "plan_id": plan_id,
                 "automation_enabled": bool(entry.get("automation_enabled", False)),
                 "runtime_windows": None,

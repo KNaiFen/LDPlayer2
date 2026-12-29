@@ -170,6 +170,87 @@ class TaskCenterMassDropBackoffTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recovery.ramp_until, recovery.quiet_until + timedelta(seconds=180))
         self.assertIsNone(recovery.last_launch_at)
 
+    async def test_queued_intercepts_remain_in_mass_drop_detection_and_recovery(self):
+        center = await self._center(count=30, slots=30)
+        start = today_at_noon()
+        for node in center.nodes.values():
+            node.status = True
+            node.start_times = (start - timedelta(minutes=5)).timestamp()
+        center.commands.running = {("default", index) for index in range(26, 31)}
+        for index in range(1, 26):
+            center.admission.set_intercept(f"default:{index}", ready=False)
+        recorded = []
+        center.operational_event_recorder = lambda **event: recorded.append(event)
+
+        with patch("ldplayer2_core.task_center.datetime", frozen_datetime(start)):
+            samples = await center._running_indexes_by_core()
+            self.assertEqual(await center._detect_mass_drop_cores(samples, start),
+                             {f"default:{index}" for index in range(1, 26)})
+            self.assertEqual(await center._detect_mass_drop_cores(samples, start + timedelta(seconds=3)),
+                             {f"default:{index}" for index in range(1, 26)})
+
+        self.assertEqual([event["action"] for event in recorded], ["core_mass_drop_detected"])
+        self.assertEqual(recorded[0]["payload"]["suddenly_missing"], 25)
+        recovery = center._core_mass_drop_recovery["default"]
+        self.assertEqual(recovery.quiet_until, start + timedelta(seconds=25))
+        self.assertEqual(recovery.ramp_until, start + timedelta(seconds=205))
+        self.assertEqual([call[0] for call in center.commands.calls if call[0] == "launch"], [])
+
+        for index in range(1, 26):
+            center.nodes[f"default:{index}"].status = False
+            center.admission.set_intercept(f"default:{index}", False)
+        with patch("ldplayer2_core.task_center.datetime", frozen_datetime(start + timedelta(seconds=4))):
+            await center.launch(center.get_active_windows(start + timedelta(seconds=4)))
+            self.assertFalse(await center._detect_mass_drop_cores(await center._running_indexes_by_core(),
+                                                                  start + timedelta(seconds=4)))
+        self.assertFalse(any(call[0] == "launch" for call in center.commands.calls))
+        self.assertEqual(len(recorded), 1)
+
+    async def test_mass_drop_still_excludes_claimed_and_host_draining_targets(self):
+        for case in ("claimed", "host_draining"):
+            with self.subTest(case=case):
+                center = await self._center(count=10, slots=10)
+                for node in center.nodes.values():
+                    node.status = True
+                center.commands.running = {("default", index) for index in range(6, 11)}
+                if case == "claimed":
+                    center.admission.restore_node_online("default:1")
+                else:
+                    center.admission.register_host_exclusive("default")
+                recorded = []
+                center.operational_event_recorder = lambda **event: recorded.append(event)
+                samples = await center._running_indexes_by_core()
+                await center._detect_mass_drop_cores(samples, datetime.now())
+                self.assertFalse(recorded)
+
+    async def test_mass_drop_threshold_grace_and_sample_trust_controls_remain(self):
+        cases = ((4, 4, "threshold"), (20, 5, "ratio"), (10, 5, "grace"),
+                 (10, 5, "one_round"), (10, 5, "untrusted"))
+        for count, missing, case in cases:
+            with self.subTest(case=case):
+                center = await self._center(count=count, slots=count)
+                start = today_at_noon()
+                for node in center.nodes.values():
+                    node.status = True
+                    node.start_times = (start - timedelta(minutes=5)).timestamp()
+                missing_ids = set(range(1, missing + 1))
+                center.commands.running = {("default", index) for index in set(range(1, count + 1)) - missing_ids}
+                if case == "grace":
+                    for index in missing_ids:
+                        center.nodes[f"default:{index}"].start_times = start.timestamp()
+                samples = await center._running_indexes_by_core()
+                recorded = []
+                center.operational_event_recorder = lambda **event: recorded.append(event)
+                with patch("ldplayer2_core.task_center.datetime", frozen_datetime(start)):
+                    if case == "one_round":
+                        center.commands.running.add(("default", 1))
+                    if case == "untrusted":
+                        with patch.object(center.admission, "confirm_sampled_idle", return_value=False):
+                            await center._detect_mass_drop_cores(samples, start)
+                    else:
+                        await center._detect_mass_drop_cores(samples, start)
+                self.assertFalse(recorded)
+
     async def test_same_core_waits_but_other_core_can_launch_immediately(self):
         center = await self._center(slots=2, other_core=True)
         now = datetime.now()

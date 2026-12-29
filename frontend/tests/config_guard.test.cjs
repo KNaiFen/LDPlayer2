@@ -755,5 +755,11 @@ test("vm manager helpers support single-VM rename, safe remove guards, filtering
   const vmSrc = readFileSync(path.resolve(__dirname, "../src/features/ops/VmManagerTab.tsx"), "utf8");
   assert.match(vmSrc, /ConfigGuardEditModal/);
   assert.match(vmSrc, /buildVmCloneBatchPayload/);
+  assert.match(vmSrc, /buildQuickBatchVmClonePayload/);
+  assert.match(vmSrc, /批量复制/);
+  assert.match(vmSrc, /hasBatchVmCloneIdPlaceholder/);
+  assert.match(vmSrc, /hasBatchVmCloneNumberPlaceholder/);
+  assert.match(vmSrc, /LDP 节点名称模板/);
+  assert.match(vmSrc, /mode === "batch"\s*\?\s*isBatchInputValid/);
   assert.match(vmSrc, /buildVmRemovePayload/);
 });

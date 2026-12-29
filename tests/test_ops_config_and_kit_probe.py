@@ -12,7 +12,8 @@ from backend.ops_api import OpsRuntime
 from ldplayer2_core.config import (CoreOpsConfig, PerformanceModeConfig, cores_to_public_raw, cores_to_raw,
                                    parse_performance_mode, parse_cores)
 from ldplayer2_core.ld5_runtime import host_memory_snapshot
-from ldplayer2_core.ops_kit import ADBLOCK, FLEET, OpsKit, SCRIPTS, STOCK_FILES
+from ldplayer2_core.ops_kit import ADBLOCK, FLEET, HeadlessIdentityError, OpsKit, SCRIPTS, STOCK_FILES
+from ldplayer2_core.utils import CommandExecutionError
 from ldplayer2_core.remote_commands import RemoteCoreRegistry
 from run_core_agent import CoreAgent, core_agent_config_to_raw, parse_core_agent_config
 from scripts.import_ss2socks5_config import convert as import_proxy_config
@@ -209,6 +210,35 @@ class KitProbeTests(unittest.IsolatedAsyncioTestCase):
         Path(argv[argv.index("-ResultJsonPath") + 1]).write_text(json.dumps({
             "schema_version": 1, "tool": script, "action": action, "ok": True, "data": result}), encoding="utf-8")
         return "mixed host output"
+
+    async def test_status_retries_the_entire_transient_probe(self):
+        status = {"service_ownership": [], "ServicePids": [], "Instances": [],
+                  "com_baseline_matched": True, "stock_file_mismatches": [],
+                  "job_breakaway_verified": {"state": "not_required"}}
+        failed = {"ok": False, "error_code": "headless_pid_identity_transient",
+                  "error": "Cannot identify LD5 headless PID"}
+        succeeded = {"ok": True, "data": status}
+        self.kit._invoke_once = AsyncMock(side_effect=[failed, succeeded])
+        with patch("ldplayer2_core.ops_kit.shutil.which", return_value="pwsh"), \
+                patch("ldplayer2_core.ops_kit.asyncio.sleep", new=AsyncMock()) as sleep:
+            result = await self.kit.status(checked=True)
+        self.assertEqual(result["verified_runtime_mode"], "stock")
+        self.assertEqual(self.kit._invoke_once.await_count, 2)
+        self.assertEqual([call.args[2] for call in self.kit._invoke_once.await_args_list], ["Status", "Status"])
+        sleep.assert_awaited_once_with(self.kit.headless_identity_retry_seconds)
+
+    async def test_probe_marks_second_transient_status_failure_and_command_exception(self):
+        failed = {"ok": False, "error_code": "headless_pid_identity_transient",
+                  "error": "Cannot identify LD5 headless PID"}
+        for retry_result in (failed, CommandExecutionError("Status command failed")):
+            with self.subTest(retry_result=type(retry_result).__name__):
+                self.kit._invoke_once = AsyncMock(side_effect=[failed, retry_result])
+                with patch("ldplayer2_core.ops_kit.shutil.which", return_value="pwsh"), \
+                        patch("ldplayer2_core.ops_kit.asyncio.sleep", new=AsyncMock()):
+                    result = await self.kit.probe()
+                self.assertTrue(result["headless_identity_failed"])
+                self.assertFalse(result["features"]["runtime_vulkan"]["available"])
+                self.assertEqual(self.kit._invoke_once.await_count, 2)
 
     async def test_probe_uses_independent_status_and_isolates_capabilities(self):
         with patch("ldplayer2_core.ops_kit.shutil.which", side_effect=lambda name: name):

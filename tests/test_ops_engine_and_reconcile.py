@@ -366,6 +366,8 @@ class ReconcileTests(unittest.IsolatedAsyncioTestCase):
 
         item, = self.store.get(job["id"])["items"]
         self.assertEqual(item["wait_reason"], "awaiting_slot")
+        self.assertTrue(self.admission.is_intercepted(item["target_key"]))
+        self.assertFalse(self.admission.is_node_owned(item["target_key"]))
         self.assertIn(("a", "current-process"),
                       {call.args for call in self.ops.proxy.gateway_matches.call_args_list})
 

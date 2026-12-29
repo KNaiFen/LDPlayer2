@@ -29,6 +29,16 @@ _CRASH_EXCEPTION_RE = re.compile(r"ExceptionCode\s*[:=]?\s*((?:0x)?[0-9a-f]+)\b"
 _CRASH_PC_RE = re.compile(r"Xcpt PC\s*[:=]?\s*((?:0x)?[0-9a-f]+)\b", re.I)
 _CRASH_QUEUE_RE = re.compile(r"queue[\s_]*serial[\s_:]*index\s*[:=]?\s*(0x[0-9a-f]+|\d+)", re.I)
 _CRASH_MODULE_RE = re.compile(r"(?i)\b([A-Za-z0-9_.+-]+\.(?:dll|so))\b")
+_VBOX_LINE_PREFIX = r"(?:\d{2}:\d{2}:\d{2}\.\d{1,9}\s+)?"
+_CRASH_STARRED_MODULE_RE = re.compile(
+    rf"(?i)^\s*{_VBOX_LINE_PREFIX}[0-9a-f]+\.\.[0-9a-f]+\*.*?\b([A-Za-z0-9_.+-]+\.(?:dll|so))\b"
+)
+_CRASH_MODULE_ROW_RE = re.compile(rf"(?i)^\s*{_VBOX_LINE_PREFIX}[0-9a-f]+\.\.[0-9a-f]+\*?")
+_CRASH_LOADED_MODULES_RE = re.compile(rf"(?im)^\s*{_VBOX_LINE_PREFIX}Loaded Modules:\s*$")
+_CRASH_NEXT_SECTION_RE = re.compile(
+    rf"(?im)^\s*{_VBOX_LINE_PREFIX}(?:Xcpt PC|Stack\b|Potential code addresses)[^\n]*$"
+)
+_CRASH_HEADER_BOUNDARY_RE = re.compile(rf"(?im)^\s*{_VBOX_LINE_PREFIX}(?:Stack\b|Loaded Modules:)")
 
 
 @dataclass(frozen=True)
@@ -58,15 +68,15 @@ def inspect_vbox_crash_log(
     headless_root: Path | None = None,
     install_dir: Path | None = None,
     fresh_window_seconds: int = 300,
-    max_tail_bytes: int = 65536,
+    max_tail_bytes: int = 524288,
 ) -> VBoxCrashFingerprint | None:
     candidates: list[Path] = []
     if headless_root is not None:
         base = Path(headless_root) / f"leidian{node_id}" / "Logs"
-        candidates.extend((base / "VBox.log", base / "VBox.log.1"))
+        candidates.extend((base / "VBox.log", base / "VBox.log.1", base / "VBox.log.2"))
     if install_dir is not None:
         base = Path(install_dir) / "vms" / f"leidian{node_id}" / "Logs"
-        candidates.extend((base / "VBox.log", base / "VBox.log.1"))
+        candidates.extend((base / "VBox.log", base / "VBox.log.1", base / "VBox.log.2"))
     now = time()
     available: list[tuple[int, Path, int]] = []
     for path in candidates:
@@ -97,7 +107,29 @@ def inspect_vbox_crash_log(
         exception = _CRASH_EXCEPTION_RE.search(excerpt)
         pc = _CRASH_PC_RE.search(excerpt)
         queue = _CRASH_QUEUE_RE.search(tail)
-        module = _CRASH_MODULE_RE.search(excerpt, pc.end() if pc else 0) or _CRASH_MODULE_RE.search(excerpt)
+        module = None
+        if pc:
+            line_end = excerpt.find("\n", pc.end())
+            pc_line = excerpt[pc.end():line_end if line_end >= 0 else len(excerpt)]
+            module = _CRASH_MODULE_RE.search(pc_line)
+        if module is None:
+            loaded = _CRASH_LOADED_MODULES_RE.search(excerpt)
+            if loaded:
+                modules = excerpt[loaded.end():]
+                next_section = _CRASH_NEXT_SECTION_RE.search(modules)
+                module_rows = modules[:next_section.start()] if next_section else modules
+                for line in module_rows.splitlines():
+                    if not _CRASH_MODULE_ROW_RE.match(line):
+                        if line.strip():
+                            break
+                        continue
+                    module = _CRASH_STARRED_MODULE_RE.search(line)
+                    if module:
+                        break
+        if module is None:
+            boundary = _CRASH_HEADER_BOUNDARY_RE.search(excerpt)
+            header = excerpt[:boundary.start()] if boundary else excerpt[:4096]
+            module = _CRASH_MODULE_RE.search(header)
         summary = " ".join([marker.group(), *(m.group(1) for m in (exception, pc, module, queue) if m)])
         return VBoxCrashFingerprint(
             crashed=True,

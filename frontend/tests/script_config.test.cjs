@@ -507,3 +507,92 @@ test("searchable monster picker filters by Chinese, pinyin initials, aliases, an
   assert.equal(mod.formatReinforceSlotLabel(reinforceControls[2], 0), "一号援军");
   assert.equal(mod.formatReinforceSlotLabel(reinforceControls[3], 0), "一号援军");
 });
+
+test("buildBatchVmCloneEntries and buildQuickBatchVmClonePayload support {id}, {number}, and separate LDP node names", () => {
+  const mod = loadTsModule("features/ops/scriptConfigLogic.ts");
+  assert.equal(mod.DEFAULT_VM_CLONE_NAME_TEMPLATE, "{id:03}节点_{number:02}");
+  assert.equal(mod.hasBatchVmCloneIdPlaceholder("{id:03}对外_官服_{number:02}"), true);
+  assert.equal(mod.hasBatchVmCloneNumberPlaceholder("{id:03}对外_官服_{number:02}"), true);
+  assert.equal(mod.hasBatchVmCloneNumberPlaceholder("备机_{NUM:03}"), true);
+  assert.equal(mod.hasBatchVmCloneIdPlaceholder("对外_官服_{number:02}"), false);
+  assert.equal(mod.hasBatchVmCloneNumberPlaceholder("纯固定名"), false);
+
+  assert.deepEqual(mod.predictNextVmCloneIds([0, 1, 2, 4], 3), [3, 5, 6]);
+  assert.deepEqual(mod.predictNextVmCloneIds([0, 1, 2], 2), [3, 4]);
+
+  const entries = mod.buildBatchVmCloneEntries({
+    vmNameTemplate: "{id:03}对外_官服_{number:02}",
+    nodeNameTemplate: "对外_官服_{number:02}",
+    predictedIds: [82, 83, 84],
+    numberStart: 7,
+    count: 3,
+    includeNodeName: true,
+  });
+  assert.deepEqual(entries.map((e) => e.vmPreviewName), ["082对外_官服_07", "083对外_官服_08", "084对外_官服_09"]);
+  assert.deepEqual(entries.map((e) => e.vmPayloadName), ["{id:03}对外_官服_07", "{id:03}对外_官服_08", "{id:03}对外_官服_09"]);
+  assert.deepEqual(entries.map((e) => e.nodePreviewName), ["对外_官服_07", "对外_官服_08", "对外_官服_09"]);
+  assert.deepEqual(entries.map((e) => e.nodePayloadName), ["对外_官服_07", "对外_官服_08", "对外_官服_09"]);
+
+  assert.equal(mod.buildBatchVmCloneEntries({ vmNameTemplate: "备机{number}", numberStart: 1, count: 99 }).length, mod.VM_CLONE_BATCH_MAX);
+  const noRegister = mod.buildBatchVmCloneEntries({
+    vmNameTemplate: "{id:03}测试_{number:02}",
+    nodeNameTemplate: "测试_{number:02}",
+    predictedIds: [82],
+    numberStart: 1,
+    count: 1,
+    includeNodeName: false,
+  });
+  assert.equal(noRegister[0].nodePayloadName, null);
+
+  const blankReq = mod.buildQuickBatchVmClonePayload({
+    coreId: "Core_1",
+    templateNodeId: 72,
+    vmNameTemplate: "{id:03}对外_官服_{number:02}",
+    nodeNameTemplate: "对外_官服_{number:02}",
+    numberStart: 7,
+    count: 3,
+    planId: "",
+    automationEnabled: false,
+    autoEnrollConfigGuard: true,
+    autoRegisterNodes: true,
+    autoPushScriptConfig: false,
+  });
+  assert.equal(blankReq.kind, "vm_clone_batch");
+  assert.deepEqual(blankReq.core_ids, ["Core_1"]);
+  assert.equal(blankReq.params.template_node_id, 72);
+  assert.equal(blankReq.params.auto_push_script_config, false);
+  assert.deepEqual(blankReq.params.nodes, [
+    { name: "{id:03}对外_官服_07", node_name: "对外_官服_07", plan_id: null, automation_enabled: false },
+    { name: "{id:03}对外_官服_08", node_name: "对外_官服_08", plan_id: null, automation_enabled: false },
+    { name: "{id:03}对外_官服_09", node_name: "对外_官服_09", plan_id: null, automation_enabled: false },
+  ]);
+
+  const schema = sampleSchema();
+  const presetReq = mod.buildQuickBatchVmClonePayload({
+    coreId: "Core_1",
+    templateNodeId: 74,
+    vmNameTemplate: "{id:03}对外_4399_{number:02}",
+    nodeNameTemplate: "对外_4399_{number:02}",
+    numberStart: 1,
+    count: 2,
+    planId: "plan_main",
+    automationEnabled: true,
+    autoEnrollConfigGuard: true,
+    autoRegisterNodes: true,
+    autoPushScriptConfig: true,
+    presetValues: { xmzr: "4", sdnrui: "0" },
+    schema,
+    pushConcurrency: 6,
+  });
+  assert.equal(presetReq.params.auto_push_script_config, true);
+  assert.equal(presetReq.params.push_concurrency, 6);
+  assert.equal(presetReq.params.ui_sha256, schema.ui_sha256);
+  assert.equal(presetReq.params.nodes.length, 2);
+  assert.equal(presetReq.params.nodes[0].name, "{id:03}对外_4399_01");
+  assert.equal(presetReq.params.nodes[0].node_name, "对外_4399_01");
+  assert.equal(presetReq.params.nodes[0].plan_id, "plan_main");
+  assert.equal(presetReq.params.nodes[0].automation_enabled, true);
+  assert.equal(presetReq.params.nodes[0].script_ui.xmzr, "4");
+  assert.equal(presetReq.params.nodes[1].name, "{id:03}对外_4399_02");
+  assert.equal(presetReq.params.nodes[1].node_name, "对外_4399_02");
+});

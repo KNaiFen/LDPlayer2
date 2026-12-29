@@ -1340,7 +1340,7 @@ class TaskCenter:
                 core, key = node.core_id, node.key
                 if (core not in samples or not self._core_available(core) or self.admission.host_is_draining(core)
                         or not node.status or key in self.node_tombstones or key in self._pending_window_exit_stops
-                        or self.is_maintenance_target(key) or self.admission.is_intercepted(key)):
+                        or self.is_maintenance_target(key)):
                     continue
                 running_counts[core] = running_counts.get(core, 0) + 1
                 if ((earlier is None or key in earlier.get(core, ())) and node.node_id not in samples[core]
@@ -1428,24 +1428,33 @@ class TaskCenter:
         target, _ = trial
         return self.nodes.get(target.key) is target and target.status and target.blind_recovery_attempted
 
-    def _blind_recovery_ready(self, node: EmulatorNode, now: datetime, running: set[int]) -> bool:
+    def _blind_local_evidence_ready(self, node: EmulatorNode, now: datetime) -> bool:
         interval = self.runtime.screenshot_interval_seconds
         recent = max(180, 2 * interval)
         last = node.last_inspection_attempt_at
         if (not node.inspection_unavailable() or node.blind_empty_streak < BLIND_EMPTY_MIN_SAMPLES
                 or node.blind_empty_since is None or node.run_source != "scheduler"
                 or node.death_time is None or (node.death_time - now).total_seconds() <= BLIND_EXIT_MARGIN_SECONDS
-                or last is None or (last - node.blind_empty_since).total_seconds() < max(300, 3 * interval)
+                or last is None or (now - node.blind_empty_since).total_seconds() < max(300, 3 * interval)
+                or (last - node.blind_empty_since).total_seconds() < max(300, 3 * interval)
                 or not 0 <= (now - last).total_seconds() <= recent
                 or node.need_reboot or node.need_click is not None or node.need_quit_detected_at is not None
                 or node.key in self._pending_window_exit_stops or node.key in self.node_tombstones
-                or self._maintenance_awaiting_node_exit(node) or self.admission.snapshot()["drain"]
-                or self.admission.host_is_draining(node.core_id) or self.admission.is_intercepted(node.key)
-                or node.core_id in self.admission.unavailable_cores() or self.admission.confirm_sampled_idle(node.key)):
+                or self.is_maintenance_target(node.key) or not self._core_available(node.core_id)
+                or node.core_id in self.admission.unavailable_cores()
+                or self.admission.confirm_sampled_idle(node.key)):
             return False
-        connection = self._inspection_connections.get(node.key)
-        if connection is None or self._admission_connections().get(node.core_id) is not connection:
+        current_connection = self._admission_connections().get(node.core_id)
+        if current_connection is None or self._inspection_connections.get(node.key) is not current_connection:
             return False
+        return True
+
+    def _blind_recovery_ready(self, node: EmulatorNode, now: datetime, running: set[int]) -> bool:
+        recent = max(180, 2 * self.runtime.screenshot_interval_seconds)
+        if (not self._blind_local_evidence_ready(node, now) or self.admission.snapshot()["drain"]
+                or self.admission.host_is_draining(node.core_id) or self.admission.is_intercepted(node.key)):
+            return False
+        connection = self._admission_connections().get(node.core_id)
         peers = [other for other in self.nodes.values() if other.core_id == node.core_id
                  and other.node_id in running and other.status and other.run_require_success
                  and not other.need_quit and other.key not in self.node_tombstones
@@ -1554,6 +1563,15 @@ class TaskCenter:
                 )
         elif running_by_core is not None and node.core_id in running_by_core:
             running_indexes = running_by_core[node.core_id]
+            if (node.node_id in running_indexes and node.inspection_unavailable()
+                    and self._maintenance_awaiting_node_exit(node)
+                    and not any(key.startswith(node.core_id + ":") for key in mass_drop_nodes or ())
+                    and self._blind_local_evidence_ready(node, sampled_at)):
+                await self._execute_or_fuse_auto_reboot(
+                    node, expected_state_version, source="detection", reason="inspection_blind_recovery",
+                    target_window=progress_window, blind_running=running_indexes, blind_yield_only=True,
+                )
+                return
             if (node.node_id in running_indexes and node.inspection_unavailable()
                     and not node.blind_recovery_attempted and not self._blind_recovery_locked(node.core_id)
                     and not any(key.startswith(node.core_id + ":") for key in mass_drop_nodes or ())
@@ -4340,7 +4358,7 @@ class TaskCenter:
         run_id: str | None = None, stage: str | None = None, task: str | None = None,
         signal_ts: int | None = None,
         max_auto_reboots_per_run: int | None = None, cooldown_seconds: float = 30.0,
-        retrying: bool = False, blind_running: set[int] | None = None,
+        retrying: bool = False, blind_running: set[int] | None = None, blind_yield_only: bool = False,
     ) -> bool:
         key = node.key
         actor = self._actor_for(key)
@@ -4356,9 +4374,18 @@ class TaskCenter:
         transition_states = {NodeState.STOPPING, NodeState.REBOOTING, NodeState.STARTING}
 
         def can_dispatch() -> bool:
+            blind_ready = not blind
+            if blind:
+                same_connection = self._admission_connections().get(node.core_id) is blind_connection
+                if same_connection and blind_running is not None:
+                    if blind_yield_only:
+                        blind_ready = (not self.is_maintenance_target(key)
+                                       and self._maintenance_awaiting_node_exit(node)
+                                       and self._blind_local_evidence_ready(node, datetime.now()))
+                    else:
+                        blind_ready = self._blind_recovery_ready(node, datetime.now(), blind_running)
             return (
-                (not blind or (self._admission_connections().get(node.core_id) is blind_connection
-                               and blind_running is not None and self._blind_recovery_ready(node, datetime.now(), blind_running)))
+                blind_ready
                 and ((source != "core" and not blind) or (self._lifecycle_generation == generation
                                       and self.lifecycle_state == "running" and not self.stop_requested
                                       and node.last_reboot_time == initial_last_reboot_time
@@ -4381,7 +4408,11 @@ class TaskCenter:
             if (actor.state_version != expected_state_version or not can_dispatch() or self._config_guard_in_backoff(key)
                     or (source == "core" and key in self._core_auto_reboot_retries and not retrying)):
                 return False
-            if blind and (node.blind_recovery_attempted or self._blind_recovery_locked(node.core_id)):
+            if blind_yield_only and (self.is_maintenance_target(key)
+                                     or not self._maintenance_awaiting_node_exit(node)
+                                     or not self._blind_local_evidence_ready(node, datetime.now())):
+                return False
+            if blind and not blind_yield_only and (node.blind_recovery_attempted or self._blind_recovery_locked(node.core_id)):
                 return False
             if actor.state in transition_states:
                 return False
@@ -4435,6 +4466,18 @@ class TaskCenter:
                     return False
             limit = (self.runtime.max_auto_reboots_per_run if max_auto_reboots_per_run is None
                      else max(1, int(max_auto_reboots_per_run)))
+            if node.run_source != "manual" and self._maintenance_awaiting_node_exit(node):
+                await self._yield_for_maintenance_instead_of_reboot(
+                    node,
+                    expected_state_version=actor.state_version if source == "core" else expected_state_version,
+                    source=source,
+                    reason=reason,
+                    detail=detail,
+                    rule_id=rule_id,
+                    target_window=target_window,
+                    can_dispatch=can_dispatch,
+                )
+                return False
             trigger_payload = {
                 "detail": detail,
                 **({"rule_id": rule_id} if rule_id else {}),
@@ -4491,18 +4534,6 @@ class TaskCenter:
                     node, target_window, actor.state_version if source == "core" else expected_state_version,
                     "auto_reboot_fused",
                     can_dispatch=can_dispatch, decision_lock_held=True,
-                )
-                return False
-            if node.run_source != "manual" and self._maintenance_awaiting_node_exit(node):
-                await self._yield_for_maintenance_instead_of_reboot(
-                    node,
-                    expected_state_version=actor.state_version if source == "core" else expected_state_version,
-                    source=source,
-                    reason=reason,
-                    detail=detail,
-                    rule_id=rule_id,
-                    target_window=target_window,
-                    can_dispatch=can_dispatch,
                 )
                 return False
             prev_fused = node.core_auto_reboot_fused

@@ -19,6 +19,7 @@ from ldplayer2_core.vm_clone import (
     generate_random_imei,
     generate_random_mac,
     remove_instances,
+    render_clone_id_placeholders,
 )
 from ldplayer2_core.vm_config_guard import VMConfigGuard, decode_ld_config_bytes, serialize_ld_config
 
@@ -598,6 +599,101 @@ class VmCloneOrchestrationTests(unittest.IsolatedAsyncioTestCase):
             guard_items = {item["node_id"]: item for item in guard.inspect()["items"]}
             self.assertEqual(guard_items[72]["vm_uuid"], expected["machine"])
             self.assertEqual(guard_items[72]["status"], "healthy")
+
+    async def test_clone_renders_real_id_placeholders_and_separate_ldp_node_name(self):
+        import asyncio
+
+        self.assertEqual(render_clone_id_placeholders("{id:03}对外_官服_01", 82), "082对外_官服_01")
+        self.assertEqual(render_clone_id_placeholders("节点-{ID}", 7), "节点-7")
+        self.assertEqual(render_clone_id_placeholders("对外_官服_01", 82), "对外_官服_01")
+
+        valid_req = OpsRequest(
+            kind="vm_clone_batch",
+            core_ids=["Core_1"],
+            params={
+                "template_node_id": 72,
+                "nodes": [
+                    {"name": "{id:03}对外_官服_01", "node_name": "对外_官服_01"},
+                    {"name": "{id:03}对外_官服_02", "node_name": "节点-{id:03}-02"},
+                ],
+            },
+        )
+        self.assertEqual(len(valid_req.params["nodes"]), 2)
+        with self.assertRaises(ValueError):
+            OpsRequest(
+                kind="vm_clone_batch",
+                core_ids=["Core_1"],
+                params={"template_node_id": 72, "nodes": [{"name": "ok", "node_name": "超" * 61}]},
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install = root / "LDPlayer4"
+            cfg_dir = install / "vms" / "config"
+            cfg_dir.mkdir(parents=True)
+            (cfg_dir / "leidians.config").write_text('{"framesPerSecond": 24}', encoding="utf-8")
+            tpl_cfg = _sample_ld_config("072模板_官服", "861234567890123", "0123456789abcdef", "02:11:22:33:44:55")
+            (cfg_dir / "leidian72.config").write_bytes(serialize_ld_config(tpl_cfg))
+            _write_vbox(install / "vms" / "leidian72", "11111111-1111-1111-1111-111111111111")
+
+            rows = {72: LDPlayerProcessRecord(72, "leidian72", False, None, None)}
+            allocated_ids = iter([82, 83])
+            copy_names: list[str] = []
+
+            async def fake_run(argv, **kwargs):
+                if len(argv) >= 4 and argv[1] == "copy":
+                    copy_names.append(argv[3])
+                    nid = next(allocated_ids)
+                    _write_vbox(install / "vms" / f"leidian{nid}", f"22222222-2222-2222-2222-2222222222{nid}")
+                    (cfg_dir / f"leidian{nid}.config").write_bytes(serialize_ld_config(tpl_cfg))
+                    rows[nid] = LDPlayerProcessRecord(nid, f"leidian{nid}", False, None, None)
+                    raise CommandExecutionError(f"exit {nid}", signed_return_code=nid)
+                return ""
+
+            kit = SimpleNamespace(
+                root=None,
+                install=install,
+            )
+            runtime = SimpleNamespace(
+                launch_lock=asyncio.Lock(),
+                list2=AsyncMock(side_effect=lambda: dict(rows)),
+                unknown_vms=AsyncMock(return_value=False),
+                kit=lambda: kit,
+                ops=lambda: SimpleNamespace(performance_mode=SimpleNamespace(enabled=False)),
+                console=lambda cmd, *args: ["ldconsole.exe", cmd, *map(str, args)],
+            )
+            guard = VMConfigGuard(root / "data", install)
+
+            result = await clone_instances_from_template(
+                runtime,
+                template_node_id=72,
+                nodes_spec=[
+                    {"name": "{id:03}对外_官服_01", "node_name": "对外_官服_01", "profile_index": 0},
+                    {"name": "{id:03}对外_官服_02", "node_name": "节点-{id:03}-02", "profile_index": 1},
+                ],
+                config_guard=guard,
+                auto_enroll_config_guard=True,
+                run=fake_run,
+            )
+
+            self.assertTrue(result["ok"], result)
+            # Initial copy CLI --name strips {id:03} so ldconsole never receives braces or colons.
+            self.assertEqual(copy_names, ["对外_官服_01", "对外_官服_02"])
+            self.assertEqual(result["created"][0]["node_id"], 82)
+            self.assertEqual(result["created"][0]["name"], "082对外_官服_01")
+            self.assertEqual(result["created"][0]["node_name"], "对外_官服_01")
+            self.assertEqual(result["created"][1]["node_id"], 83)
+            self.assertEqual(result["created"][1]["name"], "083对外_官服_02")
+            self.assertEqual(result["created"][1]["node_name"], "节点-083-02")
+
+            cfg82 = decode_ld_config_bytes((cfg_dir / "leidian82.config").read_bytes())
+            cfg83 = decode_ld_config_bytes((cfg_dir / "leidian83.config").read_bytes())
+            self.assertEqual(cfg82["statusSettings.playerName"], "082对外_官服_01")
+            self.assertEqual(cfg83["statusSettings.playerName"], "083对外_官服_02")
+
+            inspected = {item["node_id"]: item for item in guard.inspect()["items"]}
+            self.assertEqual(inspected[82]["current_summary"]["player_name"], "082对外_官服_01")
+            self.assertEqual(inspected[83]["current_summary"]["player_name"], "083对外_官服_02")
 
 
 if __name__ == "__main__":

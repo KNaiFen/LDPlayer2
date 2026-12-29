@@ -758,6 +758,7 @@ def build_headless_env(kit, mode, work_dir: Path) -> dict[str, str]:
                 "LD_ANGLE_BLOB_CACHE": "1", "LD_ANGLE_DOWNSAMPLE_FORMAT": str(values.get("downsample_format", "16f")),
                 "LD_ANGLE_ETC_TO_BC": str(int(bool(values.get("etc_to_bc", False)))),
                 "LD_ANGLE_SKIP_MINIMIZED_PRESENT": str(int(skip_present)),
+                "LD_ANGLE_HEADLESS_PBUFFER": env.get("LD_ANGLE_HEADLESS_PBUFFER") or "1",
                 "LD_ANGLE_HOST_SHM_CAPTURE": "1", "LD_ANGLE_HIDDEN_ACTIVE_FPS": str(active),
                 "LD_ANGLE_HIDDEN_IDLE_FPS": str(idle),
                 "LD_ANGLE_HIDDEN_IDLE_DELAY_MS": str(int(values.get("hidden_idle_delay_ms", 3000)))})

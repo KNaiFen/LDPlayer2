@@ -2001,11 +2001,15 @@ class SharedRuntimeConsumersTests(unittest.IsolatedAsyncioTestCase):
             None, {"index": 3, "skip_minimized_present": False, "hidden_active_fps": 12, "hidden_idle_fps": 6}, work,
         )
         self.assertEqual(env_paced["LD_ANGLE_SKIP_MINIMIZED_PRESENT"], "1")
+        self.assertEqual(env_paced["LD_ANGLE_HEADLESS_PBUFFER"], "1")
         self.assertEqual((env_paced["LD_ANGLE_HIDDEN_ACTIVE_FPS"], env_paced["LD_ANGLE_HIDDEN_IDLE_FPS"]), ("12", "6"))
         env_unpaced = build_headless_env(
             None, {"index": 3, "skip_minimized_present": False, "hidden_active_fps": 0, "hidden_idle_fps": 0}, work,
         )
         self.assertEqual(env_unpaced["LD_ANGLE_SKIP_MINIMIZED_PRESENT"], "0")
+        with patch.dict(os.environ, {"LD_ANGLE_HEADLESS_PBUFFER": "0"}):
+            env_pbuffer_off = build_headless_env(None, {"index": 3}, work)
+        self.assertEqual(env_pbuffer_off["LD_ANGLE_HEADLESS_PBUFFER"], "0")
 
 
 if __name__ == "__main__":

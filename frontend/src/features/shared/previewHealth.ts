@@ -39,17 +39,33 @@ export function previewHealthNeedsAttention(state: string): boolean {
   return !NON_ATTENTION_STATES.has(state);
 }
 
+export function formatPreviewAgeText(ageSeconds: number): string {
+  const safeSeconds = Math.max(0, Math.floor(ageSeconds));
+  if (safeSeconds < 60) return "刚刚";
+  if (safeSeconds < 3600) return `${Math.floor(safeSeconds / 60)}分钟前`;
+  if (safeSeconds < 86400) return `${Math.floor(safeSeconds / 3600)}小时前`;
+  return `${Math.floor(safeSeconds / 86400)}天前`;
+}
+
 export function stalePreviewAgeText(previewHealth: NodePreviewHealth | null): string {
   const ageSeconds = previewAgeSeconds(previewHealth);
   if (ageSeconds === null || ageSeconds < NODE_PREVIEW_STALE_BADGE_SECONDS) return "";
-  return `${Math.floor(ageSeconds / 3600)}小时前`;
+  return formatPreviewAgeText(ageSeconds);
+}
+
+export function nodePreviewAgeText(previewHealth: NodePreviewHealth | null, activeNode: boolean): string {
+  const ageSeconds = previewAgeSeconds(previewHealth);
+  if (ageSeconds === null) return "";
+  if (activeNode && ageSeconds < NODE_PREVIEW_STALE_BADGE_SECONDS) return "";
+  return formatPreviewAgeText(ageSeconds);
 }
 
 export function previewAgeSeconds(previewHealth: NodePreviewHealth | null): number | null {
   if (!previewHealth) return null;
   if (Number.isFinite(previewHealth.age_seconds)) return Math.max(0, Math.floor(previewHealth.age_seconds ?? 0));
-  if (!previewHealth.latest_file_mtime) return null;
-  const capturedAt = new Date(previewHealth.latest_file_mtime).getTime();
+  const fallbackTime = previewHealth.latest_captured_at ?? previewHealth.latest_file_mtime;
+  if (!fallbackTime) return null;
+  const capturedAt = new Date(fallbackTime).getTime();
   if (!Number.isFinite(capturedAt)) return null;
   return Math.max(0, Math.floor((Date.now() - capturedAt) / 1000));
 }

@@ -8,7 +8,7 @@ import {
   outcomeText,
   stateText,
 } from "../../utils";
-import { previewHealthText, previewHealthTone, stalePreviewAgeText } from "../shared/previewHealth";
+import { nodePreviewAgeText, previewHealthText, previewHealthTone } from "../shared/previewHealth";
 import { maskIpsInText } from "../shared/privacy";
 import { cardPreviewScheduler } from "./cardPreviewScheduler";
 import {
@@ -84,8 +84,8 @@ export const NodeCard = React.memo(function NodeCard({
   const planLabel = formatPlan(node);
   const compactPlanLabel = compactRunPlanText(node.current_plan, node.current_action ?? (activeNode ? "手动运行" : "—"));
   const primaryReason = node.attention_reasons[0] ?? (activeNode ? "当前运行中" : "暂无异常");
-  const stalePreviewAgeLabel = imageUrl && image?.source === "persistent" && previewHealth?.state !== "error"
-    ? stalePreviewAgeText(previewHealth)
+  const previewAgeLabel = imageUrl && image?.source === "persistent" && previewHealth?.state !== "error"
+    ? nodePreviewAgeText(previewHealth, activeNode)
     : "";
   const coreId = node.core_id ?? "default";
   const nodeId = node.node_id ?? node.index;
@@ -442,11 +442,14 @@ export const NodeCard = React.memo(function NodeCard({
           >
             <span>{ribbonText}</span>
           </div>
-          {(showPreviewHealthBadge || stalePreviewAgeLabel) && (
+          {(showPreviewHealthBadge || previewAgeLabel) && (
             <div className="preview-status-row">
-              {stalePreviewAgeLabel && (
-                <div className="preview-age-badge" aria-label={`预览截图已超过 1 小时，截图时间：${stalePreviewAgeLabel}`}>
-                  {stalePreviewAgeLabel}
+              {previewAgeLabel && (
+                <div
+                  className="preview-age-badge"
+                  aria-label={activeNode ? `预览截图已过期，截图时间：${previewAgeLabel}` : `上次预览截图时间：${previewAgeLabel}`}
+                >
+                  {previewAgeLabel}
                 </div>
               )}
               {showPreviewHealthBadge && previewHealth && (

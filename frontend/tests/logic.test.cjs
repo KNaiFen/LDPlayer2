@@ -1816,3 +1816,25 @@ test("computeDragScrollStep scrolls smoothly near top and bottom edges and stays
   assert.equal(atBottom, 24);
   assert.ok(atBottom > nearBottom);
 });
+
+test("nodePreviewAgeText shows relative age for all stopped nodes with previews and keeps 1h threshold for active nodes", () => {
+  const { nodePreviewAgeText, stalePreviewAgeText } = loadTsModule("features/shared/previewHealth.ts");
+
+  assert.equal(nodePreviewAgeText(null, false), "");
+  assert.equal(nodePreviewAgeText({ age_seconds: null, latest_file_mtime: null }, false), "");
+
+  // Stopped nodes always show relative age down to seconds/minutes/hours/days.
+  assert.equal(nodePreviewAgeText({ age_seconds: 25 }, false), "刚刚");
+  assert.equal(nodePreviewAgeText({ age_seconds: 548 }, false), "9分钟前");
+  assert.equal(nodePreviewAgeText({ age_seconds: 3599 }, false), "59分钟前");
+  assert.equal(nodePreviewAgeText({ age_seconds: 7200 }, false), "2小时前");
+  assert.equal(nodePreviewAgeText({ age_seconds: 90000 }, false), "1天前");
+
+  // Active running nodes keep the >= 1h stale badge threshold.
+  assert.equal(nodePreviewAgeText({ age_seconds: 25 }, true), "");
+  assert.equal(nodePreviewAgeText({ age_seconds: 548 }, true), "");
+  assert.equal(nodePreviewAgeText({ age_seconds: 3600 }, true), "1小时前");
+  assert.equal(nodePreviewAgeText({ age_seconds: 172800 }, true), "2天前");
+  assert.equal(stalePreviewAgeText({ age_seconds: 548 }), "");
+  assert.equal(stalePreviewAgeText({ age_seconds: 90000 }), "1天前");
+});

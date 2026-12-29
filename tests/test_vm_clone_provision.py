@@ -450,6 +450,155 @@ class VmCloneOrchestrationTests(unittest.IsolatedAsyncioTestCase):
             })
             self.assertEqual(unregistered[-1], ("Core_1", [5]))
 
+    async def test_clone_without_vbox_initializes_native_vmdk_uuids_vbox_and_headless_boot(self):
+        import asyncio
+        import xml.etree.ElementTree as ET
+        from ldplayer2_core.disk_maintenance import inventory
+        from ldplayer2_core.ld5_headless import (
+            _ldplayer_install_hash16_text,
+            ldplayer_instance_uuids,
+            prepare_ephemeral_vbox,
+            read_vmdk_uuid,
+        )
+
+        self.assertEqual(_ldplayer_install_hash16_text(r"D:\Game\LEIDIAN_1\LDPlayer4"), 0x11D2)
+        self.assertEqual(_ldplayer_install_hash16_text(r"D:\Game\LEIDIAN\LDPlayer4"), 0x72F3)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install = root / "LDPlayer4"
+            cfg_dir = install / "vms" / "config"
+            cfg_dir.mkdir(parents=True)
+            (cfg_dir / "leidians.config").write_text('{"framesPerSecond": 24}', encoding="utf-8")
+            tpl_cfg = _sample_ld_config("模板71", "861234567890123", "0123456789abcdef", "02:11:22:33:44:55")
+            (cfg_dir / "leidian71.config").write_bytes(serialize_ld_config(tpl_cfg))
+
+            tpl_dir = install / "vms" / "leidian71"
+            tpl_dir.mkdir(parents=True)
+            tpl_uuids = ldplayer_instance_uuids(install, 71)
+            (tpl_dir / "leidian.vbox").write_text(
+                f'''<?xml version="1.0"?>
+<VirtualBox xmlns="http://www.virtualbox.org/" version="1.15-windows">
+  <Machine uuid="{{{tpl_uuids["machine"]}}}" name="leidian71" OSType="Linux26">
+    <MediaRegistry><HardDisks>
+      <HardDisk uuid="{{{tpl_uuids["system.vmdk"]}}}" location="system.vmdk" format="VMDK" type="Normal"/>
+      <HardDisk uuid="{{{tpl_uuids["data.vmdk"]}}}" location="data.vmdk" format="VMDK" type="Normal"/>
+    </HardDisks></MediaRegistry>
+    <Hardware>
+      <CPU count="1"><PAE enabled="true"/></CPU>
+      <Memory RAMSize="1344"/>
+      <Network><Adapter slot="0" enabled="true" MACAddress="00DBF9732872" cable="true" type="virtio"><NAT/></Adapter></Network>
+      <SharedFolders/>
+    </Hardware>
+    <StorageControllers><StorageController name="SATA" type="AHCI" PortCount="3">
+      <AttachedDevice type="HardDisk" hotpluggable="false" port="0" device="0"><Image uuid="{{{tpl_uuids["system.vmdk"]}}}"/></AttachedDevice>
+      <AttachedDevice type="HardDisk" hotpluggable="false" port="1" device="0"><Image uuid="{{{tpl_uuids["data.vmdk"]}}}"/></AttachedDevice>
+    </StorageController></StorageControllers>
+  </Machine>
+</VirtualBox>''',
+                encoding="utf-8",
+            )
+            for disk_name in ("system.vmdk", "data.vmdk", "sdcard.vmdk"):
+                (tpl_dir / disk_name).write_text(f'ddb.uuid.image="{tpl_uuids[disk_name]}"\n', encoding="ascii")
+
+            rows = {71: LDPlayerProcessRecord(71, "leidian71", False, None, None)}
+            sethduuid_calls: list[tuple[str, str]] = []
+
+            async def fake_run(argv, **kwargs):
+                if len(argv) >= 2 and argv[1] == "copy":
+                    # Real LDPlayer4 ldconsole copy raw-copies the 3 VMDKs and .config WITHOUT generating leidian.vbox.
+                    new_dir = install / "vms" / "leidian72"
+                    new_dir.mkdir(parents=True, exist_ok=True)
+                    for disk_name in ("system.vmdk", "data.vmdk", "sdcard.vmdk"):
+                        (new_dir / disk_name).write_bytes((tpl_dir / disk_name).read_bytes())
+                    (cfg_dir / "leidian72.config").write_bytes(serialize_ld_config(tpl_cfg))
+                    rows[72] = LDPlayerProcessRecord(72, "leidian72", False, None, None)
+                    raise CommandExecutionError("command exited with exit code 72", signed_return_code=72)
+                if len(argv) >= 5 and argv[1] == "internalcommands" and argv[2] == "sethduuid":
+                    disk_path = Path(argv[3])
+                    new_uuid = argv[4]
+                    sethduuid_calls.append((disk_path.name, new_uuid))
+                    disk_path.write_text(f'ddb.uuid.image="{new_uuid}"\n', encoding="ascii")
+                return ""
+
+            kit = SimpleNamespace(
+                root=root / "kit",
+                install=install,
+                status=AsyncMock(return_value={"verified_runtime_mode": "vulkan", "Instances": []}),
+                invoke=AsyncMock(return_value={"ok": True}),
+            )
+            runtime = SimpleNamespace(
+                launch_lock=asyncio.Lock(),
+                list2=AsyncMock(side_effect=lambda: dict(rows)),
+                unknown_vms=AsyncMock(return_value=False),
+                kit=lambda: kit,
+                ops=lambda: SimpleNamespace(performance_mode=SimpleNamespace(enabled=True)),
+                wait_idle_service=AsyncMock(return_value=True),
+                processes=AsyncMock(return_value=[]),
+                _only_idle_stock_service=lambda procs: False,
+                _start=AsyncMock(return_value={"verified_runtime_mode": "vulkan"}),
+                _vboxmanage=lambda _kit: Path("VBoxManage.exe"),
+                console=lambda cmd, *args: ["ldconsole.exe", cmd, *map(str, args)],
+                _verified_vulkan={"cached": True},
+            )
+            guard = VMConfigGuard(root / "data", install)
+
+            result = await clone_instances_from_template(
+                runtime,
+                template_node_id=71,
+                nodes_spec=[{"name": "节点 74", "plan_id": None, "automation_enabled": False, "profile_index": 0}],
+                config_guard=guard,
+                auto_enroll_config_guard=True,
+                run=fake_run,
+            )
+
+            expected = ldplayer_instance_uuids(install, 72)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(len(result["created"]), 1)
+            self.assertEqual(result["created"][0]["node_id"], 72)
+            self.assertEqual(result["created"][0]["vm_uuid"], expected["machine"])
+            self.assertTrue(result["created"][0]["config_guard_enrolled"])
+            self.assertEqual(
+                sethduuid_calls,
+                [
+                    ("system.vmdk", expected["system.vmdk"]),
+                    ("data.vmdk", expected["data.vmdk"]),
+                    ("sdcard.vmdk", expected["sdcard.vmdk"]),
+                ],
+            )
+
+            cloned_dir = install / "vms" / "leidian72"
+            cloned_vbox = cloned_dir / "leidian.vbox"
+            self.assertTrue(cloned_vbox.is_file())
+            for disk_name in ("system.vmdk", "data.vmdk", "sdcard.vmdk"):
+                self.assertEqual(read_vmdk_uuid(cloned_dir / disk_name), expected[disk_name])
+                self.assertEqual(read_vmdk_uuid(tpl_dir / disk_name), tpl_uuids[disk_name])
+
+            tree = ET.parse(cloned_vbox)
+            machine = next(el for el in tree.getroot().iter() if el.tag.endswith("Machine"))
+            self.assertEqual(machine.get("uuid"), "{" + expected["machine"] + "}")
+            self.assertEqual(machine.get("name"), "leidian72")
+            cpu = next(el for el in machine.iter() if el.tag.endswith("CPU"))
+            mem = next(el for el in machine.iter() if el.tag.endswith("Memory"))
+            adapter = next(el for el in machine.iter() if el.tag.endswith("Adapter"))
+            self.assertEqual((cpu.get("count"), mem.get("RAMSize")), ("2", "2048"))
+            self.assertRegex(adapter.get("MACAddress") or "", r"^00DB[0-9A-F]{8}$")
+            self.assertNotEqual(adapter.get("MACAddress"), "00DBF9732872")
+
+            # Immediately compatible with pure headless (own_normal & shared_readonly) and disk inventory.
+            spec_own = prepare_ephemeral_vbox(install, root / "work-own", 72)
+            self.assertEqual(spec_own.system_disk_uuid, expected["system.vmdk"])
+            shared_disk = root / "shared-system.vmdk"
+            shared_disk.write_bytes(b"shared")
+            shared_spec = SimpleNamespace(path=shared_disk, uuid="99999999-9999-4999-8999-999999999999")
+            spec_shared = prepare_ephemeral_vbox(install, root / "work-shared", 72, shared_system=shared_spec)
+            self.assertEqual(spec_shared.system_disk_mode, "shared_readonly")
+            inv_nodes = {item["node_id"]: item["vm_uuid"] for item in inventory(install, rows)["nodes"]}
+            self.assertEqual(inv_nodes[72], expected["machine"])
+            guard_items = {item["node_id"]: item for item in guard.inspect()["items"]}
+            self.assertEqual(guard_items[72]["vm_uuid"], expected["machine"])
+            self.assertEqual(guard_items[72]["status"], "healthy")
+
 
 if __name__ == "__main__":
     unittest.main()

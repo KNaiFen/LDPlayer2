@@ -20,7 +20,15 @@ from .config import parse_performance_mode
 from .cpu_affinity import LDPlayerProcessRecord, get_list2_lock, is_non_idle, read_list2
 from .guest_memory import VBoxMemoryLogSummary, find_best_vbox_log_summary
 from . import ld5_headless
-from .ld5_headless import build_headless_env, clear_state, load_states, prepare_ephemeral_vbox, save_state, spawn_detached
+from .ld5_headless import (
+    build_headless_env,
+    clear_state,
+    ensure_instance_vbox_initialized,
+    load_states,
+    prepare_ephemeral_vbox,
+    save_state,
+    spawn_detached,
+)
 from .ld5_shared_system import (
     SharedSystemVmdkError,
     check_node_compatibility,
@@ -1050,6 +1058,13 @@ class LD5Runtime:
                 if not probe["features"]["headless_broker"]["available"]:
                     raise ValueError("纯无头启动需要包含 headless_broker 的工具包")
             vboxmanage = self._vboxmanage(kit)
+            await ensure_instance_vbox_initialized(
+                kit.install,
+                int(index),
+                vboxmanage,
+                run=self.run,
+                only_if_uninitialized_clone=True,
+            )
             shared_system = None
             fallback_reason = None
             prepared_shared = False

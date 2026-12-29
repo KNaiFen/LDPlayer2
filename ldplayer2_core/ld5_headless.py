@@ -6,13 +6,19 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
+import stat
 import subprocess
 import time
 from dataclasses import dataclass
+from typing import Any, Callable
 from uuid import NAMESPACE_DNS, UUID, uuid5
 import xml.etree.ElementTree as ET
 
 from .config_recovery import atomic_write_bytes, serialize_json
+from .disk_maintenance import unlinked
+from .logger import log
+from .utils import async_run_exec
 
 
 @dataclass(frozen=True)
@@ -120,12 +126,305 @@ def _config_values(path: Path) -> tuple[dict[str, str], tuple[int, int], int | N
     return values, (w, h), cpu_count, memory_size
 
 
+def _ldplayer_install_hash16_text(path_text: str) -> int:
+    normalized = path_text.replace("/", "\\").rstrip("\\").lower() + "\\"
+    value = 0x4E67C6A7
+    for ch in normalized:
+        value ^= (((value << 5) & 0xFFFFFFFF) + ord(ch) + (value >> 2)) & 0xFFFFFFFF
+    return value & 0x7FFF
+
+
+def ldplayer_install_hash16(install_dir: Path) -> int:
+    """Match dnplycore.dll (RVA 0x923C8..0x923F9) install-directory 15-bit hash."""
+    return _ldplayer_install_hash16_text(str(Path(install_dir).resolve()))
+
+
+def ldplayer_instance_uuids(install_dir: Path, index: int) -> dict[str, str]:
+    """Return LDPlayer-native deterministic machine and VMDK UUIDs for an instance."""
+    tag = ldplayer_install_hash16(install_dir)
+    suffix = f"{tag:04x}-0000{int(index) & 0xFFFFFFFF:08x}"
+    return {
+        "machine": f"20160302-aaaa-aaaa-{suffix}",
+        "system.vmdk": f"20160302-bbbb-bbbb-{suffix}",
+        "data.vmdk": f"20160302-cccc-cccc-{suffix}",
+        "sdcard.vmdk": f"20160302-dddd-dddd-{suffix}",
+    }
+
+
+def _has_valid_vbox_skeleton(path: Path) -> bool:
+    try:
+        unlinked(path)
+        root = ET.parse(path).getroot()
+    except (OSError, ValueError, ET.ParseError):
+        return False
+    machine = _find(root, "Machine")
+    if machine is None:
+        return False
+    storage = _find(machine, "StorageControllers")
+    if storage is None:
+        storage = _find(machine, "Storage")
+    sata = None if storage is None else [
+        item for item in storage
+        if _local(item.tag) == "StorageController" and item.get("name", "").casefold() == "sata"
+    ]
+    if not sata or len(sata) != 1:
+        return False
+    network = _find(machine, "Network")
+    if network is None:
+        return False
+    adapters = [item for item in network if _local(item.tag) == "Adapter"]
+    return any(_child(adapter, "NAT") is not None or adapter.get("enabled", "true").casefold() != "false"
+               for adapter in adapters)
+
+
+def _find_template_vbox(install_dir: Path, index: int, *, preferred_template_id: int | None = None) -> Path | None:
+    vms_dir = Path(install_dir).resolve() / "vms"
+    candidates: list[Path] = []
+    seen_ids: set[int] = {int(index)}
+
+    def add_id(node_id: int) -> None:
+        if node_id in seen_ids:
+            return
+        seen_ids.add(node_id)
+        vm_dir = vms_dir / f"leidian{node_id}"
+        for name in ("leidian.vbox", f"leidian{node_id}.vbox"):
+            candidate = vm_dir / name
+            if candidate.is_file():
+                candidates.append(candidate)
+
+    if preferred_template_id is not None:
+        add_id(int(preferred_template_id))
+    add_id(0)
+    if vms_dir.is_dir():
+        sibling_ids: list[int] = []
+        for entry in vms_dir.iterdir():
+            match = re.fullmatch(r"leidian(\d+)", entry.name)
+            if match and entry.is_dir():
+                sibling_ids.append(int(match[1]))
+        for node_id in sorted(sibling_ids):
+            add_id(node_id)
+
+    for candidate in candidates:
+        if _has_valid_vbox_skeleton(candidate):
+            return candidate
+    return None
+
+
+def _assert_isolated_disk(disk_path: Path, install_dir: Path, disk_name: str, *, template_dir: Path | None = None) -> None:
+    unlinked(disk_path)
+    info = disk_path.stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError(f"实例 {disk_name} 存在硬链接或非常规文件，拒绝修改其 UUID")
+    install_disk = install_dir / disk_name
+    if install_disk.is_file() and os.path.samefile(disk_path, install_disk):
+        raise ValueError(f"实例 {disk_name} 指向安装目录原始磁盘，拒绝修改其 UUID")
+    if template_dir is not None:
+        tpl_disk = template_dir / disk_name
+        if tpl_disk.is_file() and os.path.samefile(disk_path, tpl_disk):
+            raise ValueError(f"实例 {disk_name} 与模板机磁盘指向同一文件，拒绝修改其 UUID")
+
+
+def _generate_ld_vbox_mac(exclude_mac: str | None = None) -> str:
+    excluded = (exclude_mac or "").strip().upper()
+    for _ in range(16):
+        candidate = "00DB" + secrets.token_hex(4).upper()
+        if candidate != excluded:
+            return candidate
+    return "00DB" + secrets.token_hex(4).upper()
+
+
+def _build_instance_vbox_bytes(template_vbox: Path, install_dir: Path, index: int, uuids: dict[str, str]) -> bytes:
+    source_dir = install_dir / "vms" / f"leidian{index}"
+    source_config = install_dir / "vms" / "config" / f"leidian{index}.config"
+    tree = ET.parse(template_vbox)
+    root = tree.getroot()
+    ns = root.tag[1:].split("}", 1)[0] if root.tag.startswith("{") else ""
+    if ns:
+        ET.register_namespace("", ns)
+
+    def tag(name: str) -> str:
+        return f"{{{ns}}}{name}" if ns else name
+
+    machine = _find(root, "Machine")
+    if machine is None:
+        raise ValueError(f"模板缺少 Machine：{template_vbox}")
+    machine.set("uuid", "{" + uuids["machine"] + "}")
+    machine.set("name", f"leidian{index}")
+
+    media = _find(machine, "MediaRegistry")
+    if media is None:
+        media = ET.SubElement(machine, tag("MediaRegistry"))
+    hard_disks = _child(media, "HardDisks")
+    if hard_disks is None:
+        hard_disks = ET.SubElement(media, tag("HardDisks"))
+
+    has_sdcard = (source_dir / "sdcard.vmdk").is_file()
+    had_sdcard_entry = False
+    for disk in list(hard_disks):
+        if _local(disk.tag) != "HardDisk":
+            continue
+        name = Path(disk.get("location", "").replace("\\", "/")).name.casefold()
+        if name in ("system.vmdk", "data.vmdk", "sdcard.vmdk"):
+            if name == "sdcard.vmdk":
+                had_sdcard_entry = True
+            hard_disks.remove(disk)
+
+    disk_entries = ["system.vmdk", "data.vmdk"]
+    if had_sdcard_entry and has_sdcard:
+        disk_entries.append("sdcard.vmdk")
+    for name in disk_entries:
+        ET.SubElement(hard_disks, tag("HardDisk"), {
+            "uuid": "{" + uuids[name] + "}",
+            "location": name,
+            "format": "VMDK",
+            "type": "Normal",
+        })
+
+    storage = _find(machine, "StorageControllers")
+    if storage is None:
+        storage = _find(machine, "Storage")
+    sata_matches = [] if storage is None else [
+        item for item in storage
+        if _local(item.tag) == "StorageController" and item.get("name", "").casefold() == "sata"
+    ]
+    if len(sata_matches) != 1:
+        raise ValueError(f"模板缺少唯一 SATA 控制器：{template_vbox}")
+    sata = sata_matches[0]
+    attached_by_port = {
+        (item.get("port"), item.get("device")): item
+        for item in list(sata)
+        if _local(item.tag) == "AttachedDevice"
+    }
+    desired_ports = [("0", "system.vmdk"), ("1", "data.vmdk")]
+    if had_sdcard_entry and has_sdcard:
+        desired_ports.append(("2", "sdcard.vmdk"))
+    elif ("2", "0") in attached_by_port:
+        sata.remove(attached_by_port.pop(("2", "0")))
+
+    for port, name in desired_ports:
+        attached = attached_by_port.get((port, "0"))
+        if attached is None:
+            attached = ET.SubElement(sata, tag("AttachedDevice"), {
+                "type": "HardDisk",
+                "hotpluggable": "false",
+                "port": port,
+                "device": "0",
+            })
+        for child in list(attached):
+            if _local(child.tag) == "Image":
+                attached.remove(child)
+        ET.SubElement(attached, tag("Image"), {"uuid": "{" + uuids[name] + "}"})
+
+    hardware = _find(machine, "Hardware")
+    if hardware is None:
+        hardware = ET.SubElement(machine, tag("Hardware"))
+    _, _, cpu_count, memory_size = _config_values(source_config)
+    if cpu_count is not None:
+        cpu_node = _child(hardware, "CPU")
+        if cpu_node is None:
+            cpu_node = ET.Element(tag("CPU"))
+            hardware.insert(0, cpu_node)
+        cpu_node.set("count", str(cpu_count))
+    if memory_size is not None:
+        memory_node = _child(hardware, "Memory")
+        if memory_node is None:
+            memory_node = ET.Element(tag("Memory"))
+            insert_index = 1 if len(hardware) > 0 and _local(hardware[0].tag) == "CPU" else 0
+            hardware.insert(insert_index, memory_node)
+        memory_node.set("RAMSize", str(memory_size))
+
+    network = _find(machine, "Network")
+    if network is not None:
+        for adapter in network:
+            if _local(adapter.tag) == "Adapter" and adapter.get("slot") == "0":
+                adapter.set("MACAddress", _generate_ld_vbox_mac(adapter.get("MACAddress")))
+                break
+
+    folders = _find(machine, "SharedFolders")
+    if folders is not None:
+        for folder in list(folders):
+            folders.remove(folder)
+
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
+async def ensure_instance_vbox_initialized(
+    install_dir: Path,
+    index: int,
+    vboxmanage: Path,
+    *,
+    run: Callable[..., Any] = async_run_exec,
+    preferred_template_id: int | None = None,
+    only_if_uninitialized_clone: bool = False,
+) -> dict[str, Any]:
+    """Initialize LDPlayer-native disk UUIDs and leidian.vbox for a freshly copied VM."""
+    install_dir = Path(install_dir).resolve()
+    source_dir = install_dir / "vms" / f"leidian{index}"
+    target_vbox = source_dir / "leidian.vbox"
+    alt_vbox = source_dir / f"leidian{index}.vbox"
+    if target_vbox.is_file() or alt_vbox.is_file():
+        return {"initialized": False, "vbox_path": str(target_vbox if target_vbox.is_file() else alt_vbox)}
+
+    config_path = install_dir / "vms" / "config" / f"leidian{index}.config"
+    has_required_disks = (source_dir / "system.vmdk").is_file() and (source_dir / "data.vmdk").is_file()
+    if only_if_uninitialized_clone:
+        if not (source_dir.is_dir() and has_required_disks and config_path.is_file()):
+            return {"initialized": False, "vbox_path": None}
+
+    if not source_dir.is_dir():
+        raise ValueError(f"实例目录不存在：{source_dir}")
+    for required in ("system.vmdk", "data.vmdk"):
+        if not (source_dir / required).is_file():
+            raise ValueError(f"实例 leidian{index} 缺少磁盘文件：{required}")
+
+    template_vbox = _find_template_vbox(install_dir, index, preferred_template_id=preferred_template_id)
+    if template_vbox is None:
+        if only_if_uninitialized_clone:
+            return {"initialized": False, "vbox_path": None}
+        raise ValueError(f"实例 leidian{index} 缺少 leidian.vbox，且未找到可用的兄弟实例模板")
+
+    template_dir = template_vbox.parent
+    uuids = ldplayer_instance_uuids(install_dir, index)
+    updated_disks: list[str] = []
+    for disk_name in ("system.vmdk", "data.vmdk", "sdcard.vmdk"):
+        disk_path = source_dir / disk_name
+        if not disk_path.is_file():
+            continue
+        _assert_isolated_disk(disk_path, install_dir, disk_name, template_dir=template_dir)
+        expected_uuid = uuids[disk_name]
+        current_uuid = read_vmdk_uuid(disk_path)
+        if current_uuid is None or current_uuid.casefold() != expected_uuid.casefold():
+            await run(
+                [str(vboxmanage), "internalcommands", "sethduuid", str(disk_path), expected_uuid],
+                timeout=30,
+                log_output=False,
+            )
+            verified_uuid = read_vmdk_uuid(disk_path)
+            if verified_uuid is None or verified_uuid.casefold() != expected_uuid.casefold():
+                raise ValueError(f"实例 leidian{index} 设置 {disk_name} UUID 校验失败（预期 {expected_uuid}，实得 {verified_uuid}）")
+            updated_disks.append(disk_name)
+
+    vbox_bytes = _build_instance_vbox_bytes(template_vbox, install_dir, index, uuids)
+    unlinked(target_vbox)
+    atomic_write_bytes(target_vbox, vbox_bytes)
+    log.info("VM {} 已初始化雷电原生磁盘 UUID（{}）并生成 {}", index, ",".join(updated_disks) or "已一致", target_vbox)
+    return {
+        "initialized": True,
+        "vbox_path": str(target_vbox),
+        "vm_uuid": uuids["machine"],
+        "updated_disks": updated_disks,
+        "template_vbox": str(template_vbox),
+    }
+
+
 def prepare_ephemeral_vbox(install_dir: Path, work_dir: Path, index: int, *, shared_system=None) -> HeadlessSpec:
     install_dir = Path(install_dir).resolve()
     source_dir = install_dir / "vms" / f"leidian{index}"
     source_vbox = source_dir / "leidian.vbox"
     if not source_vbox.is_file():
         source_vbox = source_dir / f"leidian{index}.vbox"
+    if not source_vbox.is_file():
+        raise FileNotFoundError(f"实例 leidian{index} 缺少 leidian.vbox：{source_dir / 'leidian.vbox'}")
     if shared_system is None:
         install_system = install_dir / "system.vmdk"
         node_system = source_dir / "system.vmdk"

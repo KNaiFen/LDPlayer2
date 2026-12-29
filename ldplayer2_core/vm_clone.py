@@ -12,7 +12,8 @@ from typing import Any, Callable
 from .config_recovery import atomic_write_bytes
 from .cpu_affinity import is_non_idle
 from .disk_maintenance import unlinked, vm_uuid
-from .ld5_runtime import call_fresh_list2
+from .ld5_headless import ensure_instance_vbox_initialized
+from .ld5_runtime import LD5Runtime, call_fresh_list2
 from .logger import log
 from .ops_kit import FLEET
 from .utils import CommandExecutionError, CommandTimeoutError, async_run_exec
@@ -279,6 +280,15 @@ async def clone_instances_from_template(
 
                     identity_info = ensure_cloned_instance_identity_and_name(
                         install_dir, new_node_id, template_node_id, player_name,
+                    )
+                    vboxmanage_resolver = getattr(runtime, "_vboxmanage", LD5Runtime._vboxmanage)
+                    await ensure_instance_vbox_initialized(
+                        install_dir,
+                        new_node_id,
+                        vboxmanage_resolver(kit),
+                        run=run,
+                        preferred_template_id=template_node_id,
+                        only_if_uninitialized_clone=False,
                     )
                     new_uuid = None
                     try:

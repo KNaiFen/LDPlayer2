@@ -838,6 +838,83 @@ class HeadlessRuntimeTests(unittest.IsolatedAsyncioTestCase):
                              self.runtime._unregister_vm(Path("VBoxManage.exe"), "uuid"))
         self.assertEqual(maximum, 1)
 
+    async def test_headless_launch_auto_initializes_unbooted_clone_before_shared_system_check(self):
+        from ldplayer2_core.ld5_headless import ldplayer_instance_uuids, read_vmdk_uuid
+
+        self.ops = replace(self.ops, headless_shared_system_vmdk_enabled=True)
+        self.runtime._prepare_launch = AsyncMock(return_value=True)
+        self.kit.install.mkdir()
+        write_ld5_sparse_vmdk(self.kit.install / "system.vmdk")
+        tpl_dir = self.kit.install / "vms" / "leidian0"
+        tpl_dir.mkdir(parents=True)
+        tpl_uuids = ldplayer_instance_uuids(self.kit.install, 0)
+        (tpl_dir / "leidian.vbox").write_text(
+            f'''<?xml version="1.0"?><VirtualBox xmlns="http://www.virtualbox.org/" version="1.15-windows">
+              <Machine uuid="{{{tpl_uuids["machine"]}}}" name="leidian0">
+              <MediaRegistry><HardDisks>
+              <HardDisk uuid="{{{tpl_uuids["system.vmdk"]}}}" location="system.vmdk" format="VMDK" type="Normal"/>
+              <HardDisk uuid="{{{tpl_uuids["data.vmdk"]}}}" location="data.vmdk" format="VMDK" type="Normal"/>
+              </HardDisks></MediaRegistry>
+              <Hardware><CPU count="1"/><Memory RAMSize="1344"/>
+              <Network><Adapter slot="0" enabled="true" MACAddress="00DB11223344" type="virtio"><NAT/></Adapter></Network>
+              <SharedFolders/></Hardware>
+              <StorageControllers><StorageController name="SATA" type="AHCI" PortCount="3">
+              <AttachedDevice type="HardDisk" port="0" device="0"><Image uuid="{{{tpl_uuids["system.vmdk"]}}}"/></AttachedDevice>
+              <AttachedDevice type="HardDisk" port="1" device="0"><Image uuid="{{{tpl_uuids["data.vmdk"]}}}"/></AttachedDevice>
+              </StorageController></StorageControllers></Machine></VirtualBox>''',
+            encoding="utf-8",
+        )
+        # Simulate a freshly cloned leidian72 without leidian.vbox and with duplicate template VMDK UUIDs.
+        node_dir = self.kit.install / "vms" / "leidian72"
+        node_dir.mkdir(parents=True)
+        (node_dir / "system.vmdk").write_bytes((self.kit.install / "system.vmdk").read_bytes())
+        (node_dir / "data.vmdk").write_text(f'ddb.uuid.image="{tpl_uuids["data.vmdk"]}"\n', encoding="ascii")
+        (node_dir / "sdcard.vmdk").write_text(f'ddb.uuid.image="{tpl_uuids["sdcard.vmdk"]}"\n', encoding="ascii")
+        cfg_dir = self.kit.install / "vms" / "config"
+        cfg_dir.mkdir(parents=True)
+        (cfg_dir / "leidian72.config").write_text(
+            json.dumps({"advancedSettings.cpuCount": 2, "advancedSettings.memorySize": 2048}),
+            encoding="utf-8",
+        )
+
+        shared_uuid = "22222222-2222-4222-8222-222222222222"
+        expected = ldplayer_instance_uuids(self.kit.install, 72)
+
+        async def run(argv, **kwargs):
+            if len(argv) >= 4 and argv[1] == "internalcommands" and argv[2] == "sethduuid":
+                path = Path(argv[3])
+                new_uuid = argv[4] if len(argv) >= 5 else shared_uuid
+                raw = path.read_bytes()
+                if b"11111111-1111-4111-8111-111111111111" in raw:
+                    path.write_bytes(raw.replace(b"11111111-1111-4111-8111-111111111111", new_uuid.encode("ascii")))
+                else:
+                    path.write_text(f'ddb.uuid.image="{new_uuid}"\n', encoding="ascii")
+            return ""
+
+        self.runtime.run = AsyncMock(side_effect=run)
+        with patch("ldplayer2_core.ld5_runtime.spawn_detached", side_effect=[(301, 3001), (302, 3002)]):
+            await self.runtime.launch(72)
+
+        self.assertTrue((node_dir / "leidian.vbox").is_file())
+        self.assertEqual(read_vmdk_uuid(node_dir / "system.vmdk"), expected["system.vmdk"])
+        self.assertEqual(read_vmdk_uuid(node_dir / "data.vmdk"), expected["data.vmdk"])
+        self.assertEqual(read_vmdk_uuid(node_dir / "sdcard.vmdk"), expected["sdcard.vmdk"])
+        state = load_states(self.work)[72]
+        self.assertEqual((state["system_disk_mode"], state["system_disk_uuid"], state["system_disk_fallback_reason"]),
+                         ("shared_readonly", shared_uuid, None))
+
+        # Hardlinked system.vmdk on an unbooted clone must still fail closed without touching the install master.
+        bad_dir = self.kit.install / "vms" / "leidian73"
+        bad_dir.mkdir(parents=True)
+        os.link(self.kit.install / "system.vmdk", bad_dir / "system.vmdk")
+        (bad_dir / "data.vmdk").write_text('ddb.uuid.image="11111111-1111-4111-8111-111111111111"\n', encoding="ascii")
+        (cfg_dir / "leidian73.config").write_text("{}", encoding="utf-8")
+        master_before = (self.kit.install / "system.vmdk").read_bytes()
+        with self.assertRaisesRegex(ValueError, "硬链接|安装目录原始磁盘"):
+            await self.runtime.launch(73)
+        self.assertEqual((self.kit.install / "system.vmdk").read_bytes(), master_before)
+        self.assertFalse((bad_dir / "leidian.vbox").exists())
+
     async def test_list_fusion_and_unknown_process_ownership(self):
         state = {"index": 4, "vm_uuid": "uuid", "vm_name": "ld5_headless_4", "vbox_path": "vbox",
                  "stop_file": "stop", "broker_config_path": "broker", "adb_port": 5563,

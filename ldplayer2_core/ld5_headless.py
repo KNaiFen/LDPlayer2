@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import configparser
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -745,6 +746,148 @@ def clear_state(work_dir: Path, index: int) -> None:
     _state_path(work_dir, index).unlink(missing_ok=True)
 
 
+VK_PIPELINE_CACHE_DIRNAME = "vkcache"
+VK_PIPELINE_CACHE_MIN_GOLDEN_BYTES = 64 * 1024
+VK_PIPELINE_CACHE_MAX_GOLDEN_BYTES = 64 * 1024 * 1024
+VK_PIPELINE_CACHE_RETAIN_GOLDEN = 2
+_VK_GOLDEN_RE = re.compile(r"^golden_(\d+)_([0-9a-f]{8})\.parc$", re.IGNORECASE)
+
+
+def vk_pipeline_cache_dir(work_dir: Path) -> Path:
+    return Path(work_dir).resolve() / VK_PIPELINE_CACHE_DIRNAME
+
+
+def _valid_vk_parc_stat(path: Path) -> os.stat_result | None:
+    try:
+        info = path.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    if info.st_size < VK_PIPELINE_CACHE_MIN_GOLDEN_BYTES or info.st_size > VK_PIPELINE_CACHE_MAX_GOLDEN_BYTES:
+        return None
+    return info
+
+
+def _list_vk_golden_caches(vk_dir: Path) -> list[tuple[tuple[int, int, str], Path, int]]:
+    if not vk_dir.is_dir():
+        return []
+    found: list[tuple[tuple[int, int, str], Path, int]] = []
+    try:
+        entries = list(vk_dir.iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        match = _VK_GOLDEN_RE.fullmatch(entry.name)
+        if not match:
+            continue
+        info = _valid_vk_parc_stat(entry)
+        if info is None:
+            continue
+        found.append(((int(match.group(1)), int(info.st_mtime_ns), entry.name), entry, int(info.st_size)))
+    found.sort(key=lambda item: item[0])
+    return found
+
+
+def latest_vk_golden_cache(work_dir: Path) -> Path | None:
+    entries = _list_vk_golden_caches(vk_pipeline_cache_dir(work_dir))
+    return entries[-1][1] if entries else None
+
+
+def _unlink_vm_vk_parc_files(vk_dir: Path, index: int, *, min_keep_bytes: int | None = None) -> None:
+    if not vk_dir.is_dir():
+        return
+    prefix = f"vm_{int(index)}"
+    candidates = [vk_dir / f"{prefix}.parc"]
+    try:
+        candidates.extend(sorted(vk_dir.glob(f"{prefix}_*.parc")))
+    except OSError:
+        pass
+    seen: set[Path] = set()
+    for path in candidates:
+        if path in seen:
+            continue
+        seen.add(path)
+        try:
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            if min_keep_bytes is not None and info.st_size >= min_keep_bytes:
+                continue
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _prune_old_vk_golden_caches(vk_dir: Path, *, retain: int = VK_PIPELINE_CACHE_RETAIN_GOLDEN) -> None:
+    entries = _list_vk_golden_caches(vk_dir)
+    if len(entries) <= retain:
+        return
+    for _, old_path, _ in entries[:-retain]:
+        try:
+            old_path.unlink(missing_ok=True)
+        except OSError:
+            # Windows keeps older golden_*.parc open while previously launched VMs still read it.
+            pass
+
+
+def promote_vk_pipeline_cache(work_dir: Path, index: int) -> Path | None:
+    """Promote a cold-compiled per-VM AMD .parc cache to an immutable shared read-only golden file."""
+    vk_dir = vk_pipeline_cache_dir(work_dir)
+    candidate = vk_dir / f"vm_{int(index)}.parc"
+    cand_stat = _valid_vk_parc_stat(candidate)
+    if cand_stat is None:
+        return None
+    existing = _list_vk_golden_caches(vk_dir)
+    latest_ts, latest_path, latest_size = (
+        (existing[-1][0][0], existing[-1][1], existing[-1][2]) if existing else (0, None, 0)
+    )
+    if latest_path is not None:
+        # Guard against replacing a full base golden cache with a small incremental delta archive.
+        min_replace_bytes = max(VK_PIPELINE_CACHE_MIN_GOLDEN_BYTES, int(latest_size * 0.75))
+        if cand_stat.st_size < min_replace_bytes:
+            return None
+    try:
+        data = candidate.read_bytes()
+    except OSError:
+        return None
+    if len(data) < VK_PIPELINE_CACHE_MIN_GOLDEN_BYTES or len(data) > VK_PIPELINE_CACHE_MAX_GOLDEN_BYTES:
+        return None
+    digest = hashlib.sha256(data).hexdigest()
+    if latest_path is not None:
+        try:
+            if hashlib.sha256(latest_path.read_bytes()).hexdigest() == digest:
+                _unlink_vm_vk_parc_files(vk_dir, index)
+                return None
+        except OSError:
+            pass
+    ts_ms = max(int(time.time() * 1000), latest_ts + 1)
+    golden_path = vk_dir / f"golden_{ts_ms}_{digest[:8]}.parc"
+    try:
+        vk_dir.mkdir(parents=True, exist_ok=True)
+        atomic_write_bytes(golden_path, data)
+    except OSError as error:
+        log.warning("VM {} 晋升共享 AMD Vulkan 管线缓存失败：{}", index, error)
+        return None
+    _unlink_vm_vk_parc_files(vk_dir, index)
+    _prune_old_vk_golden_caches(vk_dir)
+    log.info("VM {} 已更新共享只读 AMD Vulkan 管线缓存：{} ({} KiB)",
+             index, golden_path.name, round(len(data) / 1024, 1))
+    return golden_path
+
+
+def prepare_vk_pipeline_cache_for_launch(work_dir: Path, index: int) -> Path | None:
+    """Recover any exited VM's .parc into golden storage and clear stale per-VM writable stubs before launch."""
+    promote_vk_pipeline_cache(work_dir, index)
+    vk_dir = vk_pipeline_cache_dir(work_dir)
+    latest = latest_vk_golden_cache(work_dir)
+    if latest is not None:
+        _unlink_vm_vk_parc_files(vk_dir, index)
+    else:
+        _unlink_vm_vk_parc_files(vk_dir, index, min_keep_bytes=VK_PIPELINE_CACHE_MIN_GOLDEN_BYTES)
+    return latest
+
+
 def build_headless_env(kit, mode, work_dir: Path) -> dict[str, str]:
     values = dict(mode) if isinstance(mode, dict) else vars(mode)
     index = int(values.get("index", 0))
@@ -772,6 +915,30 @@ def build_headless_env(kit, mode, work_dir: Path) -> dict[str, str]:
                 "LD_ANGLE_HIDDEN_ACTIVE_FPS": str(active),
                 "LD_ANGLE_HIDDEN_IDLE_FPS": str(idle),
                 "LD_ANGLE_HIDDEN_IDLE_DELAY_MS": str(int(values.get("hidden_idle_delay_ms", 3000)))})
+    shared_vk_cache_enabled = (
+        values.get("amd_vk_shared_cache") is not False
+        and env.get("LD_ANGLE_AMD_VK_SHARED_CACHE") != "0"
+    )
+    if shared_vk_cache_enabled:
+        vk_dir = vk_pipeline_cache_dir(work_dir)
+        try:
+            vk_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        if not env.get("AMD_VK_PIPELINE_CACHE_PATH"):
+            env["AMD_VK_PIPELINE_CACHE_PATH"] = str(vk_dir)
+        if not env.get("AMD_VK_PIPELINE_CACHE_FILENAME"):
+            env["AMD_VK_PIPELINE_CACHE_FILENAME"] = f"vm_{index}"
+        if not env.get("AMD_VK_PIPELINE_CACHE_READ_ONLY_FILENAME"):
+            try:
+                using_managed_dir = Path(env["AMD_VK_PIPELINE_CACHE_PATH"]).resolve() == vk_dir
+            except OSError:
+                using_managed_dir = False
+            if using_managed_dir:
+                golden = latest_vk_golden_cache(work_dir)
+                if golden is not None:
+                    # AMDVLK requires the exact filename including the .parc extension.
+                    env["AMD_VK_PIPELINE_CACHE_READ_ONLY_FILENAME"] = golden.name
     if not values.get("allow_third_party_layers", False):
         env["VK_LOADER_LAYERS_DISABLE"] = "VK_LAYER_RTSS,VK_LAYER_OBS_HOOK"
     else:

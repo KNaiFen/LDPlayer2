@@ -28,6 +28,8 @@ from .ld5_headless import (
     ensure_instance_vbox_initialized,
     load_states,
     prepare_ephemeral_vbox,
+    prepare_vk_pipeline_cache_for_launch,
+    promote_vk_pipeline_cache,
     save_state,
     spawn_detached,
 )
@@ -586,6 +588,7 @@ class LD5Runtime:
                 if not self._vm_not_registered(error):
                     raise
             cleanup_ephemeral_disks(kit.work, int(index), tuple(state.get("ephemeral_disk_paths") or ()))
+            await asyncio.to_thread(promote_vk_pipeline_cache, kit.work, int(index))
             Path(state["stop_file"]).unlink(missing_ok=True)
             clear_state(kit.work, int(index))
             await self._disconnect_headless_adb(int(index), state)
@@ -717,6 +720,7 @@ class LD5Runtime:
             if not self._vm_not_registered(error):
                 raise
         cleanup_ephemeral_disks(kit.work, int(index), tuple(state.get("ephemeral_disk_paths") or ()))
+        await asyncio.to_thread(promote_vk_pipeline_cache, kit.work, int(index))
         stop_file.unlink(missing_ok=True)
         clear_state(kit.work, index)
         await self._disconnect_headless_adb(index, state)
@@ -1141,6 +1145,7 @@ class LD5Runtime:
                     "framePacer": True,
                 }],
             }))
+            await asyncio.to_thread(prepare_vk_pipeline_cache_for_launch, kit.work, int(index))
             env_mode = {**asdict(ops.performance_mode), "index": int(index)}
             env = build_headless_env(kit, env_mode, kit.work)
             broker = kit.root / "bin" / "ld5_headless_broker.exe"

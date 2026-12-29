@@ -2021,6 +2021,101 @@ class SharedRuntimeConsumersTests(unittest.IsolatedAsyncioTestCase):
             env_env_shm = build_headless_env(None, {"index": 3, "host_shm_max_bytes": 12 * 1024 * 1024}, work)
         self.assertEqual(env_env_shm["LD_ANGLE_HOST_SHM_MAX_BYTES"], "16777216")
 
+        # 8. Shared read-only AMD Vulkan pipeline cache (golden_*.parc) injection, promotion, delta guard, and opt-out
+        import shutil
+        from ldplayer2_core.ld5_headless import (
+            latest_vk_golden_cache,
+            prepare_vk_pipeline_cache_for_launch,
+            promote_vk_pipeline_cache,
+            vk_pipeline_cache_dir,
+        )
+        vk_work = Path(tempfile.mkdtemp())
+        vk_dir = vk_pipeline_cache_dir(vk_work)
+        try:
+            with patch.dict(os.environ, {}, clear=False):
+                for key in (
+                    "AMD_VK_PIPELINE_CACHE_PATH",
+                    "AMD_VK_PIPELINE_CACHE_FILENAME",
+                    "AMD_VK_PIPELINE_CACHE_READ_ONLY_FILENAME",
+                    "LD_ANGLE_AMD_VK_SHARED_CACHE",
+                ):
+                    os.environ.pop(key, None)
+                # Cold start: creates vkcache, sets per-VM filename, omits READ_ONLY_FILENAME until golden exists
+                cold_env = build_headless_env(None, {"index": 11}, vk_work)
+                self.assertEqual(Path(cold_env["AMD_VK_PIPELINE_CACHE_PATH"]), vk_dir)
+                self.assertEqual(cold_env["AMD_VK_PIPELINE_CACHE_FILENAME"], "vm_11")
+                self.assertNotIn("AMD_VK_PIPELINE_CACHE_READ_ONLY_FILENAME", cold_env)
+
+                # 4 KiB stub is never promoted
+                (vk_dir / "vm_11.parc").write_bytes(b"A" * 4096)
+                self.assertIsNone(promote_vk_pipeline_cache(vk_work, 11))
+                self.assertIsNone(latest_vk_golden_cache(vk_work))
+
+                # Full 512 KiB cache promotes into immutable golden_<ts>_<sha8>.parc and removes vm_11.parc
+                full_v1 = b"V1" * (256 * 1024)
+                (vk_dir / "vm_11.parc").write_bytes(full_v1)
+                g1 = promote_vk_pipeline_cache(vk_work, 11)
+                self.assertIsNotNone(g1)
+                self.assertTrue(g1.name.startswith("golden_") and g1.name.endswith(".parc"))
+                self.assertFalse((vk_dir / "vm_11.parc").exists())
+
+                # Next launch injects exact READ_ONLY_FILENAME including .parc suffix
+                warm_env = build_headless_env(None, {"index": 12}, vk_work)
+                self.assertEqual(warm_env["AMD_VK_PIPELINE_CACHE_FILENAME"], "vm_12")
+                self.assertEqual(warm_env["AMD_VK_PIPELINE_CACHE_READ_ONLY_FILENAME"], g1.name)
+
+                # Small 100 KiB delta (< 75% of 512 KiB golden) must NOT clobber base golden
+                (vk_dir / "vm_12.parc").write_bytes(b"D" * (100 * 1024))
+                self.assertIsNone(promote_vk_pipeline_cache(vk_work, 12))
+                self.assertEqual(latest_vk_golden_cache(vk_work), g1)
+
+                # Identical hash full cache is deduped and cleans up vm_12.parc
+                (vk_dir / "vm_12.parc").write_bytes(full_v1)
+                self.assertIsNone(promote_vk_pipeline_cache(vk_work, 12))
+                self.assertEqual(latest_vk_golden_cache(vk_work), g1)
+                self.assertFalse((vk_dir / "vm_12.parc").exists())
+
+                # Driver upgrade full recompile (480 KiB >= 75% of 512 KiB, new hash) creates new versioned golden
+                full_v2 = b"V2" * (240 * 1024)
+                (vk_dir / "vm_13.parc").write_bytes(full_v2)
+                g2 = promote_vk_pipeline_cache(vk_work, 13)
+                self.assertIsNotNone(g2)
+                self.assertNotEqual(g2, g1)
+                self.assertTrue(g1.exists())  # Retains newest 2 so running VMs keep their handle
+                self.assertEqual(latest_vk_golden_cache(vk_work), g2)
+
+                # Third golden prunes oldest (g1), keeping newest 2 (g2, g3)
+                full_v3 = b"V3" * (240 * 1024)
+                (vk_dir / "vm_14.parc").write_bytes(full_v3)
+                g3 = promote_vk_pipeline_cache(vk_work, 14)
+                self.assertIsNotNone(g3)
+                self.assertFalse(g1.exists())
+                self.assertTrue(g2.exists() and g3.exists())
+                self.assertEqual(latest_vk_golden_cache(vk_work), g3)
+
+                # prepare_vk_pipeline_cache_for_launch clears stale per-VM stubs when golden exists
+                (vk_dir / "vm_15.parc").write_bytes(b"S" * 4096)
+                (vk_dir / "vm_15_1.parc").write_bytes(b"S" * 4096)
+                self.assertEqual(prepare_vk_pipeline_cache_for_launch(vk_work, 15), g3)
+                self.assertFalse((vk_dir / "vm_15.parc").exists())
+                self.assertFalse((vk_dir / "vm_15_1.parc").exists())
+
+                # Caller custom AMD_VK_PIPELINE_CACHE_PATH does not get our managed golden injected
+                custom_dir = str(vk_work / "external_vk")
+                with patch.dict(os.environ, {"AMD_VK_PIPELINE_CACHE_PATH": custom_dir}):
+                    ext_env = build_headless_env(None, {"index": 16}, vk_work)
+                    self.assertEqual(ext_env["AMD_VK_PIPELINE_CACHE_PATH"], custom_dir)
+                    self.assertNotIn("AMD_VK_PIPELINE_CACHE_READ_ONLY_FILENAME", ext_env)
+
+                # Explicit opt-out disables all AMD_VK_* injection
+                with patch.dict(os.environ, {"LD_ANGLE_AMD_VK_SHARED_CACHE": "0"}):
+                    off_env = build_headless_env(None, {"index": 17}, vk_work)
+                    self.assertNotIn("AMD_VK_PIPELINE_CACHE_PATH", off_env)
+                    self.assertNotIn("AMD_VK_PIPELINE_CACHE_FILENAME", off_env)
+                    self.assertNotIn("AMD_VK_PIPELINE_CACHE_READ_ONLY_FILENAME", off_env)
+        finally:
+            shutil.rmtree(vk_work, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

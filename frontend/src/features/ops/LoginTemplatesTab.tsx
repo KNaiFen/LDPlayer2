@@ -4,6 +4,7 @@ import {
   ArrowUp,
   Copy,
   Download,
+  GripVertical,
   Image as ImageIcon,
   Plus,
   RefreshCw,
@@ -16,7 +17,7 @@ import {
   Video,
   X,
 } from "lucide-react";
-import { fetchNodes } from "../../api";
+import { fetchNodes, formatHttpErrorMessage } from "../../api";
 import type { NodeInfo } from "../../types";
 import { isNodeRunningForDisplay } from "../nodes/logic";
 import { ConfirmModal } from "../shared/ui";
@@ -31,6 +32,7 @@ import {
   fetchLoginTemplates,
   importLoginTemplateBundle,
   updateLoginTemplate,
+  updateLoginTemplateAsset,
   uploadLoginTemplateAsset,
 } from "./api";
 import {
@@ -46,18 +48,23 @@ import {
 import { LoginActionRecorderModal } from "./LoginActionRecorderModal";
 import {
   changeStepActionForStep,
+  computeReorderedIndex,
   createDefaultLocatorForUsage,
   findAssetReferences,
   formatKeyeventLabel,
   getLocatorUsageFromStepAction,
   isValidKeyeventValue,
+  isValidRegion,
   RECORDER_KEYEVENT_OPTIONS,
+  reorderSteps,
+  resolveAssetDefaultRegion,
   scaleTemplateLocatorsForResolution,
   STEP_ACTION_FULL_OPTIONS,
 } from "./loginRecorderLogic";
-import { LoginTemplateSnapshotModal } from "./LoginTemplateSnapshotModal";
+import { LoginTemplateSnapshotModal, type SnapshotCaptureMode } from "./LoginTemplateSnapshotModal";
 import { LoginVaultBackupModal } from "./LoginVaultBackupModal";
 import { SharedLocatorEditor } from "./SharedLocatorEditor";
+import { useDragAutoScroll } from "./useDragAutoScroll";
 import type {
   LoginInputSource,
   LoginLocator,
@@ -207,6 +214,11 @@ function AssetThumbnail({
           {asset.asset_id}
           {asset.width && asset.height ? ` · ${asset.width}×${asset.height}` : ""}
         </span>
+        {isValidRegion(asset.default_region) && (
+          <span className="lt-asset-region-hint mono tabular-nums" title="默认搜索区">
+            默认区 {asset.default_region[0]},{asset.default_region[1]}–{asset.default_region[2]},{asset.default_region[3]}
+          </span>
+        )}
         {inUse && (
           <span className="lt-asset-ref-hint tabular-nums" title={refTooltip}>
             引用 {references.length} 处：{references[0]}{references.length > 1 ? ` 等` : ""}
@@ -245,16 +257,23 @@ export function LoginTemplatesTab() {
   const [recorderOpen, setRecorderOpen] = useState(false);
   const [runningNodes, setRunningNodes] = useState<NodeInfo[]>([]);
   const [customKeyDrafts, setCustomKeyDrafts] = useState<Record<string, string>>({});
+  const [dragStepIndex, setDragStepIndex] = useState<number | null>(null);
+  const [dropStepTarget, setDropStepTarget] = useState<{ index: number; position: "before" | "after" } | null>(null);
   const [snapshotTarget, setSnapshotTarget] = useState<
-    | { kind: "step"; index: number; allowCoords: boolean; allowActivity: boolean; title: string }
-    | { kind: "guard"; index: number; title: string }
-    | { kind: "relogin_pre_tap" | "relogin_in" | "relogin_out"; index: number; title: string }
+    | { kind: "step"; index: number; allowCoords: boolean; allowActivity: boolean; title: string; initialMode?: SnapshotCaptureMode }
+    | { kind: "guard"; index: number; title: string; initialMode?: SnapshotCaptureMode }
+    | { kind: "relogin_pre_tap" | "relogin_in" | "relogin_out"; index: number; title: string; initialMode?: SnapshotCaptureMode }
     | null
   >(null);
 
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const assetUploadInputRef = useRef<HTMLInputElement | null>(null);
+  const stepsListRef = useRef<HTMLDivElement | null>(null);
   const mountedRef = useRef(true);
+  const draftVersionRef = useRef(0);
+  const dragStepIndexRef = useRef<number | null>(null);
+
+  useDragAutoScroll(stepsListRef, dragStepIndex !== null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -263,8 +282,15 @@ export function LoginTemplatesTab() {
     };
   }, []);
 
+  const clearStepDrag = useCallback(() => {
+    dragStepIndexRef.current = null;
+    setDragStepIndex(null);
+    setDropStepTarget(null);
+  }, []);
+
   const selectTemplate = useCallback((tpl: LoginTemplate | null) => {
     setCustomKeyDrafts({});
+    clearStepDrag();
     if (!tpl) {
       setSelectedId("");
       setDraft(null);
@@ -335,6 +361,7 @@ export function LoginTemplatesTab() {
     : "";
 
   function patchDraft(patch: Partial<LoginTemplate>) {
+    draftVersionRef.current += 1;
     setDraft((prev) => (prev ? { ...prev, ...patch } : prev));
     setDirty(true);
   }
@@ -343,21 +370,33 @@ export function LoginTemplatesTab() {
     if (!draft || saving) return null;
     setSaving(true);
     setNotice(null);
+    const targetId = draft.id;
+    const versionAtSave = draftVersionRef.current;
+    const clampedStepTimeout = Math.max(3, Math.min(120, Number(draft.step_timeout_seconds) || 25));
+    const clampedManualTimeout = Math.max(60, Math.min(3600, Math.round(Number(draft.manual_timeout_seconds) || 900)));
+    const clampedSettle = Math.max(0, Math.min(30, Number(draft.settle_seconds) || 0));
     try {
       const packages = parsePackagesText(packagesText);
-      const saved = await updateLoginTemplate(draft.id, {
+      const saved = await updateLoginTemplate(targetId, {
         ...draft,
+        step_timeout_seconds: clampedStepTimeout,
+        manual_timeout_seconds: clampedManualTimeout,
+        settle_seconds: clampedSettle,
         game_packages: packages,
         relogin_detection: normalizeReloginDetection(draft.relogin_detection),
       });
       if (!mountedRef.current) return null;
       setTemplates((prev) => prev.map((item) => (item.id === saved.id ? saved : item)));
-      selectTemplate(saved);
-      setNotice({ tone: "success", text: `已保存模板「${saved.name}」` });
+      if (draftVersionRef.current === versionAtSave) {
+        selectTemplate(saved);
+        setNotice({ tone: "success", text: `已保存模板「${saved.name}」` });
+      } else {
+        setNotice({ tone: "info", text: `模板「${saved.name}」已保存，期间检测到新改动已保留在草稿中，请再次保存` });
+      }
       return saved;
     } catch (err) {
       if (!mountedRef.current) return null;
-      setNotice({ tone: "error", text: err instanceof Error ? err.message : "保存登号模板失败" });
+      setNotice({ tone: "error", text: formatHttpErrorMessage(err, "保存登号模板失败") });
       return null;
     } finally {
       if (mountedRef.current) setSaving(false);
@@ -409,7 +448,7 @@ export function LoginTemplatesTab() {
       await loadTemplates(created.id);
       setNotice({ tone: "success", text: `已新建空白模板「${created.name}」` });
     } catch (err) {
-      setNotice({ tone: "error", text: err instanceof Error ? err.message : "新建登号模板失败" });
+      setNotice({ tone: "error", text: formatHttpErrorMessage(err, "新建登号模板失败") });
     }
   }
 
@@ -421,7 +460,7 @@ export function LoginTemplatesTab() {
       await loadTemplates(created.id);
       setNotice({ tone: "success", text: `已创建官服起手模板「${created.name}」` });
     } catch (err) {
-      setNotice({ tone: "error", text: err instanceof Error ? err.message : "创建官服起手模板失败" });
+      setNotice({ tone: "error", text: formatHttpErrorMessage(err, "创建官服起手模板失败") });
     }
   }
 
@@ -448,10 +487,18 @@ export function LoginTemplatesTab() {
           setTemplates((prev) => [copied, ...prev]);
           setNotice({
             tone: "error",
-            text: `已创建副本「${copied.name}」，但写入当前草稿失败（当前草稿已保留）：${err instanceof Error ? err.message : "未知错误"}`,
+            text: `已创建副本「${copied.name}」，但写入当前草稿失败（当前草稿已保留）：${formatHttpErrorMessage(err, "未知错误")}`,
           });
           return;
         }
+      }
+      if (!applyDraft && dirty) {
+        setTemplates((prev) => [copied, ...prev.filter((item) => item.id !== copied.id)]);
+        setNotice({
+          tone: "success",
+          text: `已复制为「${copied.name}」（已保留当前未保存草稿）`,
+        });
+        return;
       }
       await loadTemplates(copied.id);
       setNotice({
@@ -462,7 +509,7 @@ export function LoginTemplatesTab() {
       });
     } catch (err) {
       if (!mountedRef.current) return;
-      setNotice({ tone: "error", text: err instanceof Error ? err.message : "复制模板失败" });
+      setNotice({ tone: "error", text: formatHttpErrorMessage(err, "复制模板失败") });
     } finally {
       if (mountedRef.current) setDuplicating(false);
     }
@@ -486,7 +533,7 @@ export function LoginTemplatesTab() {
       }
       setNotice({ tone: "success", text: `已导出模板「${tpl.name}」JSON` });
     } catch (err) {
-      setNotice({ tone: "error", text: err instanceof Error ? err.message : "导出模板失败" });
+      setNotice({ tone: "error", text: formatHttpErrorMessage(err, "导出模板失败") });
     }
   }
 
@@ -499,7 +546,7 @@ export function LoginTemplatesTab() {
       await loadTemplates(imported.id);
       setNotice({ tone: "success", text: `已导入模板「${imported.name}」` });
     } catch (err) {
-      setNotice({ tone: "error", text: err instanceof Error ? err.message : "导入模板 JSON 失败" });
+      setNotice({ tone: "error", text: formatHttpErrorMessage(err, "导入模板 JSON 失败") });
     }
   }
 
@@ -518,7 +565,7 @@ export function LoginTemplatesTab() {
       }
       setNotice({ tone: "info", text: `已删除模板「${target.name}」` });
     } catch (err) {
-      setNotice({ tone: "error", text: err instanceof Error ? err.message : "删除模板失败" });
+      setNotice({ tone: "error", text: formatHttpErrorMessage(err, "删除模板失败") });
     } finally {
       if (mountedRef.current) setDeleting(false);
     }
@@ -540,7 +587,7 @@ export function LoginTemplatesTab() {
       setTemplates((prev) => prev.map((t) => (t.id === draft.id ? { ...t, assets: [...t.assets, created] } : t)));
       setNotice({ tone: "success", text: `已上传参考图「${created.label}」` });
     } catch (err) {
-      setNotice({ tone: "error", text: err instanceof Error ? err.message : "上传参考图失败" });
+      setNotice({ tone: "error", text: formatHttpErrorMessage(err, "上传参考图失败") });
     }
   }
 
@@ -556,10 +603,49 @@ export function LoginTemplatesTab() {
       if (!mountedRef.current) return;
       setDraft((prev) => (prev ? { ...prev, assets: prev.assets.filter((a) => a.asset_id !== assetId) } : prev));
       setTemplates((prev) => prev.map((t) => (t.id === draft.id ? { ...t, assets: t.assets.filter((a) => a.asset_id !== assetId) } : t)));
+      setNotice({ tone: "info", text: "已删除参考图素材" });
     } catch (err) {
-      setNotice({ tone: "error", text: err instanceof Error ? err.message : "删除参考图失败" });
+      setNotice({ tone: "error", text: formatHttpErrorMessage(err, "删除参考图失败") });
     }
   }
+
+  const resolveAssetRegion = useCallback(
+    (assetId: string) => resolveAssetDefaultRegion(assetId, draft?.assets ?? [], draft),
+    [draft],
+  );
+
+  const handleSaveAssetDefaultRegion = useCallback(async (
+    assetId: string,
+    region: [number, number, number, number] | null,
+  ) => {
+    if (!draft) return;
+    const templateId = draft.id;
+    try {
+      const updated = await updateLoginTemplateAsset(templateId, assetId, { default_region: region });
+      if (!mountedRef.current) return;
+      setDraft((prev) => (
+        prev && prev.id === templateId
+          ? { ...prev, assets: prev.assets.map((a) => (a.asset_id === assetId ? updated : a)) }
+          : prev
+      ));
+      setTemplates((prev) => prev.map((t) => (
+        t.id === templateId
+          ? { ...t, assets: t.assets.map((a) => (a.asset_id === assetId ? updated : a)) }
+          : t
+      )));
+      setNotice({
+        tone: "success",
+        text: region
+          ? `已将 [${region.join(", ")}] 设为参考图「${updated.label}」的默认搜索区`
+          : `已清除参考图「${updated.label}」的默认搜索区`,
+      });
+    } catch (err) {
+      if (mountedRef.current) {
+        setNotice({ tone: "error", text: formatHttpErrorMessage(err, "更新默认搜索区失败") });
+      }
+      throw err;
+    }
+  }, [draft]);
 
   function updateStep(index: number, patch: Partial<LoginStep>) {
     if (!draft) return;
@@ -591,6 +677,129 @@ export function LoginTemplatesTab() {
     const next = [...draft.steps];
     [next[index], next[target]] = [next[target], next[index]];
     patchDraft({ steps: next });
+  }
+
+  const stepDragDisabled = saving || loading;
+
+  function beginStepDrag(event: React.DragEvent<HTMLElement>, index: number) {
+    if (!draft || stepDragDisabled || draft.steps.length <= 1) {
+      event.preventDefault();
+      return;
+    }
+    dragStepIndexRef.current = index;
+    setDragStepIndex(index);
+    setDropStepTarget(null);
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData("text/plain", String(index));
+    const headEl = event.currentTarget.classList.contains("lt-step-head")
+      ? event.currentTarget
+      : event.currentTarget.closest(".lt-step-card")?.querySelector(".lt-step-head");
+    if (headEl instanceof HTMLElement && typeof event.dataTransfer.setDragImage === "function") {
+      event.dataTransfer.setDragImage(headEl, 18, 18);
+    }
+  }
+
+  function handleStepHeadPointerDown(event: React.PointerEvent<HTMLDivElement>) {
+    if (stepDragDisabled || !draft || draft.steps.length <= 1) {
+      event.currentTarget.removeAttribute("draggable");
+      return;
+    }
+    const target = event.target as HTMLElement | null;
+    if (target && !target.closest(".lt-drag-handle") && target.closest("input, select, textarea, button, label, a")) {
+      event.currentTarget.removeAttribute("draggable");
+      return;
+    }
+    event.currentTarget.setAttribute("draggable", "true");
+  }
+
+  function handleStepHeadPointerUp(event: React.PointerEvent<HTMLDivElement>) {
+    event.currentTarget.removeAttribute("draggable");
+  }
+
+  function handleStepHeadDragStart(event: React.DragEvent<HTMLDivElement>, index: number) {
+    const target = event.target as HTMLElement | null;
+    if (target && !target.closest(".lt-drag-handle") && target.closest("input, select, textarea, button, label, a")) {
+      event.preventDefault();
+      return;
+    }
+    beginStepDrag(event, index);
+  }
+
+  function handleStepDragEnd(event?: React.DragEvent<HTMLElement>) {
+    if (event) {
+      const headEl = event.currentTarget.classList.contains("lt-step-head")
+        ? event.currentTarget
+        : event.currentTarget.closest(".lt-step-card")?.querySelector(".lt-step-head");
+      headEl?.removeAttribute("draggable");
+    }
+    clearStepDrag();
+  }
+
+  function handleStepDragOver(event: React.DragEvent<HTMLDivElement>, targetIndex: number) {
+    const fromIndex = dragStepIndexRef.current;
+    if (fromIndex === null || !draft || stepDragDisabled) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+    const rect = event.currentTarget.getBoundingClientRect();
+    const position: "before" | "after" = event.clientY < rect.top + rect.height / 2 ? "before" : "after";
+    const toIndex = computeReorderedIndex(fromIndex, targetIndex, position);
+    if (toIndex === fromIndex) {
+      setDropStepTarget((prev) => (prev === null ? prev : null));
+      return;
+    }
+    setDropStepTarget((prev) => (
+      prev && prev.index === targetIndex && prev.position === position ? prev : { index: targetIndex, position }
+    ));
+  }
+
+  function handleStepDragLeave(event: React.DragEvent<HTMLDivElement>, targetIndex: number) {
+    const nextTarget = event.relatedTarget as Node | null;
+    if (nextTarget && event.currentTarget.contains(nextTarget)) return;
+    setDropStepTarget((prev) => (prev && prev.index === targetIndex ? null : prev));
+  }
+
+  function handleStepDrop(event: React.DragEvent<HTMLDivElement>, targetIndex: number) {
+    const fromIndex = dragStepIndexRef.current;
+    if (fromIndex === null || !draft || stepDragDisabled) {
+      clearStepDrag();
+      return;
+    }
+    event.preventDefault();
+    const rect = event.currentTarget.getBoundingClientRect();
+    const position: "before" | "after" = event.clientY < rect.top + rect.height / 2 ? "before" : "after";
+    const toIndex = computeReorderedIndex(fromIndex, targetIndex, position);
+    clearStepDrag();
+    if (toIndex !== fromIndex) {
+      const nextSteps = reorderSteps(draft.steps, fromIndex, toIndex);
+      if (nextSteps.some((step, i) => step !== draft.steps[i])) {
+        patchDraft({ steps: nextSteps });
+      }
+    }
+  }
+
+  function handleStepsListDragOver(event: React.DragEvent<HTMLDivElement>) {
+    if (dragStepIndexRef.current === null || !draft || stepDragDisabled) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+  }
+
+  function handleStepsListDrop(event: React.DragEvent<HTMLDivElement>) {
+    const fromIndex = dragStepIndexRef.current;
+    if (fromIndex === null || !draft || stepDragDisabled) {
+      clearStepDrag();
+      return;
+    }
+    event.preventDefault();
+    const target = dropStepTarget;
+    clearStepDrag();
+    if (!target) return;
+    const toIndex = computeReorderedIndex(fromIndex, target.index, target.position);
+    if (toIndex !== fromIndex) {
+      const nextSteps = reorderSteps(draft.steps, fromIndex, toIndex);
+      if (nextSteps.some((step, i) => step !== draft.steps[i])) {
+        patchDraft({ steps: nextSteps });
+      }
+    }
   }
 
   function updateGuard(index: number, patch: Partial<LoginManualGuard>) {
@@ -678,6 +887,7 @@ export function LoginTemplatesTab() {
       draft.base_width,
       draft.base_height,
     );
+    draftVersionRef.current += 1;
     setDraft(scaled);
     setDirty(true);
     setNotice({
@@ -980,6 +1190,7 @@ export function LoginTemplatesTab() {
                       value={packagesText}
                       placeholder="例如：com.tanyu.cjhwy"
                       onChange={(e) => {
+                        draftVersionRef.current += 1;
                         setPackagesText(e.target.value);
                         setDirty(true);
                       }}
@@ -1027,6 +1238,12 @@ export function LoginTemplatesTab() {
                       max={120}
                       value={draft.step_timeout_seconds}
                       onChange={(e) => patchDraft({ step_timeout_seconds: Number(e.target.value) || 25 })}
+                      onBlur={(e) => {
+                        const clamped = Math.max(3, Math.min(120, Number(e.target.value) || 25));
+                        if (clamped !== draft.step_timeout_seconds) {
+                          patchDraft({ step_timeout_seconds: clamped });
+                        }
+                      }}
                     />
                   </label>
                   <label className="lt-mini-field">
@@ -1038,6 +1255,12 @@ export function LoginTemplatesTab() {
                       max={3600}
                       value={draft.manual_timeout_seconds}
                       onChange={(e) => patchDraft({ manual_timeout_seconds: Number(e.target.value) || 900 })}
+                      onBlur={(e) => {
+                        const clamped = Math.max(60, Math.min(3600, Math.round(Number(e.target.value) || 900)));
+                        if (clamped !== draft.manual_timeout_seconds) {
+                          patchDraft({ manual_timeout_seconds: clamped });
+                        }
+                      }}
                     />
                   </label>
                   <label className="lt-mini-field">
@@ -1049,6 +1272,12 @@ export function LoginTemplatesTab() {
                       max={30}
                       value={draft.settle_seconds}
                       onChange={(e) => patchDraft({ settle_seconds: Number(e.target.value) || 0 })}
+                      onBlur={(e) => {
+                        const clamped = Math.max(0, Math.min(30, Number(e.target.value) || 0));
+                        if (clamped !== draft.settle_seconds) {
+                          patchDraft({ settle_seconds: clamped });
+                        }
+                      }}
                     />
                   </label>
                 </div>
@@ -1103,7 +1332,12 @@ export function LoginTemplatesTab() {
                   </button>
                 </div>
 
-                <div className="lt-steps-list">
+                <div
+                  ref={stepsListRef}
+                  className="lt-steps-list"
+                  onDragOver={handleStepsListDragOver}
+                  onDrop={handleStepsListDrop}
+                >
                   {draft.steps.map((step, idx) => {
                     const usage = getLocatorUsageFromStepAction(step.action);
                     const isKnownKey = RECORDER_KEYEVENT_OPTIONS.some((opt) => opt.value === (step.key ?? "back"));
@@ -1111,9 +1345,40 @@ export function LoginTemplatesTab() {
                     const timeoutOptions = step.action === "assert_success"
                       ? TIMEOUT_POLICY_OPTIONS.filter((opt) => opt.value !== "skip")
                       : TIMEOUT_POLICY_OPTIONS;
+                    const isDragging = dragStepIndex === idx;
+                    const isDropBefore = dropStepTarget?.index === idx && dropStepTarget.position === "before";
+                    const isDropAfter = dropStepTarget?.index === idx && dropStepTarget.position === "after";
+                    const canDragSteps = !stepDragDisabled && draft.steps.length > 1;
                     return (
-                      <div key={step.id} className={`lt-step-card${step.enabled ? "" : " is-disabled"}`}>
-                        <div className="lt-step-head">
+                      <div
+                        key={step.id}
+                        className={`lt-step-card${step.enabled ? "" : " is-disabled"}${isDragging ? " is-dragging" : ""}${isDropBefore ? " is-drop-before" : ""}${isDropAfter ? " is-drop-after" : ""}`}
+                        onDragOver={(e) => handleStepDragOver(e, idx)}
+                        onDragLeave={(e) => handleStepDragLeave(e, idx)}
+                        onDrop={(e) => handleStepDrop(e, idx)}
+                      >
+                        <div
+                          className="lt-step-head"
+                          onPointerDown={handleStepHeadPointerDown}
+                          onPointerUp={handleStepHeadPointerUp}
+                          onPointerCancel={handleStepHeadPointerUp}
+                          onDragStart={(e) => handleStepHeadDragStart(e, idx)}
+                          onDragEnd={handleStepDragEnd}
+                        >
+                          <span
+                            className={`lt-drag-handle${canDragSteps ? "" : " is-disabled"}`}
+                            role="img"
+                            draggable={canDragSteps}
+                            aria-label="拖拽调整步骤顺序"
+                            title={stepDragDisabled ? "保存中暂不可拖拽" : draft.steps.length <= 1 ? "至少需要 2 个步骤才可排序" : "拖拽调整步骤顺序"}
+                            onDragStart={(e) => {
+                              e.stopPropagation();
+                              beginStepDrag(e, idx);
+                            }}
+                            onDragEnd={handleStepDragEnd}
+                          >
+                            <GripVertical size={14} aria-hidden="true" />
+                          </span>
                           <span className="lt-step-num mono tabular-nums">#{idx + 1}</span>
                           <label className="switch-row">
                             <input
@@ -1304,6 +1569,8 @@ export function LoginTemplatesTab() {
                               assets={assets}
                               baseWidth={draft.base_width}
                               baseHeight={draft.base_height}
+                              resolveAssetRegion={resolveAssetRegion}
+                              onSaveAssetDefaultRegion={handleSaveAssetDefaultRegion}
                               onChange={(nextLoc) => updateStep(idx, { locator: nextLoc })}
                               onOpenSnapshot={() => setSnapshotTarget({
                                 kind: "step",
@@ -1311,6 +1578,14 @@ export function LoginTemplatesTab() {
                                 allowCoords: usage === "tap" || usage === "input_text",
                                 allowActivity: usage === "wait_ui" || usage === "assert_success",
                                 title: `为步骤 #${idx + 1}「${step.name}」抓取点位`,
+                              })}
+                              onPickRegion={() => setSnapshotTarget({
+                                kind: "step",
+                                index: idx,
+                                allowCoords: usage === "tap" || usage === "input_text",
+                                allowActivity: usage === "wait_ui" || usage === "assert_success",
+                                initialMode: "region",
+                                title: `为步骤 #${idx + 1}「${step.name}」框选搜索区`,
                               })}
                             />
                           )}
@@ -1433,11 +1708,19 @@ export function LoginTemplatesTab() {
                             assets={assets}
                             baseWidth={draft.base_width}
                             baseHeight={draft.base_height}
+                            resolveAssetRegion={resolveAssetRegion}
+                            onSaveAssetDefaultRegion={handleSaveAssetDefaultRegion}
                             onChange={(nextLoc) => updateGuard(idx, { locator: nextLoc })}
                             onOpenSnapshot={() => setSnapshotTarget({
                               kind: "guard",
                               index: idx,
                               title: `为异常守卫「${guard.name}」抓取特征`,
+                            })}
+                            onPickRegion={() => setSnapshotTarget({
+                              kind: "guard",
+                              index: idx,
+                              initialMode: "region",
+                              title: `为异常守卫「${guard.name}」框选搜索区`,
                             })}
                           />
                         </div>
@@ -1447,11 +1730,11 @@ export function LoginTemplatesTab() {
                 )}
               </section>
 
-              <section className="lt-section" aria-label="托管开机掉登录检测">
+              <section className="lt-section" aria-label="登录态前置检测">
                 <div className="lt-section-head">
                   <strong>
                     <ShieldCheck size={14} aria-hidden="true" />
-                    <span>托管开机掉登录检测</span>
+                    <span>登录态前置检测（托管重登与主动登号共用）</span>
                   </strong>
                   <label className="switch-row lt-head-switch">
                     <input
@@ -1470,12 +1753,21 @@ export function LoginTemplatesTab() {
                       type="number"
                       className="tabular-nums"
                       min={5}
-                      max={120}
+                      max={300}
                       step={1}
-                      value={reloginDetection.detect_timeout_seconds}
-                      onChange={(e) => updateReloginDetection({
-                        detect_timeout_seconds: Math.min(120, Math.max(5, Number(e.target.value) || 30)),
-                      })}
+                      value={draft.relogin_detection?.detect_timeout_seconds ?? reloginDetection.detect_timeout_seconds}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (e.target.value !== "" && Number.isFinite(v)) {
+                          updateReloginDetection({ detect_timeout_seconds: v });
+                        }
+                      }}
+                      onBlur={(e) => {
+                        const v = Number(e.target.value);
+                        updateReloginDetection({
+                          detect_timeout_seconds: Math.min(300, Math.max(5, e.target.value !== "" && Number.isFinite(v) ? v : 30)),
+                        });
+                      }}
                     />
                   </label>
                   <label className="lt-mini-field">
@@ -1486,14 +1778,69 @@ export function LoginTemplatesTab() {
                       min={0.5}
                       max={5}
                       step={0.5}
-                      value={reloginDetection.poll_interval_seconds}
-                      onChange={(e) => updateReloginDetection({
-                        poll_interval_seconds: Math.min(5, Math.max(0.5, Number(e.target.value) || 1.5)),
-                      })}
+                      value={draft.relogin_detection?.poll_interval_seconds ?? reloginDetection.poll_interval_seconds}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (e.target.value !== "" && Number.isFinite(v)) {
+                          updateReloginDetection({ poll_interval_seconds: v });
+                        }
+                      }}
+                      onBlur={(e) => {
+                        const v = Number(e.target.value);
+                        updateReloginDetection({
+                          poll_interval_seconds: Math.min(5, Math.max(0.5, e.target.value !== "" && Number.isFinite(v) ? v : 1.5)),
+                        });
+                      }}
+                    />
+                  </label>
+                  <label className="lt-mini-field">
+                    <span>前置点击冷却 (s)</span>
+                    <input
+                      type="number"
+                      className="tabular-nums"
+                      min={0.5}
+                      max={30}
+                      step={0.5}
+                      value={draft.relogin_detection?.pre_tap_cooldown_seconds ?? reloginDetection.pre_tap_cooldown_seconds ?? 2.5}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (e.target.value !== "" && Number.isFinite(v)) {
+                          updateReloginDetection({ pre_tap_cooldown_seconds: v });
+                        }
+                      }}
+                      onBlur={(e) => {
+                        const v = Number(e.target.value);
+                        updateReloginDetection({
+                          pre_tap_cooldown_seconds: Math.min(30, Math.max(0.5, e.target.value !== "" && Number.isFinite(v) ? v : 2.5)),
+                        });
+                      }}
+                    />
+                  </label>
+                  <label className="lt-mini-field">
+                    <span>前置点击上限 (次)</span>
+                    <input
+                      type="number"
+                      className="tabular-nums"
+                      min={1}
+                      max={30}
+                      step={1}
+                      value={draft.relogin_detection?.pre_tap_max_triggers ?? reloginDetection.pre_tap_max_triggers ?? 6}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (e.target.value !== "" && Number.isFinite(v)) {
+                          updateReloginDetection({ pre_tap_max_triggers: Math.round(v) });
+                        }
+                      }}
+                      onBlur={(e) => {
+                        const v = Number(e.target.value);
+                        updateReloginDetection({
+                          pre_tap_max_triggers: Math.min(30, Math.max(1, e.target.value !== "" && Number.isFinite(v) ? Math.round(v) : 6)),
+                        });
+                      }}
                     />
                   </label>
                   <label className="lt-mini-field is-wide">
-                    <span>超时未命中策略</span>
+                    <span>托管超时策略</span>
                     <select
                       aria-label="掉登录检测超时策略"
                       value={reloginDetection.on_detect_timeout}
@@ -1505,6 +1852,9 @@ export function LoginTemplatesTab() {
                       <option value="reboot">视为异常并重启</option>
                     </select>
                   </label>
+                </div>
+                <div className="sc-empty-hint">
+                  内置固定项：动作步骤识图/控件每 1s 轮询一次；仅托管开机重登在拉起游戏后先固定等 3s 再检测，且托管无人值守重登整段步骤限时 90s（主动登号不受 3s/90s 限制）。
                 </div>
 
                 {reloginIssues.length > 0 && (
@@ -1553,11 +1903,19 @@ export function LoginTemplatesTab() {
                             baseWidth={draft.base_width}
                             baseHeight={draft.base_height}
                             snapshotButtonLabel="抓屏取点 / 裁图"
+                            resolveAssetRegion={resolveAssetRegion}
+                            onSaveAssetDefaultRegion={handleSaveAssetDefaultRegion}
                             onChange={(nextLoc) => updateReloginPreTap(idx, nextLoc)}
                             onOpenSnapshot={() => setSnapshotTarget({
                               kind: "relogin_pre_tap",
                               index: idx,
                               title: `为「前置点击 #${idx + 1}」抓取点位`,
+                            })}
+                            onPickRegion={() => setSnapshotTarget({
+                              kind: "relogin_pre_tap",
+                              index: idx,
+                              initialMode: "region",
+                              title: `为「前置点击 #${idx + 1}」框选搜索区`,
                             })}
                           />
                         </div>
@@ -1604,11 +1962,19 @@ export function LoginTemplatesTab() {
                             baseWidth={draft.base_width}
                             baseHeight={draft.base_height}
                             snapshotButtonLabel="抓屏取特征"
+                            resolveAssetRegion={resolveAssetRegion}
+                            onSaveAssetDefaultRegion={handleSaveAssetDefaultRegion}
                             onChange={(nextLoc) => updateReloginLocator("logged_in_locators", idx, nextLoc)}
                             onOpenSnapshot={() => setSnapshotTarget({
                               kind: "relogin_in",
                               index: idx,
                               title: `为「已登录特征 #${idx + 1}」抓取特征`,
+                            })}
+                            onPickRegion={() => setSnapshotTarget({
+                              kind: "relogin_in",
+                              index: idx,
+                              initialMode: "region",
+                              title: `为「已登录特征 #${idx + 1}」框选搜索区`,
                             })}
                           />
                         </div>
@@ -1655,11 +2021,19 @@ export function LoginTemplatesTab() {
                             baseWidth={draft.base_width}
                             baseHeight={draft.base_height}
                             snapshotButtonLabel="抓屏取特征"
+                            resolveAssetRegion={resolveAssetRegion}
+                            onSaveAssetDefaultRegion={handleSaveAssetDefaultRegion}
                             onChange={(nextLoc) => updateReloginLocator("logged_out_locators", idx, nextLoc)}
                             onOpenSnapshot={() => setSnapshotTarget({
                               kind: "relogin_out",
                               index: idx,
                               title: `为「掉登录特征 #${idx + 1}」抓取特征`,
+                            })}
+                            onPickRegion={() => setSnapshotTarget({
+                              kind: "relogin_out",
+                              index: idx,
+                              initialMode: "region",
+                              title: `为「掉登录特征 #${idx + 1}」框选搜索区`,
                             })}
                           />
                         </div>
@@ -1722,10 +2096,12 @@ export function LoginTemplatesTab() {
           baseHeight={draft.base_height}
           assets={assets}
           currentLocator={snapshotCurrentLocator}
+          initialMode={snapshotTarget.initialMode}
           allowCoords={snapshotTarget.kind === "step" ? snapshotTarget.allowCoords : snapshotTarget.kind === "relogin_pre_tap"}
           allowActivity={snapshotTarget.kind === "step" ? snapshotTarget.allowActivity : snapshotTarget.kind !== "relogin_pre_tap"}
           disableCropUploadReason={disableCropUploadReason}
           title={snapshotTarget.title}
+          onSaveAssetDefaultRegion={handleSaveAssetDefaultRegion}
           onApplyLocator={(locator) => {
             if (snapshotTarget.kind === "step") {
               updateStep(snapshotTarget.index, { locator });
@@ -1796,7 +2172,11 @@ export function LoginTemplatesTab() {
         <ConfirmModal
           title="确认删除登号模板"
           description={<span className="mono">{confirmDelete.name} ({confirmDelete.id})</span>}
-          body="删除后该模板及其全部参考图素材均无法恢复。"
+          body={
+            confirmDelete.id === selectedId && dirty
+              ? "当前模板仍有未保存的草稿改动，删除后该模板、未保存草稿及其全部参考图素材均无法恢复。"
+              : "删除后该模板及其全部参考图素材均无法恢复。"
+          }
           confirmText="确认删除"
           cancelText="取消"
           tone="danger"

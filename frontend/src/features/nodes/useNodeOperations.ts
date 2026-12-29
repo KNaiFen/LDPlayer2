@@ -1,6 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { fetchNodeOperations, isAbortError, startNodeOperation } from "../../api";
+import {
+  cancelQueuedNodeOperations,
+  fetchNodeOperations,
+  isAbortError,
+  startBatchNodeOperations,
+  startNodeOperation,
+} from "../../api";
 import type {
+  BatchNodeOperationsResponse,
+  CancelQueuedNodeOperationsResponse,
   NodeInfo,
   NodeOperationAction,
   NodeOperationRecord,
@@ -13,6 +21,7 @@ import {
   findLatestVisibleOperationForNode,
   getVisibleNodeOperations,
   hasActiveNodeOperations,
+  mergeBatchNodeOperations,
   mergeSingleNodeOperation,
   NODE_OPERATIONS_POLL_ERROR_THRESHOLD,
   NODE_OPERATIONS_POLL_MS,
@@ -25,6 +34,7 @@ import {
 
 export {
   clearFinishedNodeOperationIds,
+  countNodeOperationStates,
   dismissNodeOperationId,
   dockSummarySquareTone,
   extractConflictNodeOperation,
@@ -34,6 +44,7 @@ export {
   getVisibleNodeOperations,
   hasActiveNodeOperations,
   isNodeOperationActive,
+  mergeBatchNodeOperations,
   mergeSingleNodeOperation,
   NODE_OPERATION_LOST_ERROR_CODE,
   NODE_OPERATION_LOST_MESSAGE,
@@ -215,6 +226,46 @@ export function useNodeOperations({
     }
   }, [applyOperations]);
 
+  const submitBatchNodeOperations = useCallback(async (
+    nodes: readonly NodeOperationTarget[],
+    payload: { action: NodeOperationAction; mode?: string },
+  ): Promise<BatchNodeOperationsResponse> => {
+    const response = await startBatchNodeOperations(nodes, payload);
+    const incoming = [...response.accepted, ...response.already_in_progress];
+    if (incoming.length > 0) {
+      pollControllerRef.current?.abort();
+      pollControllerRef.current = null;
+      pollInFlightRef.current = false;
+      pollSeqRef.current += 1;
+      if (mountedRef.current) {
+        const { operations: nextOps, settled } = mergeBatchNodeOperations(
+          operationsRef.current,
+          incoming,
+        );
+        applyOperations(nextOps, settled);
+      }
+    }
+    return response;
+  }, [applyOperations]);
+
+  const cancelQueuedOperations = useCallback(async (
+    opIds?: readonly string[],
+  ): Promise<CancelQueuedNodeOperationsResponse> => {
+    const response = await cancelQueuedNodeOperations(opIds);
+    pollControllerRef.current?.abort();
+    pollControllerRef.current = null;
+    pollInFlightRef.current = false;
+    pollSeqRef.current += 1;
+    if (mountedRef.current) {
+      const { operations: nextOps, settled } = reconcileNodeOperations(
+        operationsRef.current,
+        response.operations,
+      );
+      applyOperations(nextOps, settled);
+    }
+    return response;
+  }, [applyOperations]);
+
   const dismissOperation = useCallback((opId: string) => {
     setDismissedIds((current) => {
       const next = dismissNodeOperationId(current, operationsRef.current, opId);
@@ -262,6 +313,8 @@ export function useNodeOperations({
     getActiveOperationForNode,
     getLatestOperationForNode,
     submitNodeOperation,
+    submitBatchNodeOperations,
+    cancelQueuedOperations,
     dismissOperation,
     clearFinishedOperations,
   };

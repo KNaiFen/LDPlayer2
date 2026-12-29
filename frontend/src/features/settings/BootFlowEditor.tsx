@@ -8,6 +8,7 @@ import type {
   BootFlowScriptTriggerMode,
   BootFlowTapStep,
   LaunchMode,
+  RuntimeDetectionMode,
 } from "../../types";
 import { NumberField, TextField } from "../shared/ui";
 import { draftRowKey, keepDraftRowKey } from "./draftRowKey";
@@ -19,6 +20,7 @@ import {
   BOOT_FLOW_SCRIPT_TRIGGER_OPTIONS,
   type BootFlowWarning,
   LAUNCH_MODE_OPTIONS,
+  RUNTIME_DETECTION_MODE_OPTIONS,
   validateBootFlowConfig,
 } from "./logic";
 
@@ -70,6 +72,62 @@ export function LaunchModeSelector({
         })}
       </div>
       {warning && <InlineWarning message={warning.message} />}
+    </div>
+  );
+}
+
+export function RuntimeDetectionModeSelector({
+  nameKey,
+  value,
+  bootFlowMode,
+  executorPackage,
+  onChangeMode,
+  onChangeExecutorPackage,
+}: {
+  nameKey: string;
+  value: RuntimeDetectionMode;
+  bootFlowMode: BootFlowMode;
+  executorPackage: string;
+  onChangeMode: (mode: RuntimeDetectionMode) => void;
+  onChangeExecutorPackage: (pkg: string) => void;
+}) {
+  const activeOption = RUNTIME_DETECTION_MODE_OPTIONS.find((item) => item.value === value)
+    ?? RUNTIME_DETECTION_MODE_OPTIONS[0];
+  return (
+    <div className="boot-flow-section">
+      <div className="emulator-control-label-row">
+        <span className="emulator-control-label">运行协同模式</span>
+        <span className="emulator-control-desc">{activeOption.description}</span>
+      </div>
+      <div className="emulator-seg-group two" role="radiogroup" aria-label="运行协同模式">
+        {RUNTIME_DETECTION_MODE_OPTIONS.map((option) => {
+          const active = value === option.value;
+          return (
+            <label className={`emulator-seg-option${active ? " is-active" : ""}`} key={option.value}>
+              <input
+                type="radio"
+                name={`runtime-detection-mode-${nameKey}`}
+                value={option.value}
+                checked={active}
+                onChange={() => onChangeMode(option.value)}
+              />
+              <span className="emulator-seg-label">{option.label}</span>
+            </label>
+          );
+        })}
+      </div>
+      {value === "script_assisted" && bootFlowMode === "record" && (
+        <div className="boot-flow-pipeline" aria-label="脚本主动协同信号定位配置">
+          <div className="boot-flow-grid">
+            <TextField
+              label="执行器包名（用于定位脚本信号文件）"
+              value={executorPackage}
+              placeholder="com.xxexecutor.app"
+              onChange={onChangeExecutorPackage}
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 }

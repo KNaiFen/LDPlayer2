@@ -39,7 +39,9 @@ from ldplayer2_core.config import (
     parse_screenshot_detection,
 )
 from ldplayer2_core.cpu_affinity import CPUAffinityController, is_non_idle
-from ldplayer2_core.boot_flow import BootFlowRunner, script_signal_remote_path
+from ldplayer2_core.boot_flow import (
+    DEFAULT_EXECUTOR_PACKAGE, BootFlowRunner, script_signal_remote_path, script_state_remote_path,
+)
 from ldplayer2_core.config_recovery import (
     ConfigLoadResult,
     load_json_config,
@@ -87,6 +89,7 @@ from ldplayer2_core.ld5_runtime import HostCpuSampler, LD5Runtime, call_fresh_li
 from ldplayer2_core.guest_memory import (
     _lmk_signature,
     GUEST_MEMORY_SAMPLE_CMD,
+    inspect_vbox_crash_logs,
     MemoryPressureTracker,
     diff_guest_memory_samples,
     find_best_vbox_log_summary,
@@ -107,7 +110,7 @@ SCRIPT_CONFIG_COMMANDS = frozenset({"script_config_read", "script_config_write"}
 UI_QUERY_COMMANDS = frozenset({"ui_snapshot_capture", "login_locator_test"})
 QUERY_COMMANDS = frozenset({
     "get_running_list", "config_guard_inspect", "diagnostic_ping", "script_config_read", "script_trace_read",
-    *UI_QUERY_COMMANDS,
+    "inspect_vbox_crash_logs", *UI_QUERY_COMMANDS,
 })
 SKIPPED_TEST_COMMANDS = {
     *PROXY_COMMANDS,
@@ -362,7 +365,7 @@ def _summarize_command_payload(payload: dict[str, Any]) -> dict[str, Any]:
     summary: dict[str, Any] = {}
     for key, value in payload.items():
         key_text = str(key)
-        if is_sensitive_key(key_text) or key_text in UNVALIDATED_SCREENSHOT_LOG_KEYS:
+        if is_sensitive_key(key_text) or key_text == "code" or key_text in UNVALIDATED_SCREENSHOT_LOG_KEYS:
             summary[key_text] = "***"
         elif key_text == "detection":
             rules = value.get("rules") if isinstance(value, dict) else None
@@ -834,7 +837,12 @@ class CoreAgent:
         self._cpu_affinity_tasks: dict[int, asyncio.Task[dict[str, Any]]] = {}
         self._boot_flow_tasks: dict[int, asyncio.Task] = {}
         self._signal_watch_tasks: dict[int, asyncio.Task] = {}
+        self._signal_watch_refresh_tasks: set[asyncio.Task] = set()
         self._signal_pending_delete: set[int] = set()
+        self._signal_run_started_at: dict[int, float] = {}
+        self._signal_request_dedup: OrderedDict[tuple[int, str, str, int | None], None] = OrderedDict()
+        self._script_state_reported: OrderedDict[tuple[int, str, int, str, str], None] = OrderedDict()
+        self._script_state_latest: dict[int, dict[str, Any]] = {}
         self._boot_flow_match_context: dict | None = None
         self.last_boot_flow_status: dict[str, Any] | None = None
         self._active_websocket: Any | None = None
@@ -957,6 +965,9 @@ class CoreAgent:
     def close(self) -> None:
         for task in self._config_guard_event_tasks:
             task.cancel()
+        for task in tuple(self._signal_watch_refresh_tasks):
+            task.cancel()
+        self._signal_watch_refresh_tasks.clear()
         self._cancel_boot_flows()
         self._cancel_signal_watches()
         self._cancel_memory_patrol()
@@ -2795,11 +2806,13 @@ class CoreAgent:
             **({"proxy_gateway": True} if self.proxy_bridge is not None else {}),
             **self.ops.capabilities(),
             "vm_config_guard": True,
+            "headless_shared_system_vmdk": True,
             "vm_config_guard_edit": True,
             "vm_config_guard_rename": True,
             "guest_memory_monitor": True,
             "script_config": True,
             "script_trace": True,
+            "script_runtime_signals": True,
             "ui_snapshot": True,
             "login_locator_test": True,
             "boot_relogin": True,
@@ -2833,7 +2846,10 @@ class CoreAgent:
                 "payload": {
                     "core_id": self.config.core_id,
                     "config_updated_at": self.config_updated_at,
+                    "runtime_detection_mode": self.config.ops.runtime_detection_mode,
                     **({"vm_config_guard_enabled": self.config.ops.vm_config_guard_enabled} if not self.test_mode else {}),
+                    **({"headless_shared_system_vmdk_enabled": self.config.ops.headless_shared_system_vmdk_enabled}
+                       if not self.test_mode else {}),
                 },
             })
             if not self.test_mode and self.config.ops.toolkit_dir and self.ops.toolkit_probe is None:
@@ -2875,6 +2891,7 @@ class CoreAgent:
             )
             next_raw = core_agent_config_to_raw(self.config)
             previous_boot_mode = self.config.ops.boot_flow.mode
+            previous_assisted = self._is_script_assisted()
             for key in ("paths", "global_settings", "cpu_affinity_enabled", "auto_restart"):
                 if key in payload:
                     next_raw[key] = payload[key]
@@ -2915,6 +2932,17 @@ class CoreAgent:
             self._boot_flow_match_context = payload.get("boot_flow_match_context")
             if previous_boot_mode == "managed" and next_config.ops.boot_flow.mode != "managed":
                 self._cancel_boot_flows()
+            assisted = self._is_script_assisted()
+            if not self.test_mode and (
+                previous_assisted != assisted
+                or (previous_boot_mode == "managed" and next_config.ops.boot_flow.mode != "managed" and assisted)
+            ):
+                if assisted or next_config.ops.boot_flow.mode == "managed":
+                    task = asyncio.create_task(self._schedule_signal_watches_for_running_nodes())
+                    self._signal_watch_refresh_tasks.add(task)
+                    task.add_done_callback(self._signal_watch_refresh_tasks.discard)
+                else:
+                    self._cancel_signal_watches()
             if changed_paths:
                 self._vbox_pids.invalidate()
                 self._invalidate_all_inspect_cache()
@@ -3467,6 +3495,10 @@ class CoreAgent:
         return result
 
     async def _handle_command(self, command: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if command == "inspect_vbox_crash_logs":
+            return await inspect_vbox_crash_logs(
+                payload, test_mode=self.test_mode, kit=None if self.test_mode else self.runtime.kit(),
+            )
         if command in CONFIG_GUARD_COMMANDS:
             if self.test_mode:
                 raise ValueError("测试 Core 不允许读写真实雷电实例配置")
@@ -3739,6 +3771,8 @@ class CoreAgent:
         payload = self._prepare_screenshot_payload(command, payload, node_id)
         if command in {"launch", "reboot"}:
             self._cancel_memory_run_retry(node_id)
+            if command == "launch":
+                self._cancel_signal_watch(node_id)
         if command == "quit":
             self._cancel_boot_flow(node_id)
             self._cancel_memory_patrol(node_id)
@@ -3763,12 +3797,15 @@ class CoreAgent:
         if command == "launch":
             self.logger.info("executing command launch node_id=%s", node_id)
             output = await self.commands.launch(node_id)
+            self._signal_run_started_at[int(node_id)] = unix_time()
             self._vbox_pids.invalidate(node_id)
             self._cancel_memory_patrol(node_id)
             self._invalidate_inspect_cache_node(node_id)
             if self.host_shm_capturer is not None:
                 self.host_shm_capturer.release_node(node_id)
             self._schedule_boot_flow(node_id)
+            if self.config.ops.boot_flow.mode == "record" and self._is_script_assisted():
+                self._schedule_signal_watch(node_id, initial_delay_seconds=25.0)
             headless_identity = (
                 await self.runtime.headless_identity(node_id)
                 if self.config.cpu_affinity_enabled and self._network_adb(node_id) else None
@@ -3783,6 +3820,7 @@ class CoreAgent:
             self.logger.info("executing command quit node_id=%s", node_id)
             self._memory_run_retry_include_rotated.discard(int(node_id))
             output = await self.commands.quit(node_id)
+            self._clear_script_signal_tracking(node_id)
             self._vbox_pids.invalidate(node_id)
             self._cancel_memory_patrol(node_id)
             self._invalidate_inspect_cache_node(node_id)
@@ -3805,6 +3843,7 @@ class CoreAgent:
                 self.logger.debug("could not list nodes for post-quit memory logs error_type=%s", type(error).__name__)
                 stopped_nodes = []
             output = await self.commands.quitall()
+            self._cancel_signal_watches()
             self._vbox_pids.invalidate()
             self._cancel_memory_patrol()
             self._invalidate_all_inspect_cache()
@@ -3870,6 +3909,9 @@ class CoreAgent:
                 self.logger.debug("post-reboot memory log read failed node_id=%s error_type=%s",
                                   node_id, type(error).__name__)
             self._schedule_boot_flow(node_id)
+            self._signal_run_started_at[int(node_id)] = unix_time()
+            if self.config.ops.boot_flow.mode == "record" and self._is_script_assisted():
+                self._schedule_signal_watch(node_id, initial_delay_seconds=25.0)
             headless_identity = (
                 await self.runtime.headless_identity(node_id)
                 if self.config.cpu_affinity_enabled and self._network_adb(node_id) else None
@@ -3931,8 +3973,7 @@ class CoreAgent:
             )
             if (
                 not self.test_mode
-                and self.config.ops.boot_flow.mode == "managed"
-                and self.config.ops.boot_flow.executor_package
+                and (self.config.ops.boot_flow.mode == "managed" or self._is_script_assisted())
                 and int(node_id) not in self._signal_watch_tasks
             ):
                 await self._poll_script_signal_once(int(node_id))
@@ -4060,10 +4101,26 @@ class CoreAgent:
         task = self._signal_watch_tasks.pop(idx, None)
         if task is not None and not task.done():
             task.cancel()
+        self._clear_script_signal_tracking(idx)
 
     def _cancel_signal_watches(self) -> None:
-        for node_id in tuple(self._signal_watch_tasks):
+        for node_id in tuple(set(self._signal_watch_tasks) | set(self._signal_run_started_at)):
             self._cancel_signal_watch(node_id)
+
+    async def _schedule_signal_watches_for_running_nodes(self) -> None:
+        if self.test_mode:
+            return
+        try:
+            rows = await self.runtime.list2()
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            self.logger.warning("refreshing script signal watches failed: %s", error)
+            return
+        for node_id, row in rows.items():
+            if is_non_idle(row):
+                self._signal_run_started_at.setdefault(int(node_id), unix_time())
+                self._schedule_signal_watch(int(node_id))
 
     def _on_config_guard_event(self, action: str, *, node_id: int, severity: str, message: str, detail: dict | None):
         report = self.logger.error if severity == "critical" else self.logger.warning
@@ -4086,7 +4143,10 @@ class CoreAgent:
         self._config_guard_event_tasks.add(task)
         task.add_done_callback(self._config_guard_event_tasks.discard)
 
-    async def _send_node_reboot_request(self, node_id: int, *, reason: str, detail: str = "") -> bool:
+    async def _send_node_reboot_request(
+        self, node_id: int, *, reason: str, detail: str = "", run_id: str | None = None,
+        stage: str | None = None, task: str | None = None, signal_ts: int | None = None,
+    ) -> bool:
         if self.test_mode:
             return False
         websocket = self._active_websocket
@@ -4097,15 +4157,19 @@ class CoreAgent:
             )
             return False
         try:
+            payload = {
+                "core_id": self.config.core_id,
+                "node_id": int(node_id),
+                "reason": str(reason or "core_reboot_request"),
+                "detail": str(detail or "")[:500],
+                "timestamp": self._timestamp(),
+            }
+            payload.update({key: value for key, value in {
+                "run_id": run_id, "stage": stage, "task": task, "signal_ts": signal_ts,
+            }.items() if value is not None})
             await self._send_json(websocket, {
                 "type": "core.node.reboot_request",
-                "payload": {
-                    "core_id": self.config.core_id,
-                    "node_id": int(node_id),
-                    "reason": str(reason or "core_reboot_request"),
-                    "detail": str(detail or "")[:500],
-                    "timestamp": self._timestamp(),
-                },
+                "payload": payload,
             })
             return True
         except Exception as error:
@@ -4115,13 +4179,50 @@ class CoreAgent:
             )
             return False
 
-    async def _poll_script_signal_once(self, node_id: int) -> bool:
-        executor_package = self.config.ops.boot_flow.executor_package
-        if not executor_package:
+    def _is_script_assisted(self) -> bool:
+        return self.config.ops.runtime_detection_mode == "script_assisted"
+
+    def _effective_executor_package(self) -> str:
+        return self.config.ops.boot_flow.executor_package or DEFAULT_EXECUTOR_PACKAGE
+
+    @staticmethod
+    def _remember_script_dedup(cache: OrderedDict[Any, None], key: Any, *, limit: int = 1024) -> None:
+        cache[key] = None
+        cache.move_to_end(key)
+        while len(cache) > limit:
+            cache.popitem(last=False)
+
+    def _clear_script_signal_tracking(self, node_id: int) -> None:
+        idx = int(node_id)
+        self._signal_run_started_at.pop(idx, None)
+        self._script_state_latest.pop(idx, None)
+
+    async def _send_script_state_signal(self, node_id: int, payload: dict[str, Any]) -> bool:
+        if self.test_mode or self._active_websocket is None:
             return False
+        try:
+            await self._send_json(self._active_websocket, {
+                "type": "core.node.script_signal",
+                "payload": {
+                    "core_id": self.config.core_id,
+                    "node_id": int(node_id),
+                    **payload,
+                    "timestamp": self._timestamp(),
+                },
+            })
+            return True
+        except Exception as error:
+            self.logger.warning("failed to send script state signal node=%s error=%s", node_id, error)
+            return False
+
+    async def _poll_script_signal_once(self, node_id: int) -> bool:
+        if not self._is_script_assisted() and not self.config.ops.boot_flow.executor_package:
+            return False
+        executor_package = self._effective_executor_package()
         serial = f"127.0.0.1:{5555 + 2 * int(node_id)}"
         adb = self.config.paths.adb.strip('"')
         remote_path = script_signal_remote_path(executor_package)
+        state_path = script_state_remote_path(executor_package)
         quiet = {"log_error": False} if self.runtime.run is async_run_exec else {}
         adb_tcp_transport = self._adb_tcp_transport if self.runtime.run is async_run_exec else None
 
@@ -4157,20 +4258,76 @@ class CoreAgent:
             return True
         try:
             raw_capturer = self._active_raw_capturer()
-            if adb_tcp_transport is not None:
+            if self._is_script_assisted():
+                merged = (
+                    f"cat {shlex.quote(remote_path)} 2>/dev/null; "
+                    'echo ""; echo __LDP_SCRIPT_STATE__; '
+                    f"cat {shlex.quote(state_path)} 2>/dev/null || true"
+                )
+                if adb_tcp_transport is not None:
+                    raw = await adb_shell(merged, "sh", "-c", merged)
+                elif raw_capturer is not None and self.runtime.run is async_run_exec:
+                    raw = await raw_capturer.run_exec_output(node_id, merged, timeout=5.0)
+                else:
+                    raw = await adb_shell(merged, "sh", "-c", merged)
+                signal_text, _, state_text = str(raw or "").partition("__LDP_SCRIPT_STATE__")
+            elif adb_tcp_transport is not None:
                 raw = await adb_shell(f"cat {shlex.quote(remote_path)} 2>/dev/null || true", "cat", remote_path)
+                signal_text, state_text = str(raw or ""), ""
             elif raw_capturer is not None and self.runtime.run is async_run_exec:
                 raw = await raw_capturer.run_exec_output(
                     node_id, f"cat {shlex.quote(remote_path)} 2>/dev/null", timeout=5.0,
                 )
+                signal_text, state_text = str(raw or ""), ""
             else:
                 raw = await self.runtime.run(
                     [adb, "-s", serial, "shell", "cat", remote_path],
                     timeout=5, log_output=False, **quiet,
                 )
+                signal_text, state_text = str(raw or ""), ""
         except (AdbRawCaptureError, CommandExecutionError, OSError, TimeoutError):
             return False
-        text = str(raw or "").strip()
+        if self._is_script_assisted() and state_text.strip():
+            try:
+                state_data = json.loads(state_text.strip())
+            except (TypeError, ValueError):
+                state_data = None
+            if isinstance(state_data, dict):
+                started_at = self._signal_run_started_at.get(int(node_id))
+                state_ts = state_data.get("ts")
+                if type(state_ts) is int and started_at is not None and state_ts < started_at - 60:
+                    try:
+                        await adb_shell(f"rm -f {shlex.quote(state_path)}", "rm", "-f", state_path)
+                    except (CommandExecutionError, OSError, TimeoutError):
+                        pass
+                    state_data = None
+                if state_data is not None:
+                    state = str(state_data.get("state") or "").strip().lower()
+                    run_id = str(state_data.get("run_id") or "")
+                    seq = state_data.get("seq") if type(state_data.get("seq")) is int else 0
+                    reason = str(state_data.get("reason") or "")
+                    self._script_state_latest[int(node_id)] = state_data
+                    if state in {"waiting_idle", "completed"}:
+                        dedup_run_id = run_id or (f"ts:{state_ts}" if type(state_ts) is int else "")
+                        dedup = (int(node_id), dedup_run_id, seq, state, reason)
+                        if dedup not in self._script_state_reported:
+                            message = {
+                                "signal": state,
+                                "reason": reason,
+                                "detail": str(state_data.get("detail") or "")[:500],
+                                "task": str(state_data.get("task") or ""),
+                                "run_id": run_id,
+                                "seq": seq,
+                                "signal_ts": state_ts if type(state_ts) is int else int(unix_time()),
+                            }
+                            if await self._send_script_state_signal(int(node_id), message):
+                                self._remember_script_dedup(self._script_state_reported, dedup)
+                                if state == "completed":
+                                    try:
+                                        await adb_shell(f"rm -f {shlex.quote(state_path)}", "rm", "-f", state_path)
+                                    except (CommandExecutionError, OSError, TimeoutError):
+                                        pass
+        text = signal_text.strip()
         if not text:
             return False
         try:
@@ -4182,13 +4339,37 @@ class CoreAgent:
         raw_reason = str(data.get("reason") or "login_network_error").strip() or "login_network_error"
         detail = str(data.get("detail") or f"script signaled reboot ({raw_reason})").strip()
         reason_code = raw_reason if raw_reason.startswith("script_") else f"script_{raw_reason}"
+        if not self._is_script_assisted() and reason_code.startswith("script_stuck_"):
+            return False
+        signal_ts = data.get("ts") if type(data.get("ts")) is int else None
+        started_at = self._signal_run_started_at.get(int(node_id))
+        if signal_ts is not None and started_at is not None and signal_ts < started_at - 60:
+            try:
+                await adb_shell(f"rm -f {shlex.quote(remote_path)}", "rm", "-f", remote_path)
+            except (CommandExecutionError, OSError, TimeoutError):
+                return False
+            return False
+        run_id = str(data.get("run_id") or "")
+        dedup_run_id = run_id or (f"started:{started_at:.6f}" if started_at is not None else "")
+        dedup = (int(node_id), dedup_run_id, reason_code, signal_ts)
+        if dedup in self._signal_request_dedup:
+            try:
+                await adb_shell(f"rm -f {shlex.quote(remote_path)}", "rm", "-f", remote_path)
+            except (CommandExecutionError, OSError, TimeoutError):
+                return False
+            return True
         self.logger.warning(
             "script signal requested node reboot node=%s reason=%s detail=%s",
             node_id, reason_code, detail,
         )
-        sent = await self._send_node_reboot_request(node_id, reason=reason_code, detail=detail)
+        sent = await self._send_node_reboot_request(
+            node_id, reason=reason_code, detail=detail, run_id=run_id or None,
+            stage=str(data.get("stage") or "") or None, task=str(data.get("task") or "") or None,
+            signal_ts=signal_ts,
+        )
         if not sent:
             return False
+        self._remember_script_dedup(self._signal_request_dedup, dedup)
         self._signal_pending_delete.add(int(node_id))
         try:
             await adb_shell(f"rm -f {shlex.quote(remote_path)}", "rm", "-f", remote_path)
@@ -4204,21 +4385,36 @@ class CoreAgent:
         *,
         duration_seconds: float = 240.0,
         interval_seconds: float = 10.0,
+        initial_delay_seconds: float = 0.0,
     ) -> None:
-        if self.test_mode or not self.config.ops.boot_flow.executor_package:
+        if self.test_mode or (not self.config.ops.boot_flow.executor_package and not self._is_script_assisted()):
             return
         idx = int(node_id)
+        run_started_at = self._signal_run_started_at.get(idx, unix_time())
         self._cancel_signal_watch(idx)
+        self._signal_run_started_at[idx] = run_started_at
+        assisted = self._is_script_assisted()
+        if assisted:
+            duration = None
+            interval = 15.0
+        else:
+            duration = max(1.0, float(duration_seconds))
+            interval = max(0.5, float(interval_seconds))
 
         async def watch() -> None:
             loop = asyncio.get_running_loop()
-            deadline = loop.time() + max(1.0, float(duration_seconds))
+            deadline = loop.time() + duration if duration is not None else None
             try:
+                if initial_delay_seconds > 0:
+                    await asyncio.sleep(float(initial_delay_seconds))
+                first_poll = initial_delay_seconds > 0 or assisted
                 while True:
-                    interval = float(interval_seconds) if loop.time() < deadline else 45.0
-                    await asyncio.sleep(max(0.5, interval))
+                    current_interval = interval if deadline is None or loop.time() < deadline else 45.0
+                    if not first_poll:
+                        await asyncio.sleep(current_interval)
+                    first_poll = False
                     if idx in self._signal_pending_delete:
-                        if await self._poll_script_signal_once(idx):
+                        if await self._poll_script_signal_once(idx) and not assisted:
                             return
                         continue
                     try:
@@ -4230,7 +4426,7 @@ class CoreAgent:
                         alive = True  # A failed observation does not prove that the VM exited.
                     if not alive:
                         return
-                    if await self._poll_script_signal_once(idx):
+                    if await self._poll_script_signal_once(idx) and not assisted:
                         return
             except asyncio.CancelledError:
                 raise
@@ -4730,10 +4926,12 @@ class CoreAgent:
     ) -> dict[str, Any]:
         self._maintain_inspect_frame_cache()
         quality = max(1, min(100, int(payload.get("quality") or 80)))
-        max_edge = max(0, int(payload.get("max_edge") or 0))
+        event_preview = bool(payload.get("event_preview", False)) and not capture_id
         compression_mode = str(payload.get("compression_mode") or "core").strip().lower()
         if compression_mode not in {"core", "backend"}:
             compression_mode = "core"
+        encoded = not event_preview and compression_mode == "core"
+        max_edge = 0 if event_preview else max(0, int(payload.get("max_edge") or 0))
         screenshot_kind = "live" if capture_id else "preview"
         screenshot_name_value = payload.get("screenshot_name")
         if screenshot_name_value is None:
@@ -4757,8 +4955,8 @@ class CoreAgent:
             "compression_mode": compression_mode,
             "screenshot_name": screenshot_name,
             "capture_mode": "fallback_png",
+            **({"event_preview": True} if event_preview else {}),
         }
-        encoded = compression_mode == "core"
 
         def encode_raw(raw: bytes) -> bytes:
             view, _, _, pixel_format = decode_raw_screencap_view(raw)
@@ -4831,7 +5029,7 @@ class CoreAgent:
             return await self._finish_preview(status, self._upload_live_preview, node_id, image_bytes,
                                               capture_id, live_session_id, content_type)
         return await self._finish_preview(status, self._upload_preview, node_id, image_bytes, content_type,
-                                          status["captured_at"], False, payload.get("request_id"))
+                                          status["captured_at"], event_preview, payload.get("request_id"))
 
     def _remove_capture_pngs(self, paths: EmulatorPaths, screenshot_name: str) -> None:
         for directory in (paths.temp_screenshots, paths.temp_folder):

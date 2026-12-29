@@ -14,7 +14,7 @@ from backend import api
 from tests import BACKEND_TEST_ISOLATION
 from tests.backend_isolation import render_test_config
 from ldplayer2_core import config_recovery
-from ldplayer2_core.config import load_raw_config, parse_config
+from ldplayer2_core.config import _parse_node_config, load_raw_config, parse_config
 from ldplayer2_core.config_recovery import (
     ConfigRecoveryError,
     corrupt_config_path,
@@ -64,6 +64,31 @@ def set_config_value(raw: dict[str, Any], path: tuple[str | int, ...], value: An
 
 
 class ConfigRecoveryTests(unittest.TestCase):
+    def test_node_config_accepts_zero_and_rejects_invalid_node_id_boundaries(self) -> None:
+        explicit = _parse_node_config({"node_id": 0, "name": "基础虚拟机"})
+        self.assertEqual((explicit.node_id, explicit.name), (0, "基础虚拟机"))
+
+        for raw in (
+            {"node_id": 0},
+            {"node_id": 0, "name": None},
+            {"node_id": 0, "name": ""},
+            {"id": 0},
+            {"node_id": None, "id": 0},
+        ):
+            with self.subTest(raw=raw):
+                node = _parse_node_config(raw)
+                self.assertEqual((node.node_id, node.name), (0, "0"))
+
+        for raw in (
+            {"node_id": -1},
+            {"node_id": True},
+            {"id": True},
+            {"node_id": 0, "id": 1},
+            {"node_id": 0, "name": "   "},
+        ):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                _parse_node_config(raw)
+
     def test_parse_config_rejects_invalid_console_and_required_sections(self) -> None:
         for key, value in (
             ("cors_origins", "http://localhost:5173"),

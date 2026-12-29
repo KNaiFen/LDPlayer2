@@ -26,24 +26,30 @@ if TYPE_CHECKING:
     from ldplayer2_core.script_traces import ScriptTraceStore
 
 
-def _stuck_preview_node_key_from_event(event: dict[str, Any]) -> str:
-    event_node_key = event.get("node_key")
-    if event_node_key:
-        return str(event_node_key)
-    return node_key(str(event.get("core_id") or ""), int(event.get("node_id") or 0))
-
-
 def _stuck_preview_node_ref(event: dict[str, Any]) -> tuple[str, int] | None:
     core_id = str(event.get("core_id") or "")
     if not core_id:
         return None
+    raw_node_id = event.get("node_id")
+    if raw_node_id is None or raw_node_id == "" or isinstance(raw_node_id, bool):
+        return None
+    if not isinstance(raw_node_id, (int, str)):
+        return None
     try:
-        node_id = int(event.get("node_id") or 0)
+        node_id = int(raw_node_id)
     except (TypeError, ValueError):
         return None
-    if node_id <= 0:
+    if node_id < 0:
         return None
     return core_id, node_id
+
+
+def _stuck_preview_node_key_from_event(event: dict[str, Any]) -> str:
+    event_node_key = event.get("node_key")
+    if event_node_key:
+        return str(event_node_key)
+    node_ref = _stuck_preview_node_ref(event)
+    return node_key(*node_ref) if node_ref is not None else ""
 
 
 def _stuck_preview_event_id(event: dict[str, Any]) -> int:
@@ -331,9 +337,13 @@ class TimelineQueries:
             start_at = min(captured) - timedelta(seconds=120)
             end_at = max(captured) + timedelta(seconds=120)
             snapshot = self._timeline_page_snapshot(core_id, node_id)
-            events = self._timeline_events_for_node(
-                core_id, node_id, start_at=start_at, end_at=end_at, **snapshot,
-            )
+            events = [
+                event for event in self._timeline_events_for_node(
+                    core_id, node_id, start_at=start_at, end_at=end_at, **snapshot,
+                )
+                if event.get("kind") != "core_mass_drop_detected"
+                and (event.get("payload") or {}).get("association") != "core_mass_drop_detected"
+            ]
             for item in preview_items:
                 captured_at = _parse_iso_datetime(item.get("captured_at"))
                 if captured_at is None:
@@ -881,6 +891,24 @@ class TimelineQueries:
     ) -> dict[str, Any]:
         action = str(event.get("action") or "")
         payload = dict(event.get("payload") if isinstance(event.get("payload"), dict) else {})
+        if action == "core_mass_drop_detected":
+            return {
+                "id": f"operational:{event['id']}",
+                "created_at": event["created_at"],
+                "source": "core",
+                "kind": "core_mass_drop_detected",
+                "severity": "warning",
+                "label": "集中掉线",
+                "message": "核心集中掉线，槽位已释放重排",
+                "timeline_kind": "other",
+                "payload": {
+                    "association": "core_mass_drop_detected",
+                    "preview_uploaded": False,
+                    "suddenly_missing": int(payload.get("suddenly_missing") or 0),
+                    "logical_running": int(payload.get("logical_running") or 0),
+                    "node_keys": list(payload.get("node_keys") or []),
+                },
+            }
         source = _payload_str(payload, "source") or ("scheduler" if action.startswith("scheduler_") else "manual")
         severity = str(event.get("severity") or "info")
         kind = action
@@ -1060,6 +1088,10 @@ class TimelineQueries:
             **operational_filter,
             max_limit=probe_limit,
         )
+        mass_drops = self.operational_events.list_core_mass_drop_events(
+            core_id=core_id, node_id=node_id, limit=probe_limit, **operational_filter,
+        )
+        operational.extend(row for row in mass_drops if row["node_id"] != node_id)
         detection_filter = self._stuck_preview_cursor_filter("detection", cursor) if cursor else {"before": before}
         detection = []
         while len(detection) < probe_limit:
@@ -1135,6 +1167,16 @@ class TimelineQueries:
         start_at: datetime,
         end_at: datetime,
         max_id: int | None,
+    ) -> Iterator[dict[str, Any]]:
+        scope = dict(core_id=core_id, node_id=node_id, start_at=start_at, end_at=end_at, max_id=max_id)
+        yield from heapq.merge(
+            self._iter_node_operational_rows(**scope),
+            self.operational_events.list_core_mass_drop_events(**scope),
+            key=lambda row: (row["created_at"], row["id"]),
+        )
+
+    def _iter_node_operational_rows(
+        self, *, core_id: str, node_id: int, start_at: datetime, end_at: datetime, max_id: int | None,
     ) -> Iterator[dict[str, Any]]:
         after_created_at: str | None = None
         after_id: int | None = None

@@ -148,6 +148,8 @@ def parse_script_ui_schema(
                 if wid and wid not in seen_ids:
                     seen_ids.add(wid)
                     options = [item.strip() for item in str(entry.get("list") or "").split(",")] if entry.get("list") else []
+                    raw_search_keys = str(entry.get("search_keys") or "").strip()
+                    search_keys = [item.strip() for item in raw_search_keys.split(",")] if raw_search_keys else []
                     raw_text = str(entry.get("text") or "").strip()
                     if wtype == "Edit":
                         label = prev_label or wid
@@ -163,6 +165,8 @@ def parse_script_ui_schema(
                         "options": options,
                         "default_value": default_value,
                         "prompt": str(entry.get("prompt") or "").strip() or None,
+                        "searchable": bool(entry.get("searchable")),
+                        "search_keys": search_keys,
                     }
                     controls.append(control)
                     page_controls.append(control)
@@ -609,6 +613,62 @@ button, input, select { font: inherit; color: inherit; }
   font-size: 11px; font-weight: 600; cursor: pointer;
 }
 .rcell.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+.reinforce-groups { display: flex; flex-direction: column; gap: 18px; margin-top: 12px; }
+.reinforce-group { display: flex; flex-direction: column; gap: 9px; padding-top: 14px; border-top: 1px solid var(--line); }
+.reinforce-group:first-child { padding-top: 0; border-top: 0; }
+.reinforce-group-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.reinforce-group-head h3 { margin: 0; font-size: 13px; font-weight: 700; letter-spacing: -0.01em; }
+.reinforce-group-head span { font-size: 11.5px; color: var(--muted); }
+.reinforce-slots { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 196px), 1fr)); gap: 8px 10px; }
+.rslot { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.rslot-label { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11.5px; font-weight: 600; color: var(--muted); }
+.sselect { position: relative; min-width: 0; }
+.sselect-trigger {
+  width: 100%; height: 32px; padding: 0 9px; display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--surface);
+  color: var(--fg); font-size: 12.5px; font-weight: 500; cursor: pointer; text-align: left;
+  transition: border-color .14s, box-shadow .14s, background .14s;
+}
+.sselect-trigger:hover { border-color: var(--fg); }
+.sselect-trigger.open { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+.sselect-trigger.changed { box-shadow: inset 3px 0 0 var(--accent); }
+.sselect-trigger.changed.open { box-shadow: inset 3px 0 0 var(--accent), 0 0 0 2px var(--accent-soft); }
+.sselect-val { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sselect-val.is-auto { color: var(--muted); font-weight: 400; }
+.sselect-caret { font-size: 10px; color: var(--muted); flex-shrink: 0; transition: transform .14s; }
+.sselect-trigger.open .sselect-caret { transform: rotate(180deg); color: var(--accent); }
+.sselect-pop {
+  position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 60; min-width: 224px;
+  border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--surface);
+  box-shadow: 0 10px 28px rgba(0,0,0,.14); overflow: hidden;
+}
+.sselect-pop.is-up { top: auto; bottom: calc(100% + 4px); }
+.sselect-search-bar {
+  display: flex; align-items: center; gap: 6px; padding: 6px 8px;
+  border-bottom: 1px solid var(--line); background: var(--panel);
+}
+.sselect-search {
+  flex: 1; min-width: 0; height: 26px; padding: 0 6px; border: 1px solid var(--line-strong);
+  border-radius: 4px; background: var(--surface); font-size: 12px; outline: none;
+}
+.sselect-search:focus { border-color: var(--accent); }
+.sselect-clear {
+  width: 22px; height: 22px; padding: 0; border: 0; border-radius: 4px;
+  background: transparent; color: var(--muted); cursor: pointer; font-size: 13px; line-height: 1;
+}
+.sselect-clear:hover { color: var(--fg); background: var(--line); }
+.sselect-count { font-size: 10.5px; color: var(--muted); white-space: nowrap; }
+.sselect-list { max-height: 232px; overflow-y: auto; padding: 4px; }
+.sselect-opt {
+  width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 6px 8px; border: 0; border-radius: 4px; background: transparent;
+  color: var(--fg); font-size: 12.5px; cursor: pointer; text-align: left;
+}
+.sselect-opt:hover, .sselect-opt.active { background: var(--accent-soft); }
+.sselect-opt.selected { font-weight: 700; color: var(--accent); }
+.sselect-opt-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sselect-opt-hint { font-size: 11px; color: var(--muted); flex-shrink: 0; }
+.sselect-empty { padding: 14px 10px; text-align: center; font-size: 12px; color: var(--muted); }
 .spirit-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr)); gap: 8px; }
 .spirit-slot { padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); display: flex; flex-direction: column; gap: 6px; }
 .toast {
@@ -743,8 +803,241 @@ button, input, select { font: inherit; color: inherit; }
     return control.type === "ComboBox" && control.options.length === 5 && control.options[0].includes("号阵");
   }
 
+  function isLegacyPosReinforcement(control) {
+    return control.type === "ComboBox" && control.options.length >= 14 && (control.options[0] || "").includes("排第");
+  }
+
   function isReinforcement(control) {
-    return control.type === "ComboBox" && control.options.length >= 14 && control.options[0].includes("排第");
+    if (control.type !== "ComboBox") return false;
+    if (isLegacyPosReinforcement(control)) return true;
+    return control.id === "yhyj"
+      || control.id === "ehyj"
+      || /^buluoyuanjun(?:yi|er|san|si|wu|\d+)haoui$/i.test(control.id)
+      || /^aozhanyuanjun\d+ui$/i.test(control.id)
+      || /^jixianyuanjun\d+ui$/i.test(control.id);
+  }
+
+  function filterSearchableOptions(options, searchKeys, query) {
+    const q = String(query || "").trim().toLowerCase();
+    if (!q) return options.map((_, idx) => idx);
+    const tokens = q.split(/\s+/).filter(Boolean);
+    const scored = [];
+    for (let i = 0; i < options.length; i++) {
+      const label = String(options[i] || "").toLowerCase();
+      const rawKey = Array.isArray(searchKeys) && searchKeys[i] ? String(searchKeys[i]).toLowerCase() : "";
+      const keyParts = rawKey ? rawKey.split("|").filter(Boolean) : [];
+      let worstRank = 0;
+      let matched = true;
+      for (const tok of tokens) {
+        let tokRank = 3;
+        if (label === tok || keyParts.some((k) => k === tok)) tokRank = 0;
+        else if (label.startsWith(tok) || keyParts.some((k) => k.startsWith(tok))) tokRank = 1;
+        else if (label.includes(tok) || keyParts.some((k) => k.includes(tok))) tokRank = 2;
+        if (tokRank === 3) { matched = false; break; }
+        if (tokRank > worstRank) worstRank = tokRank;
+      }
+      if (matched) scored.push([worstRank, i]);
+    }
+    scored.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    return scored.map((pair) => pair[1]);
+  }
+
+  function primarySearchHint(searchKey) {
+    if (!searchKey) return "";
+    const first = String(searchKey).split("|")[0]?.trim() || "";
+    return first === "auto" ? "" : first;
+  }
+
+  function groupReinforcements(controls) {
+    const groups = [
+      { key: "baozou", title: "普通暴走", items: [] },
+      { key: "buluo", title: "部落 BOSS", items: [] },
+      { key: "aozhan", title: "鏖战起源", items: [] },
+      { key: "jixian", title: "极限暴走", items: [] },
+      { key: "other", title: "其他援军", items: [] },
+    ];
+    for (const c of controls) {
+      if (c.id === "yhyj" || c.id === "ehyj") groups[0].items.push(c);
+      else if (c.id.startsWith("buluoyuanjun")) groups[1].items.push(c);
+      else if (c.id.startsWith("aozhanyuanjun")) groups[2].items.push(c);
+      else if (c.id.startsWith("jixianyuanjun")) groups[3].items.push(c);
+      else groups[4].items.push(c);
+    }
+    return groups.filter((g) => g.items.length > 0);
+  }
+
+  function shortReinforceLabel(control, idx) {
+    const stripped = String(control.label || "")
+      .replace(/^(?:极限暴走|部落BOSS|部落|暴走|鏖战起源|鏖战)/, "")
+      .trim();
+    return stripped || `${idx + 1}号援军`;
+  }
+
+  let activeDropdownCleanup = null;
+  function closeActiveDropdown() {
+    if (typeof activeDropdownCleanup === "function") {
+      const fn = activeDropdownCleanup;
+      activeDropdownCleanup = null;
+      fn();
+    }
+  }
+
+  function createSearchableSelect(control, currentVal, onPick) {
+    const curIdx = Number(currentVal);
+    const changed = String(currentVal) !== String(control.default_value);
+    const wrap = document.createElement("div");
+    wrap.className = "sselect";
+
+    const trigger = document.createElement("button");
+    trigger.type = "button";
+    trigger.className = `sselect-trigger${changed ? " changed" : ""}`;
+    trigger.title = `${control.label}：${control.options[curIdx] ?? currentVal}`;
+    const valSpan = document.createElement("span");
+    valSpan.className = `sselect-val${curIdx === 0 && (control.options[0] || "").startsWith("自动") ? " is-auto" : ""}`;
+    valSpan.textContent = control.options[curIdx] ?? String(currentVal);
+    const caret = document.createElement("span");
+    caret.className = "sselect-caret";
+    caret.textContent = "▾";
+    trigger.append(valSpan, caret);
+    wrap.appendChild(trigger);
+
+    let pop = null;
+    function openPop() {
+      if (pop) { closeActiveDropdown(); return; }
+      closeActiveDropdown();
+      pop = document.createElement("div");
+      pop.className = "sselect-pop";
+      const rect = trigger.getBoundingClientRect();
+      if (window.innerHeight - rect.bottom < 290 && rect.top > 290) {
+        pop.classList.add("is-up");
+      }
+
+      const bar = document.createElement("div");
+      bar.className = "sselect-search-bar";
+      const inp = document.createElement("input");
+      inp.type = "text";
+      inp.className = "sselect-search";
+      inp.placeholder = "怪名或拼音首字母，如 gq / yk";
+      const clearBtn = document.createElement("button");
+      clearBtn.type = "button";
+      clearBtn.className = "sselect-clear";
+      clearBtn.textContent = "×";
+      clearBtn.title = "清空搜索";
+      clearBtn.style.visibility = "hidden";
+      const countEl = document.createElement("span");
+      countEl.className = "sselect-count mono";
+      bar.append(inp, clearBtn, countEl);
+
+      const listEl = document.createElement("div");
+      listEl.className = "sselect-list";
+      pop.append(bar, listEl);
+      wrap.appendChild(pop);
+      trigger.classList.add("open");
+
+      let filtered = filterSearchableOptions(control.options, control.search_keys, "");
+      let activePos = Math.max(0, filtered.indexOf(curIdx));
+
+      function renderList() {
+        listEl.innerHTML = "";
+        countEl.textContent = `${filtered.length}/${control.options.length}`;
+        clearBtn.style.visibility = inp.value ? "visible" : "hidden";
+        if (!filtered.length) {
+          const empty = document.createElement("div");
+          empty.className = "sselect-empty";
+          empty.textContent = "无匹配怪兽";
+          listEl.appendChild(empty);
+          return;
+        }
+        filtered.forEach((optIdx, pos) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = `sselect-opt${optIdx === curIdx ? " selected" : ""}${pos === activePos ? " active" : ""}`;
+          const nameEl = document.createElement("span");
+          nameEl.className = "sselect-opt-name";
+          nameEl.textContent = control.options[optIdx];
+          btn.appendChild(nameEl);
+          const hint = primarySearchHint(control.search_keys?.[optIdx]);
+          if (hint) {
+            const hEl = document.createElement("span");
+            hEl.className = "sselect-opt-hint mono";
+            hEl.textContent = optIdx === curIdx ? `✓ ${hint}` : hint;
+            btn.appendChild(hEl);
+          } else if (optIdx === curIdx) {
+            const hEl = document.createElement("span");
+            hEl.className = "sselect-opt-hint";
+            hEl.textContent = "✓";
+            btn.appendChild(hEl);
+          }
+          btn.onmouseenter = () => {
+            activePos = pos;
+            listEl.querySelectorAll(".sselect-opt.active").forEach((el) => el.classList.remove("active"));
+            btn.classList.add("active");
+          };
+          btn.onclick = (ev) => {
+            ev.stopPropagation();
+            closeActiveDropdown();
+            onPick(String(optIdx));
+          };
+          listEl.appendChild(btn);
+        });
+      }
+
+      function scrollActiveIntoView() {
+        const el = listEl.children[activePos];
+        if (el && typeof el.scrollIntoView === "function") el.scrollIntoView({ block: "nearest" });
+      }
+
+      inp.oninput = () => {
+        filtered = filterSearchableOptions(control.options, control.search_keys, inp.value);
+        activePos = 0;
+        renderList();
+      };
+      clearBtn.onclick = (ev) => {
+        ev.stopPropagation();
+        inp.value = "";
+        filtered = filterSearchableOptions(control.options, control.search_keys, "");
+        activePos = Math.max(0, filtered.indexOf(curIdx));
+        renderList();
+        inp.focus();
+      };
+      inp.onkeydown = (ev) => {
+        if (ev.key === "ArrowDown") {
+          ev.preventDefault();
+          if (filtered.length) { activePos = (activePos + 1) % filtered.length; renderList(); scrollActiveIntoView(); }
+        } else if (ev.key === "ArrowUp") {
+          ev.preventDefault();
+          if (filtered.length) { activePos = (activePos - 1 + filtered.length) % filtered.length; renderList(); scrollActiveIntoView(); }
+        } else if (ev.key === "Enter") {
+          ev.preventDefault();
+          if (filtered.length && filtered[activePos] !== undefined) {
+            const picked = filtered[activePos];
+            closeActiveDropdown();
+            onPick(String(picked));
+          }
+        } else if (ev.key === "Escape") {
+          ev.preventDefault();
+          closeActiveDropdown();
+          trigger.focus();
+        }
+      };
+
+      renderList();
+      requestAnimationFrame(() => { inp.focus(); scrollActiveIntoView(); });
+
+      const onDocDown = (ev) => {
+        if (!wrap.contains(ev.target)) closeActiveDropdown();
+      };
+      document.addEventListener("pointerdown", onDocDown, true);
+      activeDropdownCleanup = () => {
+        document.removeEventListener("pointerdown", onDocDown, true);
+        trigger.classList.remove("open");
+        if (pop && pop.parentNode) pop.parentNode.removeChild(pop);
+        pop = null;
+      };
+    }
+
+    trigger.onclick = (ev) => { ev.stopPropagation(); openPop(); };
+    return wrap;
   }
 
   function isSpiritSlot(control) {
@@ -984,27 +1277,57 @@ button, input, select { font: inherit; color: inherit; }
     }
 
     if (reinforces.length) {
-      const wrap = document.createElement("div"); wrap.className = "reinforce-wrap"; wrap.style.marginTop = "12px";
-      reinforces.forEach((c) => {
-        handled.add(c.id);
-        const box = document.createElement("div"); box.className = "reinforce-box";
-        const cur = Number(p.script_ui[c.id] ?? c.default_value);
-        box.innerHTML = `<div class="section-head"><strong></strong><span class="badge mono"></span></div>`;
-        box.querySelector("strong").textContent = c.label;
-        box.querySelector(".badge").textContent = c.options[cur] || "";
-        const grid = document.createElement("div"); grid.className = "rgrid";
-        c.options.forEach((opt, idx) => {
-          const cell = document.createElement("button"); cell.type = "button";
-          cell.className = "rcell mono" + (cur === idx ? " active" : "");
-          cell.title = opt;
-          cell.textContent = `${Math.floor(idx / 7) + 1}-${(idx % 7) + 1}`;
-          cell.onclick = () => { p.script_ui[c.id] = String(idx); renderAll(); };
-          grid.appendChild(cell);
+      const legacyOnly = reinforces.every(isLegacyPosReinforcement);
+      if (legacyOnly) {
+        const wrap = document.createElement("div"); wrap.className = "reinforce-wrap"; wrap.style.marginTop = "12px";
+        reinforces.forEach((c) => {
+          handled.add(c.id);
+          const box = document.createElement("div"); box.className = "reinforce-box";
+          const cur = Number(p.script_ui[c.id] ?? c.default_value);
+          box.innerHTML = `<div class="section-head"><strong></strong><span class="badge mono"></span></div>`;
+          box.querySelector("strong").textContent = c.label;
+          box.querySelector(".badge").textContent = c.options[cur] || "";
+          const grid = document.createElement("div"); grid.className = "rgrid";
+          c.options.forEach((opt, idx) => {
+            const cell = document.createElement("button"); cell.type = "button";
+            cell.className = "rcell mono" + (cur === idx ? " active" : "");
+            cell.title = opt;
+            cell.textContent = `${Math.floor(idx / 7) + 1}-${(idx % 7) + 1}`;
+            cell.onclick = () => { p.script_ui[c.id] = String(idx); renderAll(); };
+            grid.appendChild(cell);
+          });
+          box.appendChild(grid);
+          wrap.appendChild(box);
         });
-        box.appendChild(grid);
-        wrap.appendChild(box);
-      });
-      host.appendChild(wrap);
+        host.appendChild(wrap);
+      } else {
+        const groupsWrap = document.createElement("div"); groupsWrap.className = "reinforce-groups";
+        groupReinforcements(reinforces).forEach((grp) => {
+          const sec = document.createElement("section"); sec.className = "reinforce-group";
+          const head = document.createElement("div"); head.className = "reinforce-group-head";
+          const h3 = document.createElement("h3"); h3.textContent = grp.title;
+          const cnt = document.createElement("span"); cnt.className = "mono"; cnt.textContent = `${grp.items.length} 槽`;
+          head.append(h3, cnt);
+          const slots = document.createElement("div"); slots.className = "reinforce-slots";
+          grp.items.forEach((c, idx) => {
+            handled.add(c.id);
+            const slot = document.createElement("div"); slot.className = "rslot";
+            const lbl = document.createElement("div"); lbl.className = "rslot-label";
+            const nameSpan = document.createElement("span"); nameSpan.textContent = shortReinforceLabel(c, idx);
+            lbl.appendChild(nameSpan);
+            const curVal = String(p.script_ui[c.id] ?? c.default_value);
+            const picker = createSearchableSelect(c, curVal, (nextVal) => {
+              p.script_ui[c.id] = nextVal;
+              renderAll();
+            });
+            slot.append(lbl, picker);
+            slots.appendChild(slot);
+          });
+          sec.append(head, slots);
+          groupsWrap.appendChild(sec);
+        });
+        host.appendChild(groupsWrap);
+      }
     }
 
     const rest = controls.filter((c) => !handled.has(c.id) && !spirits.includes(c));
@@ -1033,6 +1356,12 @@ button, input, select { font: inherit; color: inherit; }
               seg.appendChild(b);
             });
             f.appendChild(seg);
+          } else if (c.searchable || c.options.length >= 25) {
+            const curVal = String(p.script_ui[c.id] ?? c.default_value);
+            f.appendChild(createSearchableSelect(c, curVal, (nextVal) => {
+              p.script_ui[c.id] = nextVal;
+              renderAll();
+            }));
           } else {
             const sel = document.createElement("select");
             c.options.forEach((opt, idx) => {
@@ -1075,7 +1404,7 @@ button, input, select { font: inherit; color: inherit; }
     }
   }
 
-  function renderAll() { renderHeader(); renderProfiles(); renderPresets(); renderTabs(); renderPage(); }
+  function renderAll() { closeActiveDropdown(); renderHeader(); renderProfiles(); renderPresets(); renderTabs(); renderPage(); }
 
   $("inNodeName").oninput = (e) => { current().node_name = e.target.value; renderProfiles(); };
   $("inUsername").oninput = (e) => { current().account.username = e.target.value; renderProfiles(); };
@@ -1189,8 +1518,9 @@ button, input, select { font: inherit; color: inherit; }
           } else if (["ComboBox","Edit","RadioGroup","CheckBoxGroup"].includes(v.type) && v.id && !seen.has(v.id)) {
             seen.add(v.id);
             const opts = v.list ? String(v.list).split(",").map((s) => s.trim()) : [];
+            const skeys = v.search_keys ? String(v.search_keys).split(",").map((s) => s.trim()) : [];
             const def = v.type === "Edit" ? String(v.text ?? "") : String(v.select ?? "0");
-            const c = { id: v.id, type: v.type, label: v.type === "Edit" ? (prev || v.id) : (String(v.text || "").trim() || prev || v.id), page_index: pi, page_title: pt, options: opts, default_value: def };
+            const c = { id: v.id, type: v.type, label: v.type === "Edit" ? (prev || v.id) : (String(v.text || "").trim() || prev || v.id), page_index: pi, page_title: pt, options: opts, default_value: def, searchable: Boolean(v.searchable), search_keys: skeys };
             controls.push(c); pc.push(c);
           }
           if (Array.isArray(v.views)) walk(v.views, pi, pt, pc);

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt
+from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt
 
 from ldplayer2_core.config import AppConfig
 from ldplayer2_core.config_recovery import last_good_config_path, load_json_config, write_json_with_last_good
@@ -32,9 +32,9 @@ class BindingRequest(BaseModel):
     ss_client_host: str | None = None
     switch_to_explicit_only: bool = False
     include_direct: bool = True
-    rebalance_node_ids: list[PositiveInt] = Field(default_factory=list)
-    route_overrides: dict[PositiveInt, str] = Field(default_factory=dict)
-    node_ids: list[PositiveInt] | None = None
+    rebalance_node_ids: list[NonNegativeInt] = Field(default_factory=list)
+    route_overrides: dict[NonNegativeInt, str] = Field(default_factory=dict)
+    node_ids: list[NonNegativeInt] | None = None
 
 
 class BindingCommit(BindingRequest):

@@ -422,6 +422,7 @@ test("node_ports sequential assignment, primary egress preview, orphan detection
   coreConfig.slot_overrides = { "8389": "slot1" };
   const sharedEgresses = [{ id: "exitA", name: "香港节点A", host: "10.0.0.1", port: 1080 }];
   const coreNodes = [
+    { core_id: "Core_1", node_id: 0, id: 0, name: "模板机", plan_id: null, automation_enabled: false, runtime_windows: null },
     { core_id: "Core_1", node_id: 1, id: 1, name: "一号", plan_id: null, automation_enabled: true, runtime_windows: null },
     { core_id: "Core_1", node_id: 3, id: 3, name: "三号", plan_id: null, automation_enabled: true, runtime_windows: null },
     { core_id: "Core_1", node_id: 4, id: 4, name: "四号", plan_id: null, automation_enabled: true, runtime_windows: null },
@@ -429,7 +430,7 @@ test("node_ports sequential assignment, primary egress preview, orphan detection
 
   // Sequential assignment stops at listen_port_end without creating out-of-range bindings.
   const assigned = assignSequentialNodePorts(coreConfig, coreNodes);
-  assert.deepStrictEqual(assigned, { "1": 8388, "3": 8389 });
+  assert.deepStrictEqual(assigned, { "0": 8388, "1": 8389 });
 
   // Invalid port range produces empty mapping.
   assert.deepStrictEqual(
@@ -488,7 +489,7 @@ test("node_ports sequential assignment, primary egress preview, orphan detection
     ],
   );
 
-  // Validation catches bad node keys (leading zero / zero / non-numeric) and out-of-range ports.
+  // Zero is a valid node key; leading zeroes, negatives, and out-of-range ports remain invalid.
   const cores = [{ id: "Core_1", name: "C1" }];
   const invalidProxy = {
     schema_version: 1,
@@ -499,6 +500,7 @@ test("node_ports sequential assignment, primary egress preview, orphan detection
         ...coreConfig,
         node_ports: {
           "01": 8388,
+          "-1": 8388,
           "3": 8392,
         },
       },
@@ -506,7 +508,11 @@ test("node_ports sequential assignment, primary egress preview, orphan detection
   };
   const errors = validateProxySettings(invalidProxy, cores);
   assert.ok(errors.some((e) => e.includes('节点端口映射键 "01"')));
+  assert.ok(errors.some((e) => e.includes('节点端口映射键 "-1"')));
   assert.ok(errors.some((e) => e.includes("节点 3 绑定端口 8392 超出监听端口范围 8388-8389")));
+
+  invalidProxy.cores.Core_1.node_ports = { "0": 8388 };
+  assert.deepStrictEqual(validateProxySettings(invalidProxy, cores), []);
 
   invalidProxy.cores.Core_1.node_ports = assigned;
   assert.deepStrictEqual(validateProxySettings(invalidProxy, cores), []);

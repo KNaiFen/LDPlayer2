@@ -161,8 +161,8 @@ export function NodesSettingsSection({
       setAddError("请选择有效核心");
       return;
     }
-    if (!Number.isInteger(nodeId) || nodeId < 1) {
-      setAddError("节点 ID 必须是正整数");
+    if (!Number.isInteger(nodeId) || nodeId < 0) {
+      setAddError("节点 ID 必须是非负整数");
       return;
     }
     if (nodes.some((node) => nodeCoreId(node) === coreId && (node.node_id ?? node.id) === nodeId)) {
@@ -288,7 +288,7 @@ export function NodesSettingsSection({
                     ))}
                   </select>
                 </label>
-                <NumberField label="节点 ID" value={node.node_id ?? node.id} min={1} onChange={(value) => updateNode(index, { node_id: value, id: value, name: node.name || String(value) })} />
+                <NumberField label="节点 ID" value={node.node_id ?? node.id} min={0} onChange={(value) => updateNode(index, { node_id: value, id: value, name: node.name || String(value) })} />
                 <TextField label="名称" value={node.name} onChange={(value) => updateNode(index, { name: value })} />
                 <label className="field-line compact-field">
                   运行计划
@@ -393,7 +393,7 @@ function AddNodeModal({
             {cores.map((coreId) => <option key={coreId} value={coreId}>{coreId}</option>)}
           </select>
         </label>
-        <NumberField label="节点 ID" value={draft.node_id} min={1} onChange={updateNodeId} />
+        <NumberField label="节点 ID" value={draft.node_id} min={0} onChange={updateNodeId} />
         <TextField label="名称" value={draft.name} onChange={(value) => onDraftChange({ ...draft, name: value })} />
         <label className="field-line compact-field">
           运行计划

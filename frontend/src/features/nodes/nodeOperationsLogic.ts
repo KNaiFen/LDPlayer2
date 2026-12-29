@@ -50,14 +50,26 @@ export function mergeSingleNodeOperation(
   current: readonly NodeOperationRecord[],
   incoming: NodeOperationRecord,
 ): { operations: NodeOperationRecord[]; settled: NodeOperationRecord[] } {
-  const existing = current.find((item) => item.op_id === incoming.op_id);
-  const settled = existing && isNodeOperationActive(existing) && !isNodeOperationActive(incoming)
-    ? [incoming]
-    : [];
-  const next = existing
-    ? current.map((item) => (item.op_id === incoming.op_id ? incoming : item))
-    : [incoming, ...current];
-  return { operations: sortNodeOperations(next), settled };
+  return mergeBatchNodeOperations(current, [incoming]);
+}
+
+export function mergeBatchNodeOperations(
+  current: readonly NodeOperationRecord[],
+  incoming: readonly NodeOperationRecord[],
+): { operations: NodeOperationRecord[]; settled: NodeOperationRecord[] } {
+  if (incoming.length === 0) {
+    return { operations: sortNodeOperations(current), settled: [] };
+  }
+  const byId = new Map<string, NodeOperationRecord>(current.map((item) => [item.op_id, item]));
+  const settled: NodeOperationRecord[] = [];
+  for (const item of incoming) {
+    const existing = byId.get(item.op_id);
+    if (existing && isNodeOperationActive(existing) && !isNodeOperationActive(item)) {
+      settled.push(item);
+    }
+    byId.set(item.op_id, item);
+  }
+  return { operations: sortNodeOperations(Array.from(byId.values())), settled };
 }
 
 export function reconcileNodeOperations(
@@ -243,4 +255,33 @@ export function dockSummarySquareTone(visibleOps: readonly NodeOperationRecord[]
   if (visibleOps.some(isNodeOperationActive)) return "orange";
   if (visibleOps.some((op) => op.status === "failed")) return "red";
   return "green";
+}
+
+export function countNodeOperationStates(ops: readonly NodeOperationRecord[]): {
+  queued: number;
+  running: number;
+  active: number;
+  succeeded: number;
+  failed: number;
+  finished: number;
+} {
+  let queued = 0;
+  let running = 0;
+  let succeeded = 0;
+  let failed = 0;
+  for (const op of ops) {
+    if (op.status === "queued") queued += 1;
+    else if (op.status === "running") running += 1;
+    else if (op.status === "succeeded") succeeded += 1;
+    else failed += 1;
+  }
+  const active = queued + running;
+  return {
+    queued,
+    running,
+    active,
+    succeeded,
+    failed,
+    finished: ops.length - active,
+  };
 }

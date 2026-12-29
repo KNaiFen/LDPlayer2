@@ -4,6 +4,7 @@ import asyncio
 import base64
 import binascii
 import hashlib
+import inspect
 from itertools import count
 import json
 import math
@@ -1273,6 +1274,8 @@ class RemoteCoreRegistry:
         self.proxy_status_listener: ProxyStatusListener | None = None
         self.node_reboot_request_listener: Callable[[str, int, str, str], Any] | None = None
         self._node_reboot_tasks: set[asyncio.Task[Any]] = set()
+        self.node_script_signal_listener: Callable[[str, dict[str, Any]], Any] | None = None
+        self._node_script_signal_tasks: set[asyncio.Task[Any]] = set()
         self.node_memory_run_listener: Callable[[str, dict[str, Any]], Any] | None = None
         self._node_memory_run_tasks: set[asyncio.Task[Any]] = set()
         self._connection_cleanup_tasks: set[asyncio.Task[Any]] = set()
@@ -1364,10 +1367,14 @@ class RemoteCoreRegistry:
         ops_payload = core_ops_to_raw(
             core.ops, agent=True, include_vm_config_guard=(capabilities or {}).get("vm_config_guard") is True,
         )
+        if (capabilities or {}).get("headless_shared_system_vmdk") is not True:
+            ops_payload.pop("headless_shared_system_vmdk_enabled", None)
         if (capabilities or {}).get("guest_memory_monitor") is not True:
             ops_payload.pop("memory_pressure_patrol_enabled", None)
             if isinstance(ops_payload.get("boot_flow"), dict):
                 ops_payload["boot_flow"].pop("guest_memory_trim_enabled", None)
+        if (capabilities or {}).get("script_runtime_signals") is not True:
+            ops_payload.pop("runtime_detection_mode", None)
         return {
             "id": core.id,
             "name": core.name,
@@ -1475,7 +1482,8 @@ class RemoteCoreRegistry:
         return connection
 
     async def close_connection_cleanup_tasks(self) -> None:
-        tasks = tuple(self._connection_cleanup_tasks | self._node_memory_run_tasks)
+        tasks = tuple(self._connection_cleanup_tasks | self._node_memory_run_tasks |
+                      self._node_reboot_tasks | self._node_script_signal_tasks)
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -1555,10 +1563,21 @@ class RemoteCoreRegistry:
                     reason = str(payload.get("reason") or "core_reboot_request").strip() or "core_reboot_request"
                     detail = str(payload.get("detail") or "").strip()[:500]
                     listener = self.node_reboot_request_listener
+                    metadata = {
+                        key: payload[key]
+                        for key in ("run_id", "stage", "task", "signal_ts")
+                        if (type(payload.get(key)) is int if key == "signal_ts" else isinstance(payload.get(key), str))
+                    }
 
                     async def _dispatch() -> None:
                         try:
-                            outcome = listener(connection.core_id, raw_node_id, reason, detail)
+                            parameters = inspect.signature(listener).parameters.values()
+                            accepts_metadata = any(
+                                parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters
+                            ) or all(key in inspect.signature(listener).parameters for key in metadata)
+                            outcome = (listener(connection.core_id, raw_node_id, reason, detail, **metadata)
+                                       if metadata and accepts_metadata
+                                       else listener(connection.core_id, raw_node_id, reason, detail))
                             if asyncio.iscoroutine(outcome):
                                 await outcome
                         except Exception as error:
@@ -1570,6 +1589,29 @@ class RemoteCoreRegistry:
                     task = asyncio.create_task(_dispatch())
                     self._node_reboot_tasks.add(task)
                     task.add_done_callback(self._node_reboot_tasks.discard)
+            return
+        if message_type == "core.node.script_signal":
+            payload = message.get("payload")
+            listener = self.node_script_signal_listener
+            if (self.is_current_connection(connection) and not connection.capabilities.get("test_mode")
+                    and connection.capabilities.get("script_runtime_signals") is True
+                    and isinstance(payload, dict) and type(payload.get("node_id")) is int
+                    and payload["node_id"] >= 0 and payload.get("signal") in {"waiting_idle", "completed"}
+                    and listener is not None):
+                async def _dispatch_script_signal() -> None:
+                    try:
+                        outcome = listener(connection.core_id, payload)
+                        if asyncio.iscoroutine(outcome):
+                            await outcome
+                    except Exception as error:
+                        log.warning(
+                            f"failed to handle core node script signal {connection.core_id}:"
+                            f"{payload.get('node_id')} ({type(error).__name__})"
+                        )
+
+                task = asyncio.create_task(_dispatch_script_signal())
+                self._node_script_signal_tasks.add(task)
+                task.add_done_callback(self._node_script_signal_tasks.discard)
             return
         if message_type == "core.node.memory_run":
             payload = message.get("payload")
@@ -2970,6 +3012,7 @@ class RemoteCommandAPI:
         timeout_seconds: int | None = None,
         *, expected_connection: CoreConnection | None = None, request_id: str | None = None,
         reuse_inspect_max_age_seconds: int | None = None, latest_captured_at: str | None = None,
+        event_preview: bool = False,
     ) -> dict[str, Any]:
         core_id = self._required_core_id(core_id, "capture_preview")
         result = await self.registry.request(
@@ -2981,6 +3024,7 @@ class RemoteCommandAPI:
                 "max_edge": max(0, int(getattr(self.config.console, "preview_large_max_edge", 0))),
                 "screenshot_name": screenshot_name,
                 "compression_mode": compression_mode,
+                **({"event_preview": True} if event_preview else {}),
                 **({"request_id": request_id} if request_id else {}),
                 **({"reuse_inspect_max_age_seconds": reuse_inspect_max_age_seconds,
                     "latest_captured_at": latest_captured_at} if reuse_inspect_max_age_seconds else {}),

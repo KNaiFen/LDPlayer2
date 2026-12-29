@@ -3,6 +3,21 @@ const { test } = require("node:test");
 
 const { loadTsModule } = require("./ts-loader.cjs");
 
+test("node selection accepts node zero and reports cross-core ambiguity", () => {
+  const { analyzeNodeSelectionTokens, resolveNodeSelectionTokens } = loadTsModule("utils.ts");
+  const nodes = [
+    { core_id: "default", node_id: 0, index: 0, node_key: "default:0" },
+    { core_id: "Core_1", node_id: 0, index: 0, node_key: "Core_1:0" },
+  ];
+  const analysis = analyzeNodeSelectionTokens(nodes, "0");
+  assert.deepStrictEqual(resolveNodeSelectionTokens(nodes, "0").map((node) => node.node_key), ["default:0"]);
+  assert.deepStrictEqual(analysis.unmatched, []);
+  assert.equal(analysis.ambiguous.length, 1);
+  assert.match(analysis.ambiguous[0], /default:0/);
+  assert.match(analysis.ambiguous[0], /Core_1:0/);
+  assert.deepStrictEqual(resolveNodeSelectionTokens(nodes, "-1"), []);
+});
+
 test("node config utils preserve node identity logic", () => {
   const moduleUnderTest = loadTsModule("features/settings/nodeConfigUtils.ts");
   const {
@@ -915,6 +930,15 @@ test("notifications logic supports password strip and validation", () => {
   assert.strictEqual(draft.cores[0].cpu_affinity_enabled, false);
   assert.ok(!validateSettingsDraft(draft, ["quick", "normal"]).some((item) => item.includes("core default token")));
 
+  const zeroNodeDraft = JSON.parse(JSON.stringify(draft));
+  zeroNodeDraft.nodes[0].node_id = 0;
+  zeroNodeDraft.nodes[0].id = 0;
+  assert.ok(!validateSettingsDraft(zeroNodeDraft, ["quick", "normal"]).some((item) => item.includes("节点 ID 不合法")));
+  const negativeNodeDraft = JSON.parse(JSON.stringify(zeroNodeDraft));
+  negativeNodeDraft.nodes[0].node_id = -1;
+  negativeNodeDraft.nodes[0].id = -1;
+  assert.ok(validateSettingsDraft(negativeNodeDraft, ["quick", "normal"]).some((item) => item.includes("节点 ID 不合法")));
+
   for (const [time, valid] of [["00:00", true], ["23:59", true], ["12:99", false], ["24:00", false]]) {
     const candidate = JSON.parse(JSON.stringify(draft));
     candidate.scheduler.plans[0].schedule[0] = { start: "00:00", end: time, mode_id: "Run" };
@@ -1470,4 +1494,218 @@ test("live interactive coordinate mapping rejects letterbox bars and classifies 
     }),
     { action: "swipe", x1: 0.5, y1: 0.8, x2: 0.5, y2: 0.2, duration_ms: 80 },
   );
+});
+
+test("formatNodeActiveOpsLabel and canOpenNodeLivePreview handle active ops states and preview availability", () => {
+  const { formatNodeActiveOpsLabel, canOpenNodeLivePreview } = loadTsModule("features/nodes/logic.ts");
+
+  assert.equal(formatNodeActiveOpsLabel(null), null);
+  assert.equal(formatNodeActiveOpsLabel(undefined), null);
+  assert.equal(
+    formatNodeActiveOpsLabel({ job_id: "j1", item_id: "i1", kind: "account_login", state: "succeeded", phase: "succeeded" }),
+    null,
+  );
+  assert.equal(
+    formatNodeActiveOpsLabel({ job_id: "j1", item_id: "i1", kind: "account_login", state: "queued", phase: "queued" }),
+    "自动登号排队中",
+  );
+  assert.equal(
+    formatNodeActiveOpsLabel({ job_id: "j1", item_id: "i1", kind: "account_login", state: "running", phase: "awaiting_slot" }),
+    "自动登号排队中",
+  );
+  assert.equal(
+    formatNodeActiveOpsLabel({ job_id: "j1", item_id: "i1", kind: "account_login", state: "running", phase: "launching_game" }),
+    "自动登号 · 启动游戏",
+  );
+  assert.equal(
+    formatNodeActiveOpsLabel({ job_id: "j1", item_id: "i1", kind: "account_login", state: "running", phase: "running_step" }),
+    "自动登号 · 执行步骤",
+  );
+  assert.equal(
+    formatNodeActiveOpsLabel({ job_id: "j1", item_id: "i1", kind: "account_login", state: "running", phase: "step:输入账号" }),
+    "自动登号 · 执行步骤",
+  );
+  assert.equal(
+    formatNodeActiveOpsLabel({ job_id: "j1", item_id: "i1", kind: "account_login", state: "running", phase: "waiting_challenge" }),
+    "自动登号 · 等验证码",
+  );
+  assert.equal(
+    formatNodeActiveOpsLabel({ job_id: "j1", item_id: "i1", kind: "account_login", state: "running", phase: "waiting_manual" }),
+    "自动登号 · 待人工接管",
+  );
+  assert.equal(
+    formatNodeActiveOpsLabel({ job_id: "j1", item_id: "i1", kind: "account_login", state: "running", phase: "settling" }),
+    "自动登号 · 登录落盘",
+  );
+  assert.equal(
+    formatNodeActiveOpsLabel({ job_id: "j1", item_id: "i1", kind: "account_login", state: "running", phase: "executing" }),
+    "自动登号中",
+  );
+  assert.equal(
+    formatNodeActiveOpsLabel({ job_id: "j2", item_id: "i2", kind: "executor_config_push", state: "queued", phase: "queued" }),
+    "推送配置排队中",
+  );
+  assert.equal(
+    formatNodeActiveOpsLabel({ job_id: "j2", item_id: "i2", kind: "executor_config_push", state: "running", phase: "executing" }),
+    "推送配置中",
+  );
+  assert.equal(
+    formatNodeActiveOpsLabel({ job_id: "j3", item_id: "i3", kind: "vm_clone", state: "running", phase: "executing" }),
+    "运维维护中",
+  );
+  assert.equal(
+    formatNodeActiveOpsLabel({ job_id: "j3", item_id: "i3", kind: "disk_compact", state: "queued", phase: "queued" }),
+    "运维排队中",
+  );
+
+  assert.equal(canOpenNodeLivePreview({ state: "running", status: false, active_ops: null }), true);
+  assert.equal(canOpenNodeLivePreview({ state: "idle", status: true, active_ops: null }), true);
+  assert.equal(
+    canOpenNodeLivePreview({
+      state: "idle",
+      status: false,
+      active_ops: {
+        job_id: "j1",
+        item_id: "i1",
+        kind: "account_login",
+        state: "running",
+        phase: "running_step",
+        live_preview_available: true,
+      },
+    }),
+    true,
+  );
+  assert.equal(
+    canOpenNodeLivePreview({
+      state: "idle",
+      status: false,
+      active_ops: {
+        job_id: "j1",
+        item_id: "i1",
+        kind: "account_login",
+        state: "queued",
+        phase: "queued",
+        live_preview_available: false,
+      },
+    }),
+    false,
+  );
+  assert.equal(canOpenNodeLivePreview({ state: "idle", status: false, active_ops: null }), false);
+
+  // Active ops nodes (running or queued) surface in running counts, filter, partition, and top sort group,
+  // while batch launch/quit/reboot skips them safely as busy.
+  const {
+    countNodesByRunState,
+    filterNodesByStatus,
+    partitionNodesByRunState,
+    nodeSortGroup,
+  } = loadTsModule("features/nodes/logic.ts");
+  const { planBatchNodeAction } = loadTsModule("features/nodes/batchOperationsLogic.ts");
+  const opsRunningNode = {
+    core_id: "Core_1",
+    node_id: 0,
+    index: 0,
+    node_key: "Core_1:0",
+    state: "idle",
+    status: false,
+    attention_level: "normal",
+    core_online: true,
+    active_ops: {
+      job_id: "j1",
+      item_id: "i1",
+      kind: "account_login",
+      state: "running",
+      phase: "detecting_login_state",
+      live_preview_available: true,
+    },
+  };
+  const opsQueuedNode = {
+    ...opsRunningNode,
+    node_id: 1,
+    index: 1,
+    node_key: "Core_1:1",
+    active_ops: {
+      job_id: "j2",
+      item_id: "i2",
+      kind: "executor_config_push",
+      state: "queued",
+      phase: "queued",
+      live_preview_available: false,
+    },
+  };
+  const idleNode = {
+    ...opsRunningNode,
+    node_id: 2,
+    index: 2,
+    node_key: "Core_1:2",
+    active_ops: null,
+  };
+  const sampleNodes = [idleNode, opsQueuedNode, opsRunningNode];
+  assert.deepStrictEqual(countNodesByRunState(sampleNodes), { all: 3, running: 2, stopped: 1, abnormal: 0 });
+  assert.deepStrictEqual(filterNodesByStatus(sampleNodes, "running").map((n) => n.node_id), [1, 0]);
+  assert.deepStrictEqual(filterNodesByStatus(sampleNodes, "stopped").map((n) => n.node_id), [2]);
+  const parts = partitionNodesByRunState(sampleNodes);
+  assert.deepStrictEqual(parts.running.map((n) => n.node_id), [1, 0]);
+  assert.deepStrictEqual(parts.stopped.map((n) => n.node_id), [2]);
+  assert.equal(nodeSortGroup(opsRunningNode, "running"), 0);
+  assert.equal(nodeSortGroup(opsQueuedNode, "running"), 0);
+  assert.equal(nodeSortGroup(idleNode, "running"), 3);
+  const quitPlan = planBatchNodeAction([opsRunningNode, opsQueuedNode, idleNode], "quit", []);
+  assert.deepStrictEqual(quitPlan.executable, []);
+  assert.deepStrictEqual(quitPlan.skippedBusy.map((n) => n.node_id), [0, 1]);
+  assert.deepStrictEqual(quitPlan.skippedAlreadyStopped.map((n) => n.node_id), [2]);
+});
+
+test("login detection normalization and progress labels cover configurable pre-tap settings", () => {
+  const {
+    normalizeReloginDetection,
+    resolveOpsPhaseLabel,
+    OPS_ERROR_CODE_LABELS,
+  } = loadTsModule("features/ops/logic.ts");
+  const { formatNodeActiveOpsLabel } = loadTsModule("features/nodes/logic.ts");
+
+  const defaults = normalizeReloginDetection({});
+  assert.equal(defaults.detect_timeout_seconds, 30);
+  assert.equal(defaults.pre_tap_cooldown_seconds, 2.5);
+  assert.equal(defaults.pre_tap_max_triggers, 6);
+
+  const configured = normalizeReloginDetection({
+    detect_timeout_seconds: 300,
+    pre_tap_cooldown_seconds: 30,
+    pre_tap_max_triggers: 30,
+  });
+  assert.equal(configured.detect_timeout_seconds, 300);
+  assert.equal(configured.pre_tap_cooldown_seconds, 30);
+  assert.equal(configured.pre_tap_max_triggers, 30);
+  assert.equal(resolveOpsPhaseLabel("detecting_login_state"), "检测登录界面");
+  assert.equal(formatNodeActiveOpsLabel({
+    job_id: "j1", item_id: "i1", kind: "account_login", state: "running", phase: "detecting_login_state",
+  }), "自动登号 · 检测登录态");
+  assert.ok(OPS_ERROR_CODE_LABELS.already_logged_in.includes("已登录"));
+  assert.ok(OPS_ERROR_CODE_LABELS.login_state_detect_timeout.includes("超时"));
+  assert.ok(OPS_ERROR_CODE_LABELS.login_state_ambiguous.includes("同时匹配"));
+});
+
+test("computeDragScrollStep scrolls smoothly near top and bottom edges and stays idle in middle", () => {
+  const { computeDragScrollStep } = loadTsModule("features/ops/useDragAutoScroll.ts");
+
+  // Middle of region -> idle
+  assert.equal(computeDragScrollStep(300, 100, 600), 0);
+  // Invalid bounds -> idle
+  assert.equal(computeDragScrollStep(Number.NaN, 100, 600), 0);
+  assert.equal(computeDragScrollStep(200, 400, 400), 0);
+
+  // Top edge -> negative step, accelerates closer to edge
+  const nearTop = computeDragScrollStep(150, 100, 600, { edgePx: 72, minSpeed: 4, maxSpeed: 24 });
+  const atTop = computeDragScrollStep(100, 100, 600, { edgePx: 72, minSpeed: 4, maxSpeed: 24 });
+  assert.ok(nearTop < 0);
+  assert.equal(atTop, -24);
+  assert.ok(atTop < nearTop);
+
+  // Bottom edge -> positive step, accelerates closer to edge
+  const nearBottom = computeDragScrollStep(550, 100, 600, { edgePx: 72, minSpeed: 4, maxSpeed: 24 });
+  const atBottom = computeDragScrollStep(600, 100, 600, { edgePx: 72, minSpeed: 4, maxSpeed: 24 });
+  assert.ok(nearBottom > 0);
+  assert.equal(atBottom, 24);
+  assert.ok(atBottom > nearBottom);
 });

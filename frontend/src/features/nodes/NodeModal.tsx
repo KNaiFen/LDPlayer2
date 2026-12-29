@@ -62,10 +62,12 @@ import { maskIpsInText } from "../shared/privacy";
 import { ConfirmModal, ModalShell } from "../shared/ui";
 import { ScriptTracePanel, type ScriptTraceAnchorRequest } from "../shared/ScriptTracePanel";
 import {
+  canOpenNodeLivePreview,
   DETAIL_NODE_REFRESH_MS,
   DETECTION_EVENTS_PAGE_SIZE,
   EMPTY_NODE_EVENT_FEED,
   formatAutoRebootBackoff,
+  formatNodeActiveOpsLabel,
   formatNodeProxyDetailHealth,
   formatPlan,
   isNodeRunningForDisplay,
@@ -243,6 +245,10 @@ export function NodeModal({
       : undefined;
   const nodeLabel = nodeIdentity(nodeState);
   const nodeRunning = isNodeRunningForDisplay(nodeState);
+  const activeOpsLabel = formatNodeActiveOpsLabel(nodeState.active_ops);
+  const isOpsRunning = nodeState.active_ops?.state === "running" && Boolean(activeOpsLabel);
+  const isOpsLivePreviewAvailable = Boolean(nodeState.active_ops?.live_preview_available);
+  const canLivePreview = canOpenNodeLivePreview(nodeState);
   const autoRebootBackoffText = formatAutoRebootBackoff(nodeState);
   const matchedNodeRuntimeMetrics = runtimeMetricsMatchesRange(nodeRuntimeMetricsData, nodeRuntimeMetricsRange)
     ? nodeRuntimeMetricsData
@@ -253,6 +259,7 @@ export function NodeModal({
     nodeState.plan_name ?? "未分配计划",
     nodeState.automation_enabled ? "自动化已启用" : "自动化停用",
     `状态：${stateText(nodeState.state)}`,
+    activeOpsLabel ? (nodeState.active_ops?.state === "queued" ? `运维排队：${activeOpsLabel}` : `运维中：${activeOpsLabel}`) : "",
     nodeState.health !== "idle" ? `健康：${healthText(nodeState.health)}` : "",
   ].filter(Boolean);
   const subtitleText = subtitleParts.join(" · ");
@@ -795,7 +802,7 @@ export function NodeModal({
         <div className="node-modal-header-top">
           <div className="node-modal-heading">
             <h2 className="node-modal-title" data-modal-focus tabIndex={-1}>
-              <span className={`status-dot ${nodeState.health}`} aria-hidden="true" />
+              <span className={`status-dot ${nodeState.health} ${isOpsRunning ? "is-ops-running" : ""}`.trim()} aria-hidden="true" />
               <span className="node-modal-id mono">ID {nodeState.index}</span>
               <span className={`node-modal-name ${privacyMode ? "privacy-node-name" : ""}`}>{nodeState.name || `节点 ${nodeState.index}`}</span>
             </h2>
@@ -814,7 +821,13 @@ export function NodeModal({
         </div>
 
         <div className="node-action-bar" role="group" aria-label="节点操作">
-          <button className="primary-button node-action-button node-live-preview-button" type="button" disabled={busyFlag || livePreviewOpen} onClick={() => setLivePreviewOpen(true)}>
+          <button
+            className="primary-button node-action-button node-live-preview-button"
+            type="button"
+            disabled={busyFlag || livePreviewOpen}
+            title={isOpsLivePreviewAvailable ? "打开实时直播围观自动登号" : canLivePreview ? "打开实时直播" : "打开实时直播预览"}
+            onClick={() => setLivePreviewOpen(true)}
+          >
             <Radio size={14} aria-hidden="true" /><span>直播</span>
           </button>
           <button className="secondary-button node-action-button" type="button" disabled={nodeActionDisabled} title={nodeActionDisabledTitle} onClick={() => setPendingAction("launch")}>

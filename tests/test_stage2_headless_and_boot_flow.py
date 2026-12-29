@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
+import struct
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -27,6 +29,14 @@ from ldplayer2_core.config import (
 from ldplayer2_core.cpu_affinity import CPUAffinityController, LDPlayerProcessRecord
 from ldplayer2_core.ld5_headless import load_state, load_states, prepare_ephemeral_vbox, save_state
 from ldplayer2_core.ld5_runtime import LD5Runtime
+from ldplayer2_core.ld5_shared_system import (
+    SharedSystemVmdkError,
+    SharedSystemVmdkReason,
+    check_node_compatibility,
+    inspect_shared_system_vmdk,
+    inspect_vmdk,
+    prepare_shared_system_vmdk,
+)
 from ldplayer2_core.remote_commands import RemoteCoreRegistry
 from ldplayer2_core.safe_command_api import LDPlayerCommandAPI
 from ldplayer2_core.utils import CommandExecutionError
@@ -34,6 +44,51 @@ from run_core_agent import CoreAgent
 from tests.helpers import make_config
 from tests.test_core_agent_test_mode import test_config, test_paths
 from tests.test_settings_transaction import config_to_raw
+
+
+def write_ld5_sparse_vmdk(path: Path, *, first=b"A", last=b"B", reversed_physical=False, uuid="11111111-1111-4111-8111-111111111111"):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    capacity_sectors = 257  # two full 64 KiB grains plus one 512-byte logical tail
+    first_sector, last_sector = (140, 12) if reversed_physical else (12, 140)
+    data = bytearray((max(first_sector, last_sector) + 128) * 512)
+    struct.pack_into("<4sIIQQQQIQQQ", data, 0, b"KDMV", 1, 0x3, capacity_sectors, 128, 1, 1, 512, 2, 3, 12)
+    descriptor = ("# Disk DescriptorFile\nversion=1\nCID=12345678\nparentCID=ffffffff\n"
+                  f"createType=\"monolithicSparse\"\nRW 257 SPARSE \"{path.name}\"\n"
+                  f"ddb.uuid.image = \"{uuid}\"\n").encode("ascii")
+    data[512:512 + len(descriptor)] = descriptor
+    struct.pack_into("<I", data, 3 * 512, 4)
+    struct.pack_into("<512I", data, 4 * 512, first_sector, 0, last_sector, *([0] * 509))
+    struct.pack_into("<I", data, 2 * 512, 8)
+    data[8 * 512:12 * 512] = data[4 * 512:8 * 512]
+    data[first_sector * 512:(first_sector + 1) * 512] = first * 512
+    data[(first_sector + 1) * 512:(first_sector + 128) * 512] = first * (127 * 512)
+    data[last_sector * 512:(last_sector + 1) * 512] = last * 512
+    data[(last_sector + 1) * 512:(last_sector + 128) * 512] = last * (127 * 512)
+    path.write_bytes(data)
+
+
+def write_ld5_extent_vmdk(path: Path, *, extent_sectors=130, capacity_sectors=256,
+                          extent_name="android_system_disk.vmdk", reversed_physical=False,
+                          tail_nonzero=False):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    first_sector, last_sector = (140, 12) if reversed_physical else (12, 140)
+    data = bytearray((max(first_sector, last_sector) + 128) * 512)
+    struct.pack_into("<4sIIQQQQIQQQ", data, 0, b"KDMV", 1, 0x3, capacity_sectors, 128, 1, 1, 512, 2, 3, 12)
+    descriptor = ("# Disk DescriptorFile\nversion=1\nCID=12345678\nparentCID=ffffffff\n"
+                  "createType=\"monolithicSparse\"\n"
+                  f"RW {extent_sectors} SPARSE \"{extent_name}\"\n"
+                  "ddb.uuid.image = \"11111111-1111-4111-8111-111111111111\"\n").encode("ascii")
+    data[512:512 + len(descriptor)] = descriptor
+    struct.pack_into("<I", data, 3 * 512, 4)
+    struct.pack_into("<512I", data, 4 * 512, first_sector, last_sector, *([0] * 510))
+    struct.pack_into("<I", data, 2 * 512, 8)
+    data[8 * 512:12 * 512] = data[4 * 512:8 * 512]
+    data[first_sector * 512:(first_sector + 1) * 512] = b"A" * 512
+    data[(first_sector + 1) * 512:(first_sector + 128) * 512] = b"A" * (127 * 512)
+    data[last_sector * 512:last_sector * 512 + 2 * 512] = b"B" * (2 * 512)
+    if tail_nonzero:
+        data[last_sector * 512 + 2 * 512] = 1
+    path.write_bytes(data)
 
 
 class Stage2ConfigTests(unittest.TestCase):
@@ -143,6 +198,333 @@ class Stage2ConfigTests(unittest.TestCase):
 
 
 class HeadlessPreparationTests(unittest.TestCase):
+    def test_shared_system_vmdk_updates_only_system_media_and_fails_closed_on_ambiguous_topology(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install = root / "install"
+            vm = install / "vms" / "leidian4"
+            vm.mkdir(parents=True)
+            (vm / "system.vmdk").write_text('ddb.uuid.image = "source"\n', encoding="ascii")
+            (vm / "data.vmdk").write_text('ddb.uuid.image = "data"\n', encoding="ascii")
+            (vm / "sdcard.vmdk").write_text('ddb.uuid.image = "sdcard"\n', encoding="ascii")
+            vbox = vm / "leidian.vbox"
+            vbox.write_text('''<VirtualBox><Machine uuid="{old}" name="vm"><MediaRegistry><HardDisks>
+              <HardDisk uuid="{sys}" location="system.vmdk" format="VMDK" type="Normal"/>
+              <HardDisk uuid="{data}" location="data.vmdk" format="VMDK" type="Normal"/>
+              <HardDisk uuid="{sd}" location="sdcard.vmdk" format="VMDK" type="Normal"/>
+              </HardDisks></MediaRegistry><Hardware><Network><Adapter enabled="true"><NAT/></Adapter></Network></Hardware>
+              <StorageControllers><StorageController name="SATA"><AttachedDevice type="HardDisk" port="0" device="0">
+              <Image uuid="{sys}"/></AttachedDevice><AttachedDevice type="HardDisk" port="1" device="0"><Image uuid="{data}"/>
+              </AttachedDevice><AttachedDevice type="HardDisk" port="2" device="0"><Image uuid="{sd}"/></AttachedDevice>
+              </StorageController></StorageControllers></Machine></VirtualBox>''', encoding="utf-8")
+            shared_path = root / "shared" / "system.vmdk"
+            shared_path.parent.mkdir()
+            shared_path.write_bytes(b"managed")
+            shared = SimpleNamespace(path=shared_path, uuid="22222222-2222-4222-8222-222222222222")
+            spec = prepare_ephemeral_vbox(install, root / "work", 4, shared_system=shared)
+            tree = ET.parse(spec.vbox_path)
+            hard_disks = [item for item in tree.getroot().iter() if item.tag.endswith("HardDisk")]
+            by_name = {Path(item.get("location")).name: item for item in hard_disks}
+            self.assertEqual((by_name["system.vmdk"].get("location"), by_name["system.vmdk"].get("type"),
+                              by_name["system.vmdk"].get("uuid")),
+                             (str(shared_path.resolve()), "Readonly", "{" + shared.uuid + "}"))
+            self.assertEqual(by_name["data.vmdk"].get("type"), "Normal")
+            self.assertEqual(by_name["sdcard.vmdk"].get("type"), "Normal")
+            port0 = next(item for item in tree.getroot().iter() if item.tag.endswith("AttachedDevice")
+                         and item.get("port") == "0")
+            self.assertEqual(next(item for item in port0 if item.tag.endswith("Image")).get("uuid"),
+                             "{" + shared.uuid + "}")
+            source_xml = vbox.read_text(encoding="utf-8")
+            system_hard_disk = '<HardDisk uuid="{sys}" location="system.vmdk" format="VMDK" type="Normal"/>'
+            port0 = ('<AttachedDevice type="HardDisk" port="0" device="0">\n'
+                     '              <Image uuid="{sys}"/></AttachedDevice>')
+            malformed = (
+                source_xml.replace(system_hard_disk, system_hard_disk + system_hard_disk),
+                source_xml.replace(system_hard_disk, ""),
+                source_xml.replace(port0, ""),
+                source_xml.replace(port0, port0 + port0),
+                source_xml.replace('<Image uuid="{sys}"/>', ""),
+                source_xml.replace('<Image uuid="{sys}"/>', '<Image uuid="{sys}"/><Image uuid="{sys}"/>'),
+            )
+            for index, invalid_xml in enumerate(malformed):
+                with self.subTest(index=index):
+                    vbox.write_text(invalid_xml, encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "唯一"):
+                        prepare_ephemeral_vbox(install, root / f"work{index}", 4, shared_system=shared)
+
+    def test_own_normal_rejects_system_vmdk_hardlink_to_install_disk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install = root / "install"
+            vm = install / "vms" / "leidian4"
+            vm.mkdir(parents=True)
+            install_system = install / "system.vmdk"
+            install_system.write_bytes(b"original-install-system")
+            node_system = vm / "system.vmdk"
+            os.link(install_system, node_system)
+            (vm / "data.vmdk").write_bytes(b"node-data")
+            (vm / "leidian.vbox").write_text('''<VirtualBox><Machine uuid="{old}" name="vm">
+              <MediaRegistry><HardDisks>
+              <HardDisk uuid="{sys}" location="system.vmdk" format="VMDK" type="Normal"/>
+              <HardDisk uuid="{data}" location="data.vmdk" format="VMDK" type="Normal"/>
+              </HardDisks></MediaRegistry><Hardware><Network><Adapter enabled="true"><NAT/></Adapter></Network></Hardware>
+              <StorageControllers><StorageController name="SATA"><AttachedDevice type="HardDisk" port="0" device="0">
+              <Image uuid="{sys}"/></AttachedDevice><AttachedDevice type="HardDisk" port="1" device="0"><Image uuid="{data}"/>
+              </AttachedDevice></StorageController></StorageControllers></Machine></VirtualBox>''', encoding="utf-8")
+            original = install_system.read_bytes()
+            with self.assertRaisesRegex(ValueError, "安装目录原始磁盘"):
+                prepare_ephemeral_vbox(install, root / "work", 4)
+            self.assertEqual(install_system.read_bytes(), original)
+            self.assertFalse((root / "work").exists())
+            compatibility = check_node_compatibility(
+                SimpleNamespace(install=install, work=root / "work"), 4,
+                SimpleNamespace(capacity_bytes=0, logical_sha256=""),
+            )
+            self.assertFalse(compatibility["compatible"])
+            self.assertEqual(compatibility["reason"], SharedSystemVmdkReason.NODE_DISK_SOURCE_ALIAS)
+
+
+class SharedSystemVmdkTests(unittest.IsolatedAsyncioTestCase):
+    async def test_ops_inspect_shared_system_scope_passes_only_verified_active_states(self):
+        kit = SimpleNamespace(install=Path("install"), work=Path("work"))
+        runtime = SimpleNamespace(kit=lambda: kit, processes=AsyncMock(return_value=["processes"]),
+                                  shutdown=AsyncMock(),
+                                  _matching_headless_process=Mock(side_effect=lambda node, *_args, **_kwargs:
+                                                                  object() if node == 4 else None))
+        from ldplayer2_core.ops_executor import OpsExecutor
+        executor = OpsExecutor("c", Path(tempfile.mkdtemp()), Mock(paths=test_paths()), runtime=runtime)
+        expected = {"shared": None, "preparation_error": None}
+        with patch("ldplayer2_core.ops_executor.load_states", return_value={
+                4: {"index": 4}, 5: {"index": 5}}), \
+                patch("ldplayer2_core.ops_executor.inspect_shared_system_vmdk", return_value=expected) as audit:
+            result = await executor.command("ops_inspect", {"scope": "shared_system_vmdk"})
+        self.assertIs(result, expected)
+        audit.assert_called_once_with(kit, {4})
+
+    async def test_source_change_publishes_new_version_and_preserves_referenced_old_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install, work = root / "install", root / "work"
+            install.mkdir()
+            source = install / "system.vmdk"
+            write_ld5_sparse_vmdk(source)
+            kit = SimpleNamespace(install=install, work=work)
+            uuids = iter(("22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333",
+                          "44444444-4444-4444-8444-444444444444"))
+            async def set_uuid(argv, **_kwargs):
+                path = Path(argv[-1])
+                path.write_bytes(path.read_bytes().replace(b"11111111-1111-4111-8111-111111111111",
+                                                           next(uuids).encode("ascii")))
+            first = await prepare_shared_system_vmdk(kit, root / "VBoxManage.exe", set_uuid)
+            save_state(work, {"index": 2, "system_disk_path": str(first.path), "system_disk_mode": "shared_readonly"})
+            old_stat = source.stat()
+            write_ld5_sparse_vmdk(source, last=b"C")
+            os.utime(source, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns + 1_000_000_000))
+            second = await prepare_shared_system_vmdk(kit, root / "VBoxManage.exe", set_uuid)
+            self.assertNotEqual(first.version_id, second.version_id)
+            self.assertTrue(first.path.exists())
+            self.assertTrue(second.path.exists())
+            from ldplayer2_core.ld5_headless import clear_state
+            clear_state(work, 2)
+            old_stat = source.stat()
+            write_ld5_sparse_vmdk(source, last=b"D")
+            os.utime(source, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns + 1_000_000_000))
+            third = await prepare_shared_system_vmdk(kit, root / "VBoxManage.exe", set_uuid)
+            self.assertFalse(first.path.exists())
+            self.assertFalse(second.path.exists())
+            self.assertTrue(third.path.exists())
+
+    async def test_uuid_and_publish_failures_persist_reason_and_clean_staging(self):
+        import ldplayer2_core.ld5_shared_system as shared_module
+
+        for failure, expected in (("assignment", SharedSystemVmdkReason.UUID_ASSIGNMENT_FAILED),
+                                  ("same_uuid", SharedSystemVmdkReason.SHARED_UUID_INVALID),
+                                  ("publish", SharedSystemVmdkReason.COPY_FAILED)):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                install, work = root / "install", root / "work"
+                install.mkdir()
+                write_ld5_sparse_vmdk(install / "system.vmdk")
+                kit = SimpleNamespace(install=install, work=work)
+
+                async def set_uuid(argv, **_kwargs):
+                    if failure == "assignment":
+                        raise RuntimeError("sethduuid failed")
+                    if failure == "publish":
+                        path = Path(argv[-1])
+                        path.write_bytes(path.read_bytes().replace(b"11111111-1111-4111-8111-111111111111",
+                                                                   b"22222222-2222-4222-8222-222222222222"))
+
+                try:
+                    if failure == "publish":
+                        with patch.object(shared_module, "os", SimpleNamespace(replace=Mock(side_effect=OSError("publish failed")))):
+                            await prepare_shared_system_vmdk(kit, root / "VBoxManage.exe", set_uuid)
+                    else:
+                        await prepare_shared_system_vmdk(kit, root / "VBoxManage.exe", set_uuid)
+                except SharedSystemVmdkError as error:
+                    self.assertEqual(error.reason, expected)
+                else:
+                    self.fail(f"{failure} failure was accepted")
+                hash_dir = next((work / "shared").iterdir())
+                self.assertEqual(json.loads((hash_dir / "last_error.json").read_text())["reason"], expected.value)
+                self.assertEqual(list(hash_dir.glob(".staging-*")), [])
+
+    def test_logical_hash_ignores_physical_grain_order_and_rejects_layout_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first, second = root / "one.vmdk", root / "two.vmdk"
+            write_ld5_sparse_vmdk(first)
+            write_ld5_sparse_vmdk(second, reversed_physical=True)
+            info = inspect_vmdk(first)
+            self.assertEqual(info, inspect_vmdk(second))
+            changed = root / "changed.vmdk"
+            write_ld5_sparse_vmdk(changed, last=b"C")
+            self.assertNotEqual(info.logical_sha256, inspect_vmdk(changed).logical_sha256)
+
+            variants = [
+                ("magic", SharedSystemVmdkReason.INVALID_VMDK),
+                ("flags", SharedSystemVmdkReason.UNSUPPORTED_VMDK_LAYOUT),
+                ("unclean", SharedSystemVmdkReason.UNCLEAN_SHUTDOWN),
+                ("compressed", SharedSystemVmdkReason.COMPRESSED_VMDK),
+                ("truncated_table", SharedSystemVmdkReason.INVALID_VMDK),
+                ("truncated_data", SharedSystemVmdkReason.INVALID_VMDK),
+                ("capacity", SharedSystemVmdkReason.UNSUPPORTED_VMDK_LAYOUT),
+                ("layout", SharedSystemVmdkReason.UNSUPPORTED_VMDK_LAYOUT),
+                ("uuid", SharedSystemVmdkReason.SOURCE_UUID_UNREADABLE),
+            ]
+            for name, reason in variants:
+                path = root / f"{name}.vmdk"
+                write_ld5_sparse_vmdk(path)
+                raw = bytearray(path.read_bytes())
+                if name == "magic":
+                    raw[:4] = b"NOPE"
+                elif name == "flags":
+                    struct.pack_into("<I", raw, 8, 1)
+                elif name == "unclean":
+                    raw[72] = 1
+                elif name == "compressed":
+                    struct.pack_into("<H", raw, 77, 1)
+                elif name == "truncated_table":
+                    raw = raw[:4 * 512 + 10]
+                elif name == "truncated_data":
+                    raw = raw[:-512]
+                elif name == "capacity":
+                    raw[512:1024] = raw[512:1024].replace(b"RW 257", b"RW 256")
+                elif name == "layout":
+                    raw[512:1024] = raw[512:1024].replace(b"monolithicSparse", b"monolithicFlat")
+                else:
+                    raw[512:1024] = raw[512:1024].replace(b"11111111-1111-4111-8111-111111111111", b"invalid-uuid")
+                path.write_bytes(raw)
+                with self.subTest(name=name), self.assertRaises(SharedSystemVmdkError) as caught:
+                    inspect_vmdk(path)
+                self.assertEqual(caught.exception.reason, reason)
+
+    def test_historical_extent_name_and_grain_aligned_capacity_are_validated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first, second = root / "one.vmdk", root / "two.vmdk"
+            write_ld5_extent_vmdk(first)
+            write_ld5_extent_vmdk(second, reversed_physical=True)
+            info = inspect_vmdk(first)
+            self.assertEqual(info, inspect_vmdk(second))
+            self.assertEqual(info.capacity_bytes, 256 * 512)
+
+            for name in ("../other.vmdk", "sub/disk.vmdk"):
+                path = root / f"{len(name)}.vmdk"
+                write_ld5_extent_vmdk(path, extent_name=name)
+                with self.subTest(name=name), self.assertRaises(SharedSystemVmdkError) as caught:
+                    inspect_vmdk(path)
+                self.assertEqual(caught.exception.reason, SharedSystemVmdkReason.UNSUPPORTED_VMDK_LAYOUT)
+
+            non_aligned = root / "non-aligned.vmdk"
+            write_ld5_extent_vmdk(non_aligned, extent_sectors=130, capacity_sectors=384)
+            with self.assertRaises(SharedSystemVmdkError) as caught:
+                inspect_vmdk(non_aligned)
+            self.assertEqual(caught.exception.reason, SharedSystemVmdkReason.UNSUPPORTED_VMDK_LAYOUT)
+
+            nonzero_tail = root / "nonzero-tail.vmdk"
+            write_ld5_extent_vmdk(nonzero_tail, tail_nonzero=True)
+            with self.assertRaises(SharedSystemVmdkError) as caught:
+                inspect_vmdk(nonzero_tail)
+            self.assertEqual(caught.exception.reason, SharedSystemVmdkReason.INVALID_VMDK)
+
+    async def test_managed_copy_uuid_readonly_reuse_cache_and_read_only_audit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install, work = root / "install", root / "work"
+            install.mkdir()
+            source = install / "system.vmdk"
+            write_ld5_sparse_vmdk(source)
+            node_disk = install / "vms" / "leidian0" / "system.vmdk"
+            node_disk.parent.mkdir(parents=True)
+            node_disk.write_bytes(source.read_bytes())
+            kit = SimpleNamespace(install=install, work=work)
+            calls = []
+
+            async def set_uuid(argv, **kwargs):
+                calls.append(argv)
+                disk = Path(argv[-1])
+                raw = disk.read_bytes()
+                old = b"11111111-1111-4111-8111-111111111111"
+                new = b"22222222-2222-4222-8222-222222222222"
+                disk.write_bytes(raw.replace(old, new))
+
+            spec = await prepare_shared_system_vmdk(kit, root / "VBoxManage.exe", set_uuid)
+            self.assertEqual(spec.uuid, "22222222-2222-4222-8222-222222222222")
+            self.assertFalse(spec.path.stat().st_mode & 0o200)
+            self.assertEqual(len(calls), 1)
+            compatible = check_node_compatibility(kit, 0, spec)
+            self.assertTrue(compatible["compatible"])
+            missing_node = check_node_compatibility(kit, 2, spec)
+            self.assertEqual(missing_node["reason"], SharedSystemVmdkReason.NODE_DISK_MISSING)
+            with patch("ldplayer2_core.ld5_shared_system.inspect_vmdk", side_effect=AssertionError("cache miss")):
+                self.assertTrue(check_node_compatibility(kit, 0, spec)["compatible"])
+                again = await prepare_shared_system_vmdk(kit, root / "VBoxManage.exe", set_uuid)
+            self.assertEqual(again, spec)
+            self.assertEqual(len(calls), 1)
+            before = node_disk.stat()
+            os.utime(node_disk, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000))
+            with patch("ldplayer2_core.ld5_shared_system.inspect_vmdk", wraps=inspect_vmdk) as parse_disk:
+                self.assertTrue(check_node_compatibility(kit, 0, spec)["compatible"])
+            parse_disk.assert_called_once_with(node_disk)
+            changed_node = install / "vms" / "leidian8" / "system.vmdk"
+            changed_node.parent.mkdir(parents=True)
+            write_ld5_sparse_vmdk(changed_node, last=b"C")
+            self.assertEqual(check_node_compatibility(kit, 8, spec)["reason"],
+                             SharedSystemVmdkReason.LOGICAL_CONTENT_MISMATCH)
+            small_node = install / "vms" / "leidian9" / "system.vmdk"
+            small_node.parent.mkdir(parents=True)
+            write_ld5_sparse_vmdk(small_node)
+            small_raw = bytearray(small_node.read_bytes())
+            struct.pack_into("<Q", small_raw, 12, 256)
+            small_raw[512:1024] = small_raw[512:1024].replace(b"RW 257", b"RW 256")
+            struct.pack_into("<I", small_raw, 4 * 512 + 8, 0)
+            struct.pack_into("<I", small_raw, 8 * 512 + 8, 0)
+            small_node.write_bytes(small_raw)
+            self.assertEqual(check_node_compatibility(kit, 9, spec)["reason"], SharedSystemVmdkReason.CAPACITY_MISMATCH)
+            changing_node = install / "vms" / "leidian10" / "system.vmdk"
+            changing_node.parent.mkdir(parents=True)
+            write_ld5_sparse_vmdk(changing_node)
+            original_info = inspect_vmdk
+            def change_while_auditing(path):
+                info = original_info(path)
+                current_stat = path.stat()
+                os.utime(path, ns=(current_stat.st_atime_ns, current_stat.st_mtime_ns + 1_000_000))
+                return info
+            with patch("ldplayer2_core.ld5_shared_system.inspect_vmdk", side_effect=change_while_auditing):
+                self.assertEqual(check_node_compatibility(kit, 10, spec)["reason"],
+                                 SharedSystemVmdkReason.NODE_DISK_CHANGED_DURING_AUDIT)
+            save_state(work, {"index": 0, "system_disk_mode": "shared_readonly", "system_disk_path": str(spec.path),
+                              "system_disk_uuid": spec.uuid, "system_disk_fallback_reason": None})
+            save_state(work, {"index": 1, "vm_uuid": "legacy"})
+            before = {p: p.read_bytes() for p in work.rglob("*") if p.is_file()}
+            with patch("ldplayer2_core.ld5_shared_system.inspect_vmdk", side_effect=AssertionError("audit hashed disk")):
+                audit = inspect_shared_system_vmdk(kit, {0, 1})
+            after = {p: p.read_bytes() for p in work.rglob("*") if p.is_file()}
+            self.assertEqual(before, after)
+            self.assertEqual(audit["runtime"]["shared_readonly"], 1)
+            self.assertEqual(audit["runtime"]["unknown"], 1)
+            self.assertEqual(audit["cache"]["compatible"], 1)
     def test_ephemeral_vbox_preserves_source_disks_and_adds_only_existing_shared_folders(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -194,6 +576,8 @@ class HeadlessPreparationTests(unittest.TestCase):
             folders = [item for item in machine.iter() if item.tag.endswith("SharedFolder")]
             self.assertEqual(spec.vm_uuid, str(uuid5(NAMESPACE_DNS, f"ld5-headless:{install.resolve()}:7")))
             self.assertEqual((spec.adb_port, spec.width, spec.height), (5569, 1600, 900))
+            self.assertEqual((spec.system_disk_mode, spec.system_disk_path, spec.system_disk_uuid),
+                             ("own_normal", str(system.resolve()), "sys"))
             self.assertEqual({name: item.get("uuid") for name, item in disks.items()},
                              {"system.vmdk": "{sys}", "data.vmdk": "{data}", "sdcard.vmdk": "{sdcard-uuid}"})
             self.assertTrue(all(Path(item.get("location")).is_absolute() for item in registry))
@@ -361,6 +745,98 @@ class HeadlessRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.kit.probe.return_value["features"]["headless_broker"]["available"] = False
         with self.assertRaisesRegex(ValueError, "headless_broker"):
             await self.runtime.launch(2)
+
+    async def test_runtime_rejects_hardlinked_install_system_disk_before_register(self):
+        self.ops = replace(self.ops, headless_shared_system_vmdk_enabled=True)
+        self.runtime._try_fast_verified_vulkan = AsyncMock(return_value=True)
+        self.kit.install.mkdir()
+        install_system = self.kit.install / "system.vmdk"
+        install_system.write_bytes(b"original-install-system")
+        node = self.kit.install / "vms" / "leidian11"
+        node.mkdir(parents=True)
+        os.link(install_system, node / "system.vmdk")
+        (node / "data.vmdk").write_bytes(b"node-data")
+        (node / "leidian.vbox").write_text('''<VirtualBox><Machine uuid="{old}" name="vm">
+          <MediaRegistry><HardDisks>
+          <HardDisk uuid="{sys}" location="system.vmdk" format="VMDK" type="Normal"/>
+          <HardDisk uuid="{data}" location="data.vmdk" format="VMDK" type="Normal"/>
+          </HardDisks></MediaRegistry><Hardware><Network><Adapter enabled="true"><NAT/></Adapter></Network></Hardware>
+          <StorageControllers><StorageController name="SATA"><AttachedDevice type="HardDisk" port="0" device="0">
+          <Image uuid="{sys}"/></AttachedDevice><AttachedDevice type="HardDisk" port="1" device="0"><Image uuid="{data}"/>
+          </AttachedDevice></StorageController></StorageControllers></Machine></VirtualBox>''', encoding="utf-8")
+        original = install_system.read_bytes()
+        with self.assertRaisesRegex(ValueError, "安装目录原始磁盘"):
+            await self.runtime.launch(11)
+        self.assertEqual(install_system.read_bytes(), original)
+        self.runtime.run.assert_not_awaited()
+        self.assertFalse((self.work / "headless" / "leidian11").exists())
+
+    async def test_shared_system_launch_persists_mode_path_uuid_and_fallback_reason(self):
+        from ldplayer2_core.ld5_headless import HeadlessSpec
+
+        self.ops = replace(self.ops, headless_shared_system_vmdk_enabled=True)
+        self.runtime._prepare_launch = AsyncMock(return_value=True)
+        self.kit.install.mkdir()
+        write_ld5_sparse_vmdk(self.kit.install / "system.vmdk")
+        node = self.kit.install / "vms" / "leidian6" / "system.vmdk"
+        node.parent.mkdir(parents=True)
+        node.write_bytes((self.kit.install / "system.vmdk").read_bytes())
+        shared_uuid = "22222222-2222-4222-8222-222222222222"
+
+        async def run(argv, **kwargs):
+            if "internalcommands" in argv:
+                path = Path(argv[-1])
+                path.write_bytes(path.read_bytes().replace(b"11111111-1111-4111-8111-111111111111",
+                                                           shared_uuid.encode("ascii")))
+            return ""
+
+        self.runtime.run = AsyncMock(side_effect=run)
+        folder = self.work / "headless" / "leidian6"
+        folder.mkdir(parents=True)
+        def make_spec(_install, _work, index, *, shared_system=None):
+            return HeadlessSpec(index, "vm-uuid", f"vm-{index}", folder / "leidian.vbox", folder / "stop.flag",
+                                folder / "broker.json", 5555 + 2 * index, 1280, 720,
+                                "shared_readonly" if shared_system else "own_normal",
+                                str(shared_system.path) if shared_system else str(node),
+                                shared_system.uuid if shared_system else "11111111-1111-4111-8111-111111111111")
+        with patch("ldplayer2_core.ld5_runtime.prepare_ephemeral_vbox", side_effect=make_spec), \
+                patch("ldplayer2_core.ld5_runtime.spawn_detached", side_effect=[(101, 1001), (102, 1002)]):
+            await self.runtime.launch(6)
+        state = load_states(self.work)[6]
+        self.assertEqual((state["system_disk_mode"], state["system_disk_uuid"], state["system_disk_fallback_reason"]),
+                         ("shared_readonly", shared_uuid, None))
+        self.assertTrue(Path(state["system_disk_path"]).is_file())
+
+    async def test_shared_system_preparation_failure_falls_back_and_registry_commands_serialize(self):
+        from ldplayer2_core.ld5_headless import HeadlessSpec
+
+        self.ops = replace(self.ops, headless_shared_system_vmdk_enabled=True)
+        self.runtime._prepare_launch = AsyncMock(return_value=True)
+        self.kit.install.mkdir()
+        folder = self.work / "headless" / "leidian7"
+        folder.mkdir(parents=True)
+        spec = HeadlessSpec(7, "vm-uuid-7", "vm-7", folder / "leidian.vbox", folder / "stop.flag",
+                            folder / "broker.json", 5569, 1280, 720, "own_normal", str(self.kit.install / "vms" / "leidian7" / "system.vmdk"),
+                            "11111111-1111-4111-8111-111111111111")
+        with patch("ldplayer2_core.ld5_runtime.prepare_ephemeral_vbox", return_value=spec), \
+                patch("ldplayer2_core.ld5_runtime.spawn_detached", side_effect=[(201, 2001), (202, 2002)]):
+            await self.runtime.launch(7)
+        state = load_states(self.work)[7]
+        self.assertEqual((state["system_disk_mode"], state["system_disk_fallback_reason"]),
+                         ("own_normal", SharedSystemVmdkReason.SOURCE_MISSING))
+
+        active = 0
+        maximum = 0
+        async def serialized_run(argv, **kwargs):
+            nonlocal active, maximum
+            active += 1
+            maximum = max(maximum, active)
+            await asyncio.sleep(0.01)
+            active -= 1
+        self.runtime.run = serialized_run
+        await asyncio.gather(self.runtime._register_vm(Path("VBoxManage.exe"), Path("one.vbox")),
+                             self.runtime._unregister_vm(Path("VBoxManage.exe"), "uuid"))
+        self.assertEqual(maximum, 1)
 
     async def test_list_fusion_and_unknown_process_ownership(self):
         state = {"index": 4, "vm_uuid": "uuid", "vm_name": "ld5_headless_4", "vbox_path": "vbox",

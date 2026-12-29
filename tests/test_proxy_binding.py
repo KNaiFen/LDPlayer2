@@ -16,6 +16,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from fastapi import HTTPException
+from pydantic import ValidationError
 
 from backend import api
 from backend.ops_service import OpsService
@@ -74,6 +75,23 @@ def binding_config(count: int = 20, *, ports: int = 20, metrics_db: str | None =
 
 
 class BindingPlanTests(unittest.TestCase):
+    def test_node_zero_is_valid_in_binding_requests_and_plans(self):
+        config = binding_config(2)
+        config = replace(config, nodes=(
+            NodeConfig("default", 0, 0, "Zero"),
+            NodeConfig("default", 1, 1, "One"),
+        ))
+        request = BindingRequest(node_ids=[0], rebalance_node_ids=[0], route_overrides={0: "slot1"})
+        plan = plan_bindings(config, "default", request, {})
+        self.assertEqual(plan["node_ports"], {"0": 8388})
+        self.assertEqual(plan["sync_target_node_ids"], [0])
+        self.assertEqual(plan["slot_distribution"][0]["after_node_ids"], [0])
+        BindingCommit(**request.model_dump(), plan_revision=plan["plan_revision"])
+        with self.assertRaises(ValidationError):
+            BindingRequest(node_ids=[-1])
+        with self.assertRaises(ValidationError):
+            BindingRequest(route_overrides={-1: "slot1"})
+
     def test_full_rotation_then_reuse_only_the_deleted_slot(self):
         config = binding_config()
         body = BindingRequest()
@@ -584,6 +602,23 @@ class BindingMaintenanceTests(unittest.IsolatedAsyncioTestCase):
         core = replace(self.config.proxy.cores[core_id], **changes)
         self.config = replace(self.config, proxy=replace(self.config.proxy, cores={core_id: core}))
         self.registry.config = self.config
+
+    async def test_sync_enqueues_node_zero(self):
+        self.config = replace(self.config, nodes=(
+            NodeConfig("default", 0, 0, "Zero"),
+            NodeConfig("default", 1, 1, "One"),
+        ))
+        self.registry.config = self.config
+        self.service.broadcast = AsyncMock()
+        request = BindingRequest(node_ids=[0])
+        plan = self.service._plan("default", request)
+        commit = BindingCommit(**request.model_dump(), plan_revision=plan["plan_revision"])
+        with patch.object(self.ops_service, "enqueue") as enqueue:
+            result = await self.service.sync("default", commit)
+        self.assertTrue(result["ok"])
+        self.assertEqual(self.config.proxy.cores["default"].node_ports["0"], 8388)
+        self.assertEqual(enqueue.call_args.args[0:2], ("proxy_bind", {"default": ["default:0"]}))
+        self.assertEqual(enqueue.call_args.args[2]["by_core"]["default"]["bindings"]["0"]["port"], 8388)
 
     async def broadcast(self):
         version = gateway_config_version(build_core_gateway_payload(self.config, "default", "pending"))

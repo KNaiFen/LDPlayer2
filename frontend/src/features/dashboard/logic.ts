@@ -3,10 +3,14 @@ import type {
   DashboardProxySummary,
   DashboardStatus,
   HostMemoryGuardCoreStatus,
+  RecentMassDropCore,
   RuntimeMetricsRange,
   RuntimeMetricsResponse,
   SchedulerPreview,
 } from "../../types";
+import { formatDateTime } from "../../utils";
+import { formatCrashSummaryText } from "../events/formatters";
+import { maskIpsInText } from "../shared/privacy";
 
 type TaskCenterStatusTone = "running" | "paused" | "stopped" | "busy" | "unknown";
 type WindowProgressItem = DashboardStatus["window_progress"][number];
@@ -150,6 +154,61 @@ export function formatBurstAlertSummary(alert: DashboardBurstAlert): {
     : "";
   const tooltip = `${headline}（${meta}，${alert.affected_nodes} 节点 / ${alert.event_count} 次）${nodesText}`;
   return { headline, meta, tooltip };
+}
+
+export function formatRecentMassDropCoreSummary(
+  core: RecentMassDropCore,
+  options: { privacyMode?: boolean } = {},
+): {
+  coreLabel: string;
+  latestTime: string;
+  dropLabel: string;
+  crashText: string;
+  meta: string;
+  tooltip: string;
+} {
+  const privacyMode = Boolean(options.privacyMode);
+  const coreLabel = maskIpsInText(core.core_id, privacyMode);
+  const latestRaw = core.latest_at_local || core.latest_at_utc;
+  const latestTime = latestRaw ? formatDateTime(latestRaw) : "—";
+  const missing = Math.max(0, Math.round(core.max_single_drop.suddenly_missing));
+  const logical = Math.max(0, Math.round(core.max_single_drop.logical_running));
+  const dropLabel = `最大单次 ${missing} / ${logical} 台`;
+  const crashText = maskIpsInText(
+    formatCrashSummaryText(core.crash_summary, {
+      maxModules: 2,
+      separator: ", ",
+      includeExceptionCodes: false,
+      emptyText: "",
+    }),
+    privacyMode,
+  );
+  const fullCrashText = maskIpsInText(
+    formatCrashSummaryText(core.crash_summary, {
+      maxModules: 3,
+      maxCodes: 2,
+      separator: ", ",
+      includeExceptionCodes: true,
+      emptyText: "",
+    }),
+    privacyMode,
+  );
+  const meta = crashText ? `${dropLabel} · ${crashText}` : dropLabel;
+  const tooltipParts = [
+    `${coreLabel} 近 24h 集中掉线 ${core.count} 次`,
+    `最近 ${latestTime}`,
+    dropLabel,
+  ];
+  if (fullCrashText) tooltipParts.push(`崩溃指纹：${fullCrashText}`);
+  tooltipParts.push("点击查看宿主机趋势图");
+  return {
+    coreLabel,
+    latestTime,
+    dropLabel,
+    crashText,
+    meta,
+    tooltip: tooltipParts.join(" · "),
+  };
 }
 
 export function resolveProxySummaryMonitoredTotal(

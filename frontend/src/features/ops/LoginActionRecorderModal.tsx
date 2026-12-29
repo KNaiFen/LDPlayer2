@@ -15,20 +15,24 @@ import {
   Eye,
   EyeOff,
   Gamepad2,
+  GripVertical,
   Hand,
   Home,
   Keyboard,
+  KeyRound,
   Layers,
   Pause,
   Play,
   Plus,
   RefreshCw,
   Save,
+  Scan,
   Search,
   Send,
   Shield,
   ShieldAlert,
   ShieldCheck,
+  Square,
   Trash2,
   X,
 } from "lucide-react";
@@ -40,6 +44,7 @@ import {
   formatLiveInputAckFeedback,
   LIVE_SWIPE_MIN_DISTANCE_PX,
   mapClientPointToLiveMedia,
+  validateLiveInputText,
   type LiveInputAck,
 } from "../nodes/livePreviewLogic";
 import { useLiveDirectKeyboard } from "../nodes/useLiveDirectKeyboard";
@@ -51,15 +56,23 @@ import {
   fetchLoginTemplates,
   testLoginTemplateLocator,
   updateLoginTemplate,
+  updateLoginTemplateAsset,
   uploadLoginTemplateAsset,
 } from "./api";
 import {
+  applyRegionToLocator,
+  baseRegionToSrcRect,
   buildActivityLocator,
   buildImageCropLocator,
   buildRecorderStep,
   buildUiLocatorFromNodeWithIndex,
   canTestLocator,
   changeStepActionForStep,
+  clampStepTimeoutSeconds,
+  computeExpandedRegion,
+  computeNormalizedTapFromBase,
+  computeNormalizedTapFromTestResult,
+  computeReorderedIndex,
   createDefaultLocatorForUsage,
   createNewRecorderDraft,
   createRecorderStepId,
@@ -68,6 +81,7 @@ import {
   formatKeyeventLabel,
   formatLocatorTestError,
   formatLocatorTestResult,
+  formatRegionReadout,
   getLocatorUsageFromStepAction,
   getRecorderTestOverlay,
   isLocatorTypeAllowed,
@@ -77,6 +91,10 @@ import {
   RECORDER_KEYEVENT_OPTIONS,
   RECORDER_PICK_MODE_LABELS,
   RECORDER_TIMEOUT_POLICY_OPTIONS,
+  reorderSteps,
+  resolveAssetDefaultRegion,
+  resolveKeyeventToLiveKey,
+  srcRectToBaseRegion,
   STEP_ACTION_FULL_OPTIONS,
   STEP_ACTION_LABELS,
   summarizeLocator,
@@ -95,6 +113,7 @@ import {
   validateReloginDetection,
 } from "./logic";
 import { SharedLocatorEditor } from "./SharedLocatorEditor";
+import { useDragAutoScroll } from "./useDragAutoScroll";
 import type {
   LoginInputSource,
   LoginLocator,
@@ -148,6 +167,40 @@ type UploadedCropCache = {
   asset: LoginTemplateAsset;
 };
 
+type RecorderRegionTarget =
+  | { kind: "step"; stepId: string; label: string; locator: LoginLocator }
+  | {
+    kind: "relogin";
+    bucket: "pre_detect_taps" | "logged_in_locators" | "logged_out_locators";
+    index: number;
+    label: string;
+    locator: LoginLocator;
+  }
+  | { kind: "guard"; guardId: string; label: string; locator: LoginLocator };
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException
+    ? err.name === "AbortError"
+    : Boolean(err && typeof err === "object" && (err as { name?: string }).name === "AbortError");
+}
+
+function sleepInterruptible(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.reject(new DOMException("aborted", "AbortError"));
+  }
+  return new Promise((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      reject(new DOMException("aborted", "AbortError"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 function makeNodeKey(coreId: string, nodeId: number): string {
   return `${coreId}:${nodeId}`;
 }
@@ -183,11 +236,12 @@ function normalizeTemplateForSave(tpl: LoginTemplate): Partial<LoginTemplate> {
     base_height: tpl.base_height,
     launch_game: tpl.launch_game,
     force_stop_before_launch: tpl.force_stop_before_launch,
-    step_timeout_seconds: tpl.step_timeout_seconds,
-    manual_timeout_seconds: tpl.manual_timeout_seconds,
-    settle_seconds: tpl.settle_seconds,
+    step_timeout_seconds: Math.max(3, Math.min(120, Number(tpl.step_timeout_seconds) || 25)),
+    manual_timeout_seconds: Math.max(60, Math.min(3600, Math.round(Number(tpl.manual_timeout_seconds) || 900))),
+    settle_seconds: Math.max(0, Math.min(30, Number(tpl.settle_seconds) || 0)),
     steps: tpl.steps,
     manual_guards: tpl.manual_guards,
+    ...(tpl.remote_challenges !== undefined ? { remote_challenges: tpl.remote_challenges } : {}),
     relogin_detection: normalizeReloginDetection(tpl.relogin_detection),
   };
 }
@@ -256,9 +310,26 @@ export function LoginActionRecorderModal({
     label: string;
   } | null>(null);
 
+  // Canvas region-picking state (triggered from SharedLocatorEditor inside steps/rules)
+  const [regionPickTarget, setRegionPickTarget] = useState<RecorderRegionTarget | null>(null);
+  const [regionPickDraftRect, setRegionPickDraftRect] = useState<[number, number, number, number] | null>(null);
+  const [regionPickSaveAsDefault, setRegionPickSaveAsDefault] = useState(false);
+
+  // Single-step live dry-run state (credentials stay in memory only, never persisted)
+  const [runningStepId, setRunningStepId] = useState<string | null>(null);
+  const [dryRunProgress, setDryRunProgress] = useState("");
+  const [dryRunCredsOpen, setDryRunCredsOpen] = useState(false);
+  const [dryRunCreds, setDryRunCreds] = useState<{ username: string; password: string }>({
+    username: "",
+    password: "",
+  });
+  const [dryRunShowPassword, setDryRunShowPassword] = useState(false);
+
   // Right pane state (2 lightweight tabs — zero nested scroll stacks)
   const [rightTab, setRightTab] = useState<RightPaneTab>("steps");
   const [expandedStepId, setExpandedStepId] = useState<string | null>(null);
+  const [dragStepIndex, setDragStepIndex] = useState<number | null>(null);
+  const [dropStepTarget, setDropStepTarget] = useState<{ index: number; position: "before" | "after" } | null>(null);
   const [manualMenuOpen, setManualMenuOpen] = useState(false);
   const [ruleMenuOpen, setRuleMenuOpen] = useState(false);
   const [packageDraft, setPackageDraft] = useState("");
@@ -266,8 +337,10 @@ export function LoginActionRecorderModal({
   // Layout & live refs
   const stageOuterRef = useRef<HTMLDivElement | null>(null);
   const stageFrameRef = useRef<HTMLDivElement | null>(null);
+  const stepsListRef = useRef<HTMLDivElement | null>(null);
   const manualMenuRef = useRef<HTMLDivElement | null>(null);
   const ruleMenuRef = useRef<HTMLDivElement | null>(null);
+  const dryRunCredsAnchorRef = useRef<HTMLDivElement | null>(null);
   const [stageBoxSize, setStageBoxSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
   const mountedRef = useRef(true);
   const captureReqIdRef = useRef(0);
@@ -275,12 +348,26 @@ export function LoginActionRecorderModal({
   const rippleTimersRef = useRef<Set<number>>(new Set());
   const inputErrorTimerRef = useRef<number | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
+  const testOverlayTimerRef = useRef<number | null>(null);
+  const dryRunAbortRef = useRef<AbortController | null>(null);
+  const dryRunTokenRef = useRef(0);
+  const dragStepIndexRef = useRef<number | null>(null);
+  useDragAutoScroll(stepsListRef, dragStepIndex !== null);
+  const dryRunCredsRef = useRef(dryRunCreds);
+  const regionPickPrevRef = useRef<{ stageMode: StageMode; pickMode: RecorderPickMode }>({
+    stageMode: "live",
+    pickMode: "crop",
+  });
+  const stageModeRef = useRef<StageMode>(stageMode);
+  const inputSupportedRef = useRef(false);
+  const inputTextSupportedRef = useRef(false);
   const uploadedCropRef = useRef<UploadedCropCache | null>(null);
   const pendingAssetsRef = useRef<Map<string, {
     asset_id: string;
     label: string;
     png_base64: string;
     crop: [number, number, number, number];
+    default_region?: [number, number, number, number] | null;
   }>>(new Map());
   const initialTemplateIdRef = useRef(initialTemplateId);
   const cropDragStartRef = useRef<{ x: number; y: number } | null>(null);
@@ -313,21 +400,70 @@ export function LoginActionRecorderModal({
     }
   }, []);
 
+  const clearTestOverlay = useCallback(() => {
+    if (testOverlayTimerRef.current !== null) {
+      window.clearTimeout(testOverlayTimerRef.current);
+      testOverlayTimerRef.current = null;
+    }
+    setTestResult(null);
+  }, []);
+
+  const setTestOverlay = useCallback((
+    response: LoginLocatorTestResponse,
+    label: string,
+    autoFadeMs?: number,
+  ) => {
+    if (testOverlayTimerRef.current !== null) {
+      window.clearTimeout(testOverlayTimerRef.current);
+      testOverlayTimerRef.current = null;
+    }
+    const next = { response, label };
+    setTestResult(next);
+    if (autoFadeMs && autoFadeMs > 0) {
+      testOverlayTimerRef.current = window.setTimeout(() => {
+        testOverlayTimerRef.current = null;
+        setTestResult((prev) => (prev === next ? null : prev));
+      }, autoFadeMs);
+    }
+  }, []);
+
+  const stopDryRun = useCallback((silent = false) => {
+    dryRunTokenRef.current += 1;
+    if (dryRunAbortRef.current) {
+      dryRunAbortRef.current.abort();
+      dryRunAbortRef.current = null;
+    }
+    setRunningStepId(null);
+    setDryRunProgress("");
+    if (!silent) {
+      showNotice({ tone: "info", text: "已停止试跑" }, 2200);
+    }
+  }, [showNotice]);
+
+  dryRunCredsRef.current = dryRunCreds;
+  stageModeRef.current = stageMode;
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       captureReqIdRef.current += 1;
+      dryRunTokenRef.current += 1;
+      if (dryRunAbortRef.current) {
+        dryRunAbortRef.current.abort();
+        dryRunAbortRef.current = null;
+      }
       if (inputErrorTimerRef.current !== null) window.clearTimeout(inputErrorTimerRef.current);
       if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
+      if (testOverlayTimerRef.current !== null) window.clearTimeout(testOverlayTimerRef.current);
       for (const timer of rippleTimersRef.current) window.clearTimeout(timer);
       rippleTimersRef.current.clear();
     };
   }, []);
 
-  // Close dropdown menus on outside click or Escape.
+  // Close dropdown menus and dry-run credential popover on outside click.
   useEffect(() => {
-    if (!manualMenuOpen && !ruleMenuOpen) return undefined;
+    if (!manualMenuOpen && !ruleMenuOpen && !dryRunCredsOpen) return undefined;
     const onPointerDown = (event: MouseEvent) => {
       const target = event.target as Node;
       if (manualMenuOpen && manualMenuRef.current && !manualMenuRef.current.contains(target)) {
@@ -336,10 +472,13 @@ export function LoginActionRecorderModal({
       if (ruleMenuOpen && ruleMenuRef.current && !ruleMenuRef.current.contains(target)) {
         setRuleMenuOpen(false);
       }
+      if (dryRunCredsOpen && dryRunCredsAnchorRef.current && !dryRunCredsAnchorRef.current.contains(target)) {
+        setDryRunCredsOpen(false);
+      }
     };
     document.addEventListener("mousedown", onPointerDown);
     return () => document.removeEventListener("mousedown", onPointerDown);
-  }, [manualMenuOpen, ruleMenuOpen]);
+  }, [dryRunCredsOpen, manualMenuOpen, ruleMenuOpen]);
 
   const clearFreezeSelection = useCallback((options?: { clearSnapshot?: boolean; clearFilters?: boolean }) => {
     if (options?.clearSnapshot) {
@@ -349,15 +488,16 @@ export function LoginActionRecorderModal({
     }
     cropDragStartRef.current = null;
     setCropRect(null);
+    setRegionPickDraftRect(null);
     setPickedPoint(null);
     setSelectedUiIdx(null);
-    setTestResult(null);
+    clearTestOverlay();
     uploadedCropRef.current = null;
     if (options?.clearFilters) {
       setUiQuery("");
       setActivityFilter("");
     }
-  }, []);
+  }, [clearTestOverlay]);
 
   const initialCoreId = initialNode?.core_id ?? "";
   const initialNodeId = initialNode?.node_id ?? -1;
@@ -530,6 +670,8 @@ export function LoginActionRecorderModal({
 
   const inputSupported = transportMode === "ws" && phase === "active" && status?.input_supported === true;
   const inputTextSupported = inputSupported && status?.input_text_supported === true;
+  inputSupportedRef.current = inputSupported;
+  inputTextSupportedRef.current = inputTextSupported;
   const canInteractLive = stageMode === "live" && inputSupported && hasFrame;
   // Lock mutating quick-control buttons during freeze mode so the frozen frame stays consistent.
   const freezeLockedTip = "定格期间已锁定操控，切回实时后可用";
@@ -618,8 +760,10 @@ export function LoginActionRecorderModal({
   }, [activeCoreId, activeNodeId, capturing, clearFreezeSelection, hasBoundRunningNode, showNotice]);
 
   const handleSwitchStageMode = useCallback((nextMode: StageMode) => {
-    setTestResult(null);
+    clearTestOverlay();
     if (nextMode === "live") {
+      setRegionPickTarget(null);
+      setRegionPickDraftRect(null);
       setStageMode("live");
       clearTransientGesture();
       return;
@@ -630,7 +774,7 @@ export function LoginActionRecorderModal({
         void handleCaptureFreezeFrame();
       }
     }
-  }, [clearTransientGesture, handleCaptureFreezeFrame, stageMode]);
+  }, [clearTestOverlay, clearTransientGesture, handleCaptureFreezeFrame, stageMode]);
 
   const handleReadCurrentPackage = useCallback(async () => {
     if (!hasBoundRunningNode || readingPackage || editLocked) return;
@@ -699,6 +843,7 @@ export function LoginActionRecorderModal({
             png_base64: staged.png_base64,
             label: staged.label,
             crop: staged.crop,
+            ...(staged.default_region !== undefined ? { default_region: staged.default_region } : {}),
           });
           uploaded.push(createdAsset);
           pendingAssetsRef.current.delete(aid);
@@ -757,8 +902,10 @@ export function LoginActionRecorderModal({
     if (saving) return;
     if (dirty) {
       setDirectTypingEnabled(false);
+      stopDryRun(true);
       setPendingConfirm({ kind: "close" });
     } else {
+      stopDryRun(true);
       onClose();
     }
   }
@@ -774,6 +921,9 @@ export function LoginActionRecorderModal({
   }
 
   function applyTemplateSwitch(templateId: string) {
+    stopDryRun(true);
+    setRegionPickTarget(null);
+    setRegionPickDraftRect(null);
     clearFreezeSelection({ clearSnapshot: true, clearFilters: true });
     pendingAssetsRef.current.clear();
     setStageMode("live");
@@ -795,6 +945,9 @@ export function LoginActionRecorderModal({
 
   function handleNodeSwitch(nextKey: string) {
     if (nextKey === selectedNodeKey) return;
+    stopDryRun(true);
+    setRegionPickTarget(null);
+    setRegionPickDraftRect(null);
     clearFreezeSelection({ clearSnapshot: true, clearFilters: true });
     setSelectedNodeKey(nextKey);
     setStageMode("live");
@@ -924,6 +1077,11 @@ export function LoginActionRecorderModal({
     if (stageMode !== "freeze" || !snapshot || event.button !== 0) return;
     const pt = mapFreezePointer(event);
     if (!pt) return;
+    if (regionPickTarget) {
+      cropDragStartRef.current = pt;
+      setRegionPickDraftRect([pt.x, pt.y, pt.x + 1, pt.y + 1]);
+      return;
+    }
     if (pickMode === "coords") {
       setPickedPoint(pt);
     } else if (pickMode === "crop") {
@@ -933,16 +1091,22 @@ export function LoginActionRecorderModal({
   }
 
   function handleFreezeMouseMove(event: React.MouseEvent<HTMLDivElement>) {
-    if (stageMode !== "freeze" || pickMode !== "crop" || !cropDragStartRef.current) return;
+    if (stageMode !== "freeze" || !cropDragStartRef.current) return;
+    if (!regionPickTarget && pickMode !== "crop") return;
     const pt = mapFreezePointer(event);
     if (!pt) return;
     const start = cropDragStartRef.current;
-    setCropRect([
+    const rect: [number, number, number, number] = [
       Math.min(start.x, pt.x),
       Math.min(start.y, pt.y),
       Math.max(start.x, pt.x),
       Math.max(start.y, pt.y),
-    ]);
+    ];
+    if (regionPickTarget) {
+      setRegionPickDraftRect(rect);
+    } else {
+      setCropRect(rect);
+    }
   }
 
   function handleFreezeMouseUp() {
@@ -1040,9 +1204,26 @@ export function LoginActionRecorderModal({
       }
 
       const cacheKey = `${snapshotVersion}:${x1},${y1},${x2},${y2}:${label}`;
+      const defaultRegion = cropWithRegion
+        ? computeExpandedRegion(cropRect, snapshot.width, snapshot.height, draft.base_width, draft.base_height, 40)
+        : undefined;
       let asset: LoginTemplateAsset;
       if (uploadedCropRef.current?.key === cacheKey) {
-        asset = uploadedCropRef.current.asset;
+        asset = {
+          ...uploadedCropRef.current.asset,
+          default_region: defaultRegion ?? null,
+        };
+        const staged = pendingAssetsRef.current.get(asset.asset_id);
+        if (staged) {
+          staged.default_region = defaultRegion ?? null;
+        }
+        uploadedCropRef.current = { key: cacheKey, asset };
+        if (mountedRef.current) {
+          setDraft((prev) => ({
+            ...prev,
+            assets: prev.assets.map((item) => (item.asset_id === asset.asset_id ? asset : item)),
+          }));
+        }
       } else {
         const localAssetId = createRecorderStepId("img").slice(0, 24);
         const normW = Math.max(4, Math.round((x2 - x1) * (draft.base_width / Math.max(1, snapshot.width))));
@@ -1053,12 +1234,14 @@ export function LoginActionRecorderModal({
           width: normW,
           height: normH,
           size_bytes: 0,
+          ...(defaultRegion ? { default_region: defaultRegion } : {}),
         };
         pendingAssetsRef.current.set(localAssetId, {
           asset_id: localAssetId,
           label,
           png_base64: snapshot.screenshot_png_base64,
           crop: [x1, y1, x2, y2],
+          ...(defaultRegion ? { default_region: defaultRegion } : {}),
         });
         uploadedCropRef.current = { key: cacheKey, asset };
         if (mountedRef.current) {
@@ -1079,6 +1262,7 @@ export function LoginActionRecorderModal({
         baseHeight: draft.base_height,
         threshold: cropThreshold,
         withRegion: cropWithRegion,
+        regionPadPx: 40,
       });
       return {
         templateId: draft.id,
@@ -1175,6 +1359,195 @@ export function LoginActionRecorderModal({
     snapshotVersion,
   ]);
 
+  const resolveAssetRegion = useCallback(
+    (assetId: string) => resolveAssetDefaultRegion(assetId, draft.assets, draft),
+    [draft],
+  );
+
+  const handleSaveAssetDefaultRegion = useCallback(async (
+    assetId: string,
+    region: [number, number, number, number] | null,
+  ) => {
+    const staged = pendingAssetsRef.current.get(assetId);
+    if (staged) {
+      staged.default_region = region;
+      setDraft((prev) => ({
+        ...prev,
+        assets: prev.assets.map((item) => (
+          item.asset_id === assetId ? { ...item, default_region: region } : item
+        )),
+      }));
+      setDirty(true);
+      showNotice({
+        tone: "success",
+        text: region
+          ? `已暂存默认搜索区 [${region.join(", ")}]（保存模板时一并写入）`
+          : "已清除待上传参考图的默认搜索区",
+      }, 3200);
+      return;
+    }
+    if (!draft.id) {
+      setDraft((prev) => ({
+        ...prev,
+        assets: prev.assets.map((item) => (
+          item.asset_id === assetId ? { ...item, default_region: region } : item
+        )),
+      }));
+      showNotice({ tone: "info", text: "已更新本地默认搜索区，请保存模板以持久化" }, 3200);
+      return;
+    }
+    try {
+      const updated = await updateLoginTemplateAsset(draft.id, assetId, { default_region: region });
+      if (!mountedRef.current) return;
+      setDraft((prev) => ({
+        ...prev,
+        assets: prev.assets.map((item) => (item.asset_id === assetId ? updated : item)),
+      }));
+      setTemplates((prev) => prev.map((tpl) => (
+        tpl.id === draft.id
+          ? { ...tpl, assets: tpl.assets.map((item) => (item.asset_id === assetId ? updated : item)) }
+          : tpl
+      )));
+      showNotice({
+        tone: "success",
+        text: region
+          ? `已将 [${region.join(", ")}] 设为参考图「${updated.label}」的默认搜索区`
+          : `已清除参考图「${updated.label}」的默认搜索区`,
+      }, 3200);
+    } catch (err) {
+      if (mountedRef.current) {
+        showNotice({ tone: "error", text: err instanceof Error ? err.message : "保存默认搜索区失败" });
+      }
+      throw err;
+    }
+  }, [draft.id, showNotice]);
+
+  const startRegionPick = useCallback((target: RecorderRegionTarget) => {
+    if (editLocked) return;
+    if (!hasBoundRunningNode && !snapshot) {
+      showNotice({ tone: "warning", text: "当前无运行中节点且无定格画面，无法框选搜索区" }, 3500);
+      return;
+    }
+    stopDryRun(true);
+    setDirectTypingEnabled(false);
+    clearTestOverlay();
+    regionPickPrevRef.current = { stageMode, pickMode };
+    setRegionPickTarget(target);
+    setRegionPickDraftRect(null);
+    setRegionPickSaveAsDefault(false);
+    setStageMode("freeze");
+    if (!snapshot && hasBoundRunningNode) {
+      void handleCaptureFreezeFrame();
+    }
+  }, [clearTestOverlay, editLocked, handleCaptureFreezeFrame, hasBoundRunningNode, pickMode, showNotice, snapshot, stageMode, stopDryRun]);
+
+  const cancelRegionPick = useCallback(() => {
+    cropDragStartRef.current = null;
+    setRegionPickTarget(null);
+    setRegionPickDraftRect(null);
+    setRegionPickSaveAsDefault(false);
+    setStageMode(regionPickPrevRef.current.stageMode);
+    setPickMode(regionPickPrevRef.current.pickMode);
+  }, []);
+
+  const confirmRegionPick = useCallback(() => {
+    if (!regionPickTarget || !snapshot || !regionPickDraftRect) return;
+    const [x1, y1, x2, y2] = regionPickDraftRect;
+    if (x2 - x1 < 8 || y2 - y1 < 8) {
+      showNotice({ tone: "warning", text: "框选区域过小，请至少框选 8×8 像素" }, 3000);
+      return;
+    }
+    const nextRegion = srcRectToBaseRegion(
+      regionPickDraftRect,
+      snapshot.width,
+      snapshot.height,
+      draft.base_width,
+      draft.base_height,
+    );
+    const updatedLoc = applyRegionToLocator(regionPickTarget.locator, nextRegion);
+    if (regionPickTarget.kind === "step") {
+      setDraft((prev) => ({
+        ...prev,
+        steps: prev.steps.map((s) => (s.id === regionPickTarget.stepId ? { ...s, locator: updatedLoc } : s)),
+      }));
+      setDirty(true);
+    } else if (regionPickTarget.kind === "guard") {
+      setDraft((prev) => ({
+        ...prev,
+        manual_guards: prev.manual_guards.map((g) => (g.id === regionPickTarget.guardId ? { ...g, locator: updatedLoc } : g)),
+      }));
+      setDirty(true);
+    } else {
+      setDraft((prev) => {
+        const current = normalizeReloginDetection(prev.relogin_detection);
+        const list = current[regionPickTarget.bucket] ?? [];
+        return {
+          ...prev,
+          relogin_detection: {
+            ...current,
+            [regionPickTarget.bucket]: list.map((item, i) => (i === regionPickTarget.index ? updatedLoc : item)),
+          },
+        };
+      });
+      setDirty(true);
+    }
+
+    const assetId = regionPickTarget.locator.asset_id;
+    const shouldSaveDefault = regionPickSaveAsDefault && Boolean(assetId);
+    const targetLabel = regionPickTarget.label;
+    setRegionPickTarget(null);
+    setRegionPickDraftRect(null);
+    setRegionPickSaveAsDefault(false);
+    setStageMode(regionPickPrevRef.current.stageMode);
+    setPickMode(regionPickPrevRef.current.pickMode);
+
+    if (shouldSaveDefault && assetId) {
+      void handleSaveAssetDefaultRegion(assetId, nextRegion);
+    } else {
+      showNotice({
+        tone: "success",
+        text: `已更新「${targetLabel}」搜索区 ${formatRegionReadout(nextRegion)}`,
+      }, 3200);
+    }
+  }, [
+    draft.base_height,
+    draft.base_width,
+    handleSaveAssetDefaultRegion,
+    regionPickDraftRect,
+    regionPickSaveAsDefault,
+    regionPickTarget,
+    showNotice,
+    snapshot,
+  ]);
+
+  const executeSingleLocatorTest = useCallback(async (
+    locator: LoginLocator,
+    overrideTemplateId?: string,
+    inlineImage?: { image_png_base64: string; crop: [number, number, number, number] },
+    signal?: AbortSignal,
+  ): Promise<LoginLocatorTestResponse> => {
+    const staged = locator.type === "image" && locator.asset_id
+      ? pendingAssetsRef.current.get(locator.asset_id)
+      : undefined;
+    const effectiveInline = inlineImage ?? (staged ? { image_png_base64: staged.png_base64, crop: staged.crop } : undefined);
+    const tplId = overrideTemplateId ?? draft.id;
+    if (locator.type === "image" && !effectiveInline && !tplId) {
+      throw new Error("请先保存模板或重新框选参考图再实测");
+    }
+    return testLoginTemplateLocator(
+      activeCoreId,
+      activeNodeId,
+      {
+        locator,
+        ...(tplId && !effectiveInline ? { template_id: tplId } : {}),
+        ...(effectiveInline ? { image_png_base64: effectiveInline.image_png_base64, crop: effectiveInline.crop } : {}),
+        base_width: draft.base_width,
+        base_height: draft.base_height,
+      },
+      signal,
+    );
+  }, [activeCoreId, activeNodeId, draft.base_height, draft.base_width, draft.id]);
+
   const runLocatorTest = useCallback(async (
     locator: LoginLocator,
     label: string,
@@ -1186,26 +1559,11 @@ export function LoginActionRecorderModal({
       showNotice({ tone: "warning", text: "定位器条件不完整，无法实测" });
       return;
     }
-    const staged = locator.type === "image" && locator.asset_id
-      ? pendingAssetsRef.current.get(locator.asset_id)
-      : undefined;
-    const effectiveInline = inlineImage ?? (staged ? { image_png_base64: staged.png_base64, crop: staged.crop } : undefined);
-    const tplId = overrideTemplateId ?? draft.id;
-    if (locator.type === "image" && !effectiveInline && !tplId) {
-      showNotice({ tone: "warning", text: "请先保存模板或重新框选参考图再实测" });
-      return;
-    }
     setTestingLocator(true);
     try {
-      const response = await testLoginTemplateLocator(activeCoreId, activeNodeId, {
-        locator,
-        ...(tplId && !effectiveInline ? { template_id: tplId } : {}),
-        ...(effectiveInline ? { image_png_base64: effectiveInline.image_png_base64, crop: effectiveInline.crop } : {}),
-        base_width: draft.base_width,
-        base_height: draft.base_height,
-      });
+      const response = await executeSingleLocatorTest(locator, overrideTemplateId, inlineImage);
       if (!mountedRef.current) return;
-      setTestResult({ response, label });
+      setTestOverlay(response, label, stageModeRef.current === "live" ? 4000 : undefined);
       showNotice({
         tone: response.matched ? "success" : "warning",
         text: `${label}：${formatLocatorTestResult(response)}`,
@@ -1216,7 +1574,309 @@ export function LoginActionRecorderModal({
     } finally {
       if (mountedRef.current) setTestingLocator(false);
     }
-  }, [activeCoreId, activeNodeId, draft.base_height, draft.base_width, draft.id, hasBoundRunningNode, showNotice, testingLocator]);
+  }, [executeSingleLocatorTest, hasBoundRunningNode, setTestOverlay, showNotice, testingLocator]);
+
+  const runStepDryRun = useCallback(async (step: LoginStep) => {
+    if (runningStepId === step.id) {
+      stopDryRun(false);
+      return;
+    }
+    if (!hasBoundRunningNode) {
+      showNotice({ tone: "warning", text: "请先绑定一台运行中的节点再试跑" }, 3200);
+      return;
+    }
+    if (step.action === "pause_manual") {
+      showNotice({ tone: "info", text: "人工接管暂停步骤，无需自动执行" }, 3200);
+      return;
+    }
+
+    const switchToLive = () => {
+      if (regionPickTarget) {
+        setRegionPickTarget(null);
+        setRegionPickDraftRect(null);
+      }
+      if (stageModeRef.current !== "live") {
+        setDirectTypingEnabled(false);
+        setStageMode("live");
+      }
+    };
+
+    const showCoordsTapOverlay = (x: number, y: number, label: string) => {
+      const synthetic: LoginLocatorTestResponse = {
+        matched: true,
+        locator_type: "coords",
+        score: null,
+        point: [Math.round(x), Math.round(y)],
+        base_point: [Math.round(x), Math.round(y)],
+        screen_width: draft.base_width || 1280,
+        screen_height: draft.base_height || 720,
+        activity: null,
+        matched_node: null,
+        duration_ms: 0,
+        message: "坐标点击",
+      };
+      setTestOverlay(synthetic, label, 4000);
+    };
+
+    if (step.action === "keyevent") {
+      const liveKey = resolveKeyeventToLiveKey(step.key);
+      if (!liveKey) {
+        showNotice({
+          tone: "warning",
+          text: `实时通道暂不支持键码 ${step.key ?? ""}，仅支持返回/主页/多任务/回车/退格/Tab`,
+        }, 4500);
+        return;
+      }
+      if (!inputSupportedRef.current) {
+        showNotice({ tone: "warning", text: "当前直播控制通道未就绪，请等待画面连接后重试" }, 3500);
+        return;
+      }
+      switchToLive();
+      const res = sendLiveKey(liveKey);
+      if (!res.ok) {
+        showNotice({ tone: "error", text: res.error || "发送按键失败" }, 4000);
+      } else {
+        showNotice({ tone: "success", text: `已试跑按键「${formatKeyeventLabel(step.key)}」` }, 2800);
+      }
+      return;
+    }
+
+    // Cancel any previous run and start a fresh AbortController.
+    if (dryRunAbortRef.current) dryRunAbortRef.current.abort();
+    const controller = new AbortController();
+    dryRunAbortRef.current = controller;
+    const token = ++dryRunTokenRef.current;
+    const isActive = () => mountedRef.current && dryRunTokenRef.current === token && !controller.signal.aborted;
+
+    setRunningStepId(step.id);
+    setDryRunProgress("");
+
+    try {
+      if (step.action === "wait") {
+        switchToLive();
+        const totalSec = Math.max(0.1, Math.min(120, Number(step.duration_seconds) || 2));
+        const startedAt = performance.now();
+        const totalMs = totalSec * 1000;
+        while (isActive()) {
+          const elapsedMs = performance.now() - startedAt;
+          if (elapsedMs >= totalMs) break;
+          setDryRunProgress(`试等中 ${(elapsedMs / 1000).toFixed(1)}s / ${totalSec.toFixed(1)}s`);
+          await sleepInterruptible(Math.min(120, totalMs - elapsedMs), controller.signal);
+        }
+        if (isActive()) {
+          showNotice({ tone: "success", text: `已完成试等 ${totalSec.toFixed(1)}s` }, 2800);
+        }
+        return;
+      }
+
+      if (step.action === "wait_ui" || step.action === "assert_success") {
+        const locator = step.locator;
+        if (!locator || locator.type === "none" || !canTestLocator(locator)) {
+          showNotice({ tone: "warning", text: "该步骤定位条件不完整，无法试跑" }, 3500);
+          return;
+        }
+        switchToLive();
+        const timeoutSec = clampStepTimeoutSeconds(step, draft.step_timeout_seconds);
+        const startedAt = performance.now();
+        const deadline = startedAt + timeoutSec * 1000;
+        let lastResponse: LoginLocatorTestResponse | null = null;
+        while (isActive()) {
+          const elapsedSec = (performance.now() - startedAt) / 1000;
+          setDryRunProgress(`轮询检测中 ${elapsedSec.toFixed(1)}s / ${timeoutSec}s`);
+          const response = await executeSingleLocatorTest(locator, draft.id || undefined, undefined, controller.signal);
+          if (!isActive()) return;
+          lastResponse = response;
+          if (response.matched) {
+            setTestOverlay(response, step.name, 4000);
+            const totalElapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
+            showNotice({
+              tone: "success",
+              text: `${step.name}：命中（耗时 ${totalElapsed}s）· ${formatLocatorTestResult(response)}`,
+            }, 5000);
+            return;
+          }
+          const remainingMs = deadline - performance.now();
+          if (remainingMs <= 0) break;
+          setDryRunProgress(`未命中，继续等待 ${((performance.now() - startedAt) / 1000).toFixed(1)}s / ${timeoutSec}s`);
+          await sleepInterruptible(Math.min(600, remainingMs), controller.signal);
+        }
+        if (isActive()) {
+          if (lastResponse) setTestOverlay(lastResponse, step.name, 4000);
+          showNotice({ tone: "warning", text: `${step.name}：超时未命中（${timeoutSec}s）` }, 5000);
+        }
+        return;
+      }
+
+      if (step.action === "tap") {
+        const locator = step.locator;
+        if (!locator || !canTestLocator(locator)) {
+          showNotice({ tone: "warning", text: "该点击步骤定位条件不完整，无法试跑" }, 3500);
+          return;
+        }
+        if (!inputSupportedRef.current) {
+          showNotice({ tone: "warning", text: "当前直播控制通道未就绪，请等待画面连接后重试" }, 3500);
+          return;
+        }
+        switchToLive();
+        if (locator.type === "coords") {
+          const norm = computeNormalizedTapFromBase(locator.x, locator.y, draft.base_width, draft.base_height);
+          if (!norm) {
+            showNotice({ tone: "warning", text: "坐标无效，无法点击" }, 3200);
+            return;
+          }
+          showCoordsTapOverlay(locator.x ?? 0, locator.y ?? 0, step.name);
+          const sent = sendLiveCommand({ action: "tap", x: norm.x, y: norm.y }, { requireFrame: false });
+          if (!sent.ok) showNotice({ tone: "error", text: sent.error || "发送点击指令失败" }, 4000);
+          else showNotice({ tone: "success", text: `已试跑点击「${step.name}」(${locator.x ?? 0}, ${locator.y ?? 0})` }, 3000);
+          return;
+        }
+
+        setDryRunProgress("正在识别目标位置…");
+        const response = await executeSingleLocatorTest(locator, draft.id || undefined, undefined, controller.signal);
+        if (!isActive()) return;
+        setTestOverlay(response, step.name, 4000);
+        if (!response.matched) {
+          showNotice({ tone: "warning", text: `${step.name}：未命中，未执行点击 · ${formatLocatorTestResult(response)}` }, 5000);
+          return;
+        }
+        const norm = computeNormalizedTapFromTestResult(response, draft.base_width, draft.base_height);
+        if (!norm) {
+          showNotice({ tone: "warning", text: `${step.name}：已命中但无有效落点坐标` }, 4000);
+          return;
+        }
+        const sent = sendLiveCommand({ action: "tap", x: norm.x, y: norm.y }, { requireFrame: false });
+        if (!sent.ok) {
+          showNotice({ tone: "error", text: sent.error || "已命中，但点击指令发送失败" }, 4000);
+        } else {
+          showNotice({ tone: "success", text: `已命中并点击「${step.name}」· ${formatLocatorTestResult(response)}` }, 4500);
+        }
+        return;
+      }
+
+      if (step.action === "input_text") {
+        const source = step.input_source ?? "username";
+        const textToSend = source === "literal"
+          ? (step.literal_value ?? "")
+          : source === "password"
+            ? dryRunCredsRef.current.password
+            : dryRunCredsRef.current.username;
+
+        if (!textToSend) {
+          if (source === "username" || source === "password") {
+            setDryRunCredsOpen(true);
+            showNotice({
+              tone: "warning",
+              text: `请先在「试跑凭据」中填入测试${source === "password" ? "密码" : "账号"}（仅内存）后再试跑`,
+            }, 4500);
+          } else {
+            showNotice({ tone: "warning", text: "固定文本为空，请先填写内容" }, 3500);
+          }
+          return;
+        }
+        if (!inputTextSupportedRef.current) {
+          showNotice({ tone: "warning", text: "当前节点直播通道暂不支持键盘文本输入" }, 4000);
+          return;
+        }
+        const validated = validateLiveInputText(textToSend);
+        if (!validated.ok) {
+          showNotice({ tone: "warning", text: validated.error }, 4500);
+          return;
+        }
+        switchToLive();
+
+        const locator = step.locator;
+        if (locator && locator.type !== "none") {
+          if (!canTestLocator(locator)) {
+            showNotice({ tone: "warning", text: "输入框定位条件不完整，无法点击聚焦" }, 3500);
+            return;
+          }
+          if (locator.type === "coords") {
+            const norm = computeNormalizedTapFromBase(locator.x, locator.y, draft.base_width, draft.base_height);
+            if (norm) {
+              showCoordsTapOverlay(locator.x ?? 0, locator.y ?? 0, step.name);
+              const sent = sendLiveCommand({ action: "tap", x: norm.x, y: norm.y }, { requireFrame: false });
+              if (!sent.ok) {
+                showNotice({ tone: "error", text: sent.error || "点击输入框失败" }, 4000);
+                return;
+              }
+            }
+          } else {
+            setDryRunProgress("正在定位输入框…");
+            const response = await executeSingleLocatorTest(locator, draft.id || undefined, undefined, controller.signal);
+            if (!isActive()) return;
+            setTestOverlay(response, step.name, 4000);
+            if (!response.matched) {
+              showNotice({ tone: "warning", text: `${step.name}：未命中输入框，未发送文本` }, 4500);
+              return;
+            }
+            const norm = computeNormalizedTapFromTestResult(response, draft.base_width, draft.base_height);
+            if (norm) {
+              const sent = sendLiveCommand({ action: "tap", x: norm.x, y: norm.y }, { requireFrame: false });
+              if (!sent.ok) {
+                showNotice({ tone: "error", text: sent.error || "点击输入框失败" }, 4000);
+                return;
+              }
+            }
+          }
+          await sleepInterruptible(260, controller.signal);
+          if (!isActive()) return;
+        }
+
+        if (step.clear_first ?? true) {
+          setDryRunProgress("正在清空旧内容…");
+          for (let i = 0; i < 16; i += 1) {
+            if (!isActive()) return;
+            sendLiveKey("del");
+            await sleepInterruptible(45, controller.signal);
+          }
+        }
+
+        if (!isActive()) return;
+        const sendRes = sendLiveText(validated.text);
+        if (!sendRes.ok) {
+          showNotice({ tone: "error", text: sendRes.error || "发送文本失败" }, 4000);
+          return;
+        }
+        if (step.hide_keyboard) {
+          await sleepInterruptible(160, controller.signal);
+          if (!isActive()) return;
+          sendLiveKey("back");
+        }
+        const sourceLabel = source === "password" ? "测试密码" : source === "literal" ? "固定文本" : "测试账号";
+        showNotice({
+          tone: "success",
+          text: `已试跑输入${sourceLabel}${step.hide_keyboard ? "并收起键盘" : ""}`,
+        }, 3200);
+      }
+    } catch (err) {
+      if (!isAbortError(err) && isActive()) {
+        showNotice({ tone: "error", text: formatLocatorTestError(err) }, 5000);
+      }
+    } finally {
+      if (dryRunTokenRef.current === token) {
+        dryRunAbortRef.current = null;
+        if (mountedRef.current) {
+          setRunningStepId(null);
+          setDryRunProgress("");
+        }
+      }
+    }
+  }, [
+    draft.base_height,
+    draft.base_width,
+    draft.id,
+    draft.step_timeout_seconds,
+    executeSingleLocatorTest,
+    hasBoundRunningNode,
+    regionPickTarget,
+    runningStepId,
+    sendLiveCommand,
+    sendLiveKey,
+    sendLiveText,
+    setTestOverlay,
+    showNotice,
+    stopDryRun,
+  ]);
 
   async function handleTestCurrentSelection() {
     if (busyAction || testingLocator) return;
@@ -1261,7 +1921,7 @@ export function LoginActionRecorderModal({
           x: Math.round(resolved.normPoint.x * 10_000) / 10_000,
           y: Math.round(resolved.normPoint.y * 10_000) / 10_000,
         }, { requireFrame: false });
-        setTestResult(null);
+        clearTestOverlay();
         if (!result.ok) {
           const reason = result.error || "真机点击指令发送失败";
           showInputError(reason);
@@ -1339,7 +1999,7 @@ export function LoginActionRecorderModal({
             x: Math.round(resolved.normPoint.x * 10_000) / 10_000,
             y: Math.round(resolved.normPoint.y * 10_000) / 10_000,
           }, { requireFrame: false });
-          setTestResult(null);
+          clearTestOverlay();
           if (!result.ok) {
             const reason = result.error || "真机点击指令发送失败";
             showInputError(reason);
@@ -1448,6 +2108,129 @@ export function LoginActionRecorderModal({
     if (editLocked) return;
     setDraft((prev) => ({ ...prev, steps: moveArrayItem(prev.steps, index, delta) }));
     setDirty(true);
+  }
+
+  function clearStepDrag() {
+    dragStepIndexRef.current = null;
+    setDragStepIndex(null);
+    setDropStepTarget(null);
+  }
+
+  function beginStepDrag(event: React.DragEvent<HTMLElement>, index: number) {
+    if (editLocked || draft.steps.length <= 1) {
+      event.preventDefault();
+      return;
+    }
+    dragStepIndexRef.current = index;
+    setDragStepIndex(index);
+    setDropStepTarget(null);
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData("text/plain", String(index));
+    const rowEl = event.currentTarget.classList.contains("lar-step-row")
+      ? event.currentTarget
+      : event.currentTarget.closest(".lar-step-item")?.querySelector(".lar-step-row");
+    if (rowEl instanceof HTMLElement && typeof event.dataTransfer.setDragImage === "function") {
+      event.dataTransfer.setDragImage(rowEl, 16, 18);
+    }
+  }
+
+  function handleStepRowPointerDown(event: React.PointerEvent<HTMLDivElement>) {
+    if (editLocked || draft.steps.length <= 1) {
+      event.currentTarget.removeAttribute("draggable");
+      return;
+    }
+    const target = event.target as HTMLElement | null;
+    if (target && !target.closest(".lar-drag-handle") && target.closest(".lar-row-actions, input, select, textarea")) {
+      event.currentTarget.removeAttribute("draggable");
+      return;
+    }
+    event.currentTarget.setAttribute("draggable", "true");
+  }
+
+  function handleStepRowPointerUp(event: React.PointerEvent<HTMLDivElement>) {
+    event.currentTarget.removeAttribute("draggable");
+  }
+
+  function handleStepRowDragStart(event: React.DragEvent<HTMLDivElement>, index: number) {
+    const target = event.target as HTMLElement | null;
+    if (target && !target.closest(".lar-drag-handle") && target.closest(".lar-row-actions, input, select, textarea")) {
+      event.preventDefault();
+      return;
+    }
+    beginStepDrag(event, index);
+  }
+
+  function handleStepDragEnd(event?: React.DragEvent<HTMLElement>) {
+    if (event) {
+      const rowEl = event.currentTarget.classList.contains("lar-step-row")
+        ? event.currentTarget
+        : event.currentTarget.closest(".lar-step-item")?.querySelector(".lar-step-row");
+      rowEl?.removeAttribute("draggable");
+    }
+    clearStepDrag();
+  }
+
+  function handleStepDragOver(event: React.DragEvent<HTMLDivElement>, targetIndex: number) {
+    const fromIndex = dragStepIndexRef.current;
+    if (fromIndex === null || editLocked) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+    const rect = event.currentTarget.getBoundingClientRect();
+    const position: "before" | "after" = event.clientY < rect.top + rect.height / 2 ? "before" : "after";
+    const toIndex = computeReorderedIndex(fromIndex, targetIndex, position);
+    if (toIndex === fromIndex) {
+      setDropStepTarget((prev) => (prev === null ? prev : null));
+      return;
+    }
+    setDropStepTarget((prev) => (
+      prev && prev.index === targetIndex && prev.position === position ? prev : { index: targetIndex, position }
+    ));
+  }
+
+  function handleStepDragLeave(event: React.DragEvent<HTMLDivElement>, targetIndex: number) {
+    const nextTarget = event.relatedTarget as Node | null;
+    if (nextTarget && event.currentTarget.contains(nextTarget)) return;
+    setDropStepTarget((prev) => (prev && prev.index === targetIndex ? null : prev));
+  }
+
+  function handleStepDrop(event: React.DragEvent<HTMLDivElement>, targetIndex: number) {
+    const fromIndex = dragStepIndexRef.current;
+    if (fromIndex === null || editLocked) {
+      clearStepDrag();
+      return;
+    }
+    event.preventDefault();
+    const rect = event.currentTarget.getBoundingClientRect();
+    const position: "before" | "after" = event.clientY < rect.top + rect.height / 2 ? "before" : "after";
+    const toIndex = computeReorderedIndex(fromIndex, targetIndex, position);
+    clearStepDrag();
+    if (toIndex !== fromIndex) {
+      setDraft((prev) => ({ ...prev, steps: reorderSteps(prev.steps, fromIndex, toIndex) }));
+      setDirty(true);
+    }
+  }
+
+  function handleStepsListDragOver(event: React.DragEvent<HTMLDivElement>) {
+    if (dragStepIndexRef.current === null || editLocked) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+  }
+
+  function handleStepsListDrop(event: React.DragEvent<HTMLDivElement>) {
+    const fromIndex = dragStepIndexRef.current;
+    if (fromIndex === null || editLocked) {
+      clearStepDrag();
+      return;
+    }
+    event.preventDefault();
+    const target = dropStepTarget;
+    clearStepDrag();
+    if (!target) return;
+    const toIndex = computeReorderedIndex(fromIndex, target.index, target.position);
+    if (toIndex !== fromIndex) {
+      setDraft((prev) => ({ ...prev, steps: reorderSteps(prev.steps, fromIndex, toIndex) }));
+      setDirty(true);
+    }
   }
 
   function updateRelogin(patch: Partial<LoginReloginDetection>) {
@@ -1567,6 +2350,40 @@ export function LoginActionRecorderModal({
     [testResult],
   );
 
+  const cropPreviewRegionSrcRect = useMemo(() => {
+    if (regionPickTarget || pickMode !== "crop" || !cropWithRegion || !snapshot || !cropRect) return null;
+    if (cropRect[2] - cropRect[0] < 8 || cropRect[3] - cropRect[1] < 8) return null;
+    const expanded = computeExpandedRegion(cropRect, snapshot.width, snapshot.height, draft.base_width, draft.base_height, 40);
+    return baseRegionToSrcRect(expanded, draft.base_width, draft.base_height, snapshot.width, snapshot.height);
+  }, [cropRect, cropWithRegion, draft.base_height, draft.base_width, pickMode, regionPickTarget, snapshot]);
+
+  const existingRegionSrcRect = useMemo(() => {
+    if (!regionPickTarget || !snapshot || !regionPickTarget.locator.region) return null;
+    return baseRegionToSrcRect(
+      regionPickTarget.locator.region,
+      draft.base_width,
+      draft.base_height,
+      snapshot.width,
+      snapshot.height,
+    );
+  }, [draft.base_height, draft.base_width, regionPickTarget, snapshot]);
+
+  const draftRegionBase = useMemo<[number, number, number, number] | null>(() => {
+    if (!regionPickTarget || !snapshot || !regionPickDraftRect) return null;
+    if (regionPickDraftRect[2] - regionPickDraftRect[0] < 8 || regionPickDraftRect[3] - regionPickDraftRect[1] < 8) {
+      return null;
+    }
+    return srcRectToBaseRegion(
+      regionPickDraftRect,
+      snapshot.width,
+      snapshot.height,
+      draft.base_width,
+      draft.base_height,
+    );
+  }, [draft.base_height, draft.base_width, regionPickDraftRect, regionPickTarget, snapshot]);
+
+  const hasDryRunCreds = Boolean(dryRunCreds.username || dryRunCreds.password);
+
   const stageEmptyText = !hasBoundRunningNode
     ? "请选择一台运行中的节点开始录制"
     : phase === "starting"
@@ -1585,10 +2402,20 @@ export function LoginActionRecorderModal({
       backdropClassName="ops-creator-backdrop"
       onClose={requestClose}
       interceptKey={(event) => {
-        if (event.key === "Escape" && (manualMenuOpen || ruleMenuOpen)) {
-          setManualMenuOpen(false);
-          setRuleMenuOpen(false);
-          return true;
+        if (event.key === "Escape") {
+          if (dryRunCredsOpen) {
+            setDryRunCredsOpen(false);
+            return true;
+          }
+          if (regionPickTarget) {
+            cancelRegionPick();
+            return true;
+          }
+          if (manualMenuOpen || ruleMenuOpen) {
+            setManualMenuOpen(false);
+            setRuleMenuOpen(false);
+            return true;
+          }
         }
         return pendingConfirm ? false : directKeyboard.interceptModalKey(event);
       }}
@@ -1763,6 +2590,98 @@ export function LoginActionRecorderModal({
               </button>
             )}
 
+            <div ref={dryRunCredsAnchorRef} className="lar-menu-anchor">
+              <button
+                type="button"
+                className={`ghost-button lar-mini-btn${hasDryRunCreds ? " is-creds-set" : ""}`}
+                aria-expanded={dryRunCredsOpen}
+                aria-haspopup="dialog"
+                title="仅内存用于现场试跑「输入账号/密码」步骤，不保存、不写入模板"
+                onClick={() => setDryRunCredsOpen((open) => !open)}
+              >
+                <KeyRound size={12} aria-hidden="true" />
+                <span>{hasDryRunCreds ? "试跑凭据*" : "试跑凭据"}</span>
+              </button>
+              {dryRunCredsOpen && (
+                <div className="lar-creds-popover" role="dialog" aria-label="试跑测试凭据">
+                  <div className="lar-creds-head">
+                    <strong>试跑测试凭据</strong>
+                    <button
+                      type="button"
+                      className="icon-button lar-icon-btn"
+                      aria-label="关闭试跑凭据"
+                      title="关闭试跑凭据"
+                      onClick={() => setDryRunCredsOpen(false)}
+                    >
+                      <X size={12} aria-hidden="true" />
+                    </button>
+                  </div>
+                  <label className="lar-field">
+                    <span>测试账号</span>
+                    <input
+                      type="text"
+                      className="mono"
+                      autoComplete="off"
+                      spellCheck={false}
+                      placeholder="仅本次试跑使用"
+                      value={dryRunCreds.username}
+                      onChange={(e) => setDryRunCreds((prev) => ({ ...prev, username: e.target.value }))}
+                    />
+                  </label>
+                  <label className="lar-field">
+                    <span>测试密码</span>
+                    <div className="live-keyboard-input-wrap">
+                      <input
+                        type={dryRunShowPassword ? "text" : "password"}
+                        className="live-keyboard-input mono"
+                        autoComplete="new-password"
+                        spellCheck={false}
+                        placeholder="密码掩码，不落盘"
+                        value={dryRunCreds.password}
+                        onChange={(e) => setDryRunCreds((prev) => ({ ...prev, password: e.target.value }))}
+                      />
+                      <button
+                        type="button"
+                        className="live-keyboard-mask-btn"
+                        aria-label={dryRunShowPassword ? "隐藏测试密码" : "显示测试密码"}
+                        title={dryRunShowPassword ? "隐藏测试密码" : "显示测试密码"}
+                        onClick={() => setDryRunShowPassword((prev) => !prev)}
+                      >
+                        {dryRunShowPassword ? <EyeOff size={12} aria-hidden="true" /> : <Eye size={12} aria-hidden="true" />}
+                      </button>
+                    </div>
+                  </label>
+                  <div className="lar-creds-foot">
+                    <span className="lar-creds-note">仅内存生效，关闭弹窗即清除</span>
+                    {hasDryRunCreds && (
+                      <button
+                        type="button"
+                        className="ghost-button lar-mini-btn"
+                        onClick={() => setDryRunCreds({ username: "", password: "" })}
+                      >
+                        清空
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {runningStepId && dryRunProgress && (
+              <div className="lar-dryrun-status mono tabular-nums" role="status">
+                <span>{dryRunProgress}</span>
+                <button
+                  type="button"
+                  aria-label="停止试跑"
+                  title="停止试跑"
+                  onClick={() => stopDryRun(false)}
+                >
+                  <Square size={10} aria-hidden="true" />
+                  <span>停止</span>
+                </button>
+              </div>
+            )}
+
             <div className="lar-stage-telemetry mono tabular-nums">
               {inputFeedback.error ? (
                 <span className="lar-inline-err">{inputFeedback.error}</span>
@@ -1781,7 +2700,7 @@ export function LoginActionRecorderModal({
           >
             <div
               ref={stageFrameRef}
-              className={`lar-stage-frame is-${stageMode}${stageMode === "freeze" ? ` is-pick-${pickMode}` : ""}`}
+              className={`lar-stage-frame is-${stageMode}${stageMode === "freeze" ? (regionPickTarget ? " is-pick-region" : ` is-pick-${pickMode}`) : ""}`}
               style={fittedFrameStyle}
               onPointerDown={stageMode === "live" ? handleLivePointerDown : undefined}
               onPointerMove={stageMode === "live" ? handleLivePointerMove : undefined}
@@ -1859,7 +2778,7 @@ export function LoginActionRecorderModal({
                         }}
                       />
                     )}
-                    {pickMode === "coords" && pickedPoint && snapshot.width > 0 && snapshot.height > 0 && (
+                    {!regionPickTarget && pickMode === "coords" && pickedPoint && snapshot.width > 0 && snapshot.height > 0 && (
                       <div
                         className="lt-overlay-point"
                         style={{
@@ -1868,7 +2787,20 @@ export function LoginActionRecorderModal({
                         }}
                       />
                     )}
-                    {pickMode === "crop" && cropRect && snapshot.width > 0 && snapshot.height > 0 && (
+                    {!regionPickTarget && pickMode === "crop" && cropPreviewRegionSrcRect && snapshot.width > 0 && snapshot.height > 0 && (
+                      <div
+                        className="lt-overlay-region-preview"
+                        style={{
+                          left: `${(cropPreviewRegionSrcRect[0] / snapshot.width) * 100}%`,
+                          top: `${(cropPreviewRegionSrcRect[1] / snapshot.height) * 100}%`,
+                          width: `${((cropPreviewRegionSrcRect[2] - cropPreviewRegionSrcRect[0]) / snapshot.width) * 100}%`,
+                          height: `${((cropPreviewRegionSrcRect[3] - cropPreviewRegionSrcRect[1]) / snapshot.height) * 100}%`,
+                        }}
+                      >
+                        <span className="lt-overlay-region-tag">搜索区</span>
+                      </div>
+                    )}
+                    {!regionPickTarget && pickMode === "crop" && cropRect && snapshot.width > 0 && snapshot.height > 0 && (
                       <div
                         className="lt-overlay-crop-box"
                         style={{
@@ -1881,6 +2813,36 @@ export function LoginActionRecorderModal({
                         {cropRect[2] - cropRect[0] >= 8 && cropRect[3] - cropRect[1] >= 8 && (
                           <span className="lar-crop-size mono tabular-nums">
                             {cropRect[2] - cropRect[0]}×{cropRect[3] - cropRect[1]}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                    {regionPickTarget && existingRegionSrcRect && snapshot.width > 0 && snapshot.height > 0 && (
+                      <div
+                        className="lt-overlay-region-existing"
+                        style={{
+                          left: `${(existingRegionSrcRect[0] / snapshot.width) * 100}%`,
+                          top: `${(existingRegionSrcRect[1] / snapshot.height) * 100}%`,
+                          width: `${((existingRegionSrcRect[2] - existingRegionSrcRect[0]) / snapshot.width) * 100}%`,
+                          height: `${((existingRegionSrcRect[3] - existingRegionSrcRect[1]) / snapshot.height) * 100}%`,
+                        }}
+                      >
+                        <span className="lt-overlay-region-tag is-existing">原搜索区</span>
+                      </div>
+                    )}
+                    {regionPickTarget && regionPickDraftRect && snapshot.width > 0 && snapshot.height > 0 && (
+                      <div
+                        className="lt-overlay-region-draft"
+                        style={{
+                          left: `${(regionPickDraftRect[0] / snapshot.width) * 100}%`,
+                          top: `${(regionPickDraftRect[1] / snapshot.height) * 100}%`,
+                          width: `${((regionPickDraftRect[2] - regionPickDraftRect[0]) / snapshot.width) * 100}%`,
+                          height: `${((regionPickDraftRect[3] - regionPickDraftRect[1]) / snapshot.height) * 100}%`,
+                        }}
+                      >
+                        {draftRegionBase && (
+                          <span className="lt-overlay-region-tag is-draft mono tabular-nums">
+                            {formatRegionReadout(draftRegionBase)}
                           </span>
                         )}
                       </div>
@@ -1934,7 +2896,7 @@ export function LoginActionRecorderModal({
                       onMouseDown={(event) => event.stopPropagation()}
                       onClick={(event) => {
                         event.stopPropagation();
-                        setTestResult(null);
+                        clearTestOverlay();
                       }}
                     >
                       <X size={11} aria-hidden="true" />
@@ -2020,8 +2982,52 @@ export function LoginActionRecorderModal({
             </form>
           </div>
 
-          {/* Freeze-Frame Recognition Controls */}
-          {stageMode === "freeze" && (
+          {/* Freeze-Frame Recognition Controls / Focused Region-Pick Bar */}
+          {stageMode === "freeze" && regionPickTarget && (
+            <div className="lar-region-pick-bar" role="region" aria-label="框选搜索区">
+              <div className="lar-region-pick-info">
+                <Scan size={14} aria-hidden="true" />
+                <span>
+                  正在为「<strong>{regionPickTarget.label}</strong>」框选搜索区
+                </span>
+                <span className="lar-coord-readout mono tabular-nums">
+                  {draftRegionBase
+                    ? formatRegionReadout(draftRegionBase)
+                    : "拖拽画布框选后点击确认（保留素材/阈值/偏移）"}
+                </span>
+              </div>
+              <div className="lar-region-pick-actions">
+                {regionPickTarget.locator.asset_id && (
+                  <label className="lar-check-inline">
+                    <input
+                      type="checkbox"
+                      checked={regionPickSaveAsDefault}
+                      onChange={(event) => setRegionPickSaveAsDefault(event.target.checked)}
+                    />
+                    <span>同时设为该图默认区</span>
+                  </label>
+                )}
+                <button
+                  type="button"
+                  className="secondary-button lar-mini-btn"
+                  onClick={cancelRegionPick}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="primary-button lar-mini-btn"
+                  disabled={!snapshot || !draftRegionBase}
+                  onClick={confirmRegionPick}
+                >
+                  <Check size={12} aria-hidden="true" />
+                  <span>确认搜索区</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {stageMode === "freeze" && !regionPickTarget && (
             <div className="lar-pick-panel" aria-label="定格识屏特征选取">
               <div className="lar-pick-top">
                 <div className="lar-seg" role="group" aria-label="取特征方式">
@@ -2357,7 +3363,12 @@ export function LoginActionRecorderModal({
                 </div>
               )}
 
-              <div className="lar-steps-list">
+              <div
+                ref={stepsListRef}
+                className="lar-steps-list"
+                onDragOver={handleStepsListDragOver}
+                onDrop={handleStepsListDrop}
+              >
                 {draft.steps.length === 0 ? (
                   <div className="lar-empty-state">
                     切到「定格识屏」框选按钮或取控件，或点击上方「+ 手动步骤」直接插入。
@@ -2381,12 +3392,41 @@ export function LoginActionRecorderModal({
                       && !(pickMode === "activity" && !isLocatorTypeAllowed(usage, "activity")),
                     );
 
+                    const isDragging = dragStepIndex === idx;
+                    const isDropBefore = dropStepTarget?.index === idx && dropStepTarget.position === "before";
+                    const isDropAfter = dropStepTarget?.index === idx && dropStepTarget.position === "after";
+                    const canDragSteps = !editLocked && draft.steps.length > 1;
+
                     return (
                       <div
                         key={step.id}
-                        className={`lar-step-item${step.enabled ? "" : " is-disabled"}${expanded ? " is-expanded" : ""}`}
+                        className={`lar-step-item${step.enabled ? "" : " is-disabled"}${expanded ? " is-expanded" : ""}${isDragging ? " is-dragging" : ""}${isDropBefore ? " is-drop-before" : ""}${isDropAfter ? " is-drop-after" : ""}`}
+                        onDragOver={(event) => handleStepDragOver(event, idx)}
+                        onDragLeave={(event) => handleStepDragLeave(event, idx)}
+                        onDrop={(event) => handleStepDrop(event, idx)}
                       >
-                        <div className="lar-step-row">
+                        <div
+                          className="lar-step-row"
+                          onPointerDown={handleStepRowPointerDown}
+                          onPointerUp={handleStepRowPointerUp}
+                          onPointerCancel={handleStepRowPointerUp}
+                          onDragStart={(event) => handleStepRowDragStart(event, idx)}
+                          onDragEnd={handleStepDragEnd}
+                        >
+                          <span
+                            className={`lar-drag-handle${canDragSteps ? "" : " is-disabled"}`}
+                            role="img"
+                            draggable={canDragSteps}
+                            aria-label="拖拽调整步骤顺序"
+                            title={editLocked ? "保存中暂不可拖拽" : draft.steps.length <= 1 ? "至少需要 2 个步骤才可排序" : "拖拽调整步骤顺序"}
+                            onDragStart={(event) => {
+                              event.stopPropagation();
+                              beginStepDrag(event, idx);
+                            }}
+                            onDragEnd={handleStepDragEnd}
+                          >
+                            <GripVertical size={13} aria-hidden="true" />
+                          </span>
                           <button
                             type="button"
                             className="lar-step-main"
@@ -2404,10 +3444,34 @@ export function LoginActionRecorderModal({
                           <div className="lar-row-actions">
                             <button
                               type="button"
+                              className={`icon-button lar-icon-btn${runningStepId === step.id ? " is-running-step" : ""}`}
+                              title={
+                                !hasBoundRunningNode
+                                  ? "无运行中绑定节点"
+                                  : runningStepId === step.id
+                                    ? "停止试跑此步"
+                                    : step.action === "pause_manual"
+                                      ? "人工接管步骤，无需自动执行"
+                                      : "试跑此步：在直播画面现场执行"
+                              }
+                              aria-label={runningStepId === step.id ? `停止试跑步骤 ${step.name}` : `试跑步骤 ${step.name}`}
+                              disabled={
+                                !hasBoundRunningNode
+                                || step.action === "pause_manual"
+                                || (runningStepId !== null && runningStepId !== step.id)
+                              }
+                              onClick={() => void runStepDryRun(step)}
+                            >
+                              {runningStepId === step.id
+                                ? <Square size={11} aria-hidden="true" />
+                                : <Play size={11} aria-hidden="true" />}
+                            </button>
+                            <button
+                              type="button"
                               className="icon-button lar-icon-btn"
                               title={testable ? "实测此步骤匹配度" : "该步骤无定位器"}
                               aria-label={`实测步骤 ${step.name}`}
-                              disabled={!hasBoundRunningNode || !testable || testingLocator}
+                              disabled={!hasBoundRunningNode || !testable || testingLocator || runningStepId !== null}
                               onClick={() => step.locator && void runLocatorTest(step.locator, step.name)}
                             >
                               <Crosshair size={12} aria-hidden="true" />
@@ -2629,6 +3693,14 @@ export function LoginActionRecorderModal({
                                   baseHeight={draft.base_height}
                                   compact
                                   disabled={editLocked}
+                                  resolveAssetRegion={resolveAssetRegion}
+                                  onSaveAssetDefaultRegion={handleSaveAssetDefaultRegion}
+                                  onPickRegion={() => startRegionPick({
+                                    kind: "step",
+                                    stepId: step.id,
+                                    label: step.name,
+                                    locator: step.locator ?? createDefaultLocatorForUsage(usage, "image", draft.base_width, draft.base_height, draft.assets),
+                                  })}
                                   onChange={(nextLoc) => updateStep(step.id, { locator: nextLoc })}
                                 />
                               </>
@@ -2797,10 +3869,10 @@ export function LoginActionRecorderModal({
                 </div>
               </section>
 
-              {/* Boot relogin detection */}
+              {/* Boot & login pre-detection */}
               <section className="lar-rules-section">
                 <div className="lar-rules-sec-head">
-                  <strong>托管掉登录检测</strong>
+                  <strong>登录态前置检测（托管与主动登号共用）</strong>
                   <label className="lar-check-inline">
                     <input
                       type="checkbox"
@@ -2818,10 +3890,22 @@ export function LoginActionRecorderModal({
                       type="number"
                       className="tabular-nums"
                       min={5}
-                      max={120}
+                      max={300}
+                      step={1}
                       disabled={editLocked}
-                      value={reloginDetection.detect_timeout_seconds}
-                      onChange={(e) => updateRelogin({ detect_timeout_seconds: Math.min(120, Math.max(5, Number(e.target.value) || 30)) })}
+                      value={draft.relogin_detection?.detect_timeout_seconds ?? reloginDetection.detect_timeout_seconds}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (e.target.value !== "" && Number.isFinite(v)) {
+                          updateRelogin({ detect_timeout_seconds: v });
+                        }
+                      }}
+                      onBlur={(e) => {
+                        const v = Number(e.target.value);
+                        updateRelogin({
+                          detect_timeout_seconds: Math.min(300, Math.max(5, e.target.value !== "" && Number.isFinite(v) ? v : 30)),
+                        });
+                      }}
                     />
                   </label>
                   <label className="lar-field is-short">
@@ -2833,12 +3917,71 @@ export function LoginActionRecorderModal({
                       max={5}
                       step={0.5}
                       disabled={editLocked}
-                      value={reloginDetection.poll_interval_seconds}
-                      onChange={(e) => updateRelogin({ poll_interval_seconds: Math.min(5, Math.max(0.5, Number(e.target.value) || 1.5)) })}
+                      value={draft.relogin_detection?.poll_interval_seconds ?? reloginDetection.poll_interval_seconds}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (e.target.value !== "" && Number.isFinite(v)) {
+                          updateRelogin({ poll_interval_seconds: v });
+                        }
+                      }}
+                      onBlur={(e) => {
+                        const v = Number(e.target.value);
+                        updateRelogin({
+                          poll_interval_seconds: Math.min(5, Math.max(0.5, e.target.value !== "" && Number.isFinite(v) ? v : 1.5)),
+                        });
+                      }}
+                    />
+                  </label>
+                  <label className="lar-field is-short">
+                    <span>前置冷却(s)</span>
+                    <input
+                      type="number"
+                      className="tabular-nums"
+                      min={0.5}
+                      max={30}
+                      step={0.5}
+                      disabled={editLocked}
+                      value={draft.relogin_detection?.pre_tap_cooldown_seconds ?? reloginDetection.pre_tap_cooldown_seconds ?? 2.5}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (e.target.value !== "" && Number.isFinite(v)) {
+                          updateRelogin({ pre_tap_cooldown_seconds: v });
+                        }
+                      }}
+                      onBlur={(e) => {
+                        const v = Number(e.target.value);
+                        updateRelogin({
+                          pre_tap_cooldown_seconds: Math.min(30, Math.max(0.5, e.target.value !== "" && Number.isFinite(v) ? v : 2.5)),
+                        });
+                      }}
+                    />
+                  </label>
+                  <label className="lar-field is-short">
+                    <span>前置上限(次)</span>
+                    <input
+                      type="number"
+                      className="tabular-nums"
+                      min={1}
+                      max={30}
+                      step={1}
+                      disabled={editLocked}
+                      value={draft.relogin_detection?.pre_tap_max_triggers ?? reloginDetection.pre_tap_max_triggers ?? 6}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (e.target.value !== "" && Number.isFinite(v)) {
+                          updateRelogin({ pre_tap_max_triggers: Math.round(v) });
+                        }
+                      }}
+                      onBlur={(e) => {
+                        const v = Number(e.target.value);
+                        updateRelogin({
+                          pre_tap_max_triggers: Math.min(30, Math.max(1, e.target.value !== "" && Number.isFinite(v) ? Math.round(v) : 6)),
+                        });
+                      }}
                     />
                   </label>
                   <label className="lar-field is-wide">
-                    <span>超时策略</span>
+                    <span>托管超时策略</span>
                     <select
                       aria-label="掉登录检测超时策略"
                       disabled={editLocked}
@@ -2849,6 +3992,9 @@ export function LoginActionRecorderModal({
                       <option value="reboot">视为异常并重启</option>
                     </select>
                   </label>
+                </div>
+                <div className="lar-empty-hint">
+                  内置固定项：步骤识图/控件每 1s 轮询；仅托管开机重登在拉起游戏后固定等 3s 再检测，且托管无人值守步骤总限时 90s（主动登号不受 3s/90s 限制）。
                 </div>
                 {reloginIssues.length > 0 && (
                   <div className="lar-rules-issues" role="alert">
@@ -2927,6 +4073,15 @@ export function LoginActionRecorderModal({
                               baseHeight={draft.base_height}
                               compact
                               disabled={editLocked}
+                              resolveAssetRegion={resolveAssetRegion}
+                              onSaveAssetDefaultRegion={handleSaveAssetDefaultRegion}
+                              onPickRegion={() => startRegionPick({
+                                kind: "relogin",
+                                bucket,
+                                index: idx,
+                                label: `${bucketLabel} #${idx + 1}`,
+                                locator: loc,
+                              })}
                               onChange={(nextLoc) => updateRelogin({
                                 [bucket]: list.map((item, i) => (i === idx ? nextLoc : item)),
                               })}
@@ -3019,6 +4174,14 @@ export function LoginActionRecorderModal({
                           baseHeight={draft.base_height}
                           compact
                           disabled={editLocked}
+                          resolveAssetRegion={resolveAssetRegion}
+                          onSaveAssetDefaultRegion={handleSaveAssetDefaultRegion}
+                          onPickRegion={() => startRegionPick({
+                            kind: "guard",
+                            guardId: guard.id,
+                            label: guard.name,
+                            locator: guard.locator,
+                          })}
                           onChange={(nextLoc) => updateGuard(guard.id, { locator: nextLoc })}
                         />
                       </div>

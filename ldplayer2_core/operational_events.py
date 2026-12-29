@@ -9,6 +9,7 @@ import threading
 from typing import Any, Callable, Iterable, Iterator, TypeVar
 
 from .config import PROJECT_ROOT
+from .identity import node_key
 from .sqlite_helpers import SQLiteAccess, get_sqlite_background_writer
 from .vm_config_guard import CONFIG_GUARD_ACTIONS
 
@@ -106,13 +107,14 @@ class OperationalEventStore:
         payload: dict[str, Any] | None = None,
         when: datetime | None = None,
         on_success: Callable[[], None] | None = None,
+        on_recorded: Callable[[dict[str, Any]], None] | None = None,
         on_error: Callable[[Exception], None] | None = None,
     ) -> bool:
         created_at = (when or datetime.now()).isoformat()
         payload_json = json.dumps(payload or {}, ensure_ascii=False, sort_keys=True)
         action_text = str(action)
-        return self._background_writer.submit(
-            lambda: self._record_serialized(
+        def write() -> None:
+            event = self._record_serialized(
                 created_at=created_at,
                 category=str(category),
                 action=action_text,
@@ -123,7 +125,12 @@ class OperationalEventStore:
                 node_key=node_key,
                 payload_json=payload_json,
                 flush_pending=False,
-            ),
+            )
+            if on_recorded is not None:
+                on_recorded(event)
+
+        return self._background_writer.submit(
+            write,
             action=f"record operational event {action_text}",
             on_success=on_success or (lambda: None),
             on_error=on_error or (lambda _error: None),
@@ -181,7 +188,7 @@ class OperationalEventStore:
     def _scope_filters(
         *,
         category: str | None = None,
-        severity: str | None = None,
+        severity: str | Iterable[str] | None = None,
         core_id: str | None = None,
         node_id: int | None = None,
         actions: Iterable[str] | None = None,
@@ -197,9 +204,10 @@ class OperationalEventStore:
         if category:
             clauses.append("category = ?")
             params.append(category)
-        if severity:
-            clauses.append("severity = ?")
-            params.append(severity)
+        severity_values = [severity] if isinstance(severity, str) and severity else list(severity or ())
+        if severity_values:
+            clauses.append(f"severity IN ({', '.join('?' for _ in severity_values)})")
+            params.extend(severity_values)
         if core_id:
             clauses.append("core_id = ?")
             params.append(core_id)
@@ -225,9 +233,9 @@ class OperationalEventStore:
     def list(
         self,
         *,
-        limit: int = 100,
+        limit: int | None = 100,
         category: str | None = None,
-        severity: str | None = None,
+        severity: str | Iterable[str] | None = None,
         core_id: str | None = None,
         node_id: int | None = None,
         actions: Iterable[str] | None = None,
@@ -271,7 +279,7 @@ class OperationalEventStore:
                 clauses.append("created_at < ?")
                 params.append(before_text)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        safe_limit = max(1, min(max(1, int(max_limit)), int(limit)))
+        safe_limit = -1 if limit is None else max(1, min(max(1, int(max_limit)), int(limit)))
 
         def _list(conn: sqlite3.Connection):
             if with_count:
@@ -446,6 +454,23 @@ class OperationalEventStore:
         rows = self._read("list operational timeline events", _list)
         return [self._row_to_event(row) for row in rows]
 
+    def list_core_mass_drop_events(
+        self, *, core_id: str, node_id: int, start_at: datetime | None = None, end_at: datetime | None = None,
+        max_id: int | None = None, before: datetime | str | None = None, before_id: int | None = None,
+        include_equal_created_at: bool = False, limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses, params = self._scope_filters(
+            core_id=core_id, actions=("core_mass_drop_detected",), start_at=start_at, end_at=end_at,
+        )
+        if max_id is not None:
+            clauses.append("id <= ?")
+            params.append(max_id)
+        rows, _ = self._page(clauses, params, None, None, before, before_id, include_equal_created_at,
+                             with_count=False)
+        key = node_key(core_id, node_id)
+        matches = [row for row in rows if isinstance(keys := row["payload"].get("node_keys"), list) and key in keys]
+        return matches[:limit] if limit is not None else matches[::-1]
+
     def timeline_event_metadata(self, *, core_id: str, node_id: int) -> dict[str, Any]:
         action_placeholders = ", ".join("?" for _ in TIMELINE_OPERATIONAL_ACTIONS)
 
@@ -465,12 +490,18 @@ class OperationalEventStore:
             ).fetchone()
 
         row = self._read("load operational timeline event metadata", _metadata)
-        return {
-            "start_at": str(row["start_at"]) if row is not None and row["start_at"] else None,
-            "end_at": str(row["end_at"]) if row is not None and row["end_at"] else None,
-            "event_count": int(row["event_count"] or 0) if row is not None else 0,
-            "max_id": int(row["max_id"] or 0) if row is not None else 0,
-        }
+        start_at = str(row["start_at"]) if row is not None and row["start_at"] else None
+        end_at = str(row["end_at"]) if row is not None and row["end_at"] else None
+        event_count = int(row["event_count"] or 0) if row is not None else 0
+        max_id = int(row["max_id"] or 0) if row is not None else 0
+        mass_drops = self.list_core_mass_drop_events(core_id=core_id, node_id=node_id)
+        if mass_drops:
+            first, last = mass_drops[0]["created_at"], mass_drops[-1]["created_at"]
+            start_at = min(start_at, first) if start_at else first
+            end_at = max(end_at, last) if end_at else last
+            event_count += len(mass_drops)
+            max_id = max(max_id, *(event["id"] for event in mass_drops))
+        return {"start_at": start_at, "end_at": end_at, "event_count": event_count, "max_id": max_id}
 
     def _init_schema(self) -> None:
         def _init(conn: sqlite3.Connection) -> None:
@@ -510,6 +541,12 @@ class OperationalEventStore:
             )
             conn.execute(
                 """
+                CREATE INDEX IF NOT EXISTS idx_operational_events_core_action_created_id
+                ON operational_events(core_id, action, created_at DESC, id DESC)
+                """
+            )
+            conn.execute(
+                """
                 CREATE INDEX IF NOT EXISTS idx_operational_events_category_action_node_created_id
                 ON operational_events(category, action, node_key, created_at DESC, id DESC)
                 """
@@ -517,7 +554,9 @@ class OperationalEventStore:
         self._write("init operational events schema", _init)
 
     def _prune(self, conn: sqlite3.Connection) -> None:
-        timeline_cutoff = (datetime.now() - timedelta(days=self.timeline_event_retention_days)).isoformat()
+        now = datetime.now()
+        timeline_cutoff = (now - timedelta(days=self.timeline_event_retention_days)).isoformat()
+        crash_cutoff = (now - timedelta(days=max(self.timeline_event_retention_days, 14))).isoformat()
         action_placeholders = ", ".join("?" for _ in TIMELINE_OPERATIONAL_ACTIONS)
         conn.execute(
             f"""
@@ -531,8 +570,13 @@ class OperationalEventStore:
                   AND created_at >= ?
                   AND action IN ({action_placeholders})
               )
+              AND NOT (
+                  core_id IS NOT NULL
+                  AND created_at >= ?
+                  AND action IN ('core_mass_drop_detected', 'native_crash_diagnosis')
+              )
             """,
-            (self.retention, timeline_cutoff, *TIMELINE_OPERATIONAL_ACTIONS),
+            (self.retention, timeline_cutoff, *TIMELINE_OPERATIONAL_ACTIONS, crash_cutoff),
         )
 
     def _migrate_from_legacy_db(self, legacy_db_path: str | Path) -> None:

@@ -5,13 +5,16 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, call, patch
 
+from fastapi import FastAPI
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
 from backend import api
+from backend.ops_api import make_ops_router
 from ldplayer2_core.config import ConsoleSettings
 from ldplayer2_core.remote_commands import PreviewHistoryStore
 from tests import BACKEND_TEST_ISOLATION
@@ -284,6 +287,7 @@ class BackendManagementAuthBoundaryTests(unittest.TestCase):
             ("GET", "/scheduler/config", None),
             ("PUT", "/scheduler/config", {"modes": [], "plans": []}),
             ("GET", "/settings/config", None),
+            ("GET", "/ops/cores/default/shared-system-vmdk", None),
             ("PUT", "/settings/config", {"config": {}}),
             ("POST", "/task-center/start", None),
             ("POST", "/task-center/pause", None),
@@ -296,6 +300,88 @@ class BackendManagementAuthBoundaryTests(unittest.TestCase):
                 with self.subTest(method=method, path=path):
                     response = client.request(method, path, json=body)
                     self.assertEqual(response.status_code, 401, response.text)
+
+    def test_shared_system_vmdk_statuses_and_old_core_capability_gate(self) -> None:
+        from dataclasses import replace as dc_replace
+        from tests.helpers import make_config
+
+        base = make_config("data/test-shared-vmdk-api.sqlite3")
+        core = base.cores[0]
+        inspect = AsyncMock(return_value={
+            "shared": {"version_id": "v1", "source_path": "source", "source_uuid": "source-uuid",
+                       "source_size_bytes": 10, "source_mtime_ns": 20, "path": "shared", "uuid": "shared-uuid",
+                       "capacity_bytes": 30, "logical_sha256": "a" * 64, "prepared_at": "2026-01-01T00:00:00Z"},
+            "preparation_error": None,
+            "runtime": {"shared_readonly": 0, "own_normal": 0, "unknown": 0, "instances": []},
+            "cache": {"cached": 0, "compatible": 0, "incompatible": 0, "entries": []},
+        })
+        jobs = SimpleNamespace(inspect=inspect)
+        current_config = dc_replace(base, cores=(core,))
+        connections = {}
+        registry = SimpleNamespace(config=current_config, connections=connections,
+                                   is_current_connection=lambda conn: conn is connections.get(core.id))
+        app = FastAPI()
+        app.include_router(make_ops_router(lambda: SimpleNamespace(jobs=jobs), lambda: registry, lambda: None))
+        path = f"/ops/cores/{core.id}/shared-system-vmdk"
+
+        with TestClient(app) as client:
+            self.assertEqual(client.get("/ops/cores/unknown/shared-system-vmdk").status_code, 404)
+            offline = client.get(path)
+            self.assertEqual((offline.status_code, offline.json()["status"]), (200, "offline"))
+            connections[core.id] = SimpleNamespace(capabilities={"ops_v1": True}, revoked_reason=None)
+            unsupported = client.get(path)
+            self.assertEqual((unsupported.status_code, unsupported.json()["status"]), (200, "unsupported"))
+            inspect.assert_not_awaited()
+
+            connection = connections[core.id]
+            connection.capabilities.update(headless_shared_system_vmdk=True,
+                                           config={"headless_shared_system_vmdk_enabled": True})
+            cases = [
+                (dc_replace(core, ops=dc_replace(core.ops, toolkit_dir="")), "not_configured"),
+                (dc_replace(core, ops=dc_replace(core.ops, toolkit_dir="kit", launch_mode="headless")), "disabled"),
+                (dc_replace(core, ops=dc_replace(core.ops, toolkit_dir="kit", launch_mode="standard",
+                                                  headless_shared_system_vmdk_enabled=True)), "not_headless"),
+                (dc_replace(core, ops=dc_replace(core.ops, toolkit_dir="kit", launch_mode="headless",
+                                                  headless_shared_system_vmdk_enabled=True)), "ready"),
+            ]
+            for configured, expected in cases:
+                registry.config = dc_replace(current_config, cores=(configured,))
+                result = client.get(path)
+                self.assertEqual((result.status_code, result.json()["status"]), (200, expected), result.text)
+                self.assertEqual(result.json()["schema_version"], 1)
+                self.assertEqual(set(result.json()), {"schema_version", "core_id", "online", "supported", "enabled",
+                                                       "launch_mode", "applied_enabled", "effective", "status", "reason",
+                                                       "shared", "runtime", "cache"})
+                self.assertEqual(set(result.json()["shared"]), {"version_id", "source_path", "source_uuid",
+                                                                 "source_size_bytes", "source_mtime_ns", "path", "uuid",
+                                                                 "capacity_bytes", "logical_sha256", "prepared_at"})
+                self.assertEqual(result.json()["effective"], expected == "ready")
+            ready_core = dc_replace(core, ops=dc_replace(core.ops, toolkit_dir="kit", launch_mode="headless",
+                                                        headless_shared_system_vmdk_enabled=True))
+            registry.config = dc_replace(current_config, cores=(ready_core,))
+            for applied in (False, None):
+                with self.subTest(applied_enabled=applied):
+                    connection.capabilities["config"] = {"headless_shared_system_vmdk_enabled": applied}
+                    result = client.get(path).json()
+                    self.assertEqual(result["status"], "ready")
+                    self.assertIs(result["applied_enabled"], applied)
+                    self.assertFalse(result["effective"])
+            connection.capabilities["config"] = {"headless_shared_system_vmdk_enabled": True}
+            applied_ready = client.get(path).json()
+            self.assertTrue(applied_ready["effective"])
+            enabled_headless = dc_replace(core, ops=dc_replace(core.ops, toolkit_dir="kit", launch_mode="headless",
+                                                               headless_shared_system_vmdk_enabled=True))
+            registry.config = dc_replace(current_config, cores=(enabled_headless,))
+            inspect.return_value = {"shared": None, "preparation_error": None,
+                                    "runtime": {"shared_readonly": 0, "own_normal": 0, "unknown": 0, "instances": []},
+                                    "cache": {"cached": 0, "compatible": 0, "incompatible": 0, "entries": []}}
+            not_prepared = client.get(path).json()
+            self.assertEqual(not_prepared["status"], "not_prepared")
+            inspect.return_value["preparation_error"] = "source_missing"
+            preparation_failed = client.get(path).json()
+            self.assertEqual((preparation_failed["status"], preparation_failed["reason"]),
+                             ("preparation_failed", "source_missing"))
+            self.assertEqual(inspect.await_args, call(core.id, "shared_system_vmdk"))
 
     def test_auth_session_still_verifies_token_without_bearer_header(self) -> None:
         with TestClient(api.app, raise_server_exceptions=False) as client:

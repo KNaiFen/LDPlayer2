@@ -11,16 +11,20 @@ from threading import Event
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from backend import api
+from backend.ops_api import make_ops_router
 from backend.ops_service import OpsRequest, OpsService
 from backend.ops_store import OpsStore
 from ldplayer2_core.admission import UnifiedAdmission
 from ldplayer2_core.config import CoreOpsConfig
-from ldplayer2_core.ops_executor import OPS_COMMANDS, OpsExecutor
+from ldplayer2_core.ops_executor import ChallengeGate, OPS_COMMANDS, OpsExecutor
+from ldplayer2_core.operation_records import GateBudget
 from ldplayer2_core.remote_commands import RemoteCoreError
-from run_core_agent import CoreAgent
+from run_core_agent import CoreAgent, _summarize_command_payload
 from tests.testdata.harness import seeded_backend_client
 
 
@@ -103,6 +107,42 @@ class StoreTests(unittest.TestCase):
                        {"params": {"mode": "host_exclusive"}}):
             with self.assertRaises(ValidationError):
                 OpsRequest.model_validate({"kind": "noop", "core_ids": ["a"], **extras})
+
+    def test_account_login_verification_parameters_are_strict_and_backward_compatible(self):
+        body = OpsRequest.model_validate({
+            "kind": "account_login", "targets": [{"core_id": "a", "node_id": 1}],
+            "params": {"template_id": "tpl", "credential_session_id": "a" * 32},
+        })
+        self.assertEqual(body.params.get("verification_mode", "standard"), "standard")
+        self.assertFalse(body.params.get("allow_remote_challenge", False))
+        for params in (
+            {"template_id": "tpl", "credential_session_id": "a" * 32, "verification_mode": "other"},
+            {"template_id": "tpl", "credential_session_id": "a" * 32, "allow_remote_challenge": "true"},
+        ):
+            with self.assertRaises(ValidationError):
+                OpsRequest.model_validate({
+                    "kind": "account_login", "targets": [{"core_id": "a", "node_id": 1}], "params": params,
+                })
+
+    def test_challenge_input_route_is_strict_and_disables_caching(self):
+        jobs = SimpleNamespace(send_challenge_input=AsyncMock(return_value={
+            "ok": True, "job_id": "job", "item_id": "item", "challenge_id": "c" * 32,
+        }))
+        app = FastAPI()
+        app.include_router(make_ops_router(lambda: SimpleNamespace(jobs=jobs), lambda: SimpleNamespace(), lambda: None))
+        with TestClient(app) as client:
+            response = client.post("/ops/jobs/job/items/item/challenge-input",
+                                   json={"challenge_id": "c" * 32, "code": "123456"})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.headers.get("cache-control"), "no-store")
+            self.assertEqual(response.json()["challenge_id"], "c" * 32)
+            invalid = client.post("/ops/jobs/job/items/item/challenge-input",
+                                  json={"challenge_id": "c" * 32, "code": "123456", "extra": "x"})
+            self.assertEqual(invalid.status_code, 422)
+
+    def test_challenge_code_is_hidden_from_core_command_log_summary(self):
+        self.assertEqual(_summarize_command_payload({"challenge_id": "safe", "code": "123456"}),
+                         {"challenge_id": "safe", "code": "***"})
 
 
 class ReconcileTests(unittest.IsolatedAsyncioTestCase):
@@ -345,6 +385,35 @@ class ReconcileTests(unittest.IsolatedAsyncioTestCase):
         self.ops._advance()
         self.assertEqual(self.store.get(job)["items"][1]["state"], "queued")
 
+    async def test_account_login_preserves_verification_options_on_dispatch_and_retry(self):
+        self.connections["a"].capabilities.update(ops_features=["account_login"], ops_manual_decision=True)
+        self.ops.login_templates.create_template({
+            "id": "tpl", "name": "自动验证", "steps": [{
+                "id": "verified", "action": "assert_success", "locator": {"type": "ui", "text": "已登录"},
+            }],
+        })
+        self.ops.login_vault = Mock(vault_error=None)
+        self.ops.login_vault.get_node_summary.return_value = {"has_credential": True, "username_hint": "t***t"}
+        self.ops.login_vault.get_plaintext_for_internal.return_value = ({"username": "test", "password": "test"}, 1)
+        body = OpsRequest.model_validate({
+            "kind": "account_login", "targets": [{"core_id": "a", "node_id": 1}],
+            "params": {"template_id": "tpl", "use_saved_credential": True,
+                       "verification_mode": "auto", "allow_remote_challenge": True},
+        })
+        job, = (await self.ops.submit(body))["jobs"]
+        for core, conn in self.connections.items():
+            self.admission.record_sample(core, conn, self.admission.begin_sample(), ())
+        with patch.object(self.registry, "request", AsyncMock(return_value={"accepted": True})) as request:
+            self.ops._advance()
+            await self.ops._rpc_tasks["a"]
+        core, command, payload = request.await_args.args
+        self.assertEqual((core, command, payload["job_id"]), ("a", "ops_begin", job["id"]))
+        await self.ops.receive_event(self.connections["a"], event(job["id"], payload["item_id"], "failed"))
+        retry, = (await self.ops.retry(job["id"]))["jobs"]
+        for params in (self.store.get(job["id"])["params"], payload["params"], self.store.get(retry["id"])["params"]):
+            self.assertEqual(params["verification_mode"], "auto")
+            self.assertIs(params["allow_remote_challenge"], True)
+
     async def test_preview_splits_cores_then_cancel_and_retry_only_failed_or_cancelled(self):
         body = OpsRequest(kind="noop", core_ids=["a", "b", "a"])
         self.assertEqual((await self.ops.preview(body))["split_cores"], ["a", "b"])
@@ -360,13 +429,150 @@ class ReconcileTests(unittest.IsolatedAsyncioTestCase):
         retry, = (await self.ops.retry(first["id"]))["jobs"]
         self.assertNotEqual(retry["id"], first["id"])
 
-    def test_all_five_names_pass_the_real_command_validator(self):
+    def test_all_ops_names_pass_the_real_command_validator(self):
         import time
-        self.assertEqual(len(OPS_COMMANDS), 6)
+        self.assertEqual(len(OPS_COMMANDS), 7)
         self.assertIn("ops_manual_decision", OPS_COMMANDS)
+        self.assertIn("ops_challenge_input", OPS_COMMANDS)
         for name in OPS_COMMANDS:
             CoreAgent._validate_command_request({"command": name, "request_id": "1", "idempotency_key": "1",
                 "deadline_unix_ms": int(time.time() * 1000) + 5000, "payload": {}})
+
+    async def test_challenge_input_requires_exact_attempt_and_stays_out_of_accepted_file(self):
+        item_id = "item-1"
+        self.executor.entries[item_id] = {
+            "job_id": "job-1", "item_id": item_id, "attempt": 2, "kind": "account_login",
+            "mode": "node_online", "target": 1, "state": "running", "event": {"phase": "waiting_challenge"},
+        }
+        self.executor._save()
+        gate = ChallengeGate(
+            job_id="job-1", item_id=item_id, attempt=2, challenge_id="c" * 32,
+            expires_at=asyncio.get_running_loop().time() + 10, max_length=6, digits_only=True,
+            max_attempts=2, attempts_used=0, event=asyncio.Event(),
+        )
+        self.executor._challenge_gates[item_id] = gate
+        wrong_id = await self.executor.command("ops_challenge_input", {
+            "job_id": "job-1", "item_id": item_id, "attempt": 2, "challenge_id": "wrong", "code": "123456",
+        })
+        wrong_attempt = await self.executor.command("ops_challenge_input", {
+            "job_id": "job-1", "item_id": item_id, "attempt": 1, "challenge_id": "c" * 32, "code": "123456",
+        })
+        invalid_code = await self.executor.command("ops_challenge_input", {
+            "job_id": "job-1", "item_id": item_id, "attempt": 2, "challenge_id": "c" * 32, "code": "１２３４５６",
+        })
+        self.assertFalse(wrong_id["accepted"])
+        self.assertFalse(wrong_attempt["accepted"])
+        self.assertFalse(invalid_code["accepted"])
+        accepted = await self.executor.command("ops_challenge_input", {
+            "job_id": "job-1", "item_id": item_id, "attempt": 2, "challenge_id": "c" * 32, "code": "123456",
+        })
+        self.assertTrue(accepted["accepted"])
+        self.assertEqual(gate.code, "123456")
+        self.assertEqual(gate.attempts_used, 1)
+        self.assertNotIn(b"123456", self.executor.path.read_bytes())
+
+    async def test_account_login_verification_outcomes_cover_auto_and_manual_evidence(self):
+        class Gate:
+            budget = GateBudget()
+            state = "idle"
+            deadline = asyncio.get_running_loop().time() + 120
+            seen_group_budget = None
+
+            async def enter(self, *_args, **kwargs):
+                self.seen_group_budget = kwargs.get("group_budget")
+                return None
+
+            async def recover(self, **_kwargs):
+                return {"ok": True}
+
+        cases = (
+            ("manual", {"verification_mode": "standard"}, {"ok": True, "marked_manual_success": True},
+             "verified_manual", True),
+            ("verified", {"verification_mode": "auto"}, {"ok": True, "success_verified": True},
+             "verified_auto", True),
+            ("missing", {"verification_mode": "auto"}, {"ok": True}, "failed", False),
+            ("prefailed", {"verification_mode": "auto"}, {"ok": False}, "failed", False),
+            ("already_logged_in", {"verification_mode": "standard"},
+             {"ok": False, "outcome": "failed", "error_code": "already_logged_in",
+              "error": "节点当前已有已登录的账号，请先退出旧账号后再执行登号"}, "failed", False),
+            ("detect_timeout", {
+                "verification_mode": "auto",
+                "template": {
+                    "manual_timeout_seconds": 60,
+                    "relogin_detection": {"enabled": True, "detect_timeout_seconds": 300},
+                },
+            },
+             {"ok": False, "outcome": "manual_required", "error_code": "login_state_detect_timeout",
+              "error": "在 30 秒内未检测到登录界面特征"}, "failed", False),
+            ("legacy", {"verification_mode": "standard"}, {"ok": True}, "unverified", True),
+        )
+        for suffix, params, result, expected, ok in cases:
+            item_id = f"item-{suffix}"
+            entry = {"job_id": f"job-{suffix}", "item_id": item_id, "attempt": 1, "kind": "account_login",
+                     "mode": "node_online", "target": 1, "cancel_requested": False, "state": "running"}
+            self.executor.entries[item_id] = entry
+
+            async def handler(_entry, _params, _gate, value=result):
+                return dict(value)
+
+            self.executor.handlers["account_login"] = handler
+            gate = Gate()
+            await self.executor._execute("account_login", "node_online", params,
+                                         [{"item_id": item_id, "attempt": 1, "target": 1}], gate)
+            saved = self.executor.entries[item_id]
+            self.assertEqual(saved["event"]["result"]["verification_outcome"], expected, saved)
+            self.assertEqual(saved["event"]["result"]["ok"], ok)
+            if suffix == "already_logged_in":
+                self.assertEqual(saved["event"]["error_code"], "already_logged_in")
+                self.assertEqual(saved["event"]["error_message"], "节点当前已有已登录的账号，请先退出旧账号后再执行登号")
+            if suffix == "detect_timeout":
+                self.assertEqual(saved["event"]["error_code"], "login_state_detect_timeout")
+                self.assertEqual(saved["event"]["error_message"], "在 30 秒内未检测到登录界面特征")
+                self.assertGreaterEqual(gate.seen_group_budget, 665.0)
+            if suffix == "missing":
+                self.assertEqual(saved["event"]["result"]["error_code"], "unattended_missing_success_evidence")
+            if suffix == "prefailed":
+                self.assertNotIn("error_code", saved["event"]["result"])
+                self.assertEqual(saved["event"]["error_code"], "operation_failed")
+
+    async def test_challenge_input_rejects_expired_duplicate_and_exhausted_gates(self):
+        item_id = "item-challenge-rejections"
+        self.executor.entries[item_id] = {
+            "job_id": "job-1", "item_id": item_id, "attempt": 1, "kind": "account_login",
+            "mode": "node_online", "target": 1, "state": "running", "event": {"phase": "waiting_challenge"},
+        }
+        payload = {"job_id": "job-1", "item_id": item_id, "attempt": 1,
+                   "challenge_id": "c" * 32, "code": "123456"}
+
+        expired = ChallengeGate(
+            job_id="job-1", item_id=item_id, attempt=1, challenge_id=payload["challenge_id"],
+            expires_at=asyncio.get_running_loop().time() - 1, max_length=6, digits_only=True,
+            max_attempts=2, attempts_used=0, event=asyncio.Event(),
+        )
+        self.executor._challenge_gates[item_id] = expired
+        rejected = await self.executor.command("ops_challenge_input", payload)
+        self.assertFalse(rejected["accepted"])
+        self.assertEqual(rejected["error"], "远程挑战已过期")
+
+        duplicate = ChallengeGate(
+            job_id="job-1", item_id=item_id, attempt=1, challenge_id=payload["challenge_id"],
+            expires_at=asyncio.get_running_loop().time() + 10, max_length=6, digits_only=True,
+            max_attempts=2, attempts_used=1, event=asyncio.Event(), code="123456",
+        )
+        self.executor._challenge_gates[item_id] = duplicate
+        rejected = await self.executor.command("ops_challenge_input", payload)
+        self.assertFalse(rejected["accepted"])
+        self.assertEqual(rejected["error"], "远程挑战尝试次数已用尽或已受理")
+
+        exhausted = ChallengeGate(
+            job_id="job-1", item_id=item_id, attempt=1, challenge_id=payload["challenge_id"],
+            expires_at=asyncio.get_running_loop().time() + 10, max_length=6, digits_only=True,
+            max_attempts=1, attempts_used=1, event=asyncio.Event(),
+        )
+        self.executor._challenge_gates[item_id] = exhausted
+        rejected = await self.executor.command("ops_challenge_input", payload)
+        self.assertFalse(rejected["accepted"])
+        self.assertEqual(rejected["error"], "远程挑战尝试次数已用尽或已受理")
 
 
 class WebSocketFlowTests(unittest.TestCase):

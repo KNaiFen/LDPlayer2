@@ -9,6 +9,8 @@ export type ScriptUiControl = {
   options: string[];
   default_value: string;
   prompt?: string | null;
+  searchable?: boolean;
+  search_keys?: string[];
 };
 
 export type ScriptUiPage = {
@@ -217,10 +219,93 @@ export function isFormationControl(control: ScriptUiControl): boolean {
     && control.options[0].includes("号阵");
 }
 
-export function isReinforcementControl(control: ScriptUiControl): boolean {
+export function isLegacyPositionReinforcementControl(control: ScriptUiControl): boolean {
   return control.type === "ComboBox"
     && control.options.length >= 14
-    && control.options[0].includes("排第");
+    && (control.options[0] ?? "").includes("排第");
+}
+
+export function isReinforcementControl(control: ScriptUiControl): boolean {
+  if (control.type !== "ComboBox") return false;
+  if (isLegacyPositionReinforcementControl(control)) return true;
+  return control.id === "yhyj"
+    || control.id === "ehyj"
+    || /^buluoyuanjun(?:yi|er|san|si|wu|\d+)haoui$/i.test(control.id)
+    || /^aozhanyuanjun\d+ui$/i.test(control.id)
+    || /^jixianyuanjun\d+ui$/i.test(control.id);
+}
+
+export type ReinforcementGroupKey = "baozou" | "buluo" | "aozhan" | "jixian" | "other";
+
+export type ReinforcementGroup = {
+  key: ReinforcementGroupKey;
+  title: string;
+  controls: ScriptUiControl[];
+};
+
+export function groupReinforcementControls(controls: readonly ScriptUiControl[]): ReinforcementGroup[] {
+  const buckets: Record<ReinforcementGroupKey, ReinforcementGroup> = {
+    baozou: { key: "baozou", title: "普通暴走", controls: [] },
+    buluo: { key: "buluo", title: "部落 BOSS", controls: [] },
+    aozhan: { key: "aozhan", title: "鏖战起源", controls: [] },
+    jixian: { key: "jixian", title: "极限暴走", controls: [] },
+    other: { key: "other", title: "其他援军", controls: [] },
+  };
+  for (const control of controls) {
+    if (control.id === "yhyj" || control.id === "ehyj") buckets.baozou.controls.push(control);
+    else if (control.id.startsWith("buluoyuanjun")) buckets.buluo.controls.push(control);
+    else if (control.id.startsWith("aozhanyuanjun")) buckets.aozhan.controls.push(control);
+    else if (control.id.startsWith("jixianyuanjun")) buckets.jixian.controls.push(control);
+    else buckets.other.controls.push(control);
+  }
+  return (["baozou", "buluo", "aozhan", "jixian", "other"] as const)
+    .map((key) => buckets[key])
+    .filter((group) => group.controls.length > 0);
+}
+
+export function formatReinforceSlotLabel(control: ScriptUiControl, indexInGroup: number): string {
+  const stripped = control.label
+    .replace(/^(?:极限暴走|部落BOSS|部落|暴走|鏖战起源|鏖战)/, "")
+    .trim();
+  return stripped || `${indexInGroup + 1}号援军`;
+}
+
+export function filterSearchableOptions(
+  options: readonly string[],
+  searchKeys: readonly string[] | undefined,
+  query: string,
+): number[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return options.map((_, idx) => idx);
+  const tokens = q.split(/\s+/).filter(Boolean);
+  const scored: Array<[number, number]> = [];
+  for (let i = 0; i < options.length; i += 1) {
+    const label = (options[i] ?? "").toLowerCase();
+    const rawKey = searchKeys && searchKeys[i] ? searchKeys[i].toLowerCase() : "";
+    const keyParts = rawKey ? rawKey.split("|").filter(Boolean) : [];
+    let worstRank = 0;
+    let matched = true;
+    for (const token of tokens) {
+      let tokenRank = 3;
+      if (label === token || keyParts.some((part) => part === token)) tokenRank = 0;
+      else if (label.startsWith(token) || keyParts.some((part) => part.startsWith(token))) tokenRank = 1;
+      else if (label.includes(token) || keyParts.some((part) => part.includes(token))) tokenRank = 2;
+      if (tokenRank === 3) {
+        matched = false;
+        break;
+      }
+      if (tokenRank > worstRank) worstRank = tokenRank;
+    }
+    if (matched) scored.push([worstRank, i]);
+  }
+  scored.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  return scored.map((pair) => pair[1]);
+}
+
+export function extractPrimarySearchHint(searchKey: string | undefined): string {
+  if (!searchKey) return "";
+  const first = searchKey.split("|")[0]?.trim() ?? "";
+  return first === "auto" ? "" : first;
 }
 
 export function isSpiritSlotControl(control: ScriptUiControl): boolean {

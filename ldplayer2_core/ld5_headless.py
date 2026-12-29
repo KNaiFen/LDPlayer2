@@ -9,7 +9,7 @@ import re
 import subprocess
 import time
 from dataclasses import dataclass
-from uuid import NAMESPACE_DNS, uuid5
+from uuid import NAMESPACE_DNS, UUID, uuid5
 import xml.etree.ElementTree as ET
 
 from .config_recovery import atomic_write_bytes, serialize_json
@@ -26,6 +26,10 @@ class HeadlessSpec:
     adb_port: int
     width: int
     height: int
+    system_disk_mode: str = "own_normal"
+    system_disk_path: str | None = None
+    system_disk_uuid: str | None = None
+    system_disk_fallback_reason: str | None = None
 
 
 def read_vmdk_uuid(path: Path, vboxmanage: Path | None = None) -> str | None:
@@ -35,7 +39,7 @@ def read_vmdk_uuid(path: Path, vboxmanage: Path | None = None) -> str | None:
             text = stream.read(65536).decode("latin-1", errors="ignore")
         match = re.search(r'^\s*ddb\.uuid\.image\s*=\s*["\']([^"\']+)["\']', text, re.MULTILINE)
         if match:
-            return match.group(1)
+            return match.group(1).strip().strip("{}").strip() or None
     except OSError:
         return None
     if vboxmanage is None:
@@ -46,7 +50,7 @@ def read_vmdk_uuid(path: Path, vboxmanage: Path | None = None) -> str | None:
     except (OSError, subprocess.SubprocessError):
         return None
     match = re.search(r"^UUID:\s*([\w-]+)", result.stdout, re.MULTILINE | re.IGNORECASE)
-    return match.group(1) if match else None
+    return match.group(1).strip().strip("{}").strip() or None if match else None
 
 
 def _local(tag: str) -> str:
@@ -116,12 +120,17 @@ def _config_values(path: Path) -> tuple[dict[str, str], tuple[int, int], int | N
     return values, (w, h), cpu_count, memory_size
 
 
-def prepare_ephemeral_vbox(install_dir: Path, work_dir: Path, index: int) -> HeadlessSpec:
+def prepare_ephemeral_vbox(install_dir: Path, work_dir: Path, index: int, *, shared_system=None) -> HeadlessSpec:
     install_dir = Path(install_dir).resolve()
     source_dir = install_dir / "vms" / f"leidian{index}"
     source_vbox = source_dir / "leidian.vbox"
     if not source_vbox.is_file():
         source_vbox = source_dir / f"leidian{index}.vbox"
+    if shared_system is None:
+        install_system = install_dir / "system.vmdk"
+        node_system = source_dir / "system.vmdk"
+        if install_system.is_file() and node_system.is_file() and os.path.samefile(node_system, install_system):
+            raise ValueError("节点 system.vmdk 指向安装目录原始磁盘，拒绝以 Normal 可写挂载")
     source_config = install_dir / "vms" / "config" / f"leidian{index}.config"
     tree = ET.parse(source_vbox)
     root = tree.getroot()
@@ -147,6 +156,10 @@ def prepare_ephemeral_vbox(install_dir: Path, work_dir: Path, index: int) -> Hea
     if hard_disks is None:
         hard_disks = ET.SubElement(media, tag("HardDisks"))
     media_by_name: dict[str, ET.Element] = {}
+    system_media = [disk for disk in hard_disks if _local(disk.tag) == "HardDisk"
+                    and Path(disk.get("location", "").replace("\\", "/")).name.casefold() == "system.vmdk"]
+    if shared_system is not None and len(system_media) != 1:
+        raise ValueError("共享 system.vmdk 要求 MediaRegistry 中存在唯一 HardDisk")
     for disk in list(hard_disks):
         if _local(disk.tag) != "HardDisk":
             continue
@@ -176,8 +189,36 @@ def prepare_ephemeral_vbox(install_dir: Path, work_dir: Path, index: int) -> Hea
         storage = _find(machine, "Storage")
     sata = None if storage is None else next((item for item in storage if _local(item.tag) == "StorageController"
                                                   and item.get("name", "").casefold() == "sata"), None)
+    if shared_system is not None:
+        sata_matches = [] if storage is None else [item for item in storage if _local(item.tag) == "StorageController"
+                                                     and item.get("name", "").casefold() == "sata"]
+        if len(sata_matches) != 1:
+            raise ValueError(f"共享 system.vmdk 要求唯一 SATA 控制器：{source_vbox}")
+        sata = sata_matches[0]
     if sata is None:
         raise ValueError(f"模板缺少 SATA 控制器：{source_vbox}")
+    if shared_system is not None:
+        port_zero = [item for item in sata if _local(item.tag) == "AttachedDevice"
+                     and item.get("port") == "0" and item.get("device") == "0"]
+        if len(port_zero) != 1:
+            raise ValueError("共享 system.vmdk 要求唯一 SATA port 0/device 0 AttachedDevice")
+        images = [item for item in port_zero[0] if _local(item.tag) == "Image"]
+        if len(images) != 1:
+            raise ValueError("共享 system.vmdk 的 port 0 AttachedDevice 要求唯一 Image")
+        shared_uuid = str(shared_system.uuid).strip().strip("{}")
+        if not shared_uuid:
+            raise ValueError("共享 system.vmdk UUID 为空")
+        try:
+            shared_uuid = str(UUID(shared_uuid))
+        except ValueError as error:
+            raise ValueError("共享 system.vmdk UUID 无效") from error
+        if not Path(shared_system.path).is_file():
+            raise ValueError("共享 system.vmdk 文件不存在")
+        shared_uuid = "{" + shared_uuid + "}"
+        system_media[0].set("location", str(Path(shared_system.path).resolve()))
+        system_media[0].set("uuid", shared_uuid)
+        system_media[0].set("type", "Readonly")
+        images[0].set("uuid", shared_uuid)
     attached_by_port = {(item.get("port"), item.get("device")): item for item in sata
                         if _local(item.tag) == "AttachedDevice"}
     for port, name in ((0, "system.vmdk"), (1, "data.vmdk")):
@@ -256,8 +297,15 @@ def prepare_ephemeral_vbox(install_dir: Path, work_dir: Path, index: int) -> Hea
     folder.mkdir(parents=True, exist_ok=True)
     data = ET.tostring(root, encoding="utf-8", xml_declaration=True)
     atomic_write_bytes(vbox_path, data)
+    system_disk = media_by_name["system.vmdk"]
+    own_uuid = (system_disk.get("uuid", "").strip().strip("{}")
+                or read_vmdk_uuid(source_dir / "system.vmdk"))
     return HeadlessSpec(index, vm_uuid, vm_name, vbox_path, stop_file, broker_config_path,
-                        5555 + 2 * index, width, height)
+                        5555 + 2 * index, width, height,
+                        "shared_readonly" if shared_system is not None else "own_normal",
+                        str(Path(shared_system.path).resolve()) if shared_system is not None else str((source_dir / "system.vmdk").resolve()),
+                        str(shared_system.uuid).strip().strip("{}") if shared_system is not None else own_uuid,
+                        None)
 
 
 def _state_path(work_dir: Path, index: int) -> Path:

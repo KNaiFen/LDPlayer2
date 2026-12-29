@@ -441,3 +441,330 @@ test("findAssetReferences and scaleTemplateLocatorsForResolution work across all
   assert.equal(scaled.steps[1].locator.offset_x, 15);
   assert.equal(scaled.steps[1].locator.offset_y, -15);
 });
+
+test("resolveAssetDefaultRegion prioritizes asset default_region and falls back across template buckets", () => {
+  const recorder = loadTsModule("features/ops/loginRecorderLogic.ts");
+
+  const assets = [
+    { asset_id: "img_with_default", label: "公告关闭", size_bytes: 200, default_region: [900, 40, 1220, 180] },
+    { asset_id: "img_legacy_step", label: "开始游戏", size_bytes: 300 },
+    { asset_id: "img_legacy_relogin", label: "重登按钮", size_bytes: 250 },
+    { asset_id: "img_legacy_pre", label: "前置弹窗", size_bytes: 180 },
+    { asset_id: "img_legacy_guard", label: "验证码图", size_bytes: 190 },
+    { asset_id: "img_no_region", label: "无区图", size_bytes: 120 },
+  ];
+
+  const tpl = {
+    steps: [
+      { id: "s1", locator: { type: "image", asset_id: "img_with_default", region: [10, 10, 50, 50] } },
+      { id: "s2", locator: { type: "image", asset_id: "img_legacy_step", region: [200, 300, 500, 420] } },
+    ],
+    relogin_detection: {
+      enabled: true,
+      detect_timeout_seconds: 30,
+      poll_interval_seconds: 1.5,
+      on_detect_timeout: "fallback_start",
+      logged_in_locators: [{ type: "image", asset_id: "img_legacy_relogin", region: [100, 20, 320, 120] }],
+      logged_out_locators: [{ type: "image", asset_id: "img_legacy_guard", region: [0, 0, 100, 0] }], // invalid height -> skipped
+      pre_detect_taps: [{ type: "image", asset_id: "img_legacy_pre", region: [800, 80, 1180, 240] }],
+    },
+    manual_guards: [
+      { id: "g1", locator: { type: "image", asset_id: "img_legacy_guard", region: [300, 150, 980, 560] } },
+    ],
+  };
+
+  // Explicit asset.default_region wins over step region and returns a fresh cloned array.
+  const direct = recorder.resolveAssetDefaultRegion("img_with_default", assets, tpl);
+  assert.deepStrictEqual(direct, [900, 40, 1220, 180]);
+  direct[0] = 0;
+  assert.deepStrictEqual(assets[0].default_region, [900, 40, 1220, 180]);
+
+  // Fallback scanning order across template buckets.
+  assert.deepStrictEqual(recorder.resolveAssetDefaultRegion("img_legacy_step", assets, tpl), [200, 300, 500, 420]);
+  assert.deepStrictEqual(recorder.resolveAssetDefaultRegion("img_legacy_relogin", assets, tpl), [100, 20, 320, 120]);
+  assert.deepStrictEqual(recorder.resolveAssetDefaultRegion("img_legacy_pre", assets, tpl), [800, 80, 1180, 240]);
+  assert.deepStrictEqual(recorder.resolveAssetDefaultRegion("img_legacy_guard", assets, tpl), [300, 150, 980, 560]);
+  assert.equal(recorder.resolveAssetDefaultRegion("img_no_region", assets, tpl), undefined);
+  assert.equal(recorder.resolveAssetDefaultRegion("", assets, tpl), undefined);
+});
+
+test("updateImageLocatorAsset inherits new region, clears stale region/offsets, and handles empty asset", () => {
+  const recorder = loadTsModule("features/ops/loginRecorderLogic.ts");
+  const prev = {
+    type: "image",
+    asset_id: "img_a",
+    threshold: 0.9,
+    region: [10, 20, 120, 80],
+    offset_x: 12,
+    offset_y: -6,
+  };
+
+  // Switching to B with inherited default region replaces region and strips old offsets, preserving threshold.
+  const nextRegion = [400, 500, 780, 620];
+  const switchedWithRegion = recorder.updateImageLocatorAsset(prev, "img_b", nextRegion);
+  assert.deepStrictEqual(switchedWithRegion, {
+    type: "image",
+    asset_id: "img_b",
+    threshold: 0.9,
+    region: [400, 500, 780, 620],
+  });
+  nextRegion[0] = 999;
+  assert.equal(switchedWithRegion.region[0], 400);
+
+  // Switching to C with no default region strips A's region and offsets to prevent cross-asset leak.
+  const switchedNoRegion = recorder.updateImageLocatorAsset(prev, "img_c");
+  assert.deepStrictEqual(switchedNoRegion, {
+    type: "image",
+    asset_id: "img_c",
+    threshold: 0.9,
+  });
+
+  // Clearing asset_id also strips region even if an inherited region is accidentally passed.
+  const cleared = recorder.updateImageLocatorAsset(prev, "", [1, 2, 10, 20]);
+  assert.deepStrictEqual(cleared, {
+    type: "image",
+    asset_id: "",
+    threshold: 0.9,
+  });
+
+  // Same asset_id is a no-op returning the original reference.
+  assert.equal(recorder.updateImageLocatorAsset(prev, "img_a", [0, 0, 100, 100]), prev);
+});
+
+test("region mapping helpers preserve image fields and handle resolution scaling and reverse drags", () => {
+  const recorder = loadTsModule("features/ops/loginRecorderLogic.ts");
+
+  const original = {
+    type: "image",
+    asset_id: "img_btn",
+    threshold: 0.88,
+    region: [100, 200, 300, 280],
+    offset_x: 6,
+    offset_y: -4,
+  };
+  const updated = recorder.applyRegionToLocator(original, [600, 400, 960, 620]);
+  assert.deepStrictEqual(updated, {
+    type: "image",
+    asset_id: "img_btn",
+    threshold: 0.88,
+    region: [600, 400, 960, 620],
+    offset_x: 6,
+    offset_y: -4,
+  });
+  assert.deepStrictEqual(recorder.applyRegionToLocator(updated, null), {
+    type: "image",
+    asset_id: "img_btn",
+    threshold: 0.88,
+    offset_x: 6,
+    offset_y: -4,
+  });
+
+  // Reverse drag on 1920x1080 mapped down to 1280x720 base resolution.
+  assert.deepStrictEqual(
+    recorder.srcRectToBaseRegion([1440, 810, 960, 270], 1920, 1080, 1280, 720),
+    [640, 180, 960, 540],
+  );
+  assert.deepStrictEqual(
+    recorder.baseRegionToSrcRect([640, 180, 960, 540], 1280, 720, 1920, 1080),
+    [960, 270, 1440, 810],
+  );
+  assert.deepStrictEqual(
+    recorder.computeExpandedRegion([100, 200, 300, 260], 1280, 720, 1280, 720, 40),
+    [60, 160, 340, 300],
+  );
+  assert.equal(recorder.regionsEqual([10, 20, 30, 40], [10, 20, 30, 40]), true);
+  assert.equal(recorder.regionsEqual([10, 20, 30, 40], [10, 20, 31, 40]), false);
+  assert.equal(recorder.formatRegionReadout([60, 160, 340, 300]), "[60, 160, 340, 300] · 280×140");
+});
+
+test("dry-run pure helpers and asset PATCH / test-locator inline image API contracts", async (t) => {
+  const storage = createMemoryStorage({ "ldplayer2.console.auth": "ops-token" });
+  mockGlobal(t, "localStorage", storage);
+  mockGlobal(t, "window", { dispatchEvent: () => true, setTimeout });
+  const opsApi = loadTsModule("features/ops/api.ts");
+  const recorder = loadTsModule("features/ops/loginRecorderLogic.ts");
+
+  assert.equal(recorder.resolveKeyeventToLiveKey("back"), "back");
+  assert.equal(recorder.resolveKeyeventToLiveKey("escape"), "back");
+  assert.equal(recorder.resolveKeyeventToLiveKey("4"), "back");
+  assert.equal(recorder.resolveKeyeventToLiveKey("66"), "enter");
+  assert.equal(recorder.resolveKeyeventToLiveKey("67"), "del");
+  assert.equal(recorder.resolveKeyeventToLiveKey("61"), "tab");
+  assert.equal(recorder.resolveKeyeventToLiveKey("home"), "home");
+  assert.equal(recorder.resolveKeyeventToLiveKey("187"), "app_switch");
+  assert.equal(recorder.resolveKeyeventToLiveKey("24"), null);
+
+  assert.deepStrictEqual(recorder.computeNormalizedTapFromBase(640, 360, 1280, 720), { x: 0.5, y: 0.5 });
+  assert.deepStrictEqual(
+    recorder.computeNormalizedTapFromTestResult({
+      matched: true,
+      point: [960, 540],
+      base_point: [640, 360],
+      screen_width: 1920,
+      screen_height: 1080,
+    }, 1280, 720),
+    { x: 0.5, y: 0.5 },
+  );
+  assert.equal(
+    recorder.computeNormalizedTapFromTestResult({
+      matched: false,
+      point: [100, 100],
+      base_point: [100, 100],
+      screen_width: 1280,
+      screen_height: 720,
+    }, 1280, 720),
+    null,
+  );
+  assert.equal(recorder.clampStepTimeoutSeconds({ timeout_seconds: undefined }, 25), 25);
+  assert.equal(recorder.clampStepTimeoutSeconds({ timeout_seconds: 0.2 }, 25), 1);
+  assert.equal(recorder.clampStepTimeoutSeconds({ timeout_seconds: 999 }, 25), 180);
+
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    calls.push({ url, method: init.method, body: JSON.parse(init.body) });
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ asset_id: "img_1", label: "按钮", size_bytes: 100, default_region: [10, 20, 30, 40] }),
+    };
+  });
+
+  // testLoginTemplateLocator forwards image_png_base64 and crop.
+  await opsApi.testLoginTemplateLocator("core-a", 3, {
+    locator: { type: "image", asset_id: "preview_crop", threshold: 0.82 },
+    image_png_base64: "iVBORw0KGgo=",
+    crop: [10, 20, 50, 60],
+    base_width: 1280,
+    base_height: 720,
+  });
+  assert.deepStrictEqual(calls[0].body, {
+    locator: { type: "image", asset_id: "preview_crop", threshold: 0.82 },
+    base_width: 1280,
+    base_height: 720,
+    image_png_base64: "iVBORw0KGgo=",
+    crop: [10, 20, 50, 60],
+  });
+
+  // uploadLoginTemplateAsset forwards default_region.
+  await opsApi.uploadLoginTemplateAsset("tpl_1", {
+    png_base64: "iVBORw0KGgo=",
+    label: "按钮",
+    crop: [10, 20, 50, 60],
+    default_region: [0, 0, 120, 140],
+  });
+  assert.equal(calls[1].url, "/ops/login-templates/tpl_1/assets");
+  assert.equal(calls[1].method, "POST");
+  assert.deepStrictEqual(calls[1].body.default_region, [0, 0, 120, 140]);
+
+  // updateLoginTemplateAsset uses PATCH and supports explicit null to clear.
+  await opsApi.updateLoginTemplateAsset("tpl_1", "img_1", { default_region: [10, 20, 30, 40] });
+  assert.equal(calls[2].url, "/ops/login-templates/tpl_1/assets/img_1");
+  assert.equal(calls[2].method, "PATCH");
+  assert.deepStrictEqual(calls[2].body, { default_region: [10, 20, 30, 40] });
+
+  await opsApi.updateLoginTemplateAsset("tpl_1", "img_1", { default_region: null });
+  assert.deepStrictEqual(calls[3].body, { default_region: null });
+});
+
+test("204 No Content delete requests succeed cleanly and findAssetReferences scans remote_challenges", async (t) => {
+  mockGlobal(t, "localStorage", createMemoryStorage({ ldplayer2_console_token: "tok" }));
+  const recorder = loadTsModule("features/ops/loginRecorderLogic.ts");
+  const opsApi = loadTsModule("features/ops/api.ts");
+
+  const deletedUrls = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    deletedUrls.push({ url, method: init.method });
+    return {
+      ok: true,
+      status: 204,
+      text: async () => "",
+      json: async () => {
+        throw new SyntaxError("Unexpected end of JSON input");
+      },
+    };
+  });
+
+  await assert.doesNotReject(() => opsApi.deleteLoginTemplate("tpl_del"));
+  await assert.doesNotReject(() => opsApi.deleteLoginTemplateAsset("tpl_del", "img_del"));
+  await assert.doesNotReject(() => opsApi.revokeLoginCredentialSession("sess_del"));
+  assert.deepStrictEqual(deletedUrls, [
+    { url: "/ops/login-templates/tpl_del", method: "DELETE" },
+    { url: "/ops/login-templates/tpl_del/assets/img_del", method: "DELETE" },
+    { url: "/ops/login/sessions/sess_del", method: "DELETE" },
+  ]);
+
+  const refs = recorder.findAssetReferences(
+    {
+      steps: [],
+      manual_guards: [],
+      relogin_detection: { enabled: false, logged_in_locators: [], logged_out_locators: [], pre_detect_taps: [] },
+      remote_challenges: [
+        {
+          id: "sms_1",
+          name: "短信验证码",
+          enabled: true,
+          challenge_type: "sms_code",
+          prompt: "请输入验证码",
+          locator: { type: "image", asset_id: "img_sms_trigger" },
+          input_locator: { type: "image", asset_id: "img_sms_input" },
+          submit_locator: { type: "image", asset_id: "img_sms_submit" },
+        },
+      ],
+    },
+    "img_sms_input",
+  );
+  assert.deepStrictEqual(refs, ["远程验证码 #1「短信验证码」（输入框）"]);
+
+  const challengeRegion = recorder.resolveAssetDefaultRegion(
+    "img_sms_trigger",
+    [{ asset_id: "img_sms_trigger", label: "短信触发图", size_bytes: 120 }],
+    {
+      steps: [],
+      manual_guards: [],
+      relogin_detection: { enabled: false, logged_in_locators: [], logged_out_locators: [], pre_detect_taps: [] },
+      remote_challenges: [
+        {
+          id: "sms_1",
+          name: "短信验证码",
+          enabled: true,
+          challenge_type: "sms_code",
+          prompt: "请输入验证码",
+          locator: { type: "image", asset_id: "img_sms_trigger", region: [200, 150, 600, 320] },
+          input_locator: { type: "image", asset_id: "img_sms_input" },
+        },
+      ],
+    },
+  );
+  assert.deepStrictEqual(challengeRegion, [200, 150, 600, 320]);
+});
+
+test("reorderSteps and computeReorderedIndex reorder immutably and guard bounds", () => {
+  const { reorderSteps, computeReorderedIndex } = loadTsModule("features/ops/loginRecorderLogic.ts");
+  const original = ["a", "b", "c", "d"];
+  const snapshot = [...original];
+
+  assert.deepStrictEqual(reorderSteps(original, 0, 2), ["b", "c", "a", "d"]);
+  assert.deepStrictEqual(reorderSteps(original, 3, 1), ["a", "d", "b", "c"]);
+  assert.deepStrictEqual(reorderSteps(original, 1, 1), ["a", "b", "c", "d"]);
+  assert.notStrictEqual(reorderSteps(original, 1, 1), original);
+  assert.deepStrictEqual(reorderSteps(original, -1, 2), ["a", "b", "c", "d"]);
+  assert.deepStrictEqual(reorderSteps(original, 0, 4), ["a", "b", "c", "d"]);
+  assert.deepStrictEqual(reorderSteps([], 0, 0), []);
+  assert.deepStrictEqual(original, snapshot, "original array must not be mutated");
+
+  assert.equal(computeReorderedIndex(0, 1, "before"), 0);
+  assert.equal(computeReorderedIndex(0, 1, "after"), 1);
+  assert.equal(computeReorderedIndex(0, 2, "after"), 2);
+  assert.equal(computeReorderedIndex(2, 0, "before"), 0);
+  assert.equal(computeReorderedIndex(2, 1, "after"), 2);
+  assert.equal(computeReorderedIndex(2, 1, "before"), 1);
+});
+
+test("createNewRecorderDraft initializes configurable relogin pre-tap defaults", () => {
+  const { createNewRecorderDraft } = loadTsModule("features/ops/loginRecorderLogic.ts");
+  const draft = createNewRecorderDraft(0);
+  assert.equal(draft.relogin_detection.detect_timeout_seconds, 30);
+  assert.equal(draft.relogin_detection.poll_interval_seconds, 1.5);
+  assert.equal(draft.relogin_detection.pre_tap_cooldown_seconds, 2.5);
+  assert.equal(draft.relogin_detection.pre_tap_max_triggers, 6);
+});

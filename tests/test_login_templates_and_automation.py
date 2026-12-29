@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import deque
+from concurrent.futures import Future
 import json
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import cv2
 import numpy as np
@@ -30,6 +32,7 @@ from ldplayer2_core.login_templates import (
     LoginTemplateError,
     LoginTemplateStore,
     build_official_starter_template,
+    normalize_login_template,
 )
 from ldplayer2_core.operation_records import GateBudget
 from ldplayer2_core.ops_executor import OpsExecutor
@@ -48,6 +51,46 @@ def _make_png_bytes(width: int, height: int, color: tuple[int, int, int] = (20, 
 
 
 class LoginTemplateStoreTests(unittest.TestCase):
+    def test_relogin_detection_numeric_ranges_and_legacy_defaults(self) -> None:
+        raw = build_official_starter_template("configurable_detection")
+        detection = raw["relogin_detection"]
+        detection.update(
+            detect_timeout_seconds=5,
+            pre_tap_cooldown_seconds=0.5,
+            pre_tap_max_triggers=1,
+        )
+        normalized = normalize_login_template(raw)["relogin_detection"]
+        self.assertEqual(normalized["detect_timeout_seconds"], 5)
+        self.assertEqual(normalized["pre_tap_cooldown_seconds"], 0.5)
+        self.assertEqual(normalized["pre_tap_max_triggers"], 1)
+
+        detection.update(detect_timeout_seconds=300, pre_tap_cooldown_seconds=30, pre_tap_max_triggers=30)
+        normalized = normalize_login_template(raw)["relogin_detection"]
+        self.assertEqual(normalized["detect_timeout_seconds"], 300)
+        self.assertEqual(normalized["pre_tap_cooldown_seconds"], 30)
+        self.assertEqual(normalized["pre_tap_max_triggers"], 30)
+
+        for key, value in (
+            ("detect_timeout_seconds", 4.99),
+            ("detect_timeout_seconds", 300.01),
+            ("pre_tap_cooldown_seconds", 0.49),
+            ("pre_tap_cooldown_seconds", 30.01),
+            ("pre_tap_max_triggers", 0),
+            ("pre_tap_max_triggers", 31),
+        ):
+            with self.subTest(key=key, value=value):
+                invalid = build_official_starter_template("configurable_detection")
+                invalid["relogin_detection"][key] = value
+                with self.assertRaises(LoginTemplateError):
+                    normalize_login_template(invalid)
+
+        legacy = build_official_starter_template("configurable_detection")
+        legacy["relogin_detection"].pop("pre_tap_cooldown_seconds", None)
+        legacy["relogin_detection"].pop("pre_tap_max_triggers", None)
+        defaults = normalize_login_template(legacy)["relogin_detection"]
+        self.assertEqual(defaults["pre_tap_cooldown_seconds"], 2.5)
+        self.assertEqual(defaults["pre_tap_max_triggers"], 6)
+
     def test_crud_duplicate_export_import_and_assets(self) -> None:
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
@@ -58,9 +101,16 @@ class LoginTemplateStoreTests(unittest.TestCase):
             self.assertEqual(created["game_packages"], ["com.tanyu.cjhwy"])
 
             png = _make_png_bytes(48, 24, (10, 20, 30), marker=(6, 4, 42, 20))
-            asset = store.save_asset("cjhwy_official", png, asset_id="btn_login", label="登录按钮")
+            asset = store.save_asset(
+                "cjhwy_official", png, asset_id="btn_login", label="登录按钮", default_region=[1, 2, 40, 22],
+            )
             self.assertEqual(asset["width"], 48)
             self.assertEqual(asset["height"], 24)
+            self.assertEqual(asset["default_region"], [1, 2, 40, 22])
+            manifest = json.loads(store._asset_meta_path("cjhwy_official").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["btn_login"]["default_region"], [1, 2, 40, 22])
+            self.assertEqual(store.list_assets("cjhwy_official")[0]["default_region"], [1, 2, 40, 22])
+            self.assertEqual(store.get_template("cjhwy_official")["assets"][0]["default_region"], [1, 2, 40, 22])
 
             updated_steps = list(created["steps"])
             updated_steps.append({
@@ -81,15 +131,33 @@ class LoginTemplateStoreTests(unittest.TestCase):
             copied = store.duplicate_template("cjhwy_official", new_name="4399 渠道模板", new_id="cjhwy_4399")
             self.assertEqual(copied["id"], "cjhwy_4399")
             self.assertEqual(len(copied["assets"]), 1)
+            self.assertEqual(copied["assets"][0]["default_region"], [1, 2, 40, 22])
             self.assertIsNotNone(store.read_asset_bytes("cjhwy_4399", "btn_login"))
 
             exported = store.export_template_bundle("cjhwy_4399")
             self.assertEqual(exported["kind"], "ldp_login_template_bundle")
             self.assertEqual(len(exported["assets"]), 1)
+            self.assertEqual(exported["assets"][0]["default_region"], [1, 2, 40, 22])
 
             reimported = store.import_template_bundle(exported, overwrite=False)
             self.assertNotEqual(reimported["id"], "cjhwy_4399")
             self.assertEqual(len(reimported["assets"]), 1)
+            self.assertEqual(reimported["assets"][0]["default_region"], [1, 2, 40, 22])
+
+            legacy_bundle = dict(exported)
+            legacy_bundle["template"] = {**exported["template"], "id": "legacy_bundle"}
+            legacy_bundle["assets"] = [{k: v for k, v in exported["assets"][0].items() if k != "default_region"}]
+            legacy_import = store.import_template_bundle(legacy_bundle)
+            self.assertIsNone(legacy_import["assets"][0]["default_region"])
+
+            legacy_meta = json.loads(store._asset_meta_path("cjhwy_4399").read_text(encoding="utf-8"))
+            del legacy_meta["btn_login"]["default_region"]
+            store._asset_meta_path("cjhwy_4399").write_text(json.dumps(legacy_meta), encoding="utf-8")
+            self.assertIsNone(store.list_assets("cjhwy_4399")[0]["default_region"])
+            self.assertIsNone(store.get_template("cjhwy_4399")["assets"][0]["default_region"])
+            legacy_meta["btn_login"]["default_region"] = [1.5, 2, 40, 22]
+            store._asset_meta_path("cjhwy_4399").write_text(json.dumps(legacy_meta), encoding="utf-8")
+            self.assertIsNone(store.list_assets("cjhwy_4399")[0]["default_region"])
 
             with self.assertRaises(LoginTemplateError) as ctx:
                 store.delete_asset("cjhwy_official", "btn_login")
@@ -111,6 +179,81 @@ class LoginTemplateStoreTests(unittest.TestCase):
                 store.get_template("../escape")
             with self.assertRaises(LoginTemplateError):
                 store.save_asset("safe_tpl", b"not a png", asset_id="bad")
+
+    def test_asset_region_validation_and_metadata_patch(self) -> None:
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as tmp:
+            store = LoginTemplateStore(Path(tmp))
+            store.create_template(build_official_starter_template("region_tpl"))
+            png = _make_png_bytes(48, 24, marker=(6, 4, 42, 20))
+            for region in ([1, 2, 3], [1, True, 20, 22], [1, 2.0, 20, 22], [20, 2, 4, 22],
+                           [-1, 2, 20, 22], [1, 2, 20, 8193]):
+                with self.subTest(region=region), self.assertRaises(LoginTemplateError) as error:
+                    store.save_asset("region_tpl", png, default_region=region)
+                self.assertEqual((error.exception.code, error.exception.status_code), ("invalid_asset_region", 422))
+
+            store.save_asset("region_tpl", png, asset_id="sample", label="示例", default_region=[1, 2, 30, 20])
+            changed = store.update_asset_metadata("region_tpl", "sample", label="  更新名称  ")
+            self.assertEqual(changed["label"], "更新名称")
+            self.assertEqual(changed["default_region"], [1, 2, 30, 20])
+            changed = store.update_asset_metadata("region_tpl", "sample", default_region=(2, 3, 29, 19))
+            self.assertEqual(changed["default_region"], [2, 3, 29, 19])
+            changed = store.update_asset_metadata("region_tpl", "sample", default_region=None)
+            self.assertIsNone(changed["default_region"])
+            self.assertEqual(changed["label"], "更新名称")
+            for template_id, asset_id, expected_code in (
+                ("missing", "sample", "template_not_found"),
+                ("region_tpl", "missing", "asset_not_found"),
+            ):
+                with self.subTest(template_id=template_id, asset_id=asset_id), self.assertRaises(LoginTemplateError) as error:
+                    store.update_asset_metadata(template_id, asset_id, label="新名")
+                self.assertEqual((error.exception.code, error.exception.status_code), (expected_code, 404))
+
+    def test_remote_challenges_normalize_and_protect_image_assets(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LoginTemplateStore(Path(tmp) / "login_templates")
+            template = store.create_template({
+                "id": "remote_tpl", "name": "远程挑战", "steps": [
+                    {"id": "verify", "name": "完成登录校验", "action": "assert_success",
+                     "locator": {"type": "ui", "text": "成功"}},
+                ],
+            })
+            self.assertEqual(template["remote_challenges"], [])
+            store.save_asset(template["id"], _make_png_bytes(48, 24, marker=(6, 4, 42, 20)), asset_id="otp")
+            normalized = store.update_template(template["id"], {
+                **template,
+                "remote_challenges": [{
+                    "id": "sms", "name": "短信验证码", "enabled": True, "challenge_type": "sms_otp",
+                    "locator": {"type": "image", "asset_id": "otp"},
+                    "input_locator": {"type": "ui", "class_name": "EditText"},
+                    "submit_locator": {"type": "ui", "text": "确定"}, "prompt": "请输入短信验证码",
+                }],
+            })
+            challenge = normalized["remote_challenges"][0]
+            self.assertEqual((challenge["max_length"], challenge["timeout_seconds"], challenge["max_attempts"]),
+                             (6, 120, 3))
+            with self.assertRaises(LoginTemplateError) as ctx:
+                store.delete_asset(template["id"], "otp")
+            self.assertEqual(ctx.exception.code, "asset_in_use")
+            for patch_fields in (
+                {"locator": {"type": "none"}},
+                {"locator": {"type": "coords", "x": 1, "y": 2}},
+                {"input_locator": {"type": "none"}},
+                {"max_length": 33},
+                {"digits_only": "true"},
+            ):
+                rule = dict(challenge)
+                rule.update(patch_fields)
+                with self.subTest(patch_fields=patch_fields), self.assertRaises(LoginTemplateError):
+                    store.update_template(template["id"], {**normalized, "remote_challenges": [rule]})
+            invalid_rule = {**challenge, "max_attemps": 2}
+            with self.assertRaises(LoginTemplateError) as unknown:
+                store.update_template(template["id"], {**normalized, "remote_challenges": [invalid_rule]})
+            self.assertEqual(unknown.exception.code, "invalid_remote_challenge")
+            self.assertEqual(unknown.exception.status_code, 422)
 
     def test_legacy_detection_steps_can_be_read_but_not_saved_or_dispatched(self) -> None:
         from tempfile import TemporaryDirectory
@@ -166,6 +309,123 @@ class LoginCredentialVaultTests(unittest.TestCase):
 
 
 class LoginVisionAndRunnerTests(unittest.IsolatedAsyncioTestCase):
+    def _pre_detection_template(self, *, enabled: bool = True) -> dict:
+        return normalize_login_template({
+            "id": "pre_detection",
+            "name": "登录态前置检测",
+            "launch_game": True,
+            "settle_seconds": 0,
+            "steps": [{
+                "id": "assert_success", "name": "验证登录成功", "action": "assert_success",
+                "locator": {"type": "ui", "text": "已登录"},
+            }],
+            "relogin_detection": {
+                "enabled": enabled,
+                "detect_timeout_seconds": 12,
+                "poll_interval_seconds": 1.5,
+                "logged_in_locators": [{"type": "ui", "text": "已登录"}],
+                "logged_out_locators": [{"type": "ui", "text": "账号"}],
+            },
+        })
+
+    def _pre_detection_runner(self, *, enabled: bool = True, on_waiting_manual=None):
+        progress: list[tuple[str, dict]] = []
+        runner = LoginAutomationRunner(
+            "adb", 1, self._pre_detection_template(enabled=enabled), {},
+            {"username": "user", "password": "pass"},
+            run=AsyncMock(return_value="1280x720"),
+            on_progress=lambda phase, detail: progress.append((phase, detail)),
+            on_waiting_manual=on_waiting_manual,
+        )
+        runner._read_screen_size = AsyncMock()
+        runner._launch_target_game = AsyncMock(return_value="com.example.game")
+        runner._wait_for_locator = AsyncMock(return_value=({"point": [10, 20]}, None))
+        return runner, progress
+
+    async def test_run_flow_pre_detection_allows_steps_only_on_logged_out(self) -> None:
+        runner, progress = self._pre_detection_runner()
+        runner.detect_login_state = AsyncMock(return_value={"state": "logged_out"})
+        result = await runner.run_flow(unattended=True)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["success_verified"])
+        runner.detect_login_state.assert_awaited_once()
+        runner._wait_for_locator.assert_awaited_once()
+        self.assertEqual(runner.detect_login_state.await_args.args[0]["pre_tap_max_triggers"], 6)
+        self.assertEqual(
+            [phase for phase, _ in progress],
+            ["launching_game", "detecting_login_state", "step:1/1"],
+        )
+
+    async def test_run_flow_pre_detection_rejects_already_logged_in_for_both_modes(self) -> None:
+        for unattended in (True, False):
+            with self.subTest(unattended=unattended):
+                on_waiting = AsyncMock(return_value="resume")
+                runner, _ = self._pre_detection_runner(on_waiting_manual=on_waiting)
+                runner.detect_login_state = AsyncMock(return_value={"state": "logged_in"})
+                result = await runner.run_flow(unattended=unattended)
+                self.assertEqual(result["outcome"], "failed")
+                self.assertEqual(result["error_code"], "already_logged_in")
+                self.assertEqual(result["error"], "节点当前已有已登录的账号，请先退出旧账号后再执行登号")
+                runner._wait_for_locator.assert_not_awaited()
+                on_waiting.assert_not_awaited()
+
+    async def test_run_flow_pre_detection_auto_failures_keep_specific_errors(self) -> None:
+        for state, code, error in (
+            ("timeout", "login_state_detect_timeout", "在 12 秒内未检测到登录界面特征"),
+            ("ambiguous", "login_state_ambiguous", "同时匹配到已登录和掉登录特征，无法判定登录界面"),
+        ):
+            with self.subTest(state=state):
+                runner, _ = self._pre_detection_runner()
+                runner.detect_login_state = AsyncMock(return_value={"state": state})
+                result = await runner.run_flow(unattended=True)
+                self.assertEqual(result["outcome"], "manual_required")
+                self.assertEqual(result["error_code"], code)
+                self.assertEqual(result["error"], error)
+                runner._wait_for_locator.assert_not_awaited()
+
+    async def test_run_flow_pre_detection_manual_resume_mark_success_and_cancel(self) -> None:
+        for state in ("timeout", "ambiguous"):
+            with self.subTest(state=state, decision="resume"):
+                on_waiting = AsyncMock(return_value="resume")
+                runner, progress = self._pre_detection_runner(on_waiting_manual=on_waiting)
+                runner.detect_login_state = AsyncMock(side_effect=[{"state": state}, {"state": "logged_out"}])
+                result = await runner.run_flow()
+                self.assertTrue(result["ok"])
+                self.assertTrue(result["success_verified"])
+                self.assertEqual(runner.detect_login_state.await_count, 2)
+                manual_info = on_waiting.await_args.args[0]
+                self.assertEqual(manual_info["step_index"], -1)
+                self.assertEqual(manual_info["step_name"], "检测登录界面")
+                self.assertEqual(manual_info["reason"], f"detect_{state}")
+                self.assertEqual([phase for phase, _ in progress].count("detecting_login_state"), 2)
+
+        for decision in ("mark_succeeded", "cancel"):
+            with self.subTest(decision=decision):
+                on_waiting = AsyncMock(return_value=decision)
+                runner, _ = self._pre_detection_runner(on_waiting_manual=on_waiting)
+                runner.detect_login_state = AsyncMock(return_value={"state": "timeout"})
+                result = await runner.run_flow()
+                runner._wait_for_locator.assert_not_awaited()
+                if decision == "mark_succeeded":
+                    self.assertTrue(result["ok"])
+                    self.assertTrue(result["marked_manual_success"])
+                else:
+                    self.assertTrue(result["cancelled"])
+                    self.assertFalse(result["ok"])
+
+    async def test_run_flow_skips_pre_detection_when_launch_is_skipped_or_disabled(self) -> None:
+        skipped, _ = self._pre_detection_runner()
+        skipped.detect_login_state = AsyncMock(side_effect=AssertionError("detection should be skipped"))
+        result = await skipped.run_flow(skip_launch_game=True)
+        self.assertTrue(result["ok"])
+        skipped.detect_login_state.assert_not_awaited()
+
+        disabled, _ = self._pre_detection_runner(enabled=False)
+        disabled.detect_login_state = AsyncMock(side_effect=AssertionError("detection should be skipped"))
+        result = await disabled.run_flow()
+        self.assertTrue(result["ok"])
+        disabled.detect_login_state.assert_not_awaited()
+
     async def test_runner_prefers_direct_bgr_capture(self) -> None:
         image = np.full((24, 32, 3), 127, dtype=np.uint8)
         capture_png = AsyncMock(side_effect=AssertionError("PNG capture should not run"))
@@ -231,6 +491,146 @@ class LoginVisionAndRunnerTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(LoginAutomationError, "必须配置控件"):
                     await runner.run_flow()
                 run.assert_not_awaited()
+
+    async def test_remote_challenge_absent_does_not_call_remote_callback(self) -> None:
+        async def fake_run(cmd, **kwargs):
+            _ = kwargs
+            return "Physical size: 1280x720" if "wm size" in " ".join(cmd) else ""
+
+        async def dump_ui():
+            return "<hierarchy><node text='成功' bounds='[10,10][100,50]' clickable='true'/></hierarchy>"
+
+        callback = AsyncMock(return_value="123456")
+        runner = LoginAutomationRunner(
+            "adb", 1,
+            normalize_login_template({"id": "x", "name": "x", "steps": [{"id": "ok", "name": "成功", "action": "assert_success",
+                "locator": {"type": "ui", "text": "成功"}}],
+             "remote_challenges": [{"id": "sms", "name": "验证码", "enabled": True,
+                "locator": {"type": "ui", "text": "验证码"},
+                "input_locator": {"type": "ui", "class_name": "EditText"}, "prompt": "请输入验证码"}],
+             "settle_seconds": 0}), {}, {}, run=fake_run, dump_ui=dump_ui, on_remote_challenge=callback,
+        )
+        result = await runner.run_flow(allow_remote_challenge=True)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["success_verified"])
+        callback.assert_not_awaited()
+
+    async def test_remote_challenge_input_then_assert_success(self) -> None:
+        recorded: list[str] = []
+
+        async def fake_run(cmd, **kwargs):
+            _ = kwargs
+            command = " ".join(cmd)
+            recorded.append(command)
+            return "Physical size: 1280x720" if "wm size" in command else ""
+
+        frames = iter((
+            "<hierarchy><node text='验证码' bounds='[10,10][120,50]' clickable='true'/></hierarchy>",
+            "<hierarchy><node class='android.widget.EditText' bounds='[100,100][400,150]' clickable='true'/></hierarchy>",
+            "<hierarchy><node text='成功' bounds='[10,10][120,50]' clickable='true'/></hierarchy>",
+        ))
+
+        async def dump_ui():
+            return next(frames)
+
+        async def challenge(info):
+            self.assertEqual(info["rule_id"], "sms")
+            return "123456"
+
+        runner = LoginAutomationRunner(
+            "adb", 1,
+            normalize_login_template({"id": "x", "name": "x", "steps": [{"id": "ok", "name": "成功", "action": "assert_success",
+                "locator": {"type": "ui", "text": "成功"}}],
+             "remote_challenges": [{"id": "sms", "name": "验证码", "enabled": True,
+                "locator": {"type": "ui", "text": "验证码"},
+                "input_locator": {"type": "ui", "class_name": "EditText"}, "prompt": "请输入验证码",
+                "after_delay_seconds": 0}], "settle_seconds": 0}), {}, {}, run=fake_run,
+            dump_ui=dump_ui, on_remote_challenge=challenge,
+        )
+        result = await runner.run_flow(allow_remote_challenge=True)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["success_verified"])
+        self.assertTrue(any("input text '123456'" in command for command in recorded))
+
+    async def test_remote_challenge_refreshes_step_deadline_after_slow_input(self) -> None:
+        async def fake_run(cmd, **kwargs):
+            _ = kwargs
+            return "Physical size: 1280x720" if "wm size" in " ".join(cmd) else ""
+
+        frames = iter((
+            "<hierarchy><node text='验证码' bounds='[10,10][120,50]' clickable='true'/></hierarchy>",
+            "<hierarchy><node class='android.widget.EditText' bounds='[100,100][400,150]'/></hierarchy>",
+            "<hierarchy><node text='等待' bounds='[10,10][120,50]'/></hierarchy>",
+            "<hierarchy><node text='成功' bounds='[10,10][120,50]' clickable='true'/></hierarchy>",
+        ))
+
+        async def dump_ui():
+            return next(frames)
+
+        async def challenge(_info):
+            await asyncio.sleep(0.35)
+            return "123456"
+
+        runner = LoginAutomationRunner(
+            "adb", 1,
+            normalize_login_template({"id": "x", "name": "x", "steps": [{
+                "id": "ok", "name": "成功", "action": "assert_success",
+                "locator": {"type": "ui", "text": "成功"},
+            }], "remote_challenges": [{
+                "id": "sms", "name": "验证码", "locator": {"type": "ui", "text": "验证码"},
+                "input_locator": {"type": "ui", "class_name": "EditText"},
+                "prompt": "请输入验证码", "after_delay_seconds": 0,
+            }], "settle_seconds": 0}),
+            {}, {"username": "user", "password": "password"}, run=fake_run,
+            dump_ui=dump_ui, on_remote_challenge=challenge,
+        )
+        runner.step_timeout = 0.2
+        result = await runner.run_flow(unattended=True, allow_remote_challenge=True)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["success_verified"])
+
+    async def test_remote_challenge_timeout_and_max_attempts_are_terminal(self) -> None:
+        async def fake_run(cmd, **kwargs):
+            _ = kwargs
+            return "Physical size: 1280x720" if "wm size" in " ".join(cmd) else ""
+
+        async def timeout_callback(_info):
+            raise LoginAutomationError("challenge_timeout", "超时")
+
+        base = normalize_login_template({"id": "x", "name": "x", "steps": [{"id": "ok", "name": "成功", "action": "assert_success",
+                "locator": {"type": "ui", "text": "成功"}}],
+                "remote_challenges": [{"id": "sms", "name": "验证码", "enabled": True, "max_attempts": 1,
+                    "locator": {"type": "ui", "text": "验证码"},
+                    "input_locator": {"type": "ui", "class_name": "EditText"}, "prompt": "请输入验证码",
+                    "after_delay_seconds": 0}], "settle_seconds": 0})
+        captcha = "<hierarchy><node text='验证码' bounds='[10,10][120,50]' clickable='true'/></hierarchy>"
+        runner = LoginAutomationRunner("adb", 1, base, {}, {}, run=fake_run,
+                                       dump_ui=lambda: asyncio.sleep(0, result=captcha),
+                                       on_remote_challenge=timeout_callback)
+        timed_out = await runner.run_flow(allow_remote_challenge=True)
+        self.assertEqual(timed_out["outcome"], "challenge_timeout")
+
+        async def cancel_callback(_info):
+            raise LoginAutomationError("cancelled", "已取消")
+
+        runner = LoginAutomationRunner("adb", 1, base, {}, {}, run=fake_run,
+                                       dump_ui=lambda: asyncio.sleep(0, result=captcha),
+                                       on_remote_challenge=cancel_callback)
+        cancelled = await runner.run_flow(allow_remote_challenge=True)
+        self.assertTrue(cancelled["cancelled"])
+
+        frames = iter((captcha,
+                       "<hierarchy><node class='android.widget.EditText' bounds='[100,100][400,150]'/></hierarchy>",
+                       captcha))
+
+        async def challenge(_info):
+            return "123456"
+
+        runner = LoginAutomationRunner("adb", 1, base, {}, {}, run=fake_run,
+                                       dump_ui=lambda: asyncio.sleep(0, result=next(frames)),
+                                       on_remote_challenge=challenge)
+        exhausted = await runner.run_flow(allow_remote_challenge=True)
+        self.assertEqual(exhausted["outcome"], "challenge_max_attempts")
 
     async def test_core_locator_command_uses_query_queue_and_requires_an_online_node(self) -> None:
         import json
@@ -569,6 +969,8 @@ class AccountLoginOpsIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     return {"accepted": True, "state": "running"}
                 if command == "ops_manual_decision":
                     return {"accepted": True, "action": payload["action"]}
+                if command == "ops_challenge_input":
+                    return {"accepted": True}
                 return {"ok": True}
 
             registry = SimpleNamespace(
@@ -614,6 +1016,18 @@ class AccountLoginOpsIntegrationTests(unittest.IsolatedAsyncioTestCase):
             sess = service.login_credentials.create_session([
                 {"core_id": "Core_1", "node_id": 10, "username": "my_acc", "password": "UltraSecretPassword!"},
             ])
+            incomplete_tpl = service.login_templates.create_template({
+                "id": "no_assert", "name": "缺少自动断言", "steps": [{
+                    "id": "tap", "name": "点击", "action": "tap", "locator": {"type": "ui", "text": "登录"},
+                }],
+            })
+            auto_preview = await service.preview(OpsRequest(
+                kind="account_login", targets=[{"core_id": "Core_1", "node_id": 10}],
+                params={"template_id": incomplete_tpl["id"], "credential_session_id": sess["session_id"],
+                        "verification_mode": "auto"},
+            ))
+            self.assertFalse(auto_preview["ok"])
+            self.assertIn("template_auto_verification_invalid", [item["code"] for item in auto_preview["conflicts"]])
             created = await service.submit(OpsRequest(
                 kind="account_login",
                 targets=[{"core_id": "Core_1", "node_id": 10}],
@@ -633,12 +1047,28 @@ class AccountLoginOpsIntegrationTests(unittest.IsolatedAsyncioTestCase):
             begin_payload = next(p for cmd, p in sent_rpcs if cmd == "ops_begin")
             self.assertEqual(begin_payload["params"]["_transient_credentials"][item["id"]]["password"], "UltraSecretPassword!")
 
+            challenge_id = "b" * 32
+            await service.receive_event(conn, {
+                "job_id": job["id"], "item_id": item["id"], "attempt": 1, "seq": 1,
+                "state": "running", "phase": "waiting_challenge", "wait_reason": "remote_challenge_required",
+                "result": {"challenge_id": challenge_id, "max_length": 6, "digits_only": True,
+                           "attempts_used": 0, "max_attempts": 3},
+            })
+            challenge_result = await service.send_challenge_input(job["id"], item["id"], challenge_id, "123456")
+            self.assertTrue(challenge_result["ok"])
+            challenge_rpc = next(p for cmd, p in sent_rpcs if cmd == "ops_challenge_input")
+            self.assertEqual(challenge_rpc["attempt"], 1)
+            self.assertEqual(challenge_rpc["code"], "123456")
+            saved_job = service.get(job["id"])
+            self.assertNotIn("123456", repr(saved_job["params"]))
+            self.assertNotIn("123456", (root / "ops.sqlite3").read_bytes().decode("latin-1", errors="ignore"))
+
             # Core emits waiting_manual -> live preview exemption becomes True & warning event recorded
             ok = await service.receive_event(conn, {
                 "job_id": job["id"],
                 "item_id": item["id"],
                 "attempt": 1,
-                "seq": 1,
+                "seq": 2,
                 "state": "running",
                 "phase": "waiting_manual",
                 "wait_reason": "manual_intervention_required",
@@ -660,7 +1090,7 @@ class AccountLoginOpsIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 "job_id": job["id"],
                 "item_id": item["id"],
                 "attempt": 1,
-                "seq": 2,
+                "seq": 3,
                 "state": "succeeded",
                 "phase": "succeeded",
                 "wait_reason": None,
@@ -792,7 +1222,247 @@ class AccountLoginOpsIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("i1", executor._transient_credentials)
 
 
+class ActiveOpsStateTests(unittest.TestCase):
+    @staticmethod
+    def service_with_pending(items: list[dict]) -> OpsService:
+        service = OpsService.__new__(OpsService)
+        service.store = SimpleNamespace(pending=lambda: items)
+        return service
+
+    def test_has_active_account_login_matches_running_states_and_phases(self) -> None:
+        for phase in ("launching_game", "running_step", "waiting_manual"):
+            item = {
+                "core_id": "Core_1", "kind": "account_login", "target_key": "Core_1:10",
+                "state": "running", "phase": phase,
+            }
+            service = self.service_with_pending([item])
+            with self.subTest(phase=phase):
+                self.assertTrue(service.has_active_account_login("Core_1", 10))
+
+        for state in ("queued", "succeeded", "failed"):
+            item = {
+                "core_id": "Core_1", "kind": "account_login", "target_key": "Core_1:10",
+                "state": state, "phase": state,
+            }
+            service = self.service_with_pending([item])
+            with self.subTest(state=state):
+                self.assertFalse(service.has_active_account_login("Core_1", 10))
+
+    def test_active_node_ops_map_prefers_running_and_only_flags_running_login_preview(self) -> None:
+        queued = {
+            "job_id": "job-queued", "id": "item-queued", "core_id": "Core_1", "kind": "account_login",
+            "target_key": "Core_1:10", "state": "queued", "phase": None, "wait_reason": None,
+        }
+        running = {
+            "job_id": "job-running", "id": "item-running", "core_id": "Core_1", "kind": "account_login",
+            "target_key": "Core_1:10", "state": "running", "phase": "running_step", "wait_reason": None,
+        }
+        queued_after = {
+            "job_id": "job-later", "id": "item-later", "core_id": "Core_1", "kind": "executor_config_push",
+            "target_key": "Core_1:10", "state": "queued", "phase": None, "wait_reason": "waiting",
+        }
+        manual = {
+            "job_id": "job-manual", "id": "item-manual", "core_id": "Core_1", "kind": "account_login",
+            "target_key": "Core_1:11", "state": "running", "phase": "waiting_manual",
+            "wait_reason": "manual_intervention_required",
+        }
+        config = {
+            "job_id": "job-config", "id": "item-config", "core_id": "Core_1", "kind": "executor_config_push",
+            "target_key": "Core_1:12", "state": "queued", "phase": None, "wait_reason": None,
+        }
+        queued_login = {
+            "job_id": "job-queued-login", "id": "item-queued-login", "core_id": "Core_1", "kind": "account_login",
+            "target_key": "Core_1:14", "state": "queued", "phase": None, "wait_reason": None,
+        }
+        running_config = {
+            "job_id": "job-running-config", "id": "item-running-config", "core_id": "Core_1",
+            "kind": "executor_config_push", "target_key": "Core_1:15", "state": "running",
+            "phase": "writing", "wait_reason": None,
+        }
+        whole_core = {**queued, "id": "item-core", "target_key": "Core_1"}
+        terminal = {**queued, "id": "item-done", "target_key": "Core_1:13", "state": "succeeded"}
+        service = self.service_with_pending([
+            queued, running, queued_after, manual, config, queued_login, running_config, whole_core, terminal,
+        ])
+
+        self.assertEqual(service.active_node_ops_map(), {
+            "Core_1:10": {
+                "job_id": "job-running", "item_id": "item-running", "kind": "account_login", "state": "running",
+                "phase": "running_step", "wait_reason": None, "live_preview_available": True,
+            },
+            "Core_1:11": {
+                "job_id": "job-manual", "item_id": "item-manual", "kind": "account_login", "state": "running",
+                "phase": "waiting_manual", "wait_reason": "manual_intervention_required",
+                "live_preview_available": True,
+            },
+            "Core_1:12": {
+                "job_id": "job-config", "item_id": "item-config", "kind": "executor_config_push", "state": "queued",
+                "phase": "queued", "wait_reason": None, "live_preview_available": False,
+            },
+            "Core_1:14": {
+                "job_id": "job-queued-login", "item_id": "item-queued-login", "kind": "account_login",
+                "state": "queued", "phase": "queued", "wait_reason": None, "live_preview_available": False,
+            },
+            "Core_1:15": {
+                "job_id": "job-running-config", "item_id": "item-running-config", "kind": "executor_config_push",
+                "state": "running", "phase": "writing", "wait_reason": None, "live_preview_available": False,
+            },
+        })
+
+
+class ActiveLoginLivePreviewTests(unittest.IsolatedAsyncioTestCase):
+    async def test_active_login_allows_read_only_preview_paths(self) -> None:
+        from backend import api
+
+        jobs = SimpleNamespace(
+            has_active_account_login=lambda _core_id, _node_id: True,
+            has_waiting_manual_login=lambda _core_id, _node_id: False,
+        )
+        future = Future()
+        future.set_result(b"jpeg")
+        connection = api.CoreConnection("Core_1", AsyncMock())
+        node = SimpleNamespace(status=False)
+        session = {"core_id": "Core_1", "node_id": 10, "node_key": "Core_1:10"}
+        with (
+            patch.object(api, "ops_runtime", SimpleNamespace(jobs=jobs)),
+            patch.object(api, "_register_preview_capture", return_value=("capture-id", future)),
+            patch.object(api, "_discard_preview_capture") as discard,
+            patch.object(api.remote_commands, "capture_live_preview", new=AsyncMock(return_value={})),
+            patch.object(api.task_center, "require_no_maintenance") as require_no_maintenance,
+            patch.object(api.task_center, "nodes", {"Core_1:10": node}),
+            patch.object(api.task_center, "is_maintenance_target", return_value=True),
+            patch.object(api, "_node_is_config_tombstone", return_value=False),
+        ):
+            self.assertTrue(api._allows_active_login_live_preview("Core_1", 10))
+            self.assertFalse(api._allows_manual_login_live_preview("Core_1", 10))
+            self.assertEqual(await api._capture_transient_preview(kind="live", core_id="Core_1", node_id=10), b"jpeg")
+            self.assertFalse(api._live_stop_condition_still_applies("node_stopped", session))
+            await api._send_live_control(connection, "live.start", {"node_id": 10})
+
+        with patch.object(api, "ops_runtime", SimpleNamespace(jobs=SimpleNamespace(
+            has_active_account_login=lambda _core_id, _node_id: True,
+            has_waiting_manual_login=lambda _core_id, _node_id: True,
+        ))):
+            self.assertTrue(api._allows_active_login_live_preview("Core_1", 10))
+            self.assertTrue(api._allows_manual_login_live_preview("Core_1", 10))
+
+        require_no_maintenance.assert_not_called()
+        discard.assert_called_once_with("capture-id", "preview capture ended before upload completed")
+        connection.websocket.send_json.assert_awaited_once_with({
+            "type": "live.start", "payload": {"node_id": 10},
+        })
+
+    async def test_live_input_is_blocked_until_manual_takeover(self) -> None:
+        from backend import api
+
+        class ViewerSocket:
+            def __init__(self) -> None:
+                self.messages = iter(({"type": "websocket.receive"}, {"type": "websocket.disconnect"}))
+
+            async def receive(self) -> dict:
+                return next(self.messages)
+
+        async def run_case(waiting_manual: bool) -> tuple[AsyncMock, AsyncMock]:
+            websocket = ViewerSocket()
+            core_ws = SimpleNamespace(send_json=AsyncMock())
+            session = {
+                "viewer_ws": websocket, "viewer_ws_gen": 1, "input_supported": True,
+                "input_text_supported": True, "core_ws": core_ws, "core_ws_send_lock": asyncio.Lock(),
+                "input_rate_timestamps": deque(), "node_key": "Core_1:10", "core_id": "Core_1",
+                "node_id": 10, "core_ws_ready": True,
+            }
+            ack = Mock()
+            with (
+                patch.object(api, "live_session", session),
+                patch.object(api, "active_auth_tokens", {"viewer-token"}),
+                patch.object(api, "_live_session_is_active", return_value=True),
+                patch.object(api, "_live_ws_json", return_value={"type": "input", "action": "tap"}),
+                patch.object(api, "_live_input_identity", return_value={"id": "input-1", "action": "tap"}),
+                patch.object(api, "_sanitize_live_input", return_value={"action": "tap", "x": 20, "y": 30}),
+                patch.object(api, "_allows_active_login_live_preview", return_value=True),
+                patch.object(api, "_allows_manual_login_live_preview", return_value=waiting_manual),
+                patch.object(api.task_center, "is_maintenance_target", return_value=True),
+                patch.object(api, "_live_core_ws_is_current", return_value=True),
+                patch.object(api, "_queue_live_input_ack", ack),
+            ):
+                self.assertFalse(await api._receive_live_viewer(websocket, session, "viewer-token"))
+            return core_ws.send_json, ack
+
+        auto_send, auto_ack = await run_case(False)
+        auto_send.assert_not_awaited()
+        auto_ack.assert_called_once()
+        self.assertEqual(auto_ack.call_args.args[2]["error"],
+                         "自动登号执行中，当前仅支持只读直播围观（进入人工接管后自动解锁操控）")
+
+        manual_send, manual_ack = await run_case(True)
+        manual_send.assert_awaited_once_with({"type": "live.input", "viewer_gen": 1,
+                                              "action": "tap", "x": 20, "y": 30})
+        manual_ack.assert_not_called()
+
+
 class LoginTemplateHttpApiTests(unittest.TestCase):
+    def test_node_routes_attach_active_ops_and_leave_idle_nodes_empty(self) -> None:
+        from backend import api
+        from tests.helpers import auth_headers
+        from tests.testdata.harness import seeded_backend_client
+
+        with seeded_backend_client(preset="smoke", multi_core=False, runtime_state="paused") as client:
+            rows = api.task_center.list_nodes()
+            self.assertGreaterEqual(len(rows), 2)
+            active_key = rows[0]["node_key"]
+            active_ops = {
+                "job_id": "login-job", "item_id": "login-item", "kind": "account_login", "state": "running",
+                "phase": "launching_game", "wait_reason": None, "live_preview_available": True,
+            }
+            jobs = SimpleNamespace(active_node_ops_map=Mock(return_value={active_key: active_ops}))
+            with (
+                patch.object(api, "ops_runtime", SimpleNamespace(jobs=jobs)),
+                patch.object(api, "_poll_daily", new=AsyncMock(return_value={})),
+                patch.object(api.task_center, "list_nodes", return_value=rows),
+                patch.object(api.task_center, "get_dashboard_status", return_value={"nodes": rows, "summary": {}}),
+            ):
+                api.read_snapshot_cache.invalidate()
+                headers = auth_headers(client)
+                node_response = client.get("/nodes", headers=headers)
+                dashboard_response = client.get("/dashboard/status", headers=headers)
+
+        self.assertEqual(node_response.status_code, 200, node_response.text)
+        self.assertEqual(dashboard_response.status_code, 200, dashboard_response.text)
+        for cards in (node_response.json()["nodes"], dashboard_response.json()["nodes"]):
+            by_key = {card["node_key"]: card for card in cards}
+            self.assertEqual(by_key[active_key]["active_ops"], active_ops)
+            idle_key = next(card["node_key"] for card in cards if card["node_key"] != active_key)
+            self.assertIsNone(by_key[idle_key]["active_ops"])
+
+    def test_live_preview_start_allows_running_login_during_maintenance(self) -> None:
+        from backend import api
+        from tests.helpers import auth_headers
+        from tests.testdata.harness import seeded_backend_client
+
+        with seeded_backend_client(preset="smoke", multi_core=False, runtime_state="paused") as client:
+            core = api.config.cores[0]
+            node = next(node for node in api.task_center.nodes.values() if node.core_id == core.id)
+            connection = api.CoreConnection(core.id, AsyncMock(), capabilities={"live_stream": "ws"})
+            jobs = SimpleNamespace(
+                has_active_account_login=Mock(return_value=True),
+                has_waiting_manual_login=Mock(return_value=False),
+            )
+            with (
+                patch.object(api, "ops_runtime", SimpleNamespace(jobs=jobs)),
+                patch.object(api.core_registry, "connections", {core.id: connection}),
+                patch.object(api, "_connected_non_test_core_ids", return_value={core.id}),
+                patch.object(api.task_center, "is_maintenance_target", return_value=True),
+                patch.object(api.task_center, "require_no_maintenance", side_effect=api.MaintenanceConflict("维护中")) as require,
+                patch.object(node, "status", False),
+            ):
+                headers = auth_headers(client)
+                started = client.post("/viewer/live", headers=headers, json={"core_id": core.id, "node_id": node.node_id})
+                self.assertEqual(started.status_code, 200, started.text)
+                stopped = client.delete(f"/viewer/live/{started.json()['session_id']}", headers=headers)
+
+        self.assertEqual(stopped.status_code, 200, stopped.text)
+        require.assert_not_called()
+
     def test_locator_route_auth_capability_assets_and_dispatch(self) -> None:
         from starlette.websockets import WebSocketDisconnect
 
@@ -904,12 +1574,21 @@ class LoginTemplateHttpApiTests(unittest.TestCase):
                         "png_base64": base64.b64encode(full_png).decode("ascii"),
                         "label": "登录按钮裁剪",
                         "crop": [100, 50, 180, 90],
+                        "default_region": [40, 20, 300, 160],
                     },
                 )
                 self.assertEqual(asset_resp.status_code, 201, asset_resp.text)
                 asset = asset_resp.json()
                 self.assertEqual(asset["width"], 320)
                 self.assertEqual(asset["height"], 160)
+                self.assertEqual(asset["default_region"], [40, 20, 300, 160])
+                template_assets = client.get(f"/ops/login-templates/{tid}", headers=headers).json()["assets"]
+                self.assertEqual(template_assets[0]["default_region"], [40, 20, 300, 160])
+
+                asset_patch_path = f"/ops/login-templates/{tid}/assets/{asset['asset_id']}"
+                region_patch = client.patch(asset_patch_path, headers=headers, json={"default_region": [50, 30, 280, 150]})
+                self.assertEqual(region_patch.status_code, 200, region_patch.text)
+                self.assertEqual(region_patch.json()["default_region"], [50, 30, 280, 150])
 
                 # Reject solid/flat crop patch with no visual contrast
                 flat_png = _make_png_bytes(320, 180, (10, 20, 30))
@@ -938,9 +1617,11 @@ class LoginTemplateHttpApiTests(unittest.TestCase):
                 )
                 self.assertEqual(dup_resp.status_code, 201, dup_resp.text)
                 self.assertEqual(len(dup_resp.json()["assets"]), 1)
+                self.assertEqual(dup_resp.json()["assets"][0]["default_region"], [50, 30, 280, 150])
 
                 exp_resp = client.get("/ops/login-templates/cjhwy_4399/export", headers=headers)
                 self.assertEqual(exp_resp.status_code, 200)
+                self.assertEqual(exp_resp.json()["assets"][0]["default_region"], [50, 30, 280, 150])
                 imp_resp = client.post(
                     "/ops/login-templates/import",
                     headers=headers,
@@ -948,6 +1629,26 @@ class LoginTemplateHttpApiTests(unittest.TestCase):
                 )
                 self.assertEqual(imp_resp.status_code, 201, imp_resp.text)
                 self.assertEqual(len(imp_resp.json()["assets"]), 1)
+                self.assertEqual(imp_resp.json()["assets"][0]["default_region"], [50, 30, 280, 150])
+
+                label_patch = client.patch(asset_patch_path, headers=headers, json={"label": "  新素材名  "})
+                self.assertEqual(label_patch.status_code, 200, label_patch.text)
+                self.assertEqual(label_patch.json()["label"], "新素材名")
+                self.assertEqual(label_patch.json()["default_region"], [50, 30, 280, 150])
+                clear_patch = client.patch(asset_patch_path, headers=headers, json={"default_region": None})
+                self.assertEqual(clear_patch.status_code, 200, clear_patch.text)
+                self.assertIsNone(clear_patch.json()["default_region"])
+                self.assertEqual(clear_patch.json()["label"], "新素材名")
+                for invalid_region in ([1, 2, 1, 5], [1, True, 3, 4], [1.5, 2, 3, 4], [1, 2, 9000, 4]):
+                    with self.subTest(invalid_region=invalid_region):
+                        invalid_patch = client.patch(
+                            asset_patch_path, headers=headers, json={"default_region": invalid_region},
+                        )
+                        self.assertEqual(invalid_patch.status_code, 422, invalid_patch.text)
+                missing_patch = client.patch(
+                    f"/ops/login-templates/{tid}/assets/missing_asset", headers=headers, json={"label": "找不到"},
+                )
+                self.assertEqual(missing_patch.status_code, 404, missing_patch.text)
 
                 asset_path = f"/ops/login-templates/{tid}/assets/{asset['asset_id']}"
                 locator = {"type": "image", "asset_id": asset["asset_id"]}

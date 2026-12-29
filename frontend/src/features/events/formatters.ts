@@ -1,6 +1,111 @@
-import type { DetectionEvent, NodeTimelineEvent, OperationalEvent } from "../../types";
+import type { CrashSummary, DetectionEvent, NodeTimelineEvent, OperationalEvent } from "../../types";
 import { formatDateTime } from "../../utils";
 import { maskIpsInText } from "../shared/privacy";
+
+export function sanitizeCrashModuleName(rawName: string): string {
+  const trimmed = rawName.trim();
+  if (!trimmed) return "";
+  const parts = trimmed.split(/[\\/]+/).filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : trimmed;
+}
+
+function normalizeCountRecord(
+  raw: unknown,
+  sanitizeKey: (key: string) => string = (key) => key.trim(),
+): Array<[string, number]> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
+  const merged = new Map<string, number>();
+  for (const [rawKey, rawValue] of Object.entries(raw as Record<string, unknown>)) {
+    const key = sanitizeKey(rawKey);
+    const count = typeof rawValue === "number"
+      ? rawValue
+      : typeof rawValue === "string" && rawValue.trim()
+        ? Number(rawValue)
+        : NaN;
+    if (!key || !Number.isFinite(count) || count <= 0) continue;
+    merged.set(key, (merged.get(key) ?? 0) + Math.round(count));
+  }
+  return Array.from(merged.entries()).sort((left, right) => (
+    right[1] - left[1] || left[0].localeCompare(right[0])
+  ));
+}
+
+export function extractCrashSummary(raw: unknown): CrashSummary | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  const moduleEntries = normalizeCountRecord(record.modules, sanitizeCrashModuleName);
+  const codeEntries = normalizeCountRecord(record.exception_codes);
+  const rawHit = typeof record.hit_count === "number"
+    ? record.hit_count
+    : typeof record.hit_count === "string" && record.hit_count.trim()
+      ? Number(record.hit_count)
+      : NaN;
+  const hitCount = Number.isFinite(rawHit) && rawHit >= 0
+    ? Math.round(rawHit)
+    : moduleEntries.reduce((sum, [, count]) => sum + count, 0);
+  if (moduleEntries.length === 0 && codeEntries.length === 0 && hitCount <= 0) {
+    return null;
+  }
+  return {
+    hit_count: hitCount,
+    modules: Object.fromEntries(moduleEntries),
+    exception_codes: Object.fromEntries(codeEntries),
+  };
+}
+
+export function formatCrashModulesSummary(
+  modules: Record<string, number> | null | undefined,
+  options: { maxItems?: number; separator?: string } = {},
+): string {
+  const entries = normalizeCountRecord(modules, sanitizeCrashModuleName);
+  if (entries.length === 0) return "";
+  const maxItems = Math.max(1, Math.floor(options.maxItems ?? 3));
+  const separator = options.separator ?? "、";
+  const head = entries.slice(0, maxItems).map(([name, count]) => `${name} ×${count}`).join(separator);
+  return entries.length > maxItems ? `${head} 等 ${entries.length} 项` : head;
+}
+
+export function formatCrashExceptionCodesSummary(
+  codes: Record<string, number> | null | undefined,
+  options: { maxItems?: number; separator?: string } = {},
+): string {
+  const entries = normalizeCountRecord(codes);
+  if (entries.length === 0) return "";
+  const maxItems = Math.max(1, Math.floor(options.maxItems ?? 2));
+  const separator = options.separator ?? ", ";
+  const head = entries.slice(0, maxItems).map(([code]) => code).join(separator);
+  return entries.length > maxItems ? `${head} 等 ${entries.length} 项` : head;
+}
+
+export function formatCrashSummaryText(
+  summary: CrashSummary | null | undefined,
+  options: {
+    maxModules?: number;
+    maxCodes?: number;
+    separator?: string;
+    includeExceptionCodes?: boolean;
+    emptyText?: string;
+  } = {},
+): string {
+  const normalized = extractCrashSummary(summary);
+  const emptyText = options.emptyText ?? "";
+  if (!normalized) return emptyText;
+  const modulesText = formatCrashModulesSummary(normalized.modules, {
+    maxItems: options.maxModules ?? 3,
+    separator: options.separator ?? ", ",
+  });
+  const codesText = options.includeExceptionCodes !== false
+    ? formatCrashExceptionCodesSummary(normalized.exception_codes, {
+      maxItems: options.maxCodes ?? 2,
+      separator: options.separator ?? ", ",
+    })
+    : "";
+  if (modulesText && codesText) return `${modulesText} · ${codesText}`;
+  if (modulesText) return modulesText;
+  if (codesText) return codesText;
+  if (normalized.hit_count > 0) return `命中 ${normalized.hit_count} 台原生崩溃`;
+  return emptyText;
+}
 
 const OPERATIONAL_EVENT_TEMPLATES: Record<string, string> = {
   core_connected: "核心 {core} 已连接",
@@ -89,6 +194,7 @@ const OPERATIONAL_EVENT_TEMPLATES: Record<string, string> = {
   host_memory_guard_paused: "核心 {core} 内存护栏已暂停新开",
   host_memory_guard_resumed: "核心 {core} 内存护栏已恢复放行",
   core_mass_drop_detected: "核心 {core} 检测到多台实例集中掉线",
+  native_crash_diagnosis: "核心 {core} 采集到原生崩溃指纹",
   scheduler_relaunch_limit_reached: "节点 {node} 意外停机补拉已达上限",
 };
 
@@ -159,7 +265,40 @@ export function operationalEventDisplayText(
 ): string {
   const payload = eventPayloadWithMessageError(event.payload, event.message);
   let text = "";
-  if (event.action === "scheduler_timeout_stop" && isExpectedTimeoutPayload(payload)) {
+  if (event.action === "core_mass_drop_detected") {
+    const core = event.core_id || eventPayloadText(payload, "core_id") || "未知核心";
+    const suddenlyMissing = eventPayloadNumber(payload, "suddenly_missing");
+    const logicalRunning = eventPayloadNumber(payload, "logical_running");
+    const crashText = formatCrashSummaryText(extractCrashSummary(payload.crash_summary), {
+      maxModules: 3,
+      separator: "、",
+      includeExceptionCodes: true,
+      emptyText: "",
+    });
+    if (suddenlyMissing !== null && logicalRunning !== null) {
+      const base = `核心 ${core} 检测到集中掉线：${Math.round(suddenlyMissing)} / ${Math.round(logicalRunning)} 台`;
+      text = crashText ? `${base}（${crashText}）` : base;
+    } else {
+      const base = formatEventTemplate(OPERATIONAL_EVENT_TEMPLATES.core_mass_drop_detected, { core });
+      const withContext = withEventContext(base, payload);
+      text = crashText ? `${withContext}（${crashText}）` : withContext;
+    }
+  } else if (event.action === "native_crash_diagnosis") {
+    const core = event.core_id || eventPayloadText(payload, "core_id") || "未知核心";
+    const modulesText = formatCrashModulesSummary(extractCrashSummary(payload)?.modules, {
+      maxItems: 3,
+      separator: "、",
+    });
+    const codesText = formatCrashExceptionCodesSummary(extractCrashSummary(payload)?.exception_codes, {
+      maxItems: 2,
+      separator: "、",
+    });
+    const hitCount = eventPayloadNumber(payload, "hit_count");
+    const detail = modulesText
+      || codesText
+      || (hitCount !== null && hitCount > 0 ? `命中 ${Math.round(hitCount)} 次` : "未知模块");
+    text = `核心 ${core} 采集到原生崩溃指纹：${detail}`;
+  } else if (event.action === "scheduler_timeout_stop" && isExpectedTimeoutPayload(payload)) {
     text = withEventContext(formatEventTemplate("预期超时完成节点 {node}", {
       node: operationalEventNodeText(event),
     }), payload);
@@ -235,6 +374,7 @@ export function nodeEventKindText(kind: string): string {
     config_guard_blocked_unmanaged: "配置守护拦截",
     config_guard_restore_failed: "配置恢复失败",
     config_guard_circuit_open: "配置守护熔断",
+    core_mass_drop_detected: "集中掉线",
     error: "错误",
   }[kind] ?? kind;
 }
@@ -244,6 +384,7 @@ export function nodeTimelineKindText(kind: string): string {
   if (kind === "stop_success") return "时间线：停止";
   if (kind === "timeout_stop") return "时间线：超时";
   if (kind === "reboot") return "时间线：卡死重启";
+  if (kind === "other") return "时间线：其它";
   return `时间线：${kind}`;
 }
 
@@ -254,6 +395,23 @@ export function nodeTimelineEventDisplayText(
   const privacyMode = Boolean(options.privacyMode);
   if (event.message.trim().startsWith("卡死检测：")) return maskIpsInText(event.message, privacyMode);
   const payload = eventPayloadWithMessageError(event.payload, event.message);
+  if (event.kind === "core_mass_drop_detected" || eventPayloadText(payload, "association") === "core_mass_drop_detected") {
+    const context: string[] = [];
+    const suddenlyMissing = eventPayloadNumber(payload, "suddenly_missing");
+    const logicalRunning = eventPayloadNumber(payload, "logical_running");
+    if (suddenlyMissing !== null && logicalRunning !== null) {
+      context.push(`掉线 ${Math.round(suddenlyMissing)} / ${Math.round(logicalRunning)} 台`);
+    }
+    const crashText = formatCrashSummaryText(extractCrashSummary(payload.crash_summary), {
+      maxModules: 2,
+      separator: "、",
+      includeExceptionCodes: false,
+      emptyText: "",
+    });
+    if (crashText) context.push(crashText);
+    const base = "核心集中掉线，槽位已释放重排";
+    return maskIpsInText(context.length > 0 ? `${base}（${context.join("，")}）` : base, privacyMode);
+  }
   const node = nodeTimelineEventNodeText(event);
   const failureText = nodeTimelineFailureText(event, node);
   if (failureText) {

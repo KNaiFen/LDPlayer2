@@ -141,7 +141,7 @@ export function analyzeNodeSelectionTokens<T extends NodeSelectionTarget>(
     }
     if (!token.includes(":") && token !== "*") {
       const numericId = Number(token);
-      if (Number.isInteger(numericId) && numericId > 0) {
+      if (Number.isInteger(numericId) && numericId >= 0) {
         const candidates = nodes.filter((node) => (node.node_id ?? node.index) === numericId || node.index === numericId);
         const coreIds = new Set(candidates.map((node) => nodeCoreId(node)));
         if (candidates.length > 1 && coreIds.size > 1 && !seenAmbiguous.has(token)) {
@@ -178,7 +178,7 @@ function resolveSingleNodeToken<T extends NodeSelectionTarget>(nodes: T[], token
     return match ? [match] : [];
   }
   const index = Number(token);
-  if (!Number.isInteger(index) || index <= 0) return [];
+  if (!Number.isInteger(index) || index < 0) return [];
   const defaultNode = nodes.find((node) => nodeCoreId(node) === "default" && (node.node_id ?? node.index) === index);
   if (defaultNode) return [defaultNode];
   const fallback = nodes.find((node) => node.index === index || node.node_id === index);

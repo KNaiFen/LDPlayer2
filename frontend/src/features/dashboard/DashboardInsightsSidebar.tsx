@@ -1,31 +1,38 @@
 import React, { useState } from "react";
-import { X } from "lucide-react";
-import type { DashboardBurstAlert, DashboardStatus, NodeInfo } from "../../types";
+import { ChevronRight, X } from "lucide-react";
+import type { DashboardBurstAlert, DashboardStatus, NodeInfo, RecentMassDrops } from "../../types";
 import { attentionText } from "../../utils";
 import { findNodeForRanking, rankingIdentity } from "../nodes/utils";
 import { ModalShell } from "../shared/ui";
-import { formatBurstAlertSummary } from "./logic";
+import { formatBurstAlertSummary, formatRecentMassDropCoreSummary } from "./logic";
 
 export function DashboardInsightsSidebar({
   ranking,
   burstAlerts = [],
+  recentMassDrops = null,
   nodes,
   privacyMode,
   unavailable = false,
   error,
   onRetry,
   onOpenNode,
+  onOpenOpsResource,
 }: {
   ranking: DashboardStatus["anomaly_ranking"];
   burstAlerts?: DashboardBurstAlert[];
+  recentMassDrops?: RecentMassDrops | null;
   nodes: NodeInfo[];
   privacyMode: boolean;
   unavailable?: boolean;
   error?: string;
   onRetry?: () => void;
   onOpenNode: (node: NodeInfo) => void;
+  onOpenOpsResource?: (coreId: string, options?: { latestAtUtc?: string }) => void;
 }) {
   const [expandedOpen, setExpandedOpen] = useState(false);
+  const massDropCores = recentMassDrops?.cores ?? [];
+  const massDropTotalCount = recentMassDrops?.total_count
+    ?? massDropCores.reduce((sum, item) => sum + item.count, 0);
 
   function openRankingNode(item: DashboardStatus["anomaly_ranking"][number]) {
     const node = findNodeForRanking(nodes, item);
@@ -86,6 +93,63 @@ export function DashboardInsightsSidebar({
           </div>
         )}
 
+        {!unavailable && massDropCores.length > 0 && (
+          <div className="burst-alert-panel mass-drop-alert-panel" role="region" aria-label="近 24 小时集中掉线摘要">
+            <div className="burst-alert-header">
+              <span className="burst-alert-kicker">
+                <span className="sq red" aria-hidden="true" />
+                <span>近 24h 集中掉线</span>
+              </span>
+              <span className="burst-alert-count mono tabular-nums">{massDropTotalCount} 次</span>
+            </div>
+            <div className="burst-alert-list">
+              {massDropCores.map((core) => {
+                const summary = formatRecentMassDropCoreSummary(core, { privacyMode });
+                const content = (
+                  <>
+                    <div className="burst-alert-main">
+                      <div className="mass-drop-alert-heading">
+                        <strong className="burst-alert-rule mono">{summary.coreLabel}</strong>
+                        <span className="mass-drop-alert-time mono tabular-nums">{summary.latestTime}</span>
+                      </div>
+                      <span className="burst-alert-meta tabular-nums">{summary.meta}</span>
+                    </div>
+                    <span className="burst-alert-stat mass-drop-alert-stat mono tabular-nums">
+                      <span><strong>{core.count}</strong> 次</span>
+                      {onOpenOpsResource && <ChevronRight size={13} aria-hidden="true" />}
+                    </span>
+                  </>
+                );
+                if (onOpenOpsResource) {
+                  return (
+                    <button
+                      key={core.core_id}
+                      type="button"
+                      className="burst-alert-row mass-drop-alert-row is-clickable"
+                      title={summary.tooltip}
+                      aria-label={summary.tooltip}
+                      onClick={() => onOpenOpsResource(core.core_id, {
+                        latestAtUtc: core.latest_at_utc || undefined,
+                      })}
+                    >
+                      {content}
+                    </button>
+                  );
+                }
+                return (
+                  <div
+                    key={core.core_id}
+                    className="burst-alert-row mass-drop-alert-row"
+                    title={summary.tooltip}
+                  >
+                    {content}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         <div className="anomaly-list">
           {unavailable ? (
             <div className="anomaly-empty" role="status">
@@ -108,7 +172,7 @@ export function DashboardInsightsSidebar({
               onOpen={openRankingNode}
               key={rankingIdentity(item)}
             />
-          )) : burstAlerts.length === 0 && (
+          )) : burstAlerts.length === 0 && massDropCores.length === 0 && (
             <div className="anomaly-empty">
               <span className="anomaly-empty-lead">
                 <span className="sq green" aria-hidden="true" />

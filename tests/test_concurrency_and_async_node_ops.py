@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import tempfile
 import threading
@@ -230,11 +231,15 @@ class AsyncNodeOperationsApiTests(unittest.TestCase):
         api.node_manual_operations.records.clear()
         api.node_manual_operations.active_by_node.clear()
         api.node_manual_operations.tasks.clear()
+        api.node_manual_operations._core_semaphores.clear()
+        api.node_manual_operations._cancel_reasons.clear()
 
     def tearDown(self) -> None:
         api.node_manual_operations.records.clear()
         api.node_manual_operations.active_by_node.clear()
         api.node_manual_operations.tasks.clear()
+        api.node_manual_operations._core_semaphores.clear()
+        api.node_manual_operations._cancel_reasons.clear()
 
     def test_operations_requires_auth_and_static_route_beats_dynamic_node_index(self) -> None:
         with TestClient(api.app, raise_server_exceptions=False) as client:
@@ -374,6 +379,335 @@ class AsyncNodeOperationsApiTests(unittest.TestCase):
                     threading.Event().wait(0.05)
                 self.assertIsNotNone(record)
                 self.assertEqual(record["error_code"], "config_guard_circuit_open")
+
+    def test_batch_operations_requires_auth_deduplicates_and_limits_per_core_concurrency(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            base = make_config(str(Path(temp_dir) / "metrics.sqlite3"))
+            extra_nodes = tuple(
+                replace(base.nodes[-1], node_id=i, id=i, name=f"Node {i}")
+                for i in range(3, 7)
+            )
+            config = replace(base, nodes=(*base.nodes, *extra_nodes))
+            tc = TaskCenter(commands=FakeCommands(config), config=config)
+
+            gate = threading.Event()
+            lock = threading.Lock()
+            current_running = 0
+            peak_running = 0
+            four_started = threading.Event()
+
+            async def tracked_quit(core_id: str, node_id: int, payload: object) -> dict[str, object]:
+                nonlocal current_running, peak_running
+                with lock:
+                    current_running += 1
+                    peak_running = max(peak_running, current_running)
+                    if current_running >= api.MAX_CONCURRENT_BATCH_OPS_PER_CORE:
+                        four_started.set()
+                try:
+                    await asyncio.to_thread(gate.wait, 3)
+                    return {"core_id": core_id, "node_id": node_id, "status": False}
+                finally:
+                    with lock:
+                        current_running -= 1
+
+            with (
+                patch.object(api, "task_center", tc),
+                patch.object(api, "_connected_non_test_core_ids", return_value={"default"}),
+                patch.object(api, "_quit_node_action", side_effect=tracked_quit),
+                TestClient(api.app, raise_server_exceptions=False) as client,
+            ):
+                unauth = client.post(
+                    "/nodes/operations/batch",
+                    json={"action": "quit", "targets": [{"core_id": "default", "node_id": 1}]},
+                )
+                self.assertEqual(unauth.status_code, 401)
+                unauth_cancel = client.post("/nodes/operations/cancel-queued", json={})
+                self.assertEqual(unauth_cancel.status_code, 401)
+
+                headers = auth_headers(client)
+                resp = client.post(
+                    "/nodes/operations/batch",
+                    headers=headers,
+                    json={
+                        "action": "quit",
+                        "targets": [
+                            {"core_id": "default", "node_id": 1},
+                            {"core_id": "default", "node_id": 1},
+                            {"core_id": "default", "node_id": 2},
+                            {"core_id": "default", "node_id": 3},
+                            {"core_id": "default", "node_id": 4},
+                            {"core_id": "default", "node_id": 5},
+                            {"core_id": "default", "node_id": 6},
+                        ],
+                    },
+                )
+                self.assertEqual(resp.status_code, 202, resp.text)
+                body = resp.json()
+                self.assertEqual(body["action"], "quit")
+                self.assertEqual(len(body["accepted"]), 6)
+                self.assertEqual(body["already_in_progress"], [])
+                self.assertEqual(body["skipped"], [])
+                self.assertTrue(all(op["status"] == "queued" and op["started_at"] is None for op in body["accepted"]))
+
+                self.assertTrue(four_started.wait(2))
+                threading.Event().wait(0.05)
+                self.assertEqual(peak_running, api.MAX_CONCURRENT_BATCH_OPS_PER_CORE)
+
+                gate.set()
+                ops = []
+                for _ in range(50):
+                    ops = client.get("/nodes/operations", headers=headers).json()["operations"]
+                    if len(ops) == 6 and all(op["status"] == "succeeded" for op in ops):
+                        break
+                    threading.Event().wait(0.05)
+                self.assertEqual(len(ops), 6)
+                self.assertTrue(all(op["status"] == "succeeded" and op["phase"] == "已完成" for op in ops))
+                self.assertTrue(all(op["started_at"] is not None and op["finished_at"] is not None for op in ops))
+
+    def test_batch_operations_classifies_busy_offline_maintenance_missing_and_validates_atomically(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            base = make_config(str(Path(temp_dir) / "metrics.sqlite3"))
+            core_b = replace(base.cores[0], id="Core_B", name="Core B")
+            node_3 = replace(base.nodes[0], node_id=3, id=3, name="Node 3")
+            node_b1 = replace(base.nodes[0], core_id="Core_B", node_id=1, id=1, name="Offline B1")
+            config = replace(base, cores=(*base.cores, core_b), nodes=(*base.nodes, node_3, node_b1))
+            tc = TaskCenter(commands=FakeCommands(config), config=config)
+            gate = threading.Event()
+            started = threading.Event()
+
+            async def slow_launch(core_id: str, node_id: int, payload: object) -> dict[str, object]:
+                started.set()
+                await asyncio.to_thread(gate.wait, 3)
+                return {"core_id": core_id, "node_id": node_id, "status": True}
+
+            def mock_maintenance(*, core_id: str | None = None, node_key: str | None = None) -> None:
+                if node_key == "default:3":
+                    raise api.MaintenanceConflict("维护任务占用中")
+
+            with (
+                patch.object(api, "task_center", tc),
+                patch.object(tc, "require_no_maintenance", side_effect=mock_maintenance),
+                patch.object(api, "_connected_non_test_core_ids", return_value={"default"}),
+                patch.object(api, "_launch_node_action", side_effect=slow_launch),
+                TestClient(api.app, raise_server_exceptions=False) as client,
+            ):
+                headers = auth_headers(client)
+                # Invalid core_id rejects the whole request with 422 before scheduling anything.
+                bad = client.post(
+                    "/nodes/operations/batch",
+                    headers=headers,
+                    json={
+                        "action": "launch",
+                        "targets": [
+                            {"core_id": "default", "node_id": 1},
+                            {"core_id": "bad$core", "node_id": 2},
+                        ],
+                    },
+                )
+                self.assertEqual(bad.status_code, 422)
+                self.assertEqual(api.node_manual_operations.records, {})
+
+                # Start node 1 first so it becomes already_in_progress in the batch.
+                first = client.post("/cores/default/nodes/1/operations", headers=headers, json={"action": "launch"})
+                self.assertEqual(first.status_code, 202)
+                self.assertTrue(started.wait(2))
+
+                batch = client.post(
+                    "/nodes/operations/batch",
+                    headers=headers,
+                    json={
+                        "action": "launch",
+                        "targets": [
+                            {"core_id": "default", "node_id": 1},
+                            {"core_id": "default", "node_id": 2},
+                            {"core_id": "default", "node_id": 3},
+                            {"core_id": "Core_B", "node_id": 1},
+                            {"core_id": "default", "node_id": 99},
+                        ],
+                    },
+                )
+                self.assertEqual(batch.status_code, 202, batch.text)
+                body = batch.json()
+                self.assertEqual([op["node_key"] for op in body["accepted"]], ["default:2"])
+                self.assertEqual([op["node_key"] for op in body["already_in_progress"]], ["default:1"])
+                skipped_by_key = {item["node_key"]: item["code"] for item in body["skipped"]}
+                self.assertEqual(
+                    skipped_by_key,
+                    {
+                        "default:3": "maintenance_active",
+                        "Core_B:1": "core_offline",
+                        "default:99": "node_not_found",
+                    },
+                )
+                gate.set()
+
+    def test_cancel_queued_cancels_only_waiting_tasks_and_hard_stop_aborts_queued_batch(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            base = make_config(str(Path(temp_dir) / "metrics.sqlite3"))
+            extra_nodes = tuple(
+                replace(base.nodes[-1], node_id=i, id=i, name=f"Node {i}")
+                for i in range(3, 7)
+            )
+            config = replace(base, nodes=(*base.nodes, *extra_nodes))
+            tc = TaskCenter(commands=FakeCommands(config), config=config)
+            gate = threading.Event()
+            lock = threading.Lock()
+            started_nodes: list[int] = []
+            four_started = threading.Event()
+
+            async def blocking_launch(core_id: str, node_id: int, payload: object) -> dict[str, object]:
+                with lock:
+                    started_nodes.append(node_id)
+                    if len(started_nodes) >= api.MAX_CONCURRENT_BATCH_OPS_PER_CORE:
+                        four_started.set()
+                await asyncio.to_thread(gate.wait, 3)
+                return {"core_id": core_id, "node_id": node_id, "status": True}
+
+            with (
+                patch.object(api, "task_center", tc),
+                patch.object(api, "_connected_non_test_core_ids", return_value={"default"}),
+                patch.object(api, "_launch_node_action", side_effect=blocking_launch),
+                TestClient(api.app, raise_server_exceptions=False) as client,
+            ):
+                headers = auth_headers(client)
+                resp = client.post(
+                    "/nodes/operations/batch",
+                    headers=headers,
+                    json={
+                        "action": "launch",
+                        "targets": [{"core_id": "default", "node_id": i} for i in range(1, 7)],
+                    },
+                )
+                self.assertEqual(resp.status_code, 202)
+                self.assertTrue(four_started.wait(2))
+                threading.Event().wait(0.05)
+
+                cancelled = client.post("/nodes/operations/cancel-queued", headers=headers, json={})
+                self.assertEqual(cancelled.status_code, 200, cancelled.text)
+                cancel_body = cancelled.json()
+                self.assertEqual(cancel_body["cancelled_count"], 2)
+                self.assertEqual({op["node_id"] for op in cancel_body["cancelled"]}, {5, 6})
+                self.assertTrue(all(op["error_code"] == "operation_cancelled" for op in cancel_body["cancelled"]))
+                # Cancelled queued nodes immediately release their per-node lock.
+                self.assertNotIn("default:5", api.node_manual_operations.active_by_node)
+                self.assertNotIn("default:6", api.node_manual_operations.active_by_node)
+
+                gate.set()
+                ops = []
+                for _ in range(50):
+                    ops = client.get("/nodes/operations", headers=headers).json()["operations"]
+                    if all(op["status"] in ("succeeded", "failed") for op in ops):
+                        break
+                    threading.Event().wait(0.05)
+                by_node = {op["node_id"]: op["status"] for op in ops}
+                self.assertEqual(by_node, {1: "succeeded", 2: "succeeded", 3: "succeeded", 4: "succeeded", 5: "failed", 6: "failed"})
+                self.assertEqual(sorted(started_nodes), [1, 2, 3, 4])
+
+                # Now verify POST /task-center/stop cancels queued batch ops before they can run.
+                gate.clear()
+                four_started.clear()
+                started_nodes.clear()
+                api.node_manual_operations.records.clear()
+                api.node_manual_operations.active_by_node.clear()
+                second_batch = client.post(
+                    "/nodes/operations/batch",
+                    headers=headers,
+                    json={
+                        "action": "launch",
+                        "targets": [{"core_id": "default", "node_id": i} for i in range(1, 7)],
+                    },
+                )
+                self.assertEqual(second_batch.status_code, 202)
+                self.assertTrue(four_started.wait(2))
+                threading.Event().wait(0.05)
+                stop_resp = client.post("/task-center/stop", headers=headers)
+                self.assertEqual(stop_resp.status_code, 200)
+                gate.set()
+                ops_after_stop = []
+                for _ in range(50):
+                    ops_after_stop = client.get("/nodes/operations", headers=headers).json()["operations"]
+                    if all(op["status"] in ("succeeded", "failed") for op in ops_after_stop):
+                        break
+                    threading.Event().wait(0.05)
+                by_node_after_stop = {op["node_id"]: op for op in ops_after_stop}
+                self.assertEqual(by_node_after_stop[5]["status"], "failed")
+                self.assertEqual(by_node_after_stop[6]["status"], "failed")
+                self.assertEqual(sorted(started_nodes), [1, 2, 3, 4])
+
+    def test_large_batch_pruning_keeps_recent_finished_records_when_many_ops_active(self) -> None:
+        manager = api.NodeManualOperationManager()
+        now = datetime.now(timezone.utc).isoformat()
+        for i in range(60):
+            op_id = f"active-{i}"
+            manager.records[op_id] = {
+                "op_id": op_id,
+                "core_id": "default",
+                "node_id": i,
+                "node_key": f"default:{i}",
+                "created_at": now,
+                "finished_at": None,
+            }
+            manager.active_by_node[f"default:{i}"] = op_id
+        for i in range(5):
+            op_id = f"done-{i}"
+            manager.records[op_id] = {
+                "op_id": op_id,
+                "core_id": "default",
+                "node_id": 100 + i,
+                "node_key": f"default:{100 + i}",
+                "created_at": now,
+                "finished_at": now,
+            }
+        rows = manager.list()
+        self.assertEqual(len(rows), 65)
+        self.assertEqual(sum(1 for row in rows if row["finished_at"] is not None), 5)
+
+    def test_batch_quit_while_paused_preserves_breakpoint_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = make_config(str(Path(temp_dir) / "metrics.sqlite3"))
+            commands = FakeCommands(config)
+            tc = TaskCenter(commands=commands, config=config)
+
+            with (
+                patch.object(api, "task_center", tc),
+                patch.object(api, "_connected_non_test_core_ids", return_value={"default"}),
+                TestClient(api.app, raise_server_exceptions=False) as client,
+            ):
+                headers = auth_headers(client)
+                # Launch both nodes on the TestClient event loop, then pause with resume_available=True.
+                self.assertEqual(client.post("/cores/default/nodes/1/launch", headers=headers, json={}).status_code, 200)
+                self.assertEqual(client.post("/cores/default/nodes/2/launch", headers=headers, json={}).status_code, 200)
+                tc.lifecycle_state = "running"
+                tc.window_node_completed["default:1"] = {1}
+                paused = client.post("/task-center/pause", headers=headers)
+                self.assertEqual(paused.status_code, 200, paused.text)
+                self.assertEqual(tc.lifecycle_state, "paused")
+                self.assertTrue(tc.resume_available)
+
+                batch = client.post(
+                    "/nodes/operations/batch",
+                    headers=headers,
+                    json={
+                        "action": "quit",
+                        "targets": [
+                            {"core_id": "default", "node_id": 1},
+                            {"core_id": "default", "node_id": 2},
+                        ],
+                    },
+                )
+                self.assertEqual(batch.status_code, 202, batch.text)
+                ops = []
+                for _ in range(50):
+                    ops = client.get("/nodes/operations", headers=headers).json()["operations"]
+                    if len(ops) == 2 and all(op["status"] == "succeeded" for op in ops):
+                        break
+                    threading.Event().wait(0.05)
+                self.assertTrue(all(op["status"] == "succeeded" for op in ops))
+                self.assertFalse(tc.nodes["default:1"].status)
+                self.assertFalse(tc.nodes["default:2"].status)
+                self.assertEqual(tc.lifecycle_state, "paused")
+                self.assertTrue(tc.resume_available)
+                self.assertEqual(tc.window_node_completed.get("default:1"), {1})
 
 
 if __name__ == "__main__":

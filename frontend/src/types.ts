@@ -192,6 +192,7 @@ export type DiskCompactScheduleConfig = {
 };
 
 export type LaunchMode = "standard" | "hidden" | "headless";
+export type RuntimeDetectionMode = "screenshot_only" | "script_assisted";
 
 export type BootFlowMode = "record" | "managed";
 export type BootFlowProxyConnectMode = "quick_toggle" | "tap";
@@ -235,9 +236,11 @@ export type CoreOpsConfig = {
   toolkit_dir: string;
   launch_mode: LaunchMode;
   hide_window_enabled: boolean;
+  headless_shared_system_vmdk_enabled: boolean;
   graceful_shutdown_enabled: boolean;
   vm_config_guard_enabled: boolean;
   memory_pressure_patrol_enabled?: boolean;
+  runtime_detection_mode: RuntimeDetectionMode;
   maintenance_concurrency: number;
   performance_mode: PerformanceModeConfig;
   disk_compact_schedule: DiskCompactScheduleConfig;
@@ -1135,6 +1138,16 @@ export interface DashboardProxySummary {
   ddns_error_cores: number;
 }
 
+export interface NodeActiveOps {
+  job_id: string;
+  item_id: string;
+  kind: string;
+  state: string;
+  phase: string;
+  wait_reason?: string | null;
+  live_preview_available?: boolean;
+}
+
 export type NodeInfo = {
   core_id: string;
   node_id: number;
@@ -1189,6 +1202,7 @@ export type NodeInfo = {
   config_tombstone_error?: string | null;
   preview_health?: NodePreviewHealth;
   proxy?: NodeProxyInfo | null;
+  active_ops?: NodeActiveOps | null;
 };
 
 export type NodeOperationAction = "launch" | "quit" | "reboot" | "screenshot";
@@ -1212,6 +1226,28 @@ export type NodeOperationRecord = {
 
 export type NodeOperationsResponse = { operations: NodeOperationRecord[] };
 export type NodeOperationResponse = { operation: NodeOperationRecord };
+
+export type BatchNodeOperationSkippedItem = {
+  core_id: string;
+  node_id: number;
+  node_key: string;
+  node_name: string;
+  code: string;
+  message: string;
+};
+
+export type BatchNodeOperationsResponse = {
+  action: NodeOperationAction;
+  accepted: NodeOperationRecord[];
+  already_in_progress: NodeOperationRecord[];
+  skipped: BatchNodeOperationSkippedItem[];
+};
+
+export type CancelQueuedNodeOperationsResponse = {
+  cancelled_count: number;
+  cancelled: NodeOperationRecord[];
+  operations: NodeOperationRecord[];
+};
 
 export type LiveStreamStats = {
   capture_ms: number;
@@ -1615,8 +1651,34 @@ export type DashboardStatus = {
     last_event_time: string | null;
   }>;
   burst_alerts?: DashboardBurstAlert[];
+  recent_mass_drops?: RecentMassDrops;
   proxy_summary?: DashboardProxySummary;
   nodes: NodeInfo[];
+};
+
+export type CrashSummary = {
+  hit_count: number;
+  modules: Record<string, number>;
+  exception_codes: Record<string, number>;
+};
+
+export type RecentMassDropCore = {
+  core_id: string;
+  count: number;
+  latest_event_id: number;
+  latest_at_local: string;
+  latest_at_utc: string;
+  max_single_drop: {
+    suddenly_missing: number;
+    logical_running: number;
+  };
+  crash_summary: CrashSummary | null;
+};
+
+export type RecentMassDrops = {
+  window_hours: 24;
+  total_count: number;
+  cores: RecentMassDropCore[];
 };
 
 export type DashboardBurstAlert = {

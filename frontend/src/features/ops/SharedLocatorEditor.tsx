@@ -1,11 +1,14 @@
-import React from "react";
-import { AlertTriangle, Camera } from "lucide-react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle, BookmarkCheck, Camera, Scan } from "lucide-react";
 import {
   clampOffsetValue,
   clearImageLocatorRegion,
+  cloneRegion,
   createDefaultLocatorForUsage,
   getAllowedLocatorTypes,
   isLocatorTypeAllowed,
+  isValidRegion,
+  regionsEqual,
   updateImageLocatorAsset,
   type LocatorUsage,
 } from "./loginRecorderLogic";
@@ -29,6 +32,12 @@ export interface SharedLocatorEditorProps {
   baseHeight?: number;
   onChange: (next: LoginLocator) => void;
   onOpenSnapshot?: () => void;
+  onPickRegion?: () => void;
+  resolveAssetRegion?: (assetId: string) => [number, number, number, number] | undefined;
+  onSaveAssetDefaultRegion?: (
+    assetId: string,
+    region: [number, number, number, number] | null,
+  ) => Promise<void> | void;
   snapshotButtonLabel?: string;
   compact?: boolean;
   disabled?: boolean;
@@ -42,15 +51,48 @@ export function SharedLocatorEditor({
   baseHeight = 720,
   onChange,
   onOpenSnapshot,
+  onPickRegion,
+  resolveAssetRegion,
+  onSaveAssetDefaultRegion,
   snapshotButtonLabel = "抓屏取点 / 选控件",
   compact = false,
   disabled = false,
 }: SharedLocatorEditorProps) {
   const allowedTypes = getAllowedLocatorTypes(usage);
   const currentTypeAllowed = isLocatorTypeAllowed(usage, locator.type);
+  const [inheritedHintAssetId, setInheritedHintAssetId] = useState<string | null>(null);
+  const [savingDefault, setSavingDefault] = useState(false);
+  const [justSavedDefault, setJustSavedDefault] = useState(false);
+  const savedTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (savedTimerRef.current !== null) {
+        window.clearTimeout(savedTimerRef.current);
+      }
+    };
+  }, []);
+
+  const currentAsset = useMemo(
+    () => (locator.asset_id ? assets.find((item) => item.asset_id === locator.asset_id) ?? null : null),
+    [assets, locator.asset_id],
+  );
 
   function handleTypeChange(nextType: LoginLocatorType) {
+    setInheritedHintAssetId(null);
+    setJustSavedDefault(false);
     onChange(createDefaultLocatorForUsage(usage, nextType, baseWidth, baseHeight, assets));
+  }
+
+  function handleAssetSelect(nextAssetId: string) {
+    setJustSavedDefault(false);
+    const inherited = nextAssetId ? resolveAssetRegion?.(nextAssetId) : undefined;
+    const nextLoc = updateImageLocatorAsset(locator, nextAssetId, inherited);
+    setInheritedHintAssetId(inherited && nextAssetId ? nextAssetId : null);
+    onChange(nextLoc);
   }
 
   function updateOffset(axis: "offset_x" | "offset_y", raw: string) {
@@ -65,18 +107,72 @@ export function SharedLocatorEditor({
   }
 
   function updateRegionPart(partIdx: 0 | 1 | 2 | 3, raw: string) {
+    setInheritedHintAssetId(null);
+    setJustSavedDefault(false);
     const current: [number, number, number, number] =
       Array.isArray(locator.region) && locator.region.length === 4
         ? [...locator.region] as [number, number, number, number]
         : [0, 0, Math.max(1, baseWidth), Math.max(1, baseHeight)];
     const parsed = Math.round(Number(raw));
-    current[partIdx] = Number.isFinite(parsed)
-      ? Math.max(partIdx >= 2 ? 1 : 0, Math.min(8192, parsed))
-      : current[partIdx];
+    if (!Number.isFinite(parsed)) {
+      return;
+    }
+    const clamped = Math.max(partIdx >= 2 ? 1 : 0, Math.min(8192, parsed));
+    if (partIdx === 0) {
+      current[0] = Math.min(clamped, 8191);
+      if (current[2] <= current[0]) current[2] = Math.min(8192, current[0] + 1);
+    } else if (partIdx === 1) {
+      current[1] = Math.min(clamped, 8191);
+      if (current[3] <= current[1]) current[3] = Math.min(8192, current[1] + 1);
+    } else if (partIdx === 2) {
+      current[2] = Math.max(1, clamped);
+      if (current[0] >= current[2]) current[0] = Math.max(0, current[2] - 1);
+    } else {
+      current[3] = Math.max(1, clamped);
+      if (current[1] >= current[3]) current[1] = Math.max(0, current[3] - 1);
+    }
     onChange({ ...locator, region: current });
   }
 
+  async function handleSaveDefaultRegion(assetId: string, region: [number, number, number, number] | null) {
+    if (!onSaveAssetDefaultRegion || savingDefault) return;
+    setSavingDefault(true);
+    setJustSavedDefault(false);
+    try {
+      await onSaveAssetDefaultRegion(assetId, region);
+      if (!mountedRef.current) return;
+      if (region !== null) {
+        setJustSavedDefault(true);
+        if (savedTimerRef.current !== null) window.clearTimeout(savedTimerRef.current);
+        savedTimerRef.current = window.setTimeout(() => {
+          savedTimerRef.current = null;
+          if (mountedRef.current) setJustSavedDefault(false);
+        }, 2400);
+      }
+    } catch {
+      // Parent handler displays the error notice; keep button retryable.
+    } finally {
+      if (mountedRef.current) setSavingDefault(false);
+    }
+  }
+
   const hasRegion = Array.isArray(locator.region) && locator.region.length === 4;
+  const assetHasDefaultRegion = isValidRegion(currentAsset?.default_region);
+  const matchesAssetDefault = Boolean(
+    hasRegion
+    && assetHasDefaultRegion
+    && regionsEqual(currentAsset?.default_region, locator.region),
+  );
+  const showInheritedHint = Boolean(
+    hasRegion
+    && locator.asset_id
+    && inheritedHintAssetId === locator.asset_id,
+  );
+  const canSaveDefault = Boolean(
+    onSaveAssetDefaultRegion
+    && locator.asset_id
+    && isValidRegion(locator.region),
+  );
 
   return (
     <div className={`lt-locator-box${compact ? " is-compact" : ""}`}>
@@ -260,7 +356,7 @@ export function SharedLocatorEditor({
             <select
               disabled={disabled}
               value={locator.asset_id ?? ""}
-              onChange={(e) => onChange(updateImageLocatorAsset(locator, e.target.value))}
+              onChange={(e) => handleAssetSelect(e.target.value)}
             >
               <option value="">-- 选择已截取的参考图 --</option>
               {assets.map((item) => (
@@ -331,27 +427,104 @@ export function SharedLocatorEditor({
                     />
                   </label>
                 ))}
+                {showInheritedHint && (
+                  <span className="lt-region-inherited-hint">已带入该图搜索区</span>
+                )}
               </div>
-              <button
-                type="button"
-                className="secondary-button sc-mini-btn"
-                disabled={disabled}
-                onClick={() => onChange(clearImageLocatorRegion(locator))}
-              >
-                清除（改全屏）
-              </button>
+              <div className="lt-region-actions">
+                {onPickRegion && (
+                  <button
+                    type="button"
+                    className="secondary-button sc-mini-btn lt-nowrap-btn"
+                    disabled={disabled}
+                    onClick={() => {
+                      setInheritedHintAssetId(null);
+                      onPickRegion();
+                    }}
+                  >
+                    <Scan size={12} aria-hidden="true" />
+                    <span>框选搜索区</span>
+                  </button>
+                )}
+                {canSaveDefault && locator.asset_id && (
+                  <button
+                    type="button"
+                    className={`ghost-button sc-mini-btn lt-nowrap-btn${matchesAssetDefault || justSavedDefault ? " is-synced" : ""}`}
+                    disabled={disabled || savingDefault || matchesAssetDefault}
+                    title={matchesAssetDefault ? "当前搜索区已是该图默认搜索区" : "将当前搜索区设为该参考图的默认搜索区，后续选图自动继承"}
+                    onClick={() => {
+                      const regionCopy = cloneRegion(locator.region);
+                      if (regionCopy && locator.asset_id) {
+                        void handleSaveDefaultRegion(locator.asset_id, regionCopy);
+                      }
+                    }}
+                  >
+                    <BookmarkCheck size={12} aria-hidden="true" />
+                    <span>
+                      {savingDefault
+                        ? "保存中…"
+                        : matchesAssetDefault || justSavedDefault
+                          ? "已设为默认"
+                          : "设为该图默认区"}
+                    </span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="ghost-button sc-mini-btn lt-nowrap-btn"
+                  disabled={disabled}
+                  onClick={() => {
+                    setInheritedHintAssetId(null);
+                    setJustSavedDefault(false);
+                    onChange(clearImageLocatorRegion(locator));
+                  }}
+                >
+                  改全屏
+                </button>
+              </div>
             </div>
           ) : (
             <div className="lt-locator-region-add">
               <span>当前为全屏匹配</span>
-              <button
-                type="button"
-                className="ghost-button sc-mini-btn"
-                disabled={disabled}
-                onClick={() => onChange({ ...locator, region: [0, 0, Math.max(1, baseWidth), Math.max(1, baseHeight)] })}
-              >
-                限定搜索区
-              </button>
+              <div className="lt-region-actions">
+                {onPickRegion && (
+                  <button
+                    type="button"
+                    className="secondary-button sc-mini-btn lt-nowrap-btn"
+                    disabled={disabled}
+                    onClick={() => {
+                      setInheritedHintAssetId(null);
+                      onPickRegion();
+                    }}
+                  >
+                    <Scan size={12} aria-hidden="true" />
+                    <span>框选搜索区</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="ghost-button sc-mini-btn lt-nowrap-btn"
+                  disabled={disabled}
+                  onClick={() => {
+                    setInheritedHintAssetId(null);
+                    setJustSavedDefault(false);
+                    onChange({ ...locator, region: [0, 0, Math.max(1, baseWidth), Math.max(1, baseHeight)] });
+                  }}
+                >
+                  限定搜索区
+                </button>
+                {onSaveAssetDefaultRegion && locator.asset_id && assetHasDefaultRegion && (
+                  <button
+                    type="button"
+                    className="ghost-button sc-mini-btn lt-nowrap-btn"
+                    disabled={disabled || savingDefault}
+                    title="清除该参考图保存的默认搜索区"
+                    onClick={() => void handleSaveDefaultRegion(locator.asset_id!, null)}
+                  >
+                    {savingDefault ? "清除中…" : "清除默认区"}
+                  </button>
+                )}
+              </div>
             </div>
           )}
         </div>

@@ -32,6 +32,10 @@ def reset_event_store_health_if_present() -> None:
 
 
 class PreviewPersistenceIsolationTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch("ldplayer2_core.remote_commands.PROJECT_ROOT", root))
+
     async def test_cold_preview_revalidates_before_equal_timestamp_return(self):
         registry = RemoteCoreRegistry(api.config)
         now = datetime.now()
@@ -268,6 +272,7 @@ class ReadSnapshotCacheTests(unittest.TestCase):
         self.assertEqual(second.status_code, 200, second.text)
         expected = {
             "call": 1,
+            "recent_mass_drops": {"window_hours": 24, "total_count": 0, "cores": []},
             "event_store_healthy": True,
             "poll_interval_seconds": api.config.console.poll_interval_seconds,
             "proxy_summary": self.EMPTY_PROXY_SUMMARY,
@@ -309,6 +314,7 @@ class ReadSnapshotCacheTests(unittest.TestCase):
             first.json(),
             {
                 "call": 1,
+                "recent_mass_drops": {"window_hours": 24, "total_count": 0, "cores": []},
                 "event_store_healthy": True,
                 "poll_interval_seconds": api.config.console.poll_interval_seconds,
                 "proxy_summary": self.EMPTY_PROXY_SUMMARY,
@@ -318,6 +324,7 @@ class ReadSnapshotCacheTests(unittest.TestCase):
             second.json(),
             {
                 "call": 1,
+                "recent_mass_drops": {"window_hours": 24, "total_count": 0, "cores": []},
                 "event_store_healthy": False,
                 "poll_interval_seconds": api.config.console.poll_interval_seconds,
                 "proxy_summary": self.EMPTY_PROXY_SUMMARY,
@@ -358,9 +365,9 @@ class ReadSnapshotCacheTests(unittest.TestCase):
         self.assertEqual(second.status_code, 200, second.text)
         self.assertEqual(update.status_code, 200, update.text)
         self.assertEqual(third.status_code, 200, third.text)
-        self.assertEqual(first.json()["nodes"], [{**identity, "call": 1, "proxy": None}])
-        self.assertEqual(second.json()["nodes"], [{**identity, "call": 1, "proxy": None}])
-        self.assertEqual(third.json()["nodes"], [{**identity, "call": 2, "proxy": None}])
+        self.assertEqual(first.json()["nodes"], [{**identity, "call": 1, "proxy": None, "active_ops": None}])
+        self.assertEqual(second.json()["nodes"], [{**identity, "call": 1, "proxy": None, "active_ops": None}])
+        self.assertEqual(third.json()["nodes"], [{**identity, "call": 2, "proxy": None, "active_ops": None}])
         self.assertEqual(calls, 2)
 
     def test_read_aggregation_limiter_returns_503_without_running_work_when_busy(self) -> None:

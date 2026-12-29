@@ -1,38 +1,52 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, Camera, Check, Crop, Crosshair, Layers, RefreshCw, Search, X } from "lucide-react";
+import { AlertTriangle, Camera, Check, Crop, Crosshair, Layers, RefreshCw, Scan, Search, X } from "lucide-react";
 import { fetchNodes } from "../../api";
 import type { NodeInfo } from "../../types";
 import { isNodeRunningForDisplay } from "../nodes/logic";
 import { ModalShell } from "../shared/ui";
 import { captureNodeUiSnapshot, uploadLoginTemplateAsset } from "./api";
 import {
+  applyRegionToLocator,
+  baseRegionToSrcRect,
   buildActivityLocator,
   buildImageCropLocator,
   buildUiLocatorFromNodeWithIndex,
   clampOffsetValue,
+  computeExpandedRegion,
+  formatRegionReadout,
   mergeCapturedLocator,
+  srcRectToBaseRegion,
   summarizeLocator,
   toBaseCoords as mapToBaseCoords,
 } from "./loginRecorderLogic";
 import type { LoginLocator, LoginTemplateAsset, UiSnapshotNode, UiSnapshotResponse } from "./types";
 
-type CaptureMode = "point" | "crop" | "ui";
+export type SnapshotCaptureMode = "point" | "crop" | "ui" | "region";
 
 type PendingChoice = {
-  source: "point" | "crop" | "ui" | "activity";
+  source: "point" | "crop" | "ui" | "activity" | "region";
   locator: LoginLocator;
   typeChanged: boolean;
   label: string;
   uiMatchMeta?: { matchCount: number; matchPosition: number; index: number };
   cropMeta?: { rect: [number, number, number, number]; label: string; withRegion: boolean };
+  regionMeta?: [number, number, number, number];
   previewAnchorPx?: { x: number; y: number };
 };
 
 function resolveInitialMode(
   currentLocator: LoginLocator | undefined,
   allowCoords: boolean,
-): CaptureMode {
+  explicitMode?: SnapshotCaptureMode,
+): SnapshotCaptureMode {
+  if (explicitMode) {
+    if (explicitMode === "point" && !allowCoords) return "crop";
+    if (explicitMode === "region" && currentLocator?.type !== "image") {
+      return currentLocator?.type === "ui" ? "ui" : allowCoords ? "point" : "crop";
+    }
+    return explicitMode;
+  }
   if (currentLocator?.type === "coords" && allowCoords) return "point";
   if (currentLocator?.type === "image") return "crop";
   if (currentLocator?.type === "ui") return "ui";
@@ -45,12 +59,14 @@ export function LoginTemplateSnapshotModal({
   baseHeight,
   assets = [],
   currentLocator,
+  initialMode,
   allowCoords = true,
   allowActivity = true,
   disableCropUploadReason = "",
   title = "从在线节点抓屏取点 / 选控件",
   onApplyLocator,
   onAssetCreated,
+  onSaveAssetDefaultRegion,
   onAddGamePackage,
   onClose,
 }: {
@@ -59,12 +75,17 @@ export function LoginTemplateSnapshotModal({
   baseHeight: number;
   assets?: readonly LoginTemplateAsset[];
   currentLocator?: LoginLocator;
+  initialMode?: SnapshotCaptureMode;
   allowCoords?: boolean;
   allowActivity?: boolean;
   disableCropUploadReason?: string;
   title?: string;
   onApplyLocator: (locator: LoginLocator) => void;
   onAssetCreated?: (asset: LoginTemplateAsset) => void;
+  onSaveAssetDefaultRegion?: (
+    assetId: string,
+    region: [number, number, number, number] | null,
+  ) => Promise<void> | void;
   onAddGamePackage?: (pkg: string) => void;
   onClose: () => void;
 }) {
@@ -76,11 +97,13 @@ export function LoginTemplateSnapshotModal({
   const [error, setError] = useState("");
   const [statusText, setStatusText] = useState("");
 
-  const [mode, setMode] = useState<CaptureMode>(() => resolveInitialMode(currentLocator, allowCoords));
+  const [mode, setMode] = useState<SnapshotCaptureMode>(() => resolveInitialMode(currentLocator, allowCoords, initialMode));
   const [pickedPoint, setPickedPoint] = useState<{ x: number; y: number } | null>(null);
   const [cropRect, setCropRect] = useState<[number, number, number, number] | null>(null);
   const [cropLabel, setCropLabel] = useState("");
   const [cropWithRegion, setCropWithRegion] = useState(false);
+  const [regionRect, setRegionRect] = useState<[number, number, number, number] | null>(null);
+  const [regionSaveAsDefault, setRegionSaveAsDefault] = useState(false);
   const [savingCrop, setSavingCrop] = useState(false);
   const [pendingChoice, setPendingChoice] = useState<PendingChoice | null>(null);
 
@@ -150,6 +173,7 @@ export function LoginTemplateSnapshotModal({
     setSelectedUiIdx(null);
     setPickedPoint(null);
     setCropRect(null);
+    setRegionRect(null);
     setPendingChoice(null);
     setStatusText("");
     setError("");
@@ -194,7 +218,7 @@ export function LoginTemplateSnapshotModal({
 
   // Compute offset landing vector overlay on the canvas for UI / crop previews.
   const offsetPreview = useMemo(() => {
-    if (!snapshot || snapshot.width <= 0 || snapshot.height <= 0) return null;
+    if (mode === "region" || !snapshot || snapshot.width <= 0 || snapshot.height <= 0) return null;
     const activeLoc = pendingChoice?.locator ?? currentLocator;
     if (!activeLoc || (activeLoc.type !== "ui" && activeLoc.type !== "image")) return null;
     const ox = clampOffsetValue(activeLoc.offset_x) ?? 0;
@@ -232,7 +256,25 @@ export function LoginTemplateSnapshotModal({
       ox,
       oy,
     };
-  }, [baseHeight, baseWidth, cropRect, currentLocator, highlightedUiNode, pendingChoice, snapshot]);
+  }, [baseHeight, baseWidth, cropRect, currentLocator, highlightedUiNode, mode, pendingChoice, snapshot]);
+
+  const cropPreviewRegionSrcRect = useMemo(() => {
+    if (mode !== "crop" || !cropWithRegion || !snapshot || !cropRect) return null;
+    if (cropRect[2] - cropRect[0] < 8 || cropRect[3] - cropRect[1] < 8) return null;
+    const expanded = computeExpandedRegion(cropRect, snapshot.width, snapshot.height, baseWidth, baseHeight, 40);
+    return baseRegionToSrcRect(expanded, baseWidth, baseHeight, snapshot.width, snapshot.height);
+  }, [baseHeight, baseWidth, cropRect, cropWithRegion, mode, snapshot]);
+
+  const existingRegionSrcRect = useMemo(() => {
+    if (mode !== "region" || !snapshot || !currentLocator?.region) return null;
+    return baseRegionToSrcRect(currentLocator.region, baseWidth, baseHeight, snapshot.width, snapshot.height);
+  }, [baseHeight, baseWidth, currentLocator?.region, mode, snapshot]);
+
+  const draftRegionBase = useMemo<[number, number, number, number] | null>(() => {
+    if (mode !== "region" || !snapshot || !regionRect) return null;
+    if (regionRect[2] - regionRect[0] < 8 || regionRect[3] - regionRect[1] < 8) return null;
+    return srcRectToBaseRegion(regionRect, snapshot.width, snapshot.height, baseWidth, baseHeight);
+  }, [baseHeight, baseWidth, mode, regionRect, snapshot]);
 
   async function handleCapture() {
     if (!selectedNodeKey || capturing) return;
@@ -369,6 +411,25 @@ export function LoginTemplateSnapshotModal({
     });
   }
 
+  function previewRegionChoice(rect: [number, number, number, number]) {
+    if (!snapshot || !currentLocator || currentLocator.type !== "image") return;
+    const [x1, y1, x2, y2] = rect;
+    if (x2 - x1 < 8 || y2 - y1 < 8) {
+      setError("搜索区框选过小，请至少框选 8×8 像素以上");
+      return;
+    }
+    setError("");
+    const nextRegion = srcRectToBaseRegion(rect, snapshot.width, snapshot.height, baseWidth, baseHeight);
+    const updated = applyRegionToLocator(currentLocator, nextRegion);
+    setPendingChoice({
+      source: "region",
+      locator: updated,
+      typeChanged: false,
+      label: `搜索区 ${formatRegionReadout(nextRegion)}`,
+      regionMeta: nextRegion,
+    });
+  }
+
   function previewActivityChoice(topActivity: string) {
     if (!allowActivity || !topActivity) return;
     setError("");
@@ -384,6 +445,7 @@ export function LoginTemplateSnapshotModal({
 
   function handleStageMouseDown(event: React.MouseEvent<HTMLDivElement>) {
     if (mode === "ui") return;
+    if (mode === "region" && currentLocator?.type !== "image") return;
     const pt = mapPointerToImage(event);
     if (!pt) return;
     if (mode === "point") {
@@ -393,20 +455,26 @@ export function LoginTemplateSnapshotModal({
       dragStartRef.current = pt;
       setCropRect([pt.x, pt.y, pt.x + 1, pt.y + 1]);
       setPendingChoice(null);
+    } else if (mode === "region") {
+      dragStartRef.current = pt;
+      setRegionRect([pt.x, pt.y, pt.x + 1, pt.y + 1]);
+      setPendingChoice(null);
     }
   }
 
   function handleStageMouseMove(event: React.MouseEvent<HTMLDivElement>) {
-    if (mode !== "crop" || !dragStartRef.current) return;
+    if ((mode !== "crop" && mode !== "region") || !dragStartRef.current) return;
     const pt = mapPointerToImage(event);
     if (!pt) return;
     const start = dragStartRef.current;
-    setCropRect([
+    const rect: [number, number, number, number] = [
       Math.min(start.x, pt.x),
       Math.min(start.y, pt.y),
       Math.max(start.x, pt.x),
       Math.max(start.y, pt.y),
-    ]);
+    ];
+    if (mode === "crop") setCropRect(rect);
+    else setRegionRect(rect);
   }
 
   function handleStageMouseUp() {
@@ -417,11 +485,35 @@ export function LoginTemplateSnapshotModal({
       if (x2 - x1 >= 8 && y2 - y1 >= 8) {
         previewCropChoice(cropRect, cropLabel, cropWithRegion);
       }
+    } else if (mode === "region" && regionRect) {
+      const [x1, y1, x2, y2] = regionRect;
+      if (x2 - x1 >= 8 && y2 - y1 >= 8) {
+        previewRegionChoice(regionRect);
+      }
     }
   }
 
   async function handleConfirmApply() {
     if (!pendingChoice || savingCrop) return;
+    if (pendingChoice.source === "region") {
+      if (regionSaveAsDefault && currentLocator?.asset_id && onSaveAssetDefaultRegion && pendingChoice.regionMeta) {
+        setSavingCrop(true);
+        setError("");
+        try {
+          await onSaveAssetDefaultRegion(currentLocator.asset_id, pendingChoice.regionMeta);
+        } catch (err) {
+          if (!mountedRef.current) return;
+          setError(err instanceof Error ? err.message : "保存默认搜索区失败");
+          setSavingCrop(false);
+          return;
+        }
+        if (!mountedRef.current) return;
+        setSavingCrop(false);
+      }
+      onApplyLocator(pendingChoice.locator);
+      onClose();
+      return;
+    }
     if (pendingChoice.source === "crop") {
       if (!snapshot?.screenshot_png_base64 || !pendingChoice.cropMeta) return;
       if (disableCropUploadReason) {
@@ -430,6 +522,9 @@ export function LoginTemplateSnapshotModal({
       }
       const { rect, label, withRegion } = pendingChoice.cropMeta;
       const [x1, y1, x2, y2] = rect;
+      const defaultRegion = withRegion
+        ? computeExpandedRegion(rect, snapshot.width, snapshot.height, baseWidth, baseHeight, 40)
+        : undefined;
       setSavingCrop(true);
       setError("");
       try {
@@ -437,6 +532,7 @@ export function LoginTemplateSnapshotModal({
           png_base64: snapshot.screenshot_png_base64,
           label: label || `参考图_${x1}_${y1}`,
           crop: [x1, y1, x2, y2],
+          ...(defaultRegion ? { default_region: defaultRegion } : {}),
         });
         if (!mountedRef.current) return;
         onAssetCreated?.(asset);
@@ -449,6 +545,7 @@ export function LoginTemplateSnapshotModal({
           baseHeight,
           threshold: pendingChoice.locator.threshold ?? 0.82,
           withRegion,
+          regionPadPx: 40,
         });
         const { locator } = mergeCapturedLocator(currentLocator, rawLoc);
         onApplyLocator(locator);
@@ -478,6 +575,9 @@ export function LoginTemplateSnapshotModal({
       const oy = clampOffsetValue(pendingChoice.locator.offset_y) ?? 0;
       const off = ox || oy ? ` 偏移(${ox > 0 ? `+${ox}` : ox},${oy > 0 ? `+${oy}` : oy})` : "";
       return `识图 ${pendingChoice.label} ≥${th}${reg}${off}`;
+    }
+    if (pendingChoice.source === "region" && pendingChoice.regionMeta) {
+      return `搜索区 ${formatRegionReadout(pendingChoice.regionMeta)}（保留素材/阈值/偏移）`;
     }
     return summarizeLocator(pendingChoice.locator, assets);
   }, [assets, pendingChoice]);
@@ -553,6 +653,20 @@ export function LoginTemplateSnapshotModal({
           >
             <Crop size={12} aria-hidden="true" />
             <span>框选参考图</span>
+          </button>
+          <button
+            type="button"
+            className={mode === "region" ? "is-active" : ""}
+            aria-pressed={mode === "region"}
+            disabled={currentLocator?.type !== "image"}
+            title={currentLocator?.type !== "image" ? "仅参考图定位支持单独框选搜索区" : "拖拽画面直接框选搜索区，仅更新 region"}
+            onClick={() => {
+              setMode("region");
+              setPendingChoice(null);
+            }}
+          >
+            <Scan size={12} aria-hidden="true" />
+            <span>框选搜索区</span>
           </button>
           <button
             type="button"
@@ -651,6 +765,19 @@ export function LoginTemplateSnapshotModal({
                       }}
                     />
                   )}
+                  {mode === "crop" && cropPreviewRegionSrcRect && snapshot.width > 0 && snapshot.height > 0 && (
+                    <div
+                      className="lt-overlay-region-preview"
+                      style={{
+                        left: `${(cropPreviewRegionSrcRect[0] / snapshot.width) * 100}%`,
+                        top: `${(cropPreviewRegionSrcRect[1] / snapshot.height) * 100}%`,
+                        width: `${((cropPreviewRegionSrcRect[2] - cropPreviewRegionSrcRect[0]) / snapshot.width) * 100}%`,
+                        height: `${((cropPreviewRegionSrcRect[3] - cropPreviewRegionSrcRect[1]) / snapshot.height) * 100}%`,
+                      }}
+                    >
+                      <span className="lt-overlay-region-tag">搜索区</span>
+                    </div>
+                  )}
                   {mode === "crop" && cropRect && snapshot.width > 0 && snapshot.height > 0 && (
                     <div
                       className="lt-overlay-crop-box"
@@ -661,6 +788,36 @@ export function LoginTemplateSnapshotModal({
                         height: `${((cropRect[3] - cropRect[1]) / snapshot.height) * 100}%`,
                       }}
                     />
+                  )}
+                  {mode === "region" && existingRegionSrcRect && snapshot.width > 0 && snapshot.height > 0 && (
+                    <div
+                      className="lt-overlay-region-existing"
+                      style={{
+                        left: `${(existingRegionSrcRect[0] / snapshot.width) * 100}%`,
+                        top: `${(existingRegionSrcRect[1] / snapshot.height) * 100}%`,
+                        width: `${((existingRegionSrcRect[2] - existingRegionSrcRect[0]) / snapshot.width) * 100}%`,
+                        height: `${((existingRegionSrcRect[3] - existingRegionSrcRect[1]) / snapshot.height) * 100}%`,
+                      }}
+                    >
+                      <span className="lt-overlay-region-tag is-existing">原搜索区</span>
+                    </div>
+                  )}
+                  {mode === "region" && regionRect && snapshot.width > 0 && snapshot.height > 0 && (
+                    <div
+                      className="lt-overlay-region-draft"
+                      style={{
+                        left: `${(regionRect[0] / snapshot.width) * 100}%`,
+                        top: `${(regionRect[1] / snapshot.height) * 100}%`,
+                        width: `${((regionRect[2] - regionRect[0]) / snapshot.width) * 100}%`,
+                        height: `${((regionRect[3] - regionRect[1]) / snapshot.height) * 100}%`,
+                      }}
+                    >
+                      {draftRegionBase && (
+                        <span className="lt-overlay-region-tag is-draft mono tabular-nums">
+                          {formatRegionReadout(draftRegionBase)}
+                        </span>
+                      )}
+                    </div>
                   )}
                   {offsetPreview && (
                     <svg className="lt-overlay-offset-svg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
@@ -717,6 +874,27 @@ export function LoginTemplateSnapshotModal({
                   >
                     <span>预览选区</span>
                   </button>
+                </div>
+              )}
+
+              {mode === "region" && (
+                <div className="lt-snapshot-action-bar">
+                  <span className="mono tabular-nums">
+                    {draftRegionBase
+                      ? `新搜索区（基准 ${baseWidth}×${baseHeight}）：${formatRegionReadout(draftRegionBase)}`
+                      : "拖拽画面框选搜索区，确认后仅更新 region（保留素材、阈值与偏移）"}
+                  </span>
+                  {currentLocator?.asset_id && onSaveAssetDefaultRegion && (
+                    <label className="switch-row">
+                      <input
+                        type="checkbox"
+                        checked={regionSaveAsDefault}
+                        disabled={savingCrop}
+                        onChange={(e) => setRegionSaveAsDefault(e.target.checked)}
+                      />
+                      <span>同时设为该图默认搜索区</span>
+                    </label>
+                  )}
                 </div>
               )}
 
@@ -891,12 +1069,14 @@ export function LoginTemplateSnapshotModal({
             <Check size={13} aria-hidden="true" />
             <span>
               {savingCrop
-                ? "上传并回填…"
+                ? (pendingChoice?.source === "region" ? "保存并回填…" : "上传并回填…")
                 : pendingChoice?.typeChanged
                   ? "确认并切换类型"
                   : pendingChoice?.source === "crop"
                     ? "保存裁图并回填"
-                    : "确认回填"}
+                    : pendingChoice?.source === "region"
+                      ? "确认更新搜索区"
+                      : "确认回填"}
             </span>
           </button>
         </div>

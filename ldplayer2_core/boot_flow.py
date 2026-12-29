@@ -28,6 +28,11 @@ def script_signal_remote_path(executor_package: str) -> str:
     return f"/storage/emulated/0/Android/data/{pkg}/files/public/ldp_signal.json"
 
 
+def script_state_remote_path(executor_package: str) -> str:
+    pkg = str(executor_package or DEFAULT_EXECUTOR_PACKAGE).strip() or DEFAULT_EXECUTOR_PACKAGE
+    return f"/storage/emulated/0/Android/data/{pkg}/files/public/ldp_state.json"
+
+
 def _parse_resolved_activity(output: str, package_name: str) -> str | None:
     prefix = f"{package_name}/"
     for raw_line in reversed(output.splitlines()):
@@ -115,7 +120,7 @@ class BootFlowRunner:
                 or parts[:4] == ("ip", "link", "show", "tun0")
                 or parts[:3] == ("pm", "list", "packages") and "-3" in parts
                 or parts[:3] == ("cmd", "package", "resolve-activity")
-                or parts[:2] == ("rm", "-f") and "ldp_signal.json" in parts[-1]
+                or parts[:2] == ("rm", "-f") and any("ldp_signal.json" in part or "ldp_state.json" in part for part in parts[2:])
             )
             if safe_tcp and self.adb_shell is not None:
                 shell_command = str(args[0]) if len(args) == 1 else shlex.join(parts)
@@ -473,6 +478,11 @@ class BootFlowRunner:
             if config.executor_package:
                 try:
                     await command("rm", "-f", script_signal_remote_path(config.executor_package),
+                                  quiet=True, timeout=8)
+                except (CommandExecutionError, OSError, TimeoutError):
+                    pass
+                try:
+                    await command("rm", "-f", script_state_remote_path(config.executor_package),
                                   quiet=True, timeout=8)
                 except (CommandExecutionError, OSError, TimeoutError):
                     pass

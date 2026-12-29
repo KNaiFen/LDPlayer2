@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, patch
 from fastapi.testclient import TestClient
 
 from backend import api
+from backend.timeline_queries import _stuck_preview_node_key_from_event, _stuck_preview_node_ref
 from ldplayer2_core.config import Mode, NodeConfig, parse_config
 from ldplayer2_core.config_backups import ConfigBackupStore
 from ldplayer2_core.remote_commands import PreviewHistoryStore, RemoteCommandAPI, RemoteCoreRegistry
@@ -36,6 +37,23 @@ class OperationalDashboardApiTests(unittest.TestCase):
     def tearDown(self) -> None:
         api.preview_worker_state["last_wakeup_at"] = self._preview_wakeup_at
         api.preview_worker_state["last_wakeup_reason"] = self._preview_wakeup_reason
+
+    def test_stuck_preview_node_ref_accepts_zero_and_rejects_invalid_ids(self) -> None:
+        zero_event = {"core_id": "default", "node_id": 0}
+        self.assertEqual(_stuck_preview_node_ref(zero_event), ("default", 0))
+        self.assertEqual(_stuck_preview_node_key_from_event(zero_event), "default:0")
+
+        for event in (
+            {"core_id": "default"},
+            {"core_id": "default", "node_id": None},
+            {"core_id": "default", "node_id": ""},
+            {"core_id": "default", "node_id": True},
+            {"core_id": "default", "node_id": -1},
+            {"core_id": "default", "node_id": 1.5},
+        ):
+            with self.subTest(event=event):
+                self.assertIsNone(_stuck_preview_node_ref(event))
+                self.assertEqual(_stuck_preview_node_key_from_event(event), "")
 
     def test_dashboard_exposes_the_configured_console_poll_interval(self) -> None:
         api._invalidate_read_snapshot_cache()

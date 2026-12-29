@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import dataclass, field
+import asyncio
+from dataclasses import asdict, dataclass, field
 import ctypes
 from functools import lru_cache
 import os
@@ -23,6 +24,11 @@ _PRIVATE_PAGES_RE = re.compile(r"/PGM/Page/cPrivatePages\s+(\d+)\s+count\b")
 _TIMESTAMP_RE = re.compile(r"^(\d{2}):(\d{2}):(\d{2})\.(\d{1,9})", re.MULTILINE)
 _DMESG_TIMESTAMP_RE = re.compile(r"^\s*\[?(\d+(?:\.\d+)?)\]?\s*(.*)$")
 _LMK_RE = re.compile(r"lowmemorykiller|oom-killer|out of memory|killed process", re.IGNORECASE)
+_CRASH_MARKER_RE = re.compile(r"rtR3WinUnhandledXcptFilter|Xcpt PC|ExceptionCode|FatalError", re.IGNORECASE)
+_CRASH_EXCEPTION_RE = re.compile(r"ExceptionCode\s*[:=]?\s*((?:0x)?[0-9a-f]+)\b", re.I)
+_CRASH_PC_RE = re.compile(r"Xcpt PC\s*[:=]?\s*((?:0x)?[0-9a-f]+)\b", re.I)
+_CRASH_QUEUE_RE = re.compile(r"queue[\s_]*serial[\s_:]*index\s*[:=]?\s*(0x[0-9a-f]+|\d+)", re.I)
+_CRASH_MODULE_RE = re.compile(r"(?i)\b([A-Za-z0-9_.+-]+\.(?:dll|so))\b")
 
 
 @dataclass(frozen=True)
@@ -32,6 +38,104 @@ class VBoxMemoryLogSummary:
     vbox_duration_sec: float | None
     log_mtime_ns: int
     parse_quality: str
+
+
+@dataclass(frozen=True)
+class VBoxCrashFingerprint:
+    crashed: bool
+    exception_code: str | None
+    xcpt_pc: str | None
+    fault_module: str | None
+    queue_serial_index: str | None
+    summary_line: str | None
+    log_name: str
+    log_mtime_ns: int
+
+
+def inspect_vbox_crash_log(
+    node_id: int,
+    *,
+    headless_root: Path | None = None,
+    install_dir: Path | None = None,
+    fresh_window_seconds: int = 300,
+    max_tail_bytes: int = 65536,
+) -> VBoxCrashFingerprint | None:
+    candidates: list[Path] = []
+    if headless_root is not None:
+        base = Path(headless_root) / f"leidian{node_id}" / "Logs"
+        candidates.extend((base / "VBox.log", base / "VBox.log.1"))
+    if install_dir is not None:
+        base = Path(install_dir) / "vms" / f"leidian{node_id}" / "Logs"
+        candidates.extend((base / "VBox.log", base / "VBox.log.1"))
+    now = time()
+    available: list[tuple[int, Path, int]] = []
+    for path in candidates:
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            continue
+        if fresh_window_seconds > 0 and now - stat.st_mtime > fresh_window_seconds:
+            continue
+        available.append((stat.st_mtime_ns, path, stat.st_size))
+    if not available:
+        return None
+    available.sort(key=lambda entry: entry[0], reverse=True)
+    active_dir = available[0][1].parent
+    for mtime_ns, path, size in available:
+        if path.parent != active_dir:
+            continue
+        try:
+            with path.open("rb") as stream:
+                stream.seek(max(0, size - max_tail_bytes))
+                tail = stream.read(max_tail_bytes).decode("utf-8", errors="replace")
+        except FileNotFoundError:
+            continue
+        marker = _CRASH_MARKER_RE.search(tail)
+        if not marker:
+            continue
+        excerpt = tail[marker.start():]
+        exception = _CRASH_EXCEPTION_RE.search(excerpt)
+        pc = _CRASH_PC_RE.search(excerpt)
+        queue = _CRASH_QUEUE_RE.search(tail)
+        module = _CRASH_MODULE_RE.search(excerpt, pc.end() if pc else 0) or _CRASH_MODULE_RE.search(excerpt)
+        summary = " ".join([marker.group(), *(m.group(1) for m in (exception, pc, module, queue) if m)])
+        return VBoxCrashFingerprint(
+            crashed=True,
+            exception_code=exception.group(1).lower() if exception else None,
+            xcpt_pc=pc.group(1).lower() if pc else None,
+            fault_module=module.group(1) if module else None,
+            queue_serial_index=queue.group(1).lower() if queue else None,
+            summary_line=summary[:300],
+            log_name=path.name,
+            log_mtime_ns=mtime_ns,
+        )
+    return None
+
+
+async def inspect_vbox_crash_logs(payload: dict, *, test_mode: bool, kit) -> dict:
+    if payload.keys() - {"node_ids", "fresh_window_seconds"}:
+        raise ValueError("inspect_vbox_crash_logs does not accept paths or other fields")
+    nodes = payload.get("node_ids")
+    if (not isinstance(nodes, list) or not 1 <= len(nodes) <= 8
+            or any(type(node) is not int or node < 0 for node in nodes)):
+        raise ValueError("node_ids must contain 1 to 8 non-negative integers")
+    window = payload.get("fresh_window_seconds", 300)
+    if type(window) is not int or not 0 <= window <= 600:
+        raise ValueError("fresh_window_seconds must be an integer from 0 to 600")
+    if test_mode:
+        return {"ok": True, "test_mode": True, "supported": False, "items": []}
+    items = []
+    for node_id in dict.fromkeys(nodes):
+        try:
+            fingerprint = await asyncio.to_thread(
+                inspect_vbox_crash_log, node_id, headless_root=Path(kit.work) / "headless",
+                install_dir=kit.install, fresh_window_seconds=window,
+            )
+        except (OSError, ValueError):
+            items.append({"node_id": node_id, "crashed": False, "error_code": "inspection_failed"})
+        else:
+            items.append({"node_id": node_id, **(asdict(fingerprint) if fingerprint else {"crashed": False})})
+    return {"ok": True, "supported": True, "items": items}
 
 
 def find_vbox_log_path(

@@ -12,10 +12,11 @@ import { ScriptConfigTab } from "./ScriptConfigTab";
 import type { ScriptProfileEntry, ScriptUiSchema } from "./scriptConfigLogic";
 import { TaskQueueTab } from "./TaskQueueTab";
 import { VmManagerTab, type VmManagerCloneHandoff } from "./VmManagerTab";
-import type { OpsHealthResponse, OpsSubTab } from "./types";
+import type { HostResourceRangeHint, OpsHealthResponse, OpsSubTab, RequestedHostResourceCore } from "./types";
 
 export function OpsPage({
   requestedTab,
+  onConsumeRequestedTab,
   health,
   healthLoading,
   healthRefreshing,
@@ -25,7 +26,8 @@ export function OpsPage({
   onRefreshHealth,
   onMarkAllRead,
 }: {
-  requestedTab?: { tab: OpsSubTab; nonce: number } | null;
+  requestedTab?: { tab: OpsSubTab; coreId?: string; rangeHint?: HostResourceRangeHint; nonce: number } | null;
+  onConsumeRequestedTab?: (nonce?: number) => void;
   health: OpsHealthResponse | null;
   healthLoading: boolean;
   healthRefreshing: boolean;
@@ -36,6 +38,17 @@ export function OpsPage({
   onMarkAllRead: (latestId?: number | null) => boolean;
 }) {
   const [activeTab, setActiveTab] = useState<OpsSubTab>(requestedTab?.tab ?? "health");
+  const [requestedResourceCore, setRequestedResourceCore] = useState<RequestedHostResourceCore | null>(() => (
+    requestedTab?.tab === "health" && requestedTab.coreId
+      ? {
+        coreId: requestedTab.coreId,
+        nonce: requestedTab.nonce,
+        ...(requestedTab.rangeHint ? { rangeHint: requestedTab.rangeHint } : {}),
+      }
+      : null
+  ));
+  const lastHandledRequestedTabNonceRef = useRef<number | null>(requestedTab?.nonce ?? null);
+  const initialRequestedTabNonceRef = useRef<number | null>(requestedTab?.nonce ?? null);
   const [requestedJob, setRequestedJob] = useState<{ jobId: string; nonce: number } | null>(null);
   const [vmCloneHandoff, setVmCloneHandoff] = useState<VmManagerCloneHandoff | null>(null);
   const subnavRef = useRef<HTMLElement | null>(null);
@@ -78,11 +91,38 @@ export function OpsPage({
     setActiveTab("vm_manager");
   }, []);
 
+  const handleConsumeRequestedResourceCore = useCallback((nonce?: number) => {
+    setRequestedResourceCore((current) => (
+      current && (nonce === undefined || current.nonce === nonce) ? null : current
+    ));
+  }, []);
+
   useEffect(() => {
-    if (requestedTab?.tab) {
+    if (initialRequestedTabNonceRef.current !== null) {
+      const nonce = initialRequestedTabNonceRef.current;
+      initialRequestedTabNonceRef.current = null;
+      onConsumeRequestedTab?.(nonce);
+    }
+  }, [onConsumeRequestedTab]);
+
+  useEffect(() => {
+    if (!requestedTab) return;
+    if (lastHandledRequestedTabNonceRef.current === requestedTab.nonce) return;
+    lastHandledRequestedTabNonceRef.current = requestedTab.nonce;
+    if (requestedTab.tab) {
       setActiveTab(requestedTab.tab);
     }
-  }, [requestedTab?.nonce, requestedTab?.tab]);
+    if (requestedTab.tab === "health" && requestedTab.coreId) {
+      setRequestedResourceCore({
+        coreId: requestedTab.coreId,
+        nonce: requestedTab.nonce,
+        ...(requestedTab.rangeHint ? { rangeHint: requestedTab.rangeHint } : {}),
+      });
+    } else {
+      setRequestedResourceCore(null);
+    }
+    onConsumeRequestedTab?.(requestedTab.nonce);
+  }, [onConsumeRequestedTab, requestedTab]);
 
   useEffect(() => {
     const activeButton = subnavRef.current?.querySelector<HTMLButtonElement>('[aria-current="page"]');
@@ -124,7 +164,10 @@ export function OpsPage({
               className={`ops-subnav-tab ${activeTab === tab.id ? "active" : ""}`.trim()}
               type="button"
               aria-current={activeTab === tab.id ? "page" : undefined}
-              onClick={() => setActiveTab(tab.id)}
+              onClick={() => {
+                setRequestedResourceCore(null);
+                setActiveTab(tab.id);
+              }}
             >
               <span>{tab.label}</span>
               {!tab.available && tab.plannedStage && (
@@ -140,6 +183,8 @@ export function OpsPage({
           {activeTab === "health" ? (
             <HealthLogsTab
               health={health}
+              requestedResourceCore={requestedResourceCore}
+              onConsumeRequestedResourceCore={handleConsumeRequestedResourceCore}
               healthLoading={healthLoading}
               healthRefreshing={healthRefreshing}
               healthError={healthError}

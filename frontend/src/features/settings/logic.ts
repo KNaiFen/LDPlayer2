@@ -19,6 +19,7 @@ import type {
   ProxyAnomalyCondition,
   ProxyReferences,
   ProxySettingsConfig,
+  RuntimeDetectionMode,
   SchedulePlanConfig,
   SchedulerConfig,
   SchedulerModeConfig,
@@ -139,6 +140,12 @@ export const HIDDEN_FPS_PRESET_OPTIONS: ReadonlyArray<{
 export const HIDDEN_FPS_REQUIRES_HIDE_WARNING =
   "隐藏态动态降帧仅在「隐身窗口（--hide）」或「纯无头（headless）」启动形态下生效。";
 
+export const HEADLESS_SHARED_SYSTEM_VMDK_HINT =
+  "仅纯无头模式生效；修改后不影响运行中实例，将在下次启动/重启生效。";
+
+export const HEADLESS_SHARED_SYSTEM_VMDK_REQUIRES_HEADLESS_WARNING =
+  "当前启动形态非纯无头，共享只读系统盘配置已保存但不会生效；切为「纯无头」后生效。";
+
 export const LAUNCH_MODE_OPTIONS: ReadonlyArray<{
   value: LaunchMode;
   label: string;
@@ -183,6 +190,32 @@ export const BOOT_FLOW_MODE_OPTIONS: ReadonlyArray<{
 ];
 
 const VALID_BOOT_FLOW_MODES = new Set<string>(BOOT_FLOW_MODE_OPTIONS.map((item) => item.value));
+
+export const RUNTIME_DETECTION_MODE_OPTIONS: ReadonlyArray<{
+  value: RuntimeDetectionMode;
+  label: string;
+  description: string;
+}> = [
+  {
+    value: "screenshot_only",
+    label: "纯识图巡检",
+    description: "仅按定时截图规则判断完成与卡死",
+  },
+  {
+    value: "script_assisted",
+    label: "脚本主动协同",
+    description: "监听脚本完事与卡死信号，加速复核与自愈，定时巡检兜底",
+  },
+];
+
+const VALID_RUNTIME_DETECTION_MODES = new Set<string>(
+  RUNTIME_DETECTION_MODE_OPTIONS.map((item) => item.value),
+);
+
+export const RUNTIME_DETECTION_MODE_LABELS: Record<RuntimeDetectionMode, string> = {
+  screenshot_only: "纯识图巡检",
+  script_assisted: "脚本主动协同",
+};
 
 export const BOOT_FLOW_PROXY_CONNECT_OPTIONS: ReadonlyArray<{
   value: BootFlowProxyConnectMode;
@@ -388,6 +421,17 @@ export function shouldShowHiddenFpsRequiresHideWarning(
     ? core.ops.launch_mode
     : (core.ops?.hide_window_enabled === true ? "hidden" : "standard");
   return launchMode === "standard";
+}
+
+export function shouldShowSharedSystemVmdkRequiresHeadlessWarning(
+  core: Pick<CoreConfig, "ops">,
+): boolean {
+  const ops = core.ops;
+  if (!ops || ops.headless_shared_system_vmdk_enabled !== true) return false;
+  const launchMode: LaunchMode = ops.launch_mode && VALID_LAUNCH_MODES.has(ops.launch_mode)
+    ? ops.launch_mode
+    : (ops.hide_window_enabled === true ? "hidden" : "standard");
+  return launchMode !== "headless";
 }
 
 export function defaultBootFlowConfig(): BootFlowConfig {
@@ -757,9 +801,11 @@ export function defaultCoreOpsConfig(): CoreOpsConfig {
     toolkit_dir: "",
     launch_mode: "standard",
     hide_window_enabled: false,
+    headless_shared_system_vmdk_enabled: false,
     graceful_shutdown_enabled: false,
     vm_config_guard_enabled: false,
     memory_pressure_patrol_enabled: false,
+    runtime_detection_mode: "screenshot_only",
     maintenance_concurrency: 4,
     performance_mode: defaultPerformanceModeConfig(),
     disk_compact_schedule: defaultDiskCompactScheduleConfig(),
@@ -775,6 +821,10 @@ export function normalizeCoreOps(raw?: Partial<CoreOpsConfig> | null): CoreOpsCo
   const rawLaunchMode = typeof raw?.launch_mode === "string" && VALID_LAUNCH_MODES.has(raw.launch_mode)
     ? raw.launch_mode as LaunchMode
     : (raw?.hide_window_enabled === true ? "hidden" : "standard");
+  const rawRuntimeDetectionMode: RuntimeDetectionMode =
+    typeof raw?.runtime_detection_mode === "string" && VALID_RUNTIME_DETECTION_MODES.has(raw.runtime_detection_mode)
+      ? raw.runtime_detection_mode as RuntimeDetectionMode
+      : "screenshot_only";
   const rawFormat = typeof rawPerf.downsample_format === "string" ? rawPerf.downsample_format : perfDefaults.downsample_format;
   const downsampleFormat: DownsampleFormat = VALID_DOWNSAMPLE_FORMATS.has(rawFormat)
     ? rawFormat as DownsampleFormat
@@ -801,9 +851,11 @@ export function normalizeCoreOps(raw?: Partial<CoreOpsConfig> | null): CoreOpsCo
     toolkit_dir: typeof raw?.toolkit_dir === "string" ? raw.toolkit_dir.trim() : "",
     launch_mode: rawLaunchMode,
     hide_window_enabled: rawLaunchMode === "hidden",
+    headless_shared_system_vmdk_enabled: raw?.headless_shared_system_vmdk_enabled === true,
     graceful_shutdown_enabled: Boolean(raw?.graceful_shutdown_enabled),
     vm_config_guard_enabled: Boolean(raw?.vm_config_guard_enabled),
     memory_pressure_patrol_enabled: Boolean(raw?.memory_pressure_patrol_enabled),
+    runtime_detection_mode: rawRuntimeDetectionMode,
     maintenance_concurrency: typeof raw?.maintenance_concurrency === "number"
       ? raw.maintenance_concurrency
       : 4,
@@ -1486,6 +1538,12 @@ export function validateSettingsDraftDetailed(
       if (core.ops.launch_mode !== undefined && !VALID_LAUNCH_MODES.has(core.ops.launch_mode)) {
         push("emulator", `core ${core.id} 启动形态不合法`);
       }
+      if (
+        core.ops.runtime_detection_mode !== undefined
+        && !VALID_RUNTIME_DETECTION_MODES.has(core.ops.runtime_detection_mode)
+      ) {
+        push("emulator", `core ${core.id} 运行协同模式不合法`);
+      }
       const concurrency = core.ops.maintenance_concurrency;
       if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 12) {
         push("emulator", `core ${core.id} 维护并发上限必须是 1 到 12 的整数`);
@@ -1530,7 +1588,7 @@ export function validateSettingsDraftDetailed(
     } else if (coreIds.size > 0 && !coreIds.has(trimmedCoreId)) {
       push("nodes", `节点 ${node.id} 引用了不存在的核心 ${trimmedCoreId}`);
     }
-    if (!Number.isInteger(node.node_id) || node.node_id < 1) push("nodes", `节点 ID 不合法：${node.node_id}`);
+    if (!Number.isInteger(node.node_id) || node.node_id < 0) push("nodes", `节点 ID 不合法：${node.node_id}`);
     if (node.id !== node.node_id) push("nodes", `节点 ${node.core_id}:${node.node_id} 的兼容 id 必须等于节点 ID`);
     if (!node.name.trim()) push("nodes", `节点 ${node.id} 名称不能为空`);
     if (node.plan_id && !planIds.has(node.plan_id)) push("nodes", `节点 ${node.id} 引用了不存在的运行计划 ${node.plan_id}`);
@@ -1986,6 +2044,8 @@ function formatDiffScalar(value: unknown): string {
 const CORE_OPS_SCALAR_DIFF_LABELS: ReadonlyArray<[string, string]> = [
   ["vm_config_guard_enabled", "启动前配置守护（严格模式）"],
   ["memory_pressure_patrol_enabled", "巡检顺带内存压力预警"],
+  ["headless_shared_system_vmdk_enabled", "纯无头共享只读系统盘（system.vmdk）"],
+  ["runtime_detection_mode", "运行协同模式"],
   ["graceful_shutdown_enabled", "优雅退场"],
   ["launch_mode", "启动形态"],
   ["hide_window_enabled", "隐身窗口"],

@@ -13,12 +13,16 @@
   .modal.node-detail-modal,
   .status-dot.healthy,
   .status-dot.critical,
+  .status-dot.is-ops-running,
   .node-run-indicator.is-running,
+  .node-run-indicator.is-ops-running,
   .node-op-bar .sq.is-pulsing,
   .node-ops-dock .sq.is-pulsing,
   .node-ops-dock,
   .node-ops-dock-list,
   .node-op-bar,
+  .nodes-batch-bar,
+  .node-card-op-badge .sq.is-pulsing,
   .settings-savebar-dot.dirty,
   .icon-button.is-refreshing svg,
   .script-trace-action-btn .is-spinning,
@@ -60,11 +64,17 @@
   .nodes-status-tab:active,
   .nodes-sort-toggle button:active,
   .nodes-section-collapse:active,
+  .nodes-batch-quick-btn:active,
+  .node-select-box:active,
   .live-control-toggle:active,
   .live-control-key:active,
   .node-ops-dock-item-main:active,
   .node-ops-dock-item-close:active,
-  .node-vault-pw-toggle:active {
+  .node-vault-pw-toggle:active,
+  .ops-res-drop-marker:active .ops-res-drop-marker-pin,
+  .ops-res-empty-drop-btn:active,
+  .mass-drop-alert-row.is-clickable:active,
+  .event-quick-filter-btn:active {
     transform: none !important;
   }
 
@@ -212,6 +222,34 @@
   /* Nodes page mobile gutters & 1-col full-width grid */
   .nodes-toolbar {
     padding: 12px var(--page-px);
+  }
+
+  .nodes-paused-banner {
+    padding: 9px var(--page-px);
+  }
+
+  .nodes-paused-quit-btn {
+    width: 100%;
+    justify-content: center;
+  }
+
+  .nodes-batch-bar {
+    position: static;
+    padding: 9px var(--page-px);
+    gap: 8px 12px;
+  }
+
+  .nodes-batch-actions {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .nodes-batch-exec-btn {
+    width: 100%;
+    justify-content: center;
+    padding: 0 8px;
   }
 
   .nodes-status-tabs {
@@ -501,6 +539,7 @@
   }
 
   .history-timeline {
+    --history-hit-bleed-x: 16px;
     padding-top: 118px;
     padding-bottom: 24px;
   }

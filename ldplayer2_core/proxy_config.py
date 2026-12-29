@@ -219,8 +219,8 @@ def parse_proxy_settings(raw: Any, core_ids: set[str]) -> ProxySettings:
         })
         ports = runtime.shadowsocks.listen_ports
         node_ports = _object(item.get("node_ports", {}), "proxy.node_ports")
-        if any(not isinstance(key, str) or not re.fullmatch(r"[1-9][0-9]*", key) for key in node_ports):
-            raise ValueError("proxy.node_ports keys must be positive decimal node ID strings")
+        if any(not isinstance(key, str) or not re.fullmatch(r"(?:0|[1-9][0-9]*)", key) for key in node_ports):
+            raise ValueError("proxy.node_ports keys must be non-negative decimal node ID strings")
         if any(type(port) is not int or port not in ports for port in node_ports.values()):
             raise ValueError("proxy.node_ports values must be integers in the listen port range")
         if any(port not in ports for port in runtime.slot_overrides):

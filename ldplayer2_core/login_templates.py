@@ -25,6 +25,7 @@ TEMPLATE_SCHEMA_VERSION = 1
 MAX_TEMPLATES = 100
 MAX_STEPS_PER_TEMPLATE = 40
 MAX_GUARDS_PER_TEMPLATE = 20
+MAX_REMOTE_CHALLENGES_PER_TEMPLATE = 10
 MAX_PRE_DETECT_TAPS = 6
 MAX_ASSETS_PER_TEMPLATE = 30
 MAX_ASSET_BYTES = 2 * 1024 * 1024
@@ -35,6 +36,7 @@ TEMPLATE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 ASSET_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 STEP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+UNSET = object()
 
 STEP_ACTIONS = frozenset({
     "wait",
@@ -99,6 +101,17 @@ def validate_asset_id(asset_id: str) -> str:
             422,
         )
     return value
+
+
+def normalize_asset_region(raw: Any) -> list[int] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, (list, tuple)) or len(raw) != 4 or any(type(value) is not int for value in raw):
+        raise LoginTemplateError("invalid_asset_region", "参考图默认区域必须为 [x1, y1, x2, y2] 整数坐标", 422)
+    x1, y1, x2, y2 = raw
+    if not (0 <= x1 < x2 <= 8192 and 0 <= y1 < y2 <= 8192):
+        raise LoginTemplateError("invalid_asset_region", "参考图默认区域坐标范围无效", 422)
+    return [x1, y1, x2, y2]
 
 
 def _validate_package_patterns(raw: Any) -> list[str]:
@@ -310,6 +323,70 @@ def normalize_guard(raw: Any, index: int) -> dict[str, Any]:
     }
 
 
+def normalize_remote_challenge(raw: Any, index: int) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise LoginTemplateError("invalid_remote_challenge", f"第 {index + 1} 条远程挑战必须是对象", 422)
+    allowed_keys = {
+        "id", "name", "enabled", "challenge_type", "locator", "input_locator", "submit_locator",
+        "max_length", "digits_only", "timeout_seconds", "max_attempts", "clear_first",
+        "after_delay_seconds", "prompt",
+    }
+    unknown_keys = set(raw) - allowed_keys
+    if unknown_keys:
+        raise LoginTemplateError("invalid_remote_challenge", f"第 {index + 1} 条远程挑战含未知字段", 422)
+    rule_id_raw = raw.get("id")
+    name_raw = raw.get("name")
+    if not isinstance(rule_id_raw, str) or not isinstance(name_raw, str):
+        raise LoginTemplateError("invalid_remote_challenge", f"第 {index + 1} 条远程挑战 ID 和名称必须是字符串", 422)
+    rule_id = rule_id_raw.strip()
+    name = name_raw.strip()
+    prompt = raw.get("prompt")
+    if not STEP_ID_RE.fullmatch(rule_id) or not name or len(name) > 80:
+        raise LoginTemplateError("invalid_remote_challenge", f"第 {index + 1} 条远程挑战 ID 或名称无效", 422)
+    if type(raw.get("enabled", True)) is not bool:
+        raise LoginTemplateError("invalid_remote_challenge", f"第 {index + 1} 条远程挑战 enabled 必须是布尔值", 422)
+    if not isinstance(prompt, str) or not prompt.strip() or len(prompt.strip()) > 240:
+        raise LoginTemplateError("invalid_remote_challenge", f"第 {index + 1} 条远程挑战 prompt 必须为 1–240 字符", 422)
+    if raw.get("challenge_type", "sms_otp") != "sms_otp":
+        raise LoginTemplateError("invalid_remote_challenge", f"第 {index + 1} 条远程挑战类型无效", 422)
+    for key, default in (("digits_only", True), ("clear_first", True)):
+        if type(raw.get(key, default)) is not bool:
+            raise LoginTemplateError("invalid_remote_challenge", f"第 {index + 1} 条远程挑战 {key} 必须是布尔值", 422)
+    for key in ("max_length", "timeout_seconds", "max_attempts"):
+        if raw.get(key) is not None and type(raw[key]) is not int:
+            raise LoginTemplateError("invalid_remote_challenge", f"第 {index + 1} 条远程挑战 {key} 必须是整数", 422)
+    locator = normalize_locator(raw.get("locator"), allow_none=False,
+                                field_prefix=f"remote_challenges[{index}].locator")
+    if locator["type"] in {"none", "coords"}:
+        raise LoginTemplateError("invalid_remote_challenge", "远程挑战定位不能使用 none 或 coords", 422)
+    input_locator = normalize_locator(raw.get("input_locator"), allow_none=False,
+                                      field_prefix=f"remote_challenges[{index}].input_locator")
+    if input_locator["type"] == "none":
+        raise LoginTemplateError("invalid_remote_challenge", "验证码输入定位不能使用 none", 422)
+    submit_locator = None
+    if raw.get("submit_locator") is not None:
+        submit_locator = normalize_locator(raw["submit_locator"], allow_none=False,
+                                           field_prefix=f"remote_challenges[{index}].submit_locator")
+        if submit_locator["type"] == "none":
+            raise LoginTemplateError("invalid_remote_challenge", "验证码提交定位不能使用 none", 422)
+    return {
+        "id": rule_id,
+        "name": name,
+        "enabled": raw.get("enabled", True),
+        "challenge_type": "sms_otp",
+        "locator": locator,
+        "input_locator": input_locator,
+        "submit_locator": submit_locator,
+        "max_length": _as_int(raw.get("max_length"), "remote_challenge.max_length", 1, 32, default=6),
+        "digits_only": raw.get("digits_only", True),
+        "timeout_seconds": _as_int(raw.get("timeout_seconds"), "remote_challenge.timeout_seconds", 10, 300, default=120),
+        "max_attempts": _as_int(raw.get("max_attempts"), "remote_challenge.max_attempts", 1, 5, default=3),
+        "clear_first": raw.get("clear_first", True),
+        "after_delay_seconds": _as_float(raw.get("after_delay_seconds"), "remote_challenge.after_delay_seconds", 0, 30, default=1.5),
+        "prompt": prompt.strip(),
+    }
+
+
 def normalize_relogin_detection(raw: Any = None) -> dict[str, Any]:
     if raw is None:
         raw = {}
@@ -321,8 +398,12 @@ def normalize_relogin_detection(raw: Any = None) -> dict[str, Any]:
         raise LoginTemplateError("invalid_relogin_detection", "重登检测开关或超时策略无效", 422)
     result = {
         "enabled": enabled,
-        "detect_timeout_seconds": _as_float(raw.get("detect_timeout_seconds"), "detect_timeout_seconds", 5, 120, 30),
+        "detect_timeout_seconds": _as_float(raw.get("detect_timeout_seconds"), "detect_timeout_seconds", 5, 300, 30),
         "poll_interval_seconds": _as_float(raw.get("poll_interval_seconds"), "poll_interval_seconds", 0.5, 5, 1.5),
+        "pre_tap_cooldown_seconds": _as_float(
+            raw.get("pre_tap_cooldown_seconds"), "pre_tap_cooldown_seconds", 0.5, 30, 2.5,
+        ),
+        "pre_tap_max_triggers": _as_int(raw.get("pre_tap_max_triggers"), "pre_tap_max_triggers", 1, 30, 6),
         "on_detect_timeout": policy,
     }
     for key in ("logged_in_locators", "logged_out_locators"):
@@ -379,6 +460,12 @@ def normalize_login_template(
             422,
         )
     guards = [normalize_guard(item, idx) for idx, item in enumerate(raw_guards)]
+    raw_challenges = raw.get("remote_challenges", [])
+    if not isinstance(raw_challenges, list) or len(raw_challenges) > MAX_REMOTE_CHALLENGES_PER_TEMPLATE:
+        raise LoginTemplateError("invalid_template", f"远程挑战最多配置 {MAX_REMOTE_CHALLENGES_PER_TEMPLATE} 条", 422)
+    challenges = [normalize_remote_challenge(item, idx) for idx, item in enumerate(raw_challenges)]
+    if len({item["id"] for item in challenges}) != len(challenges):
+        raise LoginTemplateError("invalid_template", "远程挑战 ID 不能重复", 422)
     now = _utc_now()
     return {
         "schema_version": TEMPLATE_SCHEMA_VERSION,
@@ -395,6 +482,7 @@ def normalize_login_template(
         "settle_seconds": _as_float(raw.get("settle_seconds"), "settle_seconds", 0.0, 30.0, default=5.0),
         "steps": steps,
         "manual_guards": guards,
+        "remote_challenges": challenges,
         "relogin_detection": normalize_relogin_detection(raw.get("relogin_detection")),
         "created_at": existing_created_at or str(raw.get("created_at") or now),
         "updated_at": now,
@@ -411,6 +499,12 @@ def referenced_asset_ids(template: dict[str, Any]) -> set[str]:
         loc["asset_id"]
         for key in ("steps", "manual_guards") for item in (template.get(key) or ())
         if isinstance(loc := item.get("locator"), dict) and loc.get("type") == "image"
+        and isinstance(loc.get("asset_id"), str)
+    } | {
+        loc["asset_id"]
+        for item in (template.get("remote_challenges") or ())
+        for key in ("locator", "input_locator", "submit_locator")
+        if isinstance(loc := item.get(key), dict) and loc.get("type") == "image"
         and isinstance(loc.get("asset_id"), str)
     }
 
@@ -612,6 +706,16 @@ def validate_template_for_unattended_relogin(template: dict[str, Any]) -> None:
         raise LoginTemplateError("template_relogin_not_executable", "无人值守重登须包含不可跳过的界面成功校验", 409)
 
 
+def validate_template_for_auto_verification(template: dict[str, Any]) -> None:
+    validate_template_executable(template)
+    enabled_steps = [step for step in template.get("steps", ()) if step.get("enabled", True)]
+    if any(step["action"] == "pause_manual" for step in enabled_steps):
+        raise LoginTemplateError("template_auto_verification_invalid", "自动验证模板不能包含已启用的人工暂停步骤", 409)
+    if not any(step["action"] == "assert_success" and step.get("on_timeout") != "skip"
+               and step.get("locator", {}).get("type") in INTERFACE_LOCATOR_TYPES for step in enabled_steps):
+        raise LoginTemplateError("template_auto_verification_invalid", "自动验证须配置不可跳过的界面成功校验", 409)
+
+
 class LoginTemplateStore:
     """Atomic JSON + PNG asset store for multi-channel login action templates."""
 
@@ -675,6 +779,10 @@ class LoginTemplateStore:
                 continue
             info = meta.get(aid) if isinstance(meta.get(aid), dict) else {}
             size = png_path.stat().st_size
+            try:
+                default_region = normalize_asset_region(info.get("default_region"))
+            except LoginTemplateError:
+                default_region = None
             items.append({
                 "asset_id": aid,
                 "label": str(info.get("label") or aid),
@@ -683,6 +791,7 @@ class LoginTemplateStore:
                 "size_bytes": size,
                 "sha256": info.get("sha256"),
                 "created_at": info.get("created_at"),
+                "default_region": default_region,
             })
         return items
 
@@ -782,10 +891,12 @@ class LoginTemplateStore:
         *,
         asset_id: str | None = None,
         label: str | None = None,
+        default_region: list[int] | None = None,
     ) -> dict[str, Any]:
         tid = validate_template_id(template_id)
         if tid not in self._read_all():
             raise LoginTemplateError("template_not_found", f"找不到登号模板：{tid}", 404)
+        region = normalize_asset_region(default_region)
         width, height = _validate_png_bytes(png_bytes)
         existing_assets = self.list_assets(tid)
         aid = validate_asset_id(asset_id) if asset_id else f"img_{uuid4().hex[:10]}"
@@ -804,10 +915,37 @@ class LoginTemplateStore:
             "size_bytes": len(png_bytes),
             "sha256": digest,
             "created_at": _utc_now(),
+            "default_region": region,
         }
         meta[aid] = entry
         self._write_asset_meta(tid, meta)
         return entry
+
+    def update_asset_metadata(
+        self,
+        template_id: str,
+        asset_id: str,
+        *,
+        label: Any = UNSET,
+        default_region: Any = UNSET,
+    ) -> dict[str, Any]:
+        tid = validate_template_id(template_id)
+        aid = validate_asset_id(asset_id)
+        if tid not in self._read_all():
+            raise LoginTemplateError("template_not_found", f"找不到登号模板：{tid}", 404)
+        if self.read_asset_bytes(tid, aid) is None:
+            raise LoginTemplateError("asset_not_found", f"找不到参考图素材：{aid}", 404)
+        if label is UNSET and default_region is UNSET:
+            return next(item for item in self.list_assets(tid) if item["asset_id"] == aid)
+        meta = self._read_asset_meta(tid)
+        entry = meta.get(aid) if isinstance(meta.get(aid), dict) else {}
+        if label is not UNSET:
+            entry["label"] = str(label or aid).strip()[:64] or aid
+        if default_region is not UNSET:
+            entry["default_region"] = normalize_asset_region(default_region)
+        meta[aid] = entry
+        self._write_asset_meta(tid, meta)
+        return next(item for item in self.list_assets(tid) if item["asset_id"] == aid)
 
     def read_asset_bytes(self, template_id: str, asset_id: str) -> bytes | None:
         tid = validate_template_id(template_id)
@@ -899,6 +1037,7 @@ class LoginTemplateStore:
                 "asset_id": meta["asset_id"],
                 "label": meta.get("label") or meta["asset_id"],
                 "png_base64": base64.b64encode(raw).decode("ascii"),
+                "default_region": meta.get("default_region"),
             })
         clean_tpl = {k: v for k, v in tpl.items() if k != "assets"}
         return {
@@ -916,19 +1055,20 @@ class LoginTemplateStore:
         raw_assets = bundle.get("assets") if isinstance(bundle.get("assets"), list) else []
         if len(raw_assets) > MAX_ASSETS_PER_TEMPLATE:
             raise LoginTemplateError("asset_limit_reached", f"导入素材超过上限 {MAX_ASSETS_PER_TEMPLATE} 张", 422)
-        decoded_assets: list[tuple[str, str, bytes]] = []
+        decoded_assets: list[tuple[str, str, bytes, list[int] | None]] = []
         for idx, item in enumerate(raw_assets):
             if not isinstance(item, dict):
                 raise LoginTemplateError("invalid_bundle", f"第 {idx + 1} 个素材项无效", 422)
             aid = validate_asset_id(str(item.get("asset_id") or ""))
             label = str(item.get("label") or aid).strip()[:64] or aid
+            default_region = normalize_asset_region(item.get("default_region"))
             b64 = str(item.get("png_base64") or "").strip()
             try:
                 raw_bytes = base64.b64decode(b64, validate=True)
             except (ValueError, TypeError) as error:
                 raise LoginTemplateError("invalid_asset", f"素材 {aid} 的 Base64 数据无效", 422) from error
             _validate_png_bytes(raw_bytes)
-            decoded_assets.append((aid, label, raw_bytes))
+            decoded_assets.append((aid, label, raw_bytes, default_region))
 
         templates = self._read_all()
         candidate_id = _slugify_id(raw_tpl.get("id") or raw_tpl.get("name"), "login")
@@ -941,6 +1081,6 @@ class LoginTemplateStore:
         else:
             created = self.create_template({**raw_tpl, "id": candidate_id})
 
-        for aid, label, raw_bytes in decoded_assets:
-            self.save_asset(created["id"], raw_bytes, asset_id=aid, label=label)
+        for aid, label, raw_bytes, default_region in decoded_assets:
+            self.save_asset(created["id"], raw_bytes, asset_id=aid, label=label, default_region=default_region)
         return self.get_template(created["id"]) or created

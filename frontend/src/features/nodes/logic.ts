@@ -1,5 +1,6 @@
 import type { UIEvent } from "react";
 import type {
+  NodeActiveOps,
   NodeInfo,
   NodeEventsResponse,
   NodePreviewHealth,
@@ -163,6 +164,7 @@ export const TIMELINE_BUCKET_MIN_COUNT = 64;
 export const TIMELINE_BUCKET_MAX_COUNT = 1024;
 export const TIMELINE_BUCKET_TARGET_WIDTH_PX = 3;
 export const EVENT_SCREENSHOT_MAGNET_RADIUS_PX = 7;
+export const UPPER_TIMELINE_HIT_RADIUS_PX = 18;
 export const SCREENSHOT_THUMBNAIL_CACHE_LIMIT = 64;
 export const NODE_ACTION_CONFIRMATION: Record<NodeAction, { title: string; body: string; confirmText: string }> = {
   launch: {
@@ -184,7 +186,7 @@ export const NODE_ACTION_CONFIRMATION: Record<NodeAction, { title: string; body:
 
 export function nodeSortGroup(node: NodeInfo, mode: NodeSortMode): number {
   const needsAttention = node.attention_level === "critical" || node.attention_level === "warning";
-  const running = isActiveNode(node);
+  const running = isNodeActiveOrOpsForDisplay(node);
   if (mode === "running") {
     if (running) return 0;
     if (needsAttention) return 1;
@@ -200,6 +202,48 @@ export function isNodeRunningForDisplay(node: Pick<NodeInfo, "status" | "state">
   return node.status === true || isActiveNode(node);
 }
 
+export function isNodeOpsActive(node: Pick<NodeInfo, "active_ops">): boolean {
+  const state = node.active_ops?.state;
+  return state === "running" || state === "queued";
+}
+
+export function isNodeActiveOrOpsForDisplay(
+  node: Pick<NodeInfo, "status" | "state" | "active_ops">,
+): boolean {
+  return isNodeRunningForDisplay(node) || isNodeOpsActive(node);
+}
+
+export function formatNodeActiveOpsLabel(ops: NodeActiveOps | null | undefined): string | null {
+  if (!ops) return null;
+  const kind = ops.kind.trim();
+  const state = ops.state.trim();
+  const phase = ops.phase.trim();
+  if (!kind || (state !== "queued" && state !== "running")) return null;
+  const isQueued = state === "queued" || phase === "queued" || phase === "awaiting_slot";
+  if (kind === "account_login") {
+    if (isQueued) return "自动登号排队中";
+    if (phase === "launching_game") return "自动登号 · 启动游戏";
+    if (phase === "detecting_login_state") return "自动登号 · 检测登录态";
+    if (phase === "running_step" || phase.startsWith("step:")) return "自动登号 · 执行步骤";
+    if (phase === "waiting_challenge") return "自动登号 · 等验证码";
+    if (phase === "waiting_manual") return "自动登号 · 待人工接管";
+    if (phase === "resumed_after_manual") return "自动登号 · 继续执行";
+    if (phase === "manual_confirmed") return "自动登号 · 确认成功";
+    if (phase === "settling") return "自动登号 · 登录落盘";
+    return "自动登号中";
+  }
+  if (kind === "executor_config_push") {
+    return isQueued ? "推送配置排队中" : "推送配置中";
+  }
+  return isQueued ? "运维排队中" : "运维维护中";
+}
+
+export function canOpenNodeLivePreview(
+  node: Pick<NodeInfo, "status" | "state" | "active_ops">,
+): boolean {
+  return isNodeRunningForDisplay(node) || Boolean(node.active_ops?.live_preview_available);
+}
+
 export function isNodeAbnormalForDisplay(node: Pick<NodeInfo, "attention_level">): boolean {
   return node.attention_level === "critical" || node.attention_level === "warning";
 }
@@ -208,7 +252,7 @@ export function countNodesByRunState(nodes: readonly NodeInfo[]): NodeRunStateCo
   let running = 0;
   let abnormal = 0;
   for (const node of nodes) {
-    if (isNodeRunningForDisplay(node)) running += 1;
+    if (isNodeActiveOrOpsForDisplay(node)) running += 1;
     if (isNodeAbnormalForDisplay(node)) abnormal += 1;
   }
   return {
@@ -221,8 +265,8 @@ export function countNodesByRunState(nodes: readonly NodeInfo[]): NodeRunStateCo
 
 export function filterNodesByStatus(nodes: readonly NodeInfo[], statusFilter: NodeStatusFilter): NodeInfo[] {
   if (statusFilter === "all") return [...nodes];
-  if (statusFilter === "running") return nodes.filter((node) => isNodeRunningForDisplay(node));
-  if (statusFilter === "stopped") return nodes.filter((node) => !isNodeRunningForDisplay(node));
+  if (statusFilter === "running") return nodes.filter((node) => isNodeActiveOrOpsForDisplay(node));
+  if (statusFilter === "stopped") return nodes.filter((node) => !isNodeActiveOrOpsForDisplay(node));
   return nodes.filter((node) => isNodeAbnormalForDisplay(node));
 }
 
@@ -230,7 +274,7 @@ export function partitionNodesByRunState(nodes: readonly NodeInfo[]): { running:
   const running: NodeInfo[] = [];
   const stopped: NodeInfo[] = [];
   for (const node of nodes) {
-    if (isNodeRunningForDisplay(node)) running.push(node);
+    if (isNodeActiveOrOpsForDisplay(node)) running.push(node);
     else stopped.push(node);
   }
   return { running, stopped };
@@ -1240,6 +1284,14 @@ export function resolveScreenshotEventInfo(
   };
 }
 
+export function isTimelineEventExcludedFromScreenshotAssociation(event: NodeTimelineEvent): boolean {
+  const payload = event.payload ?? {};
+  if (payloadBoolean(payload, "preview_uploaded") === false) return true;
+  if (event.kind === "core_mass_drop_detected") return true;
+  if (payloadString(payload, "association") === "core_mass_drop_detected") return true;
+  return false;
+}
+
 function matchFallbackTimelineEventForItem(
   item: ScreenshotHistoryItem,
   events: readonly NodeTimelineEvent[],
@@ -1247,7 +1299,7 @@ function matchFallbackTimelineEventForItem(
   if (events.length === 0) return null;
   const normalizedItemId = item.id.replace(/\.(?:jpg|png)$/i, "");
   for (const event of events) {
-    if (payloadBoolean(event.payload, "preview_uploaded") === false) continue;
+    if (isTimelineEventExcludedFromScreenshotAssociation(event)) continue;
     const screenshotId = timelineEventScreenshotId(event);
     if (screenshotId && (screenshotId === item.id || screenshotId === normalizedItemId)) return event;
     const screenshotName = payloadString(event.payload, "screenshot_name");
@@ -1261,7 +1313,7 @@ function matchFallbackTimelineEventForItem(
   let nearest: NodeTimelineEvent | null = null;
   let bestDistance = Infinity;
   for (const event of events) {
-    if (payloadBoolean(event.payload, "preview_uploaded") === false) continue;
+    if (isTimelineEventExcludedFromScreenshotAssociation(event)) continue;
     const capturedAt = payloadString(event.payload, "screenshot_captured_at");
     if (capturedAt) {
       const capturedMs = new Date(capturedAt).getTime();
@@ -1289,6 +1341,7 @@ export function selectUpperTimelineScreenshot(options: {
   buckets: readonly TimelineScreenshotVisualBucket[];
   targetIndex: TimelineSelectionIndex;
   magnetRadiusPx?: number;
+  maxDistancePx?: number;
 }): ScreenshotHistoryItem | null {
   const {
     clientX,
@@ -1298,6 +1351,7 @@ export function selectUpperTimelineScreenshot(options: {
     buckets,
     targetIndex,
     magnetRadiusPx = EVENT_SCREENSHOT_MAGNET_RADIUS_PX,
+    maxDistancePx = UPPER_TIMELINE_HIT_RADIUS_PX,
   } = options;
   if (trackRect.width <= 0 || windowEndMs <= windowStartMs) return null;
   const targetMs = timelineTimeFromClientX(clientX, trackRect.left, trackRect.width, windowStartMs, windowEndMs);
@@ -1334,7 +1388,11 @@ export function selectUpperTimelineScreenshot(options: {
   const target = targetIndex.screenshots.length > 0
     ? nearestTimelineSelectionTargetFromIndex(targetIndex, targetMs, "screenshot")
     : null;
-  return target?.kind === "screenshot" ? target.item : null;
+  if (target?.kind !== "screenshot") return null;
+  const itemRatio = screenshotHistoryPosition(target.item, windowStartMs, windowEndMs) / 100;
+  const itemX = trackRect.left + itemRatio * trackRect.width;
+  if (Math.abs(itemX - clampedX) > maxDistancePx) return null;
+  return target.item;
 }
 
 export function formatTimelineEventDailyOccurrence(event: NodeTimelineEvent, now = new Date()): string {
@@ -1615,7 +1673,7 @@ function timelineEventPreviewLookup(items: ScreenshotHistoryItem[]) {
   const eventImages = sorted.filter((item) => item.event_preview === true);
   const byId = new Map(items.map((item) => [item.id, item]));
   return (event: NodeTimelineEvent): ScreenshotHistoryItem | null => {
-    if (payloadBoolean(event.payload, "preview_uploaded") === false) return null;
+    if (isTimelineEventExcludedFromScreenshotAssociation(event)) return null;
     const screenshotId = timelineEventScreenshotId(event);
     const screenshotName = payloadString(event.payload, "screenshot_name");
     const identified = byId.get(screenshotId) ?? byId.get(screenshotName)

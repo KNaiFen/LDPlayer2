@@ -391,10 +391,13 @@ class ProxyPhase2Tests(TestCase):
         proxy = proxy_config("default")
         self.put_config({"proxy": proxy})
         before = api.task_center.runtime_fingerprint()
-        for key, value in (("01", 8388), ("0", 8388), ("-1", 8388), ("１", 8388), ("1", True), ("1", 8389)):
+        for key, value in (("01", 8388), ("-1", 8388), ("１", 8388), ("1", True), ("1", 8389)):
             with self.subTest(key=key, value=value):
                 proxy["cores"]["default"]["node_ports"] = {key: value}
                 self.put_config({"proxy": proxy}, expected_status=422)
+        proxy["cores"]["default"]["node_ports"] = {"0": 8388}
+        self.put_config({"proxy": proxy})
+        self.assertEqual(api.config.proxy.cores["default"].node_ports, {"0": 8388})
         index = node["node_id"]
         proxy["cores"]["default"]["node_ports"] = {str(index): 8388}
         self.put_config({"proxy": proxy})

@@ -383,6 +383,48 @@ test("selectUpperTimelineScreenshot magnetically snaps to event screenshots insi
     magnetRadiusPx: 7,
   });
   assert.equal(filteredOut.id, "reg-near");
+
+  // Cursor far away on empty left section (>18px from any screenshot) must NOT snap across the track.
+  const emptyFarLeft = selectUpperTimelineScreenshot({
+    clientX: 120,
+    trackRect,
+    windowStartMs: startMs,
+    windowEndMs: endMs,
+    buckets,
+    targetIndex,
+    magnetRadiusPx: 7,
+  });
+  assert.equal(emptyFarLeft, null);
+
+  // Edge bleed: a screenshot sitting at the right edge still snaps cleanly when cursor is in the right bleed margin.
+  const edgeShot = mkShot("edge-right", 996, false);
+  const edgeIndex = createTimelineSelectionIndex(precisionSelectionTargets([edgeShot], [], [edgeShot]));
+  const edgeBuckets = [
+    { index: 99, startMs: startMs + 990_000, endMs: endMs, regularCount: 1, eventPreviewCount: 0, regularItem: edgeShot, eventItem: null },
+  ];
+  assert.equal(
+    selectUpperTimelineScreenshot({
+      clientX: 1120, // 20px past track right edge (1100), clamped to 1100 -> 4px from edgeShot (1096)
+      trackRect,
+      windowStartMs: startMs,
+      windowEndMs: endMs,
+      buckets: edgeBuckets,
+      targetIndex: edgeIndex,
+    })?.id,
+    "edge-right",
+  );
+  // Opposite empty left edge bleed does NOT snap across to the right-edge screenshot.
+  assert.equal(
+    selectUpperTimelineScreenshot({
+      clientX: 84, // 16px left of track start (100), clamped to 100 -> 996px from edgeShot
+      trackRect,
+      windowStartMs: startMs,
+      windowEndMs: endMs,
+      buckets: edgeBuckets,
+      targetIndex: edgeIndex,
+    }),
+    null,
+  );
 });
 
 test("lightbox event enrichment and ScriptTracePanel cache/scroll/concurrency guards are wired", () => {

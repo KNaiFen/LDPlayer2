@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 from pathlib import Path
 import xml.etree.ElementTree as ET
+from uuid import uuid4
 
 from .android_sdk import AndroidSDK, ArtifactError
 from .config import parse_game_package_patterns, parse_performance_mode
@@ -16,6 +18,8 @@ from .cpu_affinity import is_non_idle, read_list2
 from .disk_maintenance import DISK_JOBS, DISK_OPTIONS, UNSAFE_DISK, DiskMaintenance, inventory
 from .guest_maintenance import ArtifactCache, GuestMaintenance
 from .ld5_runtime import call_fresh_list2
+from .ld5_headless import load_states
+from .ld5_shared_system import inspect_shared_system_vmdk
 from .logger import log
 from .login_automation import LoginAutomationError, LoginAutomationRunner, ManualGate
 from .operation_records import GateBudget, LaunchGate, OperationRecords, RecordError
@@ -26,7 +30,8 @@ from .vm_clone import clone_instances_from_template, remove_instances
 from .vm_config_guard import ConfigGuardError
 
 
-OPS_COMMANDS = frozenset({"ops_inspect", "ops_begin", "ops_snapshot", "ops_cancel", "ops_recover", "ops_manual_decision"})
+OPS_COMMANDS = frozenset({"ops_inspect", "ops_begin", "ops_snapshot", "ops_cancel", "ops_recover",
+                         "ops_manual_decision", "ops_challenge_input"})
 KIND_MODES = {"proxy_bind": "node_online", "noop": "slotless", "noop_host": "host_exclusive",
               "noop_node": "node_online", "guest_trim": "node_online",
               "performance_mode_switch": "host_exclusive", "host_adblock": "host_exclusive",
@@ -35,6 +40,21 @@ KIND_MODES = {"proxy_bind": "node_online", "noop": "slotless", "noop_host": "hos
               "executor_config_push": "node_online", "account_login": "node_online",
               "disk_audit": "host_exclusive", "disk_compact": "host_exclusive", "disk_backup_cleanup": "slotless"}
 DONE = frozenset({"succeeded", "failed", "cancelled"})
+
+
+@dataclass
+class ChallengeGate:
+    job_id: str
+    item_id: str
+    attempt: int
+    challenge_id: str
+    expires_at: float
+    max_length: int
+    digits_only: bool
+    max_attempts: int
+    attempts_used: int
+    event: asyncio.Event
+    code: str | None = field(default=None, repr=False)
 
 
 class OpsExecutor:
@@ -51,6 +71,7 @@ class OpsExecutor:
         self._active = set()
         self._transient_credentials: dict[str, dict[str, str]] = {}
         self._manual_gates: dict[str, ManualGate] = {}
+        self._challenge_gates: dict[str, ChallengeGate] = {}
         self.changed = asyncio.Event()
         self.handlers = {kind: self._noop for kind in ("noop", "noop_host", "noop_node")}
         if bridge is not None:
@@ -207,7 +228,15 @@ class OpsExecutor:
                 return self.toolkit_probe
             if scope == "adblock" and self.runtime:
                 return await self._adblock_audit()
-            if scope not in (None, "probe", "adblock", "disks") or scope == "disks" and not self.runtime:
+            if scope == "shared_system_vmdk" and self.runtime:
+                kit = self.runtime.kit()
+                states = load_states(kit.work)
+                processes = await self.runtime.processes()
+                active_nodes = {node_id for node_id, state in states.items()
+                                if self.runtime._matching_headless_process(node_id, state, processes, kit=kit) is not None}
+                return inspect_shared_system_vmdk(kit, active_nodes)
+            if scope not in (None, "probe", "adblock", "disks", "shared_system_vmdk") or (
+                    scope in ("disks", "shared_system_vmdk") and not self.runtime):
                 raise ValueError("不支持的运维审计范围")
             sample = await gate.list2()
             return {**self.capabilities(), "launch_gate": gate.state, "node_ids": sorted(sample),
@@ -235,6 +264,9 @@ class OpsExecutor:
                     if manual_gate is not None:
                         manual_gate.action = "cancel"
                         manual_gate.event.set()
+                    challenge_gate = self._challenge_gates.get(entry["item_id"])
+                    if challenge_gate is not None:
+                        challenge_gate.event.set()
             if entries:
                 self._save()
             return {"accepted": bool(entries), "deferred_critical_section": any(
@@ -260,6 +292,28 @@ class OpsExecutor:
             manual_gate.action = action
             manual_gate.event.set()
             return {"accepted": True, "action": action}
+        if command == "ops_challenge_input":
+            item_id = payload.get("item_id")
+            challenge_gate = self._challenge_gates.get(item_id) if isinstance(item_id, str) else None
+            entry = self.entries.get(item_id) if isinstance(item_id, str) else None
+            if (challenge_gate is None or payload.get("job_id") != challenge_gate.job_id
+                    or type(payload.get("attempt")) is not int or payload["attempt"] != challenge_gate.attempt
+                    or payload.get("challenge_id") != challenge_gate.challenge_id
+                    or entry is None or entry.get("state") != "running"
+                    or (entry.get("event") or {}).get("phase") != "waiting_challenge" or entry.get("cancel_requested")):
+                return {"accepted": False, "error": "远程挑战已过期或不匹配"}
+            if asyncio.get_running_loop().time() >= challenge_gate.expires_at:
+                return {"accepted": False, "error": "远程挑战已过期"}
+            code = payload.get("code")
+            if (not isinstance(code, str) or not code.isascii() or not 1 <= len(code) <= challenge_gate.max_length
+                    or challenge_gate.digits_only and not code.isdigit()):
+                return {"accepted": False, "error": "验证码格式无效"}
+            if challenge_gate.attempts_used >= challenge_gate.max_attempts or challenge_gate.code is not None:
+                return {"accepted": False, "error": "远程挑战尝试次数已用尽或已受理"}
+            challenge_gate.code = code
+            challenge_gate.attempts_used += 1
+            challenge_gate.event.set()
+            return {"accepted": True}
         scope = payload["scope"]
         if scope not in ("records", "instances", "all"):
             raise ValueError("invalid recovery scope")
@@ -469,7 +523,12 @@ class OpsExecutor:
                 if kind == "account_login":
                     tpl = params.get("template") if isinstance(params.get("template"), dict) else {}
                     manual_timeout = float(tpl.get("manual_timeout_seconds") or 900)
-                    group_budget = min(4200.0, gate.budget.boot + gate.budget.operation + manual_timeout + gate.budget.quit + 60.0)
+                    relogin = tpl.get("relogin_detection") if isinstance(tpl.get("relogin_detection"), dict) else {}
+                    detect_timeout = float(relogin.get("detect_timeout_seconds") or 0) if relogin.get("enabled") else 0.0
+                    group_budget = min(
+                        4200.0,
+                        gate.budget.boot + gate.budget.operation + detect_timeout + manual_timeout + gate.budget.quit + 60.0,
+                    )
                 await gate.enter(entries[0]["job_id"], tuple(entry["target"] for entry in entries), group_budget=group_budget)
                 entered = True
             elif mode == "host_exclusive" and self.runtime and kind in {"performance_mode_switch", "host_adblock", "vm_clone_batch", "vm_remove"}:
@@ -502,6 +561,12 @@ class OpsExecutor:
                     if manual_gate is not None:
                         manual_gate.action = manual_gate.action or "cancel"
                         manual_gate.event.set()
+                challenge_gates = getattr(self, "_challenge_gates", None)
+                if challenge_gates is not None:
+                    challenge_gate = challenge_gates.pop(entry["item_id"], None)
+                    if challenge_gate is not None:
+                        challenge_gate.code = None
+                        challenge_gate.event.set()
             if entered:
                 task = asyncio.create_task(gate.recover(finishing=True))
                 try:
@@ -512,6 +577,32 @@ class OpsExecutor:
                 except Exception as error:
                     cleanup = {"ok": False, "error": str(error) or type(error).__name__}
         for entry, result in zip(entries, results):
+            if entry["kind"] == "account_login":
+                verification_mode = params.get("verification_mode", "standard")
+                if result.get("cancelled") or entry["cancel_requested"]:
+                    outcome = "cancelled"
+                elif result.get("marked_manual_success"):
+                    outcome = "verified_manual"
+                elif result.get("outcome") == "guard_triggered":
+                    outcome = "guard_triggered"
+                elif result.get("outcome") in {"challenge_timeout", "challenge_max_attempts"}:
+                    outcome = result["outcome"]
+                elif result.get("ok") is True and result.get("success_verified") is True:
+                    outcome = "verified_auto"
+                else:
+                    outcome = "failed"
+                if verification_mode == "auto":
+                    if result.get("ok") is True and outcome not in {
+                        "verified_auto", "cancelled", "guard_triggered", "challenge_timeout", "challenge_max_attempts",
+                    }:
+                        outcome = "failed"
+                        result["ok"] = False
+                        result["error_code"] = result.get("error_code") or "unattended_missing_success_evidence"
+                elif result.get("ok") is True and not (
+                    result.get("marked_manual_success") or result.get("success_verified")
+                ):
+                    outcome = "unverified"
+                result["verification_outcome"] = outcome
             cleanup_failed = cleanup is not None and not cleanup["ok"]
             if cleanup_failed:
                 error = "; ".join(filter(None, (result.get("error"), "instance or recording cleanup: " + cleanup["error"])))
@@ -682,6 +773,61 @@ class OpsExecutor:
                 finally:
                     self._manual_gates.pop(item_id, None)
 
+            async def on_remote_challenge(info: dict) -> str:
+                if entry["cancel_requested"]:
+                    raise LoginAutomationError("cancelled", "登号任务已取消")
+                attempts_used = int(info["attempts_used"])
+                max_attempts = int(info["max_attempts"])
+                if attempts_used >= max_attempts:
+                    raise LoginAutomationError("challenge_max_attempts", "验证码输入次数已用尽")
+                timeout_seconds = int(info["timeout_seconds"])
+                challenge_id = uuid4().hex
+                expires_at = datetime.now(timezone.utc) + timedelta(seconds=timeout_seconds)
+                challenge_gate = ChallengeGate(
+                    job_id=entry["job_id"], item_id=item_id, attempt=entry["attempt"],
+                    challenge_id=challenge_id,
+                    expires_at=asyncio.get_running_loop().time() + timeout_seconds,
+                    max_length=int(info["max_length"]), digits_only=bool(info["digits_only"]),
+                    max_attempts=max_attempts, attempts_used=attempts_used, event=asyncio.Event(),
+                )
+                self._challenge_gates[item_id] = challenge_gate
+                public_info = {
+                    "challenge_id": challenge_id,
+                    "challenge_type": info["challenge_type"],
+                    "rule_id": info["rule_id"],
+                    "rule_name": info["rule_name"],
+                    "prompt": info["prompt"],
+                    "max_length": challenge_gate.max_length,
+                    "digits_only": challenge_gate.digits_only,
+                    "expires_at": expires_at.isoformat(),
+                    "attempts_used": attempts_used,
+                    "max_attempts": max_attempts,
+                }
+                self._event(entry, "running", "waiting_challenge", result=public_info,
+                            wait_reason="remote_challenge_required")
+                try:
+                    while not challenge_gate.event.is_set():
+                        if entry["cancel_requested"]:
+                            raise LoginAutomationError("cancelled", "登号任务已取消")
+                        remaining = challenge_gate.expires_at - asyncio.get_running_loop().time()
+                        if remaining <= 0:
+                            raise LoginAutomationError("challenge_timeout", "等待远程验证码超时")
+                        try:
+                            await asyncio.wait_for(challenge_gate.event.wait(), timeout=min(1.0, remaining))
+                        except TimeoutError:
+                            continue
+                    if entry["cancel_requested"]:
+                        raise LoginAutomationError("cancelled", "登号任务已取消")
+                    code = challenge_gate.code
+                    if code is None:
+                        raise LoginAutomationError("challenge_timeout", "远程验证码等待已结束")
+                    challenge_gate.code = None
+                    return code
+                finally:
+                    if self._challenge_gates.get(item_id) is challenge_gate:
+                        self._challenge_gates.pop(item_id, None)
+                    challenge_gate.code = None
+
             runner = LoginAutomationRunner(
                 paths.adb,
                 node,
@@ -694,8 +840,15 @@ class OpsExecutor:
                 cancelled=lambda: entry["cancel_requested"],
                 on_progress=on_progress,
                 on_waiting_manual=on_waiting_manual,
+                allow_remote_challenge=bool(params.get("allow_remote_challenge", False)),
+                on_remote_challenge=on_remote_challenge,
             )
-            return await runner.run_flow()
+            verification_mode = params.get("verification_mode", "standard")
+            result = await runner.run_flow(
+                unattended=verification_mode == "auto",
+                allow_remote_challenge=bool(params.get("allow_remote_challenge", False)),
+            )
+            return result
         finally:
             self._transient_credentials.pop(item_id, None)
 

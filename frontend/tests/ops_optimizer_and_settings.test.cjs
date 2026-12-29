@@ -1428,3 +1428,649 @@ test("scheduler memory guard notice stays hidden when healthy and renders paused
     /节点 win-01:2 意外停机补拉已达上限（原因 意外停机补拉已达上限）/,
   );
 });
+
+test("headless_shared_system_vmdk_enabled defaults, strict normalization, diff labels, and settings UI", () => {
+  const React = require("react");
+  const { renderToStaticMarkup } = require("react-dom/server");
+  const settings = loadTsModule("features/settings/logic.ts");
+  const opsLogic = loadTsModule("features/ops/logic.ts");
+  const { EmulatorSettingsSection } = loadTsModule("features/settings/GeneralSettingsSections.tsx");
+
+  // Default is false; legacy config omitting the key normalizes to false without dirtying draft.
+  assert.equal(settings.defaultCoreOpsConfig().headless_shared_system_vmdk_enabled, false);
+  const legacyConfig = makeConfig();
+  const normalizedLegacy = settings.normalizeSettingsForCompare(legacyConfig);
+  assert.equal(normalizedLegacy.cores[0].ops.headless_shared_system_vmdk_enabled, false);
+  assert.equal(settings.isSettingsDraftDirty(normalizedLegacy, { config: legacyConfig }), false);
+
+  // Strict boolean coercion: only boolean true stays true; non-boolean truthy values become false.
+  assert.equal(settings.normalizeCoreOps({ headless_shared_system_vmdk_enabled: true }).headless_shared_system_vmdk_enabled, true);
+  assert.equal(settings.normalizeCoreOps({ headless_shared_system_vmdk_enabled: false }).headless_shared_system_vmdk_enabled, false);
+  assert.equal(settings.normalizeCoreOps({ headless_shared_system_vmdk_enabled: "true" }).headless_shared_system_vmdk_enabled, false);
+  assert.equal(settings.normalizeCoreOps({ headless_shared_system_vmdk_enabled: 1 }).headless_shared_system_vmdk_enabled, false);
+  assert.equal(settings.normalizeCoreOps({ headless_shared_system_vmdk_enabled: null }).headless_shared_system_vmdk_enabled, false);
+
+  // Explicit true roundtrips cleanly and passes validation.
+  const enabledConfig = makeConfig({
+    ops: {
+      ...settings.defaultCoreOpsConfig(),
+      launch_mode: "headless",
+      headless_shared_system_vmdk_enabled: true,
+    },
+  });
+  const normalizedEnabled = settings.normalizeSettingsForCompare(enabledConfig);
+  assert.equal(normalizedEnabled.cores[0].ops.headless_shared_system_vmdk_enabled, true);
+  assert.deepStrictEqual(settings.validateSettingsDraft(normalizedEnabled, ["quick", "normal"]), []);
+
+  // Scalar diff label & structured diff entry expansion.
+  assert.equal(
+    settings.formatSettingsDiffPathLabel("cores.win-01.ops.headless_shared_system_vmdk_enabled"),
+    "核心 win-01 · 纯无头共享只读系统盘（system.vmdk）",
+  );
+  assert.equal(
+    settings.formatSettingsDiffPathLabel("cores[0].ops.headless_shared_system_vmdk_enabled"),
+    "核心 #1 · 纯无头共享只读系统盘（system.vmdk）",
+  );
+  const diffEntries = settings.formatSettingsDiffEntries([
+    {
+      path: "cores",
+      before: normalizedLegacy.cores,
+      after: [
+        {
+          ...normalizedLegacy.cores[0],
+          ops: {
+            ...normalizedLegacy.cores[0].ops,
+            headless_shared_system_vmdk_enabled: true,
+          },
+        },
+      ],
+    },
+  ]);
+  assert.deepStrictEqual(diffEntries, [
+    {
+      key: "cores.win-01.ops.headless_shared_system_vmdk_enabled",
+      label: "核心 win-01 · 纯无头共享只读系统盘（system.vmdk）",
+      before: "关闭",
+      after: "开启",
+    },
+  ]);
+
+  // Changing only headless_shared_system_vmdk_enabled is a non-performance-switch edit (never part of performance_mode_switch).
+  const onlySharedChanged = makeConfig({
+    ops: {
+      ...settings.defaultCoreOpsConfig(),
+      headless_shared_system_vmdk_enabled: true,
+    },
+  });
+  assert.equal(settings.hasNonPerformanceSwitchChanges(onlySharedChanged, normalizedLegacy), true);
+  assert.equal(settings.parsePendingRuntimeSwitch({ config: onlySharedChanged }), null);
+  const switchPayload = opsLogic.buildPerformanceModeSwitchPayload({
+    core_id: "win-01",
+    running_instances: [0],
+    target_enabled: true,
+    options: settings.defaultPerformanceModeConfig(),
+  });
+  assert.equal("headless_shared_system_vmdk_enabled" in switchPayload.params, false);
+  assert.equal("headless_shared_system_vmdk_enabled" in switchPayload.params.options, false);
+
+  // Non-headless warning helper boundaries.
+  assert.equal(
+    settings.shouldShowSharedSystemVmdkRequiresHeadlessWarning({
+      ops: { ...settings.defaultCoreOpsConfig(), launch_mode: "standard", headless_shared_system_vmdk_enabled: false },
+    }),
+    false,
+  );
+  assert.equal(
+    settings.shouldShowSharedSystemVmdkRequiresHeadlessWarning({
+      ops: { ...settings.defaultCoreOpsConfig(), launch_mode: "standard", headless_shared_system_vmdk_enabled: true },
+    }),
+    true,
+  );
+  assert.equal(
+    settings.shouldShowSharedSystemVmdkRequiresHeadlessWarning({
+      ops: { ...settings.defaultCoreOpsConfig(), launch_mode: "hidden", hide_window_enabled: true, headless_shared_system_vmdk_enabled: true },
+    }),
+    true,
+  );
+  assert.equal(
+    settings.shouldShowSharedSystemVmdkRequiresHeadlessWarning({
+      ops: { ...settings.defaultCoreOpsConfig(), launch_mode: "headless", headless_shared_system_vmdk_enabled: true },
+    }),
+    false,
+  );
+
+  // EmulatorSettingsSection renders switch, hint, and conditional non-headless warning.
+  const nonHeadlessHtml = renderToStaticMarkup(React.createElement(EmulatorSettingsSection, {
+    draft: onlySharedChanged,
+    onPatch: () => {},
+  }));
+  assert.match(nonHeadlessHtml, /纯无头共享只读系统盘（<code class="mono">system\.vmdk<\/code>）/);
+  assert.match(nonHeadlessHtml, /仅纯无头模式生效；修改后不影响运行中实例，将在下次启动\/重启生效。/);
+  assert.match(nonHeadlessHtml, /当前启动形态非纯无头，共享只读系统盘配置已保存但不会生效/);
+
+  const headlessHtml = renderToStaticMarkup(React.createElement(EmulatorSettingsSection, {
+    draft: enabledConfig,
+    onPatch: () => {},
+  }));
+  assert.match(headlessHtml, /纯无头共享只读系统盘/);
+  assert.doesNotMatch(headlessHtml, /当前启动形态非纯无头，共享只读系统盘配置已保存但不会生效/);
+});
+
+test("runtime_detection_mode defaults, normalization, validation, diff labels, and settings UI", () => {
+  const React = require("react");
+  const { renderToStaticMarkup } = require("react-dom/server");
+  const settings = loadTsModule("features/settings/logic.ts");
+  const opsLogic = loadTsModule("features/ops/logic.ts");
+  const { EmulatorSettingsSection } = loadTsModule("features/settings/GeneralSettingsSections.tsx");
+
+  // Default is screenshot_only; legacy config omitting the key normalizes without dirtying draft.
+  assert.equal(settings.defaultCoreOpsConfig().runtime_detection_mode, "screenshot_only");
+  const legacyConfig = makeConfig();
+  const normalizedLegacy = settings.normalizeSettingsForCompare(legacyConfig);
+  assert.equal(normalizedLegacy.cores[0].ops.runtime_detection_mode, "screenshot_only");
+  assert.equal(settings.isSettingsDraftDirty(normalizedLegacy, { config: legacyConfig }), false);
+
+  // Strict enum normalization falls back to screenshot_only for unknown values.
+  assert.equal(settings.normalizeCoreOps({ runtime_detection_mode: "script_assisted" }).runtime_detection_mode, "script_assisted");
+  assert.equal(settings.normalizeCoreOps({ runtime_detection_mode: "screenshot_only" }).runtime_detection_mode, "screenshot_only");
+  assert.equal(settings.normalizeCoreOps({ runtime_detection_mode: "invalid_mode" }).runtime_detection_mode, "screenshot_only");
+  assert.equal(settings.normalizeCoreOps({ runtime_detection_mode: null }).runtime_detection_mode, "screenshot_only");
+
+  // Validation accepts valid modes and rejects invalid mode values.
+  const assistedRecordConfig = makeConfig({
+    ops: {
+      ...settings.defaultCoreOpsConfig(),
+      runtime_detection_mode: "script_assisted",
+    },
+  });
+  const normalizedAssisted = settings.normalizeSettingsForCompare(assistedRecordConfig);
+  assert.equal(normalizedAssisted.cores[0].ops.runtime_detection_mode, "script_assisted");
+  assert.deepStrictEqual(settings.validateSettingsDraft(normalizedAssisted, ["quick", "normal"]), []);
+
+  const invalidModeConfig = makeConfig({
+    ops: {
+      ...settings.defaultCoreOpsConfig(),
+      runtime_detection_mode: "bogus",
+    },
+  });
+  const invalidErrors = settings.validateSettingsDraft(invalidModeConfig, ["quick", "normal"]);
+  assert.ok(invalidErrors.some((msg) => msg.includes("运行协同模式不合法")));
+
+  // Diff path labels and diff entries.
+  assert.equal(
+    settings.formatSettingsDiffPathLabel("cores.win-01.ops.runtime_detection_mode"),
+    "核心 win-01 · 运行协同模式",
+  );
+  const diffEntries = settings.formatSettingsDiffEntries([
+    {
+      path: "cores",
+      before: normalizedLegacy.cores,
+      after: [
+        {
+          ...normalizedLegacy.cores[0],
+          ops: {
+            ...normalizedLegacy.cores[0].ops,
+            runtime_detection_mode: "script_assisted",
+          },
+        },
+      ],
+    },
+  ]);
+  assert.deepStrictEqual(diffEntries, [
+    {
+      key: "cores.win-01.ops.runtime_detection_mode",
+      label: "核心 win-01 · 运行协同模式",
+      before: "screenshot_only",
+      after: "script_assisted",
+    },
+  ]);
+
+  // Changing runtime_detection_mode is not a performance_mode_switch change.
+  assert.equal(settings.hasNonPerformanceSwitchChanges(assistedRecordConfig, normalizedLegacy), true);
+  assert.equal(settings.parsePendingRuntimeSwitch({ config: assistedRecordConfig }), null);
+  const switchPayload = opsLogic.buildPerformanceModeSwitchPayload({
+    core_id: "win-01",
+    running_instances: [0],
+    target_enabled: true,
+    options: settings.defaultPerformanceModeConfig(),
+  });
+  assert.equal("runtime_detection_mode" in switchPayload.params, false);
+
+  // Settings UI renders radiogroup and shows executor_package only for record + script_assisted.
+  const screenshotOnlyHtml = renderToStaticMarkup(React.createElement(EmulatorSettingsSection, {
+    draft: normalizedLegacy,
+    onPatch: () => {},
+  }));
+  assert.match(screenshotOnlyHtml, /运行协同模式/);
+  assert.match(screenshotOnlyHtml, /纯识图巡检/);
+  assert.match(screenshotOnlyHtml, /脚本主动协同/);
+  assert.doesNotMatch(screenshotOnlyHtml, /执行器包名（用于定位脚本信号文件）/);
+
+  const assistedRecordHtml = renderToStaticMarkup(React.createElement(EmulatorSettingsSection, {
+    draft: assistedRecordConfig,
+    onPatch: () => {},
+  }));
+  assert.match(assistedRecordHtml, /执行器包名（用于定位脚本信号文件）/);
+
+  const assistedManagedConfig = makeConfig({
+    ops: {
+      ...settings.defaultCoreOpsConfig(),
+      runtime_detection_mode: "script_assisted",
+      boot_flow: {
+        ...settings.defaultBootFlowConfig(),
+        mode: "managed",
+      },
+    },
+  });
+  const assistedManagedHtml = renderToStaticMarkup(React.createElement(EmulatorSettingsSection, {
+    draft: assistedManagedConfig,
+    onPatch: () => {},
+  }));
+  assert.doesNotMatch(assistedManagedHtml, /执行器包名（用于定位脚本信号文件）/);
+});
+
+test("fetchSharedSystemVmdkAudit sends encoded authenticated GET request", async (t) => {
+  mockGlobal(t, "localStorage", {
+    getItem: (k) => (k === "ldplayer2.console.auth" ? "tok-shared-vmdk" : null),
+    setItem: () => undefined,
+    removeItem: () => undefined,
+  });
+  mockGlobal(t, "window", { dispatchEvent: () => true, setTimeout });
+  const opsApi = loadTsModule("features/ops/api.ts");
+
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    calls.push({ url, init });
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ schema_version: 1, core_id: "win-01", status: "ready" }),
+    };
+  });
+
+  await opsApi.fetchSharedSystemVmdkAudit("win-01");
+  await opsApi.fetchSharedSystemVmdkAudit("core/a b");
+
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].url, "/ops/cores/win-01/shared-system-vmdk");
+  assert.equal(calls[0].init.method ?? "GET", "GET");
+  assert.equal(calls[0].init.headers.Authorization, "Bearer tok-shared-vmdk");
+  assert.equal(calls[1].url, "/ops/cores/core%2Fa%20b/shared-system-vmdk");
+  assert.equal(calls[1].init.headers.Authorization, "Bearer tok-shared-vmdk");
+});
+
+test("shared system.vmdk 8 statuses, 15 frozen reason codes, unknown fallback, and summary helpers", () => {
+  const opsLogic = loadTsModule("features/ops/logic.ts");
+
+  const expectedReasons = {
+    source_missing: "安装目录源系统盘缺失",
+    invalid_vmdk: "VMDK 头或映射结构非法",
+    unsupported_vmdk_layout: "VMDK 布局不受支持",
+    unclean_shutdown: "VMDK 标记为非正常关闭",
+    compressed_vmdk: "压缩型 VMDK 不支持",
+    source_uuid_unreadable: "源盘 UUID 不可读取",
+    copy_failed: "受管共享副本准备失败",
+    uuid_assignment_failed: "共享副本 UUID 赋值失败",
+    shared_uuid_invalid: "共享副本 UUID 校验失败",
+    shared_copy_invalid: "共享副本逻辑内容校验失败",
+    node_disk_missing: "节点自身系统盘缺失",
+    node_disk_source_alias: "节点系统盘指向安装目录原始盘",
+    capacity_mismatch: "源盘与节点盘容量不一致",
+    logical_content_mismatch: "逻辑虚拟盘内容不一致",
+    node_disk_changed_during_audit: "审计期间节点盘发生变化",
+  };
+  assert.equal(Object.keys(opsLogic.SHARED_SYSTEM_VMDK_REASON_LABELS).length, 15);
+  for (const [code, label] of Object.entries(expectedReasons)) {
+    assert.equal(opsLogic.resolveSharedSystemVmdkReasonLabel(code), label);
+  }
+  // Unknown reason code falls back verbatim and is never dropped.
+  assert.equal(opsLogic.resolveSharedSystemVmdkReasonLabel("future_reason_xyz"), "future_reason_xyz");
+  assert.equal(opsLogic.resolveSharedSystemVmdkReasonLabel("  custom_code  "), "custom_code");
+  assert.equal(opsLogic.resolveSharedSystemVmdkReasonLabel(null), "");
+  assert.equal(opsLogic.resolveSharedSystemVmdkReasonLabel(""), "");
+
+  // All 8 statuses map cleanly.
+  const allStatuses = [
+    "offline",
+    "unsupported",
+    "not_configured",
+    "disabled",
+    "not_headless",
+    "not_prepared",
+    "ready",
+    "preparation_failed",
+  ];
+  for (const status of allStatuses) {
+    const meta = opsLogic.resolveSharedSystemVmdkStatusMeta(status);
+    assert.ok(meta.label.length > 0, `missing label for ${status}`);
+    assert.ok(meta.description.length > 0, `missing description for ${status}`);
+    assert.ok(["green", "orange", "red", "yellow", "gray"].includes(meta.squareTone));
+    assert.ok(meta.className.startsWith("is-"));
+  }
+  assert.equal(opsLogic.resolveSharedSystemVmdkStatusMeta("ready").squareTone, "green");
+  assert.equal(opsLogic.resolveSharedSystemVmdkStatusMeta("preparation_failed").squareTone, "red");
+  assert.equal(opsLogic.resolveSharedSystemVmdkStatusMeta("unsupported").squareTone, "yellow");
+
+  // Runtime instance modes and hash truncation.
+  assert.equal(opsLogic.resolveSharedSystemVmdkInstanceModeMeta("shared_readonly").label, "共享只读");
+  assert.equal(opsLogic.resolveSharedSystemVmdkInstanceModeMeta("own_normal").label, "独立盘");
+  assert.equal(opsLogic.resolveSharedSystemVmdkInstanceModeMeta("unknown").label, "未知");
+  assert.equal(opsLogic.formatSharedSystemVmdkHash("abcdef0123456789", 12), "abcdef012345…");
+  assert.equal(opsLogic.formatSharedSystemVmdkHash("short", 12), "short");
+  assert.equal(opsLogic.formatSharedSystemVmdkHash(null), "—");
+
+  // Intent vs applied sync detection.
+  const pendingIntent = opsLogic.resolveSharedSystemVmdkIntentMeta({
+    online: true,
+    supported: true,
+    enabled: true,
+    applied_enabled: false,
+    launch_mode: "headless",
+  });
+  assert.equal(pendingIntent.pendingSync, true);
+  assert.match(pendingIntent.appliedLabel, /待同步/);
+
+  const syncedIntent = opsLogic.resolveSharedSystemVmdkIntentMeta({
+    online: true,
+    supported: true,
+    enabled: true,
+    applied_enabled: true,
+    launch_mode: "headless",
+  });
+  assert.equal(syncedIntent.pendingSync, false);
+  assert.equal(syncedIntent.launchModeLabel, "纯无头");
+
+  // Summary & default expansion rule.
+  const cleanReady = {
+    schema_version: 1,
+    core_id: "win-01",
+    online: true,
+    supported: true,
+    enabled: true,
+    launch_mode: "headless",
+    applied_enabled: true,
+    effective: true,
+    status: "ready",
+    reason: null,
+    shared: null,
+    runtime: { shared_readonly: 4, own_normal: 0, unknown: 0, instances: [] },
+    cache: { cached: 4, compatible: 4, incompatible: 0, entries: [] },
+  };
+  assert.equal(opsLogic.summarizeSharedSystemVmdkAudit(cleanReady).shouldDefaultExpand, false);
+  assert.equal(
+    opsLogic.summarizeSharedSystemVmdkAudit({ ...cleanReady, status: "preparation_failed", reason: "copy_failed" }).shouldDefaultExpand,
+    true,
+  );
+  assert.equal(
+    opsLogic.summarizeSharedSystemVmdkAudit({
+      ...cleanReady,
+      cache: { cached: 5, compatible: 4, incompatible: 1, entries: [] },
+    }).shouldDefaultExpand,
+    true,
+  );
+  assert.equal(
+    opsLogic.summarizeSharedSystemVmdkAudit({
+      ...cleanReady,
+      runtime: {
+        shared_readonly: 3,
+        own_normal: 1,
+        unknown: 0,
+        instances: [{ node_id: 2, mode: "own_normal", path: "D:\\vms\\leidian2\\system.vmdk", uuid: null, fallback_reason: "logical_content_mismatch" }],
+      },
+    }).shouldDefaultExpand,
+    true,
+  );
+});
+
+test("SharedSystemVmdkSection renders all 8 statuses, error state, collapsible a11y, and strict readonly", () => {
+  const React = require("react");
+  const { renderToStaticMarkup } = require("react-dom/server");
+  const { OptimizerTab, SharedSystemVmdkSection } = loadTsModule("features/ops/OptimizerTab.tsx");
+
+  const fullSha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  const nodeSha = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+  function makeAudit(overrides = {}) {
+    return {
+      schema_version: 1,
+      core_id: "win-01",
+      online: true,
+      supported: true,
+      enabled: true,
+      launch_mode: "headless",
+      applied_enabled: true,
+      effective: true,
+      status: "ready",
+      reason: null,
+      shared: {
+        version_id: "v1-20261229",
+        source_path: "D:\\LDPlayer\\LDPlayer9\\system.vmdk",
+        source_uuid: "11111111-2222-3333-4444-555555555555",
+        source_size_bytes: 1073741824,
+        source_mtime_ns: 1700000000000000000,
+        path: "D:\\LDPlayer\\LDPlayer9\\vms\\shared\\system.ro.vmdk",
+        uuid: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        capacity_bytes: 2147483648,
+        logical_sha256: fullSha,
+        prepared_at: "2026-12-29T01:20:00Z",
+      },
+      runtime: {
+        shared_readonly: 2,
+        own_normal: 1,
+        unknown: 0,
+        instances: [
+          {
+            node_id: 1,
+            mode: "shared_readonly",
+            path: "D:\\LDPlayer\\LDPlayer9\\vms\\shared\\system.ro.vmdk",
+            uuid: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            fallback_reason: null,
+          },
+          {
+            node_id: 2,
+            mode: "own_normal",
+            path: "D:\\LDPlayer\\LDPlayer9\\vms\\leidian2\\system.vmdk",
+            uuid: "99999999-8888-7777-6666-555555555555",
+            fallback_reason: "logical_content_mismatch",
+          },
+        ],
+      },
+      cache: {
+        cached: 2,
+        compatible: 1,
+        incompatible: 1,
+        entries: [
+          {
+            node_id: 1,
+            disk_path: "D:\\LDPlayer\\LDPlayer9\\vms\\leidian1\\system.vmdk",
+            disk_size_bytes: 1073741824,
+            disk_mtime_ns: 1700000000000000000,
+            shared_logical_sha256: fullSha,
+            compatible: true,
+            reason: null,
+            node_logical_sha256: fullSha,
+            checked_at: "2026-12-29T01:21:00Z",
+          },
+          {
+            node_id: 2,
+            disk_path: "D:\\LDPlayer\\LDPlayer9\\vms\\leidian2\\system.vmdk",
+            disk_size_bytes: 1073741824,
+            disk_mtime_ns: 1700000000000000000,
+            shared_logical_sha256: fullSha,
+            compatible: false,
+            reason: "unknown_edge_reason",
+            node_logical_sha256: nodeSha,
+            checked_at: "2026-12-29T01:22:00Z",
+          },
+        ],
+      },
+      ...overrides,
+    };
+  }
+
+  function renderSection(props) {
+    return renderToStaticMarkup(React.createElement(SharedSystemVmdkSection, {
+      audit: null,
+      loading: false,
+      error: "",
+      expanded: false,
+      onToggleExpanded: () => {},
+      onRetry: () => {},
+      ...props,
+    }));
+  }
+
+  // 1. ready (collapsed): aria-expanded="false", aria-controls, tabular-nums, full SHA in title, strictly 1 toggle button.
+  const readyCollapsed = renderSection({ audit: makeAudit(), expanded: false });
+  assert.match(readyCollapsed, /共享只读系统盘/);
+  assert.match(readyCollapsed, /已就绪/);
+  assert.match(readyCollapsed, /aria-expanded="false"/);
+  assert.match(readyCollapsed, /aria-controls="ops-shared-vmdk-details"/);
+  assert.match(readyCollapsed, /tabular-nums/);
+  assert.match(readyCollapsed, new RegExp(`title="${fullSha}"`));
+  assert.match(readyCollapsed, /展开明细/);
+  assert.doesNotMatch(readyCollapsed, /id="ops-shared-vmdk-details"/);
+  assert.equal((readyCollapsed.match(/<button\b/g) ?? []).length, 1);
+
+  // 2. ready (expanded): shows base disk grid, full SHA title, runtime & cache details, unknown reason verbatim, cache note, still strictly 1 toggle button.
+  const readyExpanded = renderSection({ audit: makeAudit(), expanded: true });
+  assert.match(readyExpanded, /aria-expanded="true"/);
+  assert.match(readyExpanded, /id="ops-shared-vmdk-details"/);
+  assert.match(readyExpanded, /收起明细/);
+  assert.match(readyExpanded, /受管只读共享盘基盘/);
+  assert.match(readyExpanded, /aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/);
+  assert.match(readyExpanded, new RegExp(`title="${fullSha}"`));
+  assert.match(readyExpanded, /2\.00 GiB/);
+  assert.match(readyExpanded, /1\.00 GiB/);
+  assert.match(readyExpanded, /共享只读/);
+  assert.match(readyExpanded, /独立盘/);
+  assert.match(readyExpanded, /逻辑虚拟盘内容不一致/);
+  assert.match(readyExpanded, /unknown_edge_reason/);
+  assert.match(readyExpanded, new RegExp(`title="${nodeSha}"`));
+  assert.match(readyExpanded, /仅展示已缓存记录，未审计节点将在首次无头启动时自动校验/);
+  assert.equal((readyExpanded.match(/<button\b/g) ?? []).length, 1);
+
+  // 3. offline
+  const offlineHtml = renderSection({
+    audit: makeAudit({
+      online: false,
+      status: "offline",
+      applied_enabled: null,
+      effective: false,
+      shared: null,
+      runtime: { shared_readonly: 0, own_normal: 0, unknown: 0, instances: [] },
+      cache: { cached: 0, compatible: 0, incompatible: 0, entries: [] },
+    }),
+    expanded: true,
+  });
+  assert.match(offlineHtml, /Core 离线/);
+  assert.match(offlineHtml, /无法查询共享系统盘状态/);
+
+  // 4. unsupported: must NOT show red ops-inline-error or is-error banner
+  const unsupportedHtml = renderSection({
+    audit: makeAudit({
+      supported: false,
+      status: "unsupported",
+      applied_enabled: null,
+      effective: false,
+      shared: null,
+      runtime: { shared_readonly: 0, own_normal: 0, unknown: 0, instances: [] },
+      cache: { cached: 0, compatible: 0, incompatible: 0, entries: [] },
+    }),
+  });
+  assert.match(unsupportedHtml, /当前 Core 不支持/);
+  assert.match(unsupportedHtml, /测试 Core/);
+  assert.doesNotMatch(unsupportedHtml, /ops-inline-error/);
+  assert.doesNotMatch(unsupportedHtml, /ops-shared-vmdk-banner is-error/);
+
+  // 5. not_configured
+  const notConfiguredHtml = renderSection({
+    audit: makeAudit({
+      status: "not_configured",
+      effective: false,
+      shared: null,
+      runtime: { shared_readonly: 0, own_normal: 0, unknown: 0, instances: [] },
+      cache: { cached: 0, compatible: 0, incompatible: 0, entries: [] },
+    }),
+  });
+  assert.match(notConfiguredHtml, /未配置工具包/);
+  assert.match(notConfiguredHtml, /未配置独立工具包目录/);
+
+  // 6. disabled with live shared runtime instances still rendered
+  const disabledWithLiveHtml = renderSection({
+    audit: makeAudit({
+      enabled: false,
+      applied_enabled: false,
+      effective: false,
+      status: "disabled",
+      runtime: {
+        shared_readonly: 1,
+        own_normal: 0,
+        unknown: 0,
+        instances: [
+          {
+            node_id: 5,
+            mode: "shared_readonly",
+            path: "D:\\LDPlayer\\LDPlayer9\\vms\\shared\\system.ro.vmdk",
+            uuid: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            fallback_reason: null,
+          },
+        ],
+      },
+    }),
+    expanded: true,
+  });
+  assert.match(disabledWithLiveHtml, /未启用/);
+  assert.match(disabledWithLiveHtml, /仍有 1 台运行中实例挂载共享盘/);
+  assert.match(disabledWithLiveHtml, /#5/);
+
+  // 7. not_headless
+  const notHeadlessHtml = renderSection({
+    audit: makeAudit({
+      launch_mode: "hidden",
+      effective: false,
+      status: "not_headless",
+    }),
+  });
+  assert.match(notHeadlessHtml, /开关已启用，但当前启动形态非纯无头，新启动不生效。/);
+
+  // 8. not_prepared
+  const notPreparedHtml = renderSection({
+    audit: makeAudit({
+      status: "not_prepared",
+      shared: null,
+      runtime: { shared_readonly: 0, own_normal: 0, unknown: 0, instances: [] },
+      cache: { cached: 0, compatible: 0, incompatible: 0, entries: [] },
+    }),
+  });
+  assert.match(notPreparedHtml, /已开启，将在下次合格无头实例启动时自动准备受管只读副本。/);
+
+  // 9. preparation_failed with Chinese reason + safe fallback note + runtime/cache preserved
+  const failedHtml = renderSection({
+    audit: makeAudit({
+      status: "preparation_failed",
+      reason: "unclean_shutdown",
+      effective: false,
+    }),
+    expanded: true,
+  });
+  assert.match(failedHtml, /准备失败/);
+  assert.match(failedHtml, /VMDK 标记为非正常关闭/);
+  assert.match(failedHtml, /新无头实例已安全回退独立盘/);
+  assert.match(failedHtml, /#1/);
+  assert.match(failedHtml, /#2/);
+
+  // 10. HTTP request error shows ops-inline-error with retry button.
+  const errorHtml = renderSection({
+    audit: null,
+    error: "共享系统盘审计失败（HTTP 500）：internal error",
+  });
+  assert.match(errorHtml, /ops-inline-error/);
+  assert.match(errorHtml, /重试/);
+
+  // 11. Empty coreIds in OptimizerTab renders placeholder without crash.
+  const emptyTabHtml = renderToStaticMarkup(React.createElement(OptimizerTab, {
+    health: { status: "healthy", unread_baseline_latest_id: 0, faulted_subsystems: 0, recovery_required_jobs: 0, core_process_restart_enabled: false, backend: [], cores: {} },
+  }));
+  assert.match(emptyTabHtml, /暂无已配置的 Core 节点/);
+});

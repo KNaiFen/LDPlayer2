@@ -880,6 +880,24 @@
   gap: 10px;
 }
 
+.emulator-shared-vmdk-block {
+  display: grid;
+  gap: 4px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  min-width: 0;
+}
+
+.emulator-shared-vmdk-toggle.sequence-toggle {
+  align-self: auto;
+  height: 32px;
+  font-size: 12.5px;
+}
+
+.emulator-shared-vmdk-toggle code {
+  font-size: 12px;
+}
+
 .emulator-affinity-warning {
   display: flex;
   align-items: flex-start;
@@ -1111,6 +1129,7 @@
 
 @media (max-width: 540px) {
   .emulator-affinity-toggle.sequence-toggle,
+  .emulator-shared-vmdk-toggle.sequence-toggle,
   .emulator-bool-toggle.sequence-toggle,
   .emulator-advanced-toggles .sequence-toggle {
     height: auto;

@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 import tempfile
 from threading import Event, get_ident
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -28,6 +29,7 @@ from ldplayer2_core.remote_commands import RemoteCommandAPI, RemoteCoreRegistry
 from ldplayer2_core.sqlite_helpers import flush_sqlite_background_writes
 from ldplayer2_core.task_center import TaskCenter
 from tests.helpers import FakeCommands, frozen_datetime, make_config, today_at_noon
+from tests.testdata.harness import seeded_backend_client
 
 
 def config_to_raw(config: AppConfig) -> dict[str, object]:
@@ -89,6 +91,7 @@ class SettingsTransactionTests(unittest.IsolatedAsyncioTestCase):
         for actor in list(self.task_center.actors.values()):
             await actor.stop()
 
+
     async def test_cpu_affinity_setting_is_hot_applied_without_replan_or_restart(self) -> None:
         current_raw = config_to_raw(self.config)
         current_raw["console"]["cors_origins"] = list(  # type: ignore[index]
@@ -136,6 +139,24 @@ class SettingsTransactionTests(unittest.IsolatedAsyncioTestCase):
                     request_replan=expected_replan,
                     auth_session_invalidated=False,
                 )
+
+    async def test_shared_system_vmdk_switch_does_not_request_runtime_switch(self) -> None:
+        current_raw = config_to_raw(self.config)
+        current_raw["console"]["cors_origins"] = list(current_raw["console"]["cors_origins"])
+        current_raw["console"]["metrics_db"] = "data/test-shared-system-vmdk-settings.sqlite3"
+        next_raw = copy.deepcopy(current_raw)
+        next_raw["cores"][0]["ops"]["headless_shared_system_vmdk_enabled"] = True
+        jobs = SimpleNamespace(inspect=AsyncMock())
+        apply_result = {"ok": True}
+        with (patch.object(api, "config", self.config), patch.object(api, "load_raw_config", return_value=current_raw),
+              patch.object(api, "task_center"), patch.object(api, "ops_runtime", SimpleNamespace(jobs=jobs)),
+              patch.object(api, "_apply_normalized_settings_config_locked", AsyncMock(return_value=apply_result)) as apply,
+              patch.object(api, "config_backups") as backups):
+            reply = await api.put_settings_config(api.SettingsConfigRequest(config=next_raw))
+        self.assertEqual(reply, apply_result)
+        apply.assert_awaited_once()
+        jobs.inspect.assert_not_awaited()
+        backups.create.assert_called_once()
 
     async def test_password_commit_revokes_old_token_before_prune_and_slow_broadcast(self) -> None:
         current_raw = config_to_raw(self.config)
@@ -932,6 +953,176 @@ class SettingsTransactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(node.run_plan_id)
         self.assertIsNone(node.run_mode_id)
         self.assertIsNone(node.run_cycle)
+
+
+class PersistentNodeConfigApiTests(unittest.IsolatedAsyncioTestCase):
+    async def test_single_node_config_response_preserves_plan_for_disabled_node(self) -> None:
+        with seeded_backend_client():
+            node = next(node for node in api.config.nodes if not node.automation_enabled)
+            response = await api.patch_core_node_config(
+                node.core_id, node.node_id,
+                api.PersistentNodeConfigPatch(plan_id="normal_cycle"),
+            )
+
+            self.assertEqual(response["plan_id"], "normal_cycle")
+            self.assertFalse(response["automation_enabled"])
+            saved_node = next(
+                node for node in api.load_raw_config()["nodes"]
+                if node["core_id"] == response["core_id"] and node["node_id"] == response["node_id"]
+            )
+            self.assertEqual(saved_node["plan_id"], "normal_cycle")
+            self.assertFalse(saved_node["automation_enabled"])
+
+    async def test_single_node_config_persists_replans_and_rolls_back_failed_apply(self) -> None:
+        from fastapi import HTTPException
+        from pydantic import ValidationError
+
+        with seeded_backend_client() as _client:
+            core_id = api.config.nodes[0].core_id
+            node_id = api.config.nodes[0].node_id
+            plan_id = api.config.scheduler.plans[0].id
+            replan = api.task_center.request_replan
+            with patch.object(api.task_center, "request_replan", wraps=replan) as request_replan:
+                response = await api.patch_core_node_config(
+                    core_id, node_id, api.PersistentNodeConfigPatch(name="阶段 A 节点", plan_id=plan_id),
+                )
+            self.assertEqual(response["name"], "阶段 A 节点")
+            self.assertEqual(response["plan_id"], plan_id)
+            request_replan.assert_called_once()
+            self.assertEqual(api.load_raw_config()["nodes"][0]["name"], "阶段 A 节点")
+
+            with self.assertRaises(HTTPException) as bad_plan:
+                await api.patch_core_node_config(
+                    core_id, node_id, api.PersistentNodeConfigPatch(plan_id="missing_plan"),
+                )
+            self.assertEqual(bad_plan.exception.status_code, 422)
+            with self.assertRaises(HTTPException) as unknown_node:
+                await api.patch_core_node_config(
+                    core_id, 29990, api.PersistentNodeConfigPatch(name="不存在"),
+                )
+            self.assertEqual(unknown_node.exception.status_code, 404)
+            with self.assertRaises(ValidationError):
+                api.PersistentNodeConfigPatch.model_validate({"name": "x", "unexpected": True})
+
+            before = api.load_raw_config()
+            with patch.object(api, "_apply_config_to_runtime", side_effect=RuntimeError("injected runtime apply failure")):
+                with self.assertRaises(RuntimeError):
+                    await api.patch_core_node_config(
+                        core_id, node_id, api.PersistentNodeConfigPatch(name="must roll back"),
+                    )
+            self.assertEqual(api.load_raw_config(), before)
+            self.assertEqual(api.config.nodes[0].name, "阶段 A 节点")
+
+    async def test_automation_state_persists_and_only_quits_the_requested_node(self) -> None:
+        with seeded_backend_client() as _client:
+            node = api.config.nodes[0]
+            core_id, node_id = node.core_id, node.node_id
+            node_state = api.task_center.nodes[f"{core_id}:{node_id}"]
+            node_state.status = True
+            connection = type("Conn", (), {"core_id": core_id, "capabilities": {}})()
+            api.core_registry.connections[core_id] = connection
+            with (
+                patch.object(api.core_registry, "is_current_connection", side_effect=lambda conn: conn is connection),
+                patch.object(api.task_center, "quit_node", AsyncMock(return_value={"id": node_id})) as quit_node,
+                patch.object(api.task_center, "request_replan"),
+                patch.object(api.task_center, "pause", AsyncMock()) as pause,
+                patch.object(api.task_center, "stop", AsyncMock()) as stop,
+            ):
+                response = await api.put_core_node_automation_state(
+                    core_id, node_id, api.NodeAutomationStateRequest(enabled=False, stop_running=True),
+                )
+                self.assertEqual(response["stop_outcome"], "stopped")
+                self.assertTrue(response["stop_requested"])
+                quit_node.assert_awaited_once()
+                pause.assert_not_awaited()
+                stop.assert_not_awaited()
+
+            self.assertFalse(api.load_raw_config()["nodes"][0]["automation_enabled"])
+            self.assertFalse(api.config.nodes[0].automation_enabled)
+            self.assertFalse(api.task_center.node_configs[f"{core_id}:{node_id}"].automation_enabled)
+            node_state.status = False
+            del api.core_registry.connections[core_id]
+            offline = await api.put_core_node_automation_state(
+                core_id, node_id, api.NodeAutomationStateRequest(enabled=False, stop_running=True),
+            )
+            self.assertEqual(offline["stop_outcome"], "core_offline")
+            self.assertFalse(api.load_raw_config()["nodes"][0]["automation_enabled"])
+            restored = await api.put_core_node_automation_state(
+                core_id, node_id, api.NodeAutomationStateRequest(enabled=True),
+            )
+            self.assertTrue(restored["automation_enabled"])
+            self.assertEqual(restored["stop_outcome"], "not_requested")
+            self.assertTrue(api.config.nodes[0].automation_enabled)
+            self.assertTrue(api.task_center.node_configs[f"{core_id}:{node_id}"].automation_enabled)
+
+    async def test_automation_state_requires_confirmed_idle_sample_for_already_stopped(self) -> None:
+        with seeded_backend_client():
+            node = api.config.nodes[0]
+            core_id, node_id = node.core_id, node.node_id
+            api.core_registry.connections[core_id] = SimpleNamespace(
+                core_id=core_id, capabilities={}, revoked_reason=None, authenticated_token=None,
+            )
+            for sample, expected in (
+                ((None, None), "stop_failed"),
+                (([], None), "stop_failed"),
+                (([], [node_id]), "stop_failed"),
+                (([], []), "already_stopped"),
+                (([node_id], [node_id]), "stopped"),
+            ):
+                with (
+                    self.subTest(sample=sample),
+                    patch.object(api.task_center.commands, "get_admission_sample",
+                                 AsyncMock(return_value=sample), create=True),
+                    patch.object(api.task_center, "quit_node") as quit_node,
+                ):
+                    response = await api.put_core_node_automation_state(
+                        core_id, node_id, api.NodeAutomationStateRequest(enabled=False, stop_running=True),
+                    )
+                    self.assertEqual(response["stop_outcome"], expected)
+                    self.assertFalse(api.load_raw_config()["nodes"][0]["automation_enabled"])
+                    if expected == "stopped":
+                        quit_node.assert_awaited_once_with(node_id, mode=api.Mode.Quit, core_id=core_id)
+                    else:
+                        quit_node.assert_not_awaited()
+
+    async def test_automation_state_persists_when_running_sample_raises(self) -> None:
+        with seeded_backend_client():
+            node = api.config.nodes[0]
+            api.core_registry.connections[node.core_id] = SimpleNamespace(
+                core_id=node.core_id, capabilities={}, revoked_reason=None, authenticated_token=None,
+            )
+            with (
+                patch.object(api.task_center, "_running_indexes_by_core", side_effect=RuntimeError("sample failed")),
+                patch.object(api.task_center, "quit_node") as quit_node,
+            ):
+                response = await api.put_core_node_automation_state(
+                    node.core_id, node.node_id, api.NodeAutomationStateRequest(enabled=False, stop_running=True),
+                )
+            self.assertEqual(response["stop_outcome"], "stop_failed")
+            self.assertFalse(api.load_raw_config()["nodes"][0]["automation_enabled"])
+            quit_node.assert_not_awaited()
+
+    async def test_automation_state_persists_when_stop_running_fails(self) -> None:
+        with seeded_backend_client() as _client:
+            node = api.config.nodes[0]
+            core_id, node_id = node.core_id, node.node_id
+            api.task_center.nodes[f"{core_id}:{node_id}"].status = True
+            connection = type("Conn", (), {"core_id": core_id, "capabilities": {}})()
+            api.core_registry.connections[core_id] = connection
+            with (
+                patch.object(api.core_registry, "is_current_connection", side_effect=lambda conn: conn is connection),
+                patch.object(api.task_center, "quit_node", AsyncMock(side_effect=RuntimeError("stop failed"))) as quit_node,
+                patch.object(api.task_center, "request_replan"),
+            ):
+                response = await api.put_core_node_automation_state(
+                    core_id, node_id, api.NodeAutomationStateRequest(enabled=False, stop_running=True),
+                )
+            self.assertEqual(response["stop_outcome"], "stop_failed")
+            self.assertTrue(response["stop_requested"])
+            quit_node.assert_awaited_once()
+            self.assertFalse(api.load_raw_config()["nodes"][0]["automation_enabled"])
+            self.assertFalse(api.config.nodes[0].automation_enabled)
+            self.assertFalse(api.task_center.node_configs[f"{core_id}:{node_id}"].automation_enabled)
 
 
 if __name__ == "__main__":

@@ -36,14 +36,26 @@ def _make_xsp_bytes(ui_obj: dict) -> bytes:
 
 
 class ScriptConfigSchemaTests(unittest.TestCase):
-    def test_default_schema_resolves_all_96_controls_and_fallback_labels(self):
+    def test_default_schema_resolves_all_111_controls_and_fallback_labels(self):
         schema = resolve_script_ui_schema()
         self.assertEqual(schema["config_file"], "save_超进化物语.dat")
-        self.assertEqual(len(schema["controls"]), 96)
+        self.assertEqual(len(schema["controls"]), 111)
         self.assertEqual(len(schema["pages"]), 8)
         by_id = {c["id"]: c for c in schema["controls"]}
         self.assertEqual(by_id["yhyj"]["label"], "暴走一号援军")
+        self.assertEqual(by_id["yhyj"]["default_value"], "1")
+        self.assertTrue(by_id["yhyj"]["searchable"])
+        self.assertEqual(len(by_id["yhyj"]["options"]), 119)
+        self.assertEqual(len(by_id["yhyj"]["search_keys"]), 119)
+        self.assertEqual(by_id["yhyj"]["options"][1], "诡枪")
+        self.assertEqual(by_id["ehyj"]["default_value"], "18")
+        self.assertEqual(by_id["ehyj"]["options"][18], "御空")
         self.assertEqual(by_id["buluoyuanjunyihaoui"]["label"], "部落BOSS一号援军")
+        self.assertEqual(by_id["aozhanyuanjun1ui"]["default_value"], "1")
+        self.assertEqual(by_id["aozhanyuanjun3ui"]["default_value"], "0")
+        self.assertEqual(by_id["jixianyuanjun1ui"]["default_value"], "1")
+        self.assertEqual(by_id["jixianyuanjun2ui"]["default_value"], "18")
+        self.assertEqual(by_id["jixianyuanjun10ui"]["default_value"], "0")
         self.assertEqual(by_id["dsqdxsui"]["type"], "Edit")
         self.assertEqual(by_id["dsqdxsui"]["default_value"], "0")
         self.assertEqual(by_id["sjgqyltl"]["type"], "Edit")
@@ -53,7 +65,7 @@ class ScriptConfigSchemaTests(unittest.TestCase):
         self.assertTrue(schema["version"])
         with patch("ldplayer2_core.script_config._sibling_script_ui_path", return_value=None):
             bundled = resolve_script_ui_schema()
-        self.assertEqual(len(bundled["controls"]), 96)
+        self.assertEqual(len(bundled["controls"]), 111)
         self.assertEqual(bundled["ui_sha256"], schema["ui_sha256"])
 
     def test_extract_ui_json_from_xsp_bytes_validates_header_and_contents(self):
@@ -79,7 +91,7 @@ class ScriptConfigSchemaTests(unittest.TestCase):
             schema["controls"],
             {**schema["defaults"], "xmzr": "4", "sdnrui": "0", "dsqdxsui": "8"},
         )
-        self.assertEqual(count_full, 96)
+        self.assertEqual(count_full, 111)
         parsed_raw = json.loads(full_bytes.decode("utf-8"))
         by_id = {entry["id"]: entry["value"] for entry in parsed_raw}
         self.assertIs(type(by_id["xmzr"]), int)
@@ -127,6 +139,10 @@ class ScriptConfigSchemaTests(unittest.TestCase):
         html = render_standalone_configurator_html(schema)
         self.assertIn("<!DOCTYPE html>", html)
         self.assertIn("save_超进化物语.dat", html)
+        self.assertIn("filterSearchableOptions", html)
+        self.assertIn("createSearchableSelect", html)
+        self.assertIn("诡枪", html)
+        self.assertIn("御空", html)
         self.assertNotIn("http://", html)
         self.assertNotIn("https://", html)
         self.assertNotIn("window.prompt(", html)
@@ -280,7 +296,7 @@ class ScriptConfigOpsAndApiTests(unittest.TestCase):
             self.assertEqual(resp.status_code, 200)
             body = resp.json()
             self.assertEqual(body["config_file"], "save_超进化物语.dat")
-            self.assertEqual(len(body["controls"]), 96)
+            self.assertEqual(len(body["controls"]), 111)
 
             html_resp = client.get("/ops/script-config/standalone.html", headers=headers)
             self.assertEqual(html_resp.status_code, 200)
@@ -380,7 +396,7 @@ class ExecutorConfigPushDispatchTests(unittest.IsolatedAsyncioTestCase):
                              {"Core_1": "com.xxexecutor.app", "Core_2": "com.example.other"})
             for row in sent:
                 params = row["payload"]["params"]
-                self.assertEqual(len(params["controls"]), 96)
+                self.assertEqual(len(params["controls"]), 111)
                 self.assertEqual(params["values"], {"xmzr": "2"})
                 self.assertEqual(params["ui_sha256"], digest)
 

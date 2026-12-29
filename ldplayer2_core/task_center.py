@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import asyncio
-from collections import deque
+from collections import OrderedDict, deque
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime, time as wall_time, timedelta
+from datetime import date, datetime, time as wall_time, timedelta, timezone
 import hashlib
 import json
 import math
@@ -78,6 +78,38 @@ class LaunchCandidate:
     node: EmulatorNode
     active_window: ActiveWindow
     plan: RunPlan
+
+
+@dataclass
+class CoreMassDropRecovery:
+    quiet_until: datetime
+    ramp_until: datetime
+    last_launch_at: datetime | None = None
+    min_interval_seconds: int = 10
+
+    @property
+    def next_launch_at(self) -> datetime:
+        if self.last_launch_at is None:
+            return self.quiet_until
+        return min(self.ramp_until, self.last_launch_at + timedelta(seconds=self.min_interval_seconds))
+
+    def preview(self, now: datetime) -> dict[str, str]:
+        return {"stage": "quiet" if now < self.quiet_until else "ramp",
+                "quiet_until": self.quiet_until.isoformat(), "ramp_until": self.ramp_until.isoformat(),
+                "next_launch_at": self.next_launch_at.isoformat()}
+
+
+@dataclass
+class _ScriptPriorityInspectWindow:
+    expires_at: datetime
+    interval_seconds: float
+    run_epoch: str
+    reason: str
+    task: str
+    run_id: str
+    armed_at: datetime
+    attempts: int
+    next_due_at: datetime
 
 
 @dataclass
@@ -239,6 +271,8 @@ class TaskCenter:
         self.launch_queue: list[str] = []
         self._config_guard_backoff_until: dict[str, datetime] = {}
         self._screenshot_retry_after: dict[str, datetime] = {}
+        self._script_priority_inspect: dict[str, _ScriptPriorityInspectWindow] = {}
+        self._consumed_script_signals: OrderedDict[tuple[str, str, int, str, str], None] = OrderedDict()
         self._timeout_quit_retry_after: dict[str, datetime] = {}
         self._blind_recovery_locks: dict[str, tuple[EmulatorNode, datetime | None]] = {}
         self._inspection_connections: dict[str, object | None] = {}
@@ -260,7 +294,8 @@ class TaskCenter:
         self._node_decision_locks: dict[str, asyncio.Lock] = {}
         self._core_auto_reboot_retries: dict[str, asyncio.Task] = {}
         self._running_list_stop_grace_until: dict[str, datetime] = {}
-        self._reported_mass_drop_cores: set[str] = set()
+        self._reported_mass_drop_keys: dict[str, set[str]] = {}
+        self._core_mass_drop_recovery: dict[str, CoreMassDropRecovery] = {}
         self.node_tombstones: dict[str, NodeTombstone] = {}
         self._recent_memory_run_contexts: dict[str, dict[str, Any]] = {}
         self._node_tombstone_lock = asyncio.Lock()
@@ -1295,6 +1330,9 @@ class TaskCenter:
         return running_by_core
 
     async def _detect_mass_drop_cores(self, running_by_core: dict[str, set[int]], sampled_at: datetime) -> set[str]:
+        def meets_threshold(keys: set[str], logical_running: int) -> bool:
+            return len(keys) >= 5 and 10 * len(keys) >= 3 * logical_running
+
         def assess(samples: dict[str, set[int]], earlier: dict[str, set[str]] | None = None):
             running_counts: dict[str, int] = {}
             missing: dict[str, set[str]] = {}
@@ -1309,11 +1347,15 @@ class TaskCenter:
                         and not self._within_running_list_sync_grace(node, sampled_at)
                         and self.admission.confirm_sampled_idle(key)):
                     missing.setdefault(core, set()).add(key)
+            for core in samples.keys() & self._reported_mass_drop_keys.keys():
+                reported = self._reported_mass_drop_keys[core]
+                reported.intersection_update(missing.get(core, ()))
+                if not reported:
+                    del self._reported_mass_drop_keys[core]
             return {core: (keys, running_counts[core]) for core, keys in missing.items()
-                    if len(keys) >= 5 and 10 * len(keys) >= 3 * running_counts[core]}
+                    if meets_threshold(keys, running_counts[core])}
 
         candidates = assess(running_by_core)
-        self._reported_mass_drop_cores.difference_update(running_by_core.keys() - candidates.keys())
         if not candidates:
             return set()
         confirmed = await self._running_indexes_by_core()
@@ -1322,12 +1364,21 @@ class TaskCenter:
         for core in running_by_core.keys() & confirmed.keys():
             running_by_core[core].update(confirmed[core])
         for core, (keys, logical_running) in mass_drops.items():
-            if core not in self._reported_mass_drop_cores:
-                self._reported_mass_drop_cores.add(core)
+            reported = self._reported_mass_drop_keys.setdefault(core, set())
+            new_keys = keys - reported
+            if meets_threshold(new_keys, logical_running):
+                reported.update(keys)
+                confirmed_at = datetime.now()
+                quiet_until = confirmed_at + timedelta(seconds=25)
+                self._core_mass_drop_recovery[core] = CoreMassDropRecovery(
+                    quiet_until=quiet_until, ramp_until=quiet_until + timedelta(seconds=180),
+                )
+                occurred_at_utc = confirmed_at.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
                 self._emit_task_center_operational_event(
-                    action="core_mass_drop_detected", message=f"core {core} has {len(keys)} unexpectedly idle nodes",
+                    action="core_mass_drop_detected", message=f"core {core} has {len(new_keys)} unexpectedly idle nodes",
                     core_id=core, severity="warning",
-                    payload={"logical_running": logical_running, "suddenly_missing": len(keys), "node_keys": sorted(keys)},
+                    payload={"logical_running": logical_running, "suddenly_missing": len(new_keys),
+                             "node_keys": sorted(new_keys), "occurred_at_utc": occurred_at_utc, "crash_summary": None},
                 )
         return {key for keys, _ in mass_drops.values() for key in keys}
 
@@ -1676,6 +1727,16 @@ class TaskCenter:
         )
         self._save_runtime_snapshot()
 
+    def _mass_drop_launch_allowed(self, core_id: str) -> bool:
+        recovery = self._core_mass_drop_recovery.get(core_id)
+        return recovery is None or datetime.now() >= recovery.next_launch_at
+
+    def _record_mass_drop_launch(self, core_id: str) -> None:
+        # Actor 最后一次准入复验与 before_launch 之间没有 await，须在等待启动回执前占用间隔。
+        recovery = self._core_mass_drop_recovery.get(core_id)
+        if recovery is not None and recovery.quiet_until <= (now := datetime.now()) < recovery.ramp_until:
+            recovery.last_launch_at = now
+
     async def launch(self, active_windows: tuple[ActiveWindow, ...]) -> bool:
         occurrences = self._window_occurrences(active_windows)
         config_generation = self._config_generation
@@ -1769,6 +1830,13 @@ class TaskCenter:
             end = datetime.combine(active.occurrence_date, wall_time(*parse_hhmm(active.window.end)))
             short_due = min(short_due, max(0.0, (end - now).total_seconds()))
         inspect_due = math.inf
+        priority_inspect = False
+        recovery_due = math.inf
+        for core, recovery in tuple(self._core_mass_drop_recovery.items()):
+            if now >= recovery.ramp_until:
+                del self._core_mass_drop_recovery[core]
+            elif now < recovery.next_launch_at:
+                recovery_due = min(recovery_due, (recovery.next_launch_at - now).total_seconds())
         for node in self.nodes.values():
             if (node.key in self.node_tombstones or self.is_maintenance_target(node.key)
                     or not self._core_available(node.core_id)):
@@ -1788,7 +1856,9 @@ class TaskCenter:
                     short_due = min(short_due, (relogin_backoff - now).total_seconds() + 0.5)
             if (due_at := self._screenshot_due_at(node)) is not None:
                 inspect_due = min(inspect_due, (due_at - now).total_seconds())
-        return min(loop_interval, max(short_floor, short_due), max(inspect_floor, inspect_due))
+                priority_inspect = priority_inspect or node.key in self._script_priority_inspect
+        actual_inspect_floor = short_floor if priority_inspect else inspect_floor
+        return min(loop_interval, recovery_due, max(short_floor, short_due), max(actual_inspect_floor, inspect_due))
 
     def _clear_screenshot_retry(self, key: str) -> None:
         self._screenshot_retry_after.pop(key, None)
@@ -1796,6 +1866,9 @@ class TaskCenter:
 
     def _screenshot_due_at(self, node: EmulatorNode) -> datetime | None:
         due = node.inspection_due_at(self.runtime.screenshot_interval_seconds)
+        window = self._script_priority_window_for(node)
+        if due is not None and window is not None:
+            due = min(due, window.next_due_at)
         if (due is None or node.key in self.node_tombstones
                 or node.key in self._pending_window_exit_stops or self.is_maintenance_target(node.key)
                 or not self._core_available(node.core_id) or self._boot_relogin_guarded(node)):
@@ -1804,6 +1877,30 @@ class TaskCenter:
             due,
             self._screenshot_retry_after.get(node.key, datetime.min),
         )
+
+    def _script_priority_window_for(
+        self, node: EmulatorNode, *, now: datetime | None = None,
+    ) -> _ScriptPriorityInspectWindow | None:
+        window = self._script_priority_inspect.get(node.key)
+        if window is None:
+            return None
+        now = now or datetime.now()
+        if window.run_epoch != self._boot_relogin_epoch(node):
+            self._script_priority_inspect.pop(node.key, None)
+            return None
+        if node.need_quit or node.need_quit_detected_at is not None or node.need_reboot:
+            self._script_priority_inspect.pop(node.key, None)
+            return None
+        if now >= window.expires_at:
+            self._script_priority_inspect.pop(node.key, None)
+            self._emit_node_operational_event(
+                node, action="script_idle_done_unconfirmed", severity="warning",
+                message=f"node {node.key} script idle-done window expired without quit_success",
+                payload={"reason": window.reason, "task": window.task, "run_id": window.run_id,
+                         "attempts": window.attempts, "armed_at": window.armed_at.isoformat()},
+            )
+            return None
+        return window
 
     @staticmethod
     def _boot_relogin_epoch(node: EmulatorNode) -> str:
@@ -1971,9 +2068,16 @@ class TaskCenter:
         current = self._manual_launch_guard(node)
         run = node.start_times, node.last_reboot_time
         connection = self._admission_connections().get(node.core_id)
+        inspect_started_at = datetime.now()
+        regular_due_at = node.inspection_due_at(self.runtime.screenshot_interval_seconds)
+        priority_window = self._script_priority_window_for(node, now=inspect_started_at)
+        priority_only = (
+            priority_window is not None
+            and (regular_due_at is None or inspect_started_at < regular_due_at)
+        )
         anchor = node.last_valid_inspection_at or node.last_screen_time or node.current_run_started_at()
         stale = node.inspection_failures >= 3 or (anchor is not None and
-            (datetime.now() - anchor).total_seconds() > max(120, 2 * self.runtime.screenshot_interval_seconds))
+            (inspect_started_at - anchor).total_seconds() > max(120, 2 * self.runtime.screenshot_interval_seconds))
         # 旧 Core 无前帧时不返回尺寸；带回候选帧取证，陈旧比对仍只用于重建基线。
         legacy_probe = self._inspection_connections.get(node.key, connection) is None
         previous_screenshot_name = None if stale and not legacy_probe else node.screenshot_before
@@ -2001,6 +2105,7 @@ class TaskCenter:
         if skipped == "node_state_changed" or details.get("reason_code") in {
             "node_not_running", "capture_expired", "capture_cancelled",
         }:
+            self._advance_script_priority_inspect(node, datetime.now(), "skipped")
             return False
         now = node.last_inspection_attempt_at = datetime.now()
         self._clear_screenshot_retry(node.key)
@@ -2018,6 +2123,7 @@ class TaskCenter:
                 node.blind_empty_since, node.blind_empty_streak = None, 0
                 if node.screenshot_before is None:
                     node.screenshot_before = screenshot_name
+                self._advance_script_priority_inspect(node, now, None)
                 self._record_detection_event(node=node, screenshot_name=screenshot_name,
                                              previous_screenshot_name=previous_screenshot_name, result="skipped",
                                              inspection=inspection, warning_before=warning_before)
@@ -2033,25 +2139,28 @@ class TaskCenter:
             inspection.update(status="skipped", skipped_reason="invalid_screenshot" if moved else "not_moved",
                               actions=[], matches=[], matched_rule_id=None, matched_action=None)
             details["actions_count"] = 0
-            capture = details.get("capture_details") or {}
-            host_bytes = capture.get("png_host_bytes")
-            empty = (result.get("frame_valid") is False and moved and capture.get("png_guest_bytes") in (None, 0)
-                     and (host_bytes == 0 or (host_bytes is None and details.get("now_size") == 0 and (
-                         capture.get("final_reason") == "png_empty" or details.get("reason_code") == "invalid_frame"
-                     ))))
-            if not empty or previous_connection is not connection:
-                node.blind_empty_since, node.blind_empty_streak = None, 0
-            if empty:
-                node.blind_empty_since = node.blind_empty_since or now
-                node.blind_empty_streak += 1
-            first_blind = node.inspection_failures == 2
-            node.inspection_failures = min(3, node.inspection_failures + 1)
+            first_blind = False
+            if not priority_only:
+                capture = details.get("capture_details") or {}
+                host_bytes = capture.get("png_host_bytes")
+                empty = (result.get("frame_valid") is False and moved and capture.get("png_guest_bytes") in (None, 0)
+                         and (host_bytes == 0 or (host_bytes is None and details.get("now_size") == 0 and (
+                             capture.get("final_reason") == "png_empty" or details.get("reason_code") == "invalid_frame"
+                         ))))
+                if not empty or previous_connection is not connection:
+                    node.blind_empty_since, node.blind_empty_streak = None, 0
+                if empty:
+                    node.blind_empty_since = node.blind_empty_since or now
+                    node.blind_empty_streak += 1
+                first_blind = node.inspection_failures == 2
+                node.inspection_failures = min(3, node.inspection_failures + 1)
             details["inspection_failures"] = node.inspection_failures
             if first_blind:
                 self._emit_node_operational_event(
                     node, action="inspection_unavailable", severity="warning", message="画面采集失效，卡死检测不可用",
                     payload={**details, "host_memory": self.admission.memory_pressure_cores().get(node.core_id)},
                 )
+            self._advance_script_priority_inspect(node, now, "skipped")
             self._record_detection_event(node=node, screenshot_name=screenshot_name,
                                          previous_screenshot_name=previous_screenshot_name, result="skipped",
                                          inspection=inspection, warning_before=warning_before)
@@ -2083,7 +2192,22 @@ class TaskCenter:
         warning_action_seen = False
         executable_action_seen = False
         if not baseline_only:
-            if node.screenshot_warn is None:
+            if priority_only:
+                quit_actions = [action for action in actions if action.get("type") == "quit_success"]
+                if len(quit_actions) != len(actions) or (
+                    not quit_actions and inspection.get("matched_action") not in {None, "ignore"}
+                ):
+                    details["priority_inspect_suppressed_action"] = inspection.get("matched_action")
+                    details["priority_inspect_suppressed_rule_id"] = inspection.get("matched_rule_id")
+                    inspection.update(
+                        status="no_match",
+                        actions=[],
+                        matched_rule_id=None,
+                        matched_action=None,
+                    )
+                    details["actions_count"] = 0
+                actions = quit_actions
+            if not priority_only and node.screenshot_warn is None:
                 node.screenshot_warn = 0
             for action in actions:
                 if action.get("type") == "warn":
@@ -2091,7 +2215,7 @@ class TaskCenter:
                 else:
                     executable_action_seen = True
                 self._apply_detection_result(node, action)
-            if node.screenshot_warn >= 1:
+            if not priority_only and node.screenshot_warn is not None and node.screenshot_warn >= 1:
                 node.screenshot_warn -= 1
 
         detection_result = self._classify_detection_event(
@@ -2100,10 +2224,11 @@ class TaskCenter:
             warning_action_seen=warning_action_seen,
             executable_action_seen=executable_action_seen,
         )
-        if not baseline_only and node.screenshot_warn is not None and node.screenshot_warn >= 2:
+        if not baseline_only and not priority_only and node.screenshot_warn is not None and node.screenshot_warn >= 2:
             node.screenshot_warn = 0
             node.need_reboot = True
             detection_result = "threshold_reboot"
+        self._advance_script_priority_inspect(node, now, detection_result)
         publish_event = moved and detection_result in {"quit_success", "reboot", "threshold_reboot"}
         if publish_event:
             if detection_result in {"reboot", "threshold_reboot"}:
@@ -2137,6 +2262,18 @@ class TaskCenter:
         if not defer_snapshot:
             self._save_runtime_snapshot()
         return moved
+
+    def _advance_script_priority_inspect(
+        self, node: EmulatorNode, now: datetime, detection_result: str | None,
+    ) -> None:
+        window = self._script_priority_window_for(node, now=now)
+        if window is None:
+            return
+        if detection_result == "quit_success" or node.need_quit or node.need_quit_detected_at is not None or node.need_reboot:
+            self._script_priority_inspect.pop(node.key, None)
+            return
+        window.attempts += 1
+        window.next_due_at = now + timedelta(seconds=window.interval_seconds)
 
     def _apply_detection_result(self, node: EmulatorNode, action: dict[str, Any]) -> None:
         action_type = action.get("type")
@@ -2322,6 +2459,30 @@ class TaskCenter:
             }
         else:
             details["preview_publish"] = {"uploaded": False, "error": "invalid publish result"}
+
+    async def _capture_script_signal_preview(self, node: EmulatorNode) -> None:
+        screenshot_name = f"script_event_{node.index}_{int(time.time() * 1000)}"
+        capture_preview = getattr(self.commands, "capture_preview", None)
+        async with asyncio.timeout(3.0):
+            if capture_preview is not None:
+                await capture_preview(
+                    node.index,
+                    quality=int(getattr(self.config.console, "preview_jpeg_quality", 80)),
+                    screenshot_name=screenshot_name,
+                    core_id=node.core_id,
+                    compression_mode=str(getattr(self.config.console, "preview_compression_mode", "core")),
+                    timeout_seconds=3,
+                    event_preview=True,
+                )
+                return
+            await self.commands.screencap_to_shared_pictures(
+                node.index, screenshot_name, core_id=node.core_id,
+            )
+            moved = await self.commands.move_shared_screenshot_to_temp(screenshot_name, core_id=node.core_id)
+            if moved:
+                await self._publish_detection_preview(
+                    node, screenshot_name, captured_at=datetime.now().isoformat(), inspection={"details": {}},
+                )
 
     def _create_actor(self, node: EmulatorNode) -> NodeActor:
         return NodeActor(
@@ -2705,12 +2866,14 @@ class TaskCenter:
                 key=key,
                 requires_quit=bool(state.get("config_tombstone_requires_quit", node.status)),
             )
+            self._script_priority_inspect.pop(key, None)
             restored = True
         if restored:
             self.indexes = tuple(key for key in self.indexes if key not in self.node_tombstones)
         return restored
 
     def _reset_runtime_tracking(self) -> None:
+        self._script_priority_inspect.clear()
         for node in self.nodes.values():
             node.reset_core_auto_reboot_backoff()
         self._pending_window_exit_stops.clear()
@@ -3047,6 +3210,16 @@ class TaskCenter:
                         node, active_window, "host_memory_low", "宿主机可用内存不足或采样过期",
                     ))
                     continue
+                recovery = self._core_mass_drop_recovery.get(node.core_id)
+                if recovery and now < recovery.next_launch_at:
+                    phase = recovery.preview(now)
+                    blocked = self._preview_blocked_node(
+                        node, active_window, f"core_mass_drop_{phase['stage']}",
+                        "核心集中掉线后冷静期" if phase["stage"] == "quiet" else "核心集中掉线后错峰启动",
+                    )
+                    blocked["mass_drop_recovery"] = phase
+                    blocked_nodes.append(blocked)
+                    continue
                 until = node.core_auto_reboot_backoff_until
                 if until is not None and until > now:
                     blocked_nodes.append(self._preview_blocked_node(
@@ -3097,6 +3270,9 @@ class TaskCenter:
             "eligible_nodes": eligible_nodes,
             "blocked_nodes": blocked_nodes,
             "memory_pressure_cores": memory_pressure,
+            "mass_drop_recovery": {core: recovery.preview(now)
+                                   for core, recovery in self._core_mass_drop_recovery.items()
+                                   if now < recovery.ramp_until},
             "notes": ["任务中心未运行时按现在启动的首轮状态预演。"] if not scheduler_running else [],
         }
 
@@ -3213,6 +3389,8 @@ class TaskCenter:
             node = self.nodes.get(key)
             active_window = active_by_plan.get(self.node_plan_by_index.get(key, ""))
             if node is None or node.status or active_window is None:
+                continue
+            if not self._mass_drop_launch_allowed(node.core_id):
                 continue
             if self.admission.memory_block(node.core_id):
                 continue
@@ -3574,11 +3752,13 @@ class TaskCenter:
                 return (
                     (can_dispatch is None or can_dispatch())
                     and (window_is_current is None or window_is_current())
+                    and self._mass_drop_launch_allowed(node.core_id)
                     and not node.status and node.can_run_now()
                     and not self._boot_relogin_block_reason(node.key)
                 )
 
             def before_launch() -> None:
+                self._record_mass_drop_launch(node.core_id)
                 self._emit_node_operational_event(node, action="scheduler_launch", message=f"node {node.key} scheduled launch requested", payload=event_payload)
 
             payload.update(
@@ -3633,7 +3813,8 @@ class TaskCenter:
         if limit_reached and expected_state_version is None:
             expected_state_version = self._actor_for(node.key).state_version
         if not limit_reached and (not below_relaunch_limit() or self._config_guard_in_backoff(node.key)
-                                  or self.admission.launch_block(node.key) or self.admission.memory_block(node.core_id)):
+                                  or self.admission.launch_block(node.key) or self.admission.memory_block(node.core_id)
+                                  or not self._mass_drop_launch_allowed(node.core_id)):
             return False
         confirmed = await self._running_indexes_by_core()
         if (node.core_id not in confirmed or node.node_id in confirmed[node.core_id]
@@ -3674,9 +3855,11 @@ class TaskCenter:
         payload["can_dispatch"] = lambda: (
             self.nodes.get(node.key) is node and node.key not in self.node_tombstones
             and below_relaunch_limit()
+            and self._mass_drop_launch_allowed(node.core_id)
             and (preserved_death_time is None or datetime.now() < preserved_death_time)
             and (window_is_current is None or window_is_current())
         )
+        payload["before_launch"] = lambda: self._record_mass_drop_launch(node.core_id)
         confirm_window = payload.get("on_confirmed")
 
         def count_relaunch() -> None:
@@ -3875,6 +4058,7 @@ class TaskCenter:
         decision_lock_held: bool = False,
         extra_payload: dict[str, Any] | None = None,
     ) -> bool:
+        self._script_priority_inspect.pop(node.key, None)
         event_type = NodeEventType.TIMEOUT_REACHED if reason == "timeout" else NodeEventType.QUIT_REQUESTED
         event_payload = self._node_event_payload(
             node, source=event_source, reason=reason, mode=mode, extra=extra_payload,
@@ -3992,6 +4176,129 @@ class TaskCenter:
             },
         )
 
+    def _remember_consumed_script_signal(self, key: tuple[str, str, int, str, str]) -> None:
+        self._consumed_script_signals[key] = None
+        self._consumed_script_signals.move_to_end(key)
+        while len(self._consumed_script_signals) > 2048:
+            self._consumed_script_signals.popitem(last=False)
+
+    async def handle_core_node_script_signal(self, core_id: str, payload: dict[str, Any]) -> bool:
+        configured = next((core for core in self.config.cores if core.id == core_id), None)
+        if configured is None or configured.ops.runtime_detection_mode != "script_assisted":
+            return False
+        if self.lifecycle_state != "running" or self.stop_requested:
+            return False
+        node_id = payload.get("node_id")
+        if type(node_id) is not int or node_id < 0:
+            return False
+        key = node_key(core_id, node_id)
+        node = self.nodes.get(key)
+        if (node is None or not node.status or key in self.node_tombstones or node.run_source == "manual"
+                or self.is_maintenance_target(key) or self._boot_relogin_guarded(node)
+                or node.need_quit or node.need_quit_detected_at is not None
+                or key in self._pending_window_exit_stops
+                or self._actor_for(key).state in {NodeState.STARTING, NodeState.STOPPING, NodeState.REBOOTING}
+                or (node.death_time is not None and datetime.now() >= node.death_time)):
+            return False
+        signal_ts = payload.get("signal_ts")
+        run_started = node.current_run_started_at()
+        if (type(signal_ts) is int and run_started is not None
+                and signal_ts < run_started.timestamp() - 60):
+            return False
+        if node.run_require_success is not True:
+            self._emit_node_operational_event(
+                node, action="script_signal_ignored_non_success_run", severity="info",
+                message=f"node {key} script signal ignored because this run does not require success",
+                payload={"signal": payload.get("signal"), "reason": payload.get("reason"),
+                         "run_id": payload.get("run_id")},
+            )
+            return False
+        signal = str(payload.get("signal") or "")
+        reason = str(payload.get("reason") or "")
+        run_id = str(payload.get("run_id") or "")
+        seq = payload.get("seq") if type(payload.get("seq")) is int else 0
+        dedup_run_id = run_id or (f"ts:{signal_ts}" if type(signal_ts) is int else "")
+        dedup_key = (key, dedup_run_id, seq, signal, reason) if dedup_run_id else None
+        if dedup_key is not None and dedup_key in self._consumed_script_signals:
+            return False
+        run_epoch = self._boot_relogin_epoch(node)
+        if signal == "waiting_idle":
+            if reason not in {"next_day_wait", "lintili_wait", "qiyuan_wait"}:
+                return False
+            if dedup_key is not None:
+                self._remember_consumed_script_signal(dedup_key)
+            now = datetime.now()
+            self._script_priority_inspect[key] = _ScriptPriorityInspectWindow(
+                expires_at=now + timedelta(seconds=90), interval_seconds=10.0,
+                run_epoch=run_epoch, reason=reason, task=str(payload.get("task") or ""),
+                run_id=run_id, armed_at=now, attempts=0, next_due_at=now,
+            )
+            self._emit_node_operational_event(
+                node, action="script_idle_done_received", severity="info",
+                message=f"node {key} script idle-done signal received; prioritizing inspection",
+                payload={"reason": reason, "task": payload.get("task"), "run_id": payload.get("run_id"),
+                         "seq": payload.get("seq")},
+            )
+            self.request_replan("script idle done signal")
+            return True
+        if signal != "completed" or reason != "run_completed":
+            return False
+
+        actor = self._actor_for(key)
+        expected_state_version = actor.state_version
+        decision_lock = self._node_decision_locks.setdefault(key, asyncio.Lock())
+        async with decision_lock:
+            def can_dispatch() -> bool:
+                latest_core = next((core for core in self.config.cores if core.id == core_id), None)
+                latest_started = node.current_run_started_at()
+                return bool(
+                    latest_core is not None and latest_core.ops.runtime_detection_mode == "script_assisted"
+                    and self.lifecycle_state == "running" and not self.stop_requested
+                    and self.nodes.get(key) is node and node.status and key not in self.node_tombstones
+                    and node.run_source != "manual" and not self.is_maintenance_target(key)
+                    and not self._boot_relogin_guarded(node) and not node.need_quit
+                    and node.need_quit_detected_at is None and key not in self._pending_window_exit_stops
+                    and node.run_require_success is True
+                    and actor.state not in {NodeState.STARTING, NodeState.STOPPING, NodeState.REBOOTING}
+                    and (node.death_time is None or datetime.now() < node.death_time)
+                    and self._boot_relogin_epoch(node) == run_epoch
+                    and (type(signal_ts) is not int or latest_started is None
+                         or signal_ts >= latest_started.timestamp() - 60)
+                    and actor.state_version == expected_state_version
+                )
+
+            if (dedup_key is not None and dedup_key in self._consumed_script_signals) or not can_dispatch() or node.run_require_success is not True:
+                return False
+            async def preview() -> None:
+                try:
+                    await self._capture_script_signal_preview(node)
+                except Exception as error:
+                    log.warning(f"script completion preview failed for {key}: {type(error).__name__}")
+
+            await asyncio.gather(
+                preview(),
+                self._capture_script_trace(node, category="completed", reason="run_completed", timeout_seconds=3.5),
+                return_exceptions=True,
+            )
+            if not can_dispatch():
+                return False
+            if dedup_key is not None:
+                self._remember_consumed_script_signal(dedup_key)
+            self._emit_node_operational_event(
+                node, action="script_run_completed", severity="info",
+                message=f"node {key} script run completed",
+                payload={"reason": reason, "task": payload.get("task"), "run_id": payload.get("run_id"),
+                         "seq": payload.get("seq")},
+            )
+            self._script_priority_inspect.pop(key, None)
+            target_window = self._active_window_for_node(key, self.get_active_windows())
+            await self._settle_scheduled_quit(
+                node, target_window, expected_state_version, "detection_quit_success",
+                can_dispatch=can_dispatch, decision_lock_held=True,
+                extra_payload={"trigger_reason": "script_run_completed", "run_id": payload.get("run_id")},
+            )
+            return True
+
     async def handle_core_node_reboot_request(
         self,
         core_id: str,
@@ -3999,6 +4306,10 @@ class TaskCenter:
         reason: str,
         detail: str = "",
         *,
+        run_id: str | None = None,
+        stage: str | None = None,
+        task: str | None = None,
+        signal_ts: int | None = None,
         max_auto_reboots_per_run: int | None = None,
         cooldown_seconds: float = 30.0,
         _retry: bool = False,
@@ -4007,8 +4318,18 @@ class TaskCenter:
         node = self.nodes.get(key)
         if node is None:
             return False
+        if reason.startswith("script_stuck_"):
+            configured = next((core for core in self.config.cores if core.id == core_id), None)
+            if configured is None or configured.ops.runtime_detection_mode != "script_assisted":
+                log.warning(f"ignored script stuck reboot signal for {key}: script-assisted mode is disabled")
+                return False
+            started = node.current_run_started_at()
+            if (type(signal_ts) is int and started is not None
+                    and signal_ts < started.timestamp() - 60):
+                return False
         return await self._execute_or_fuse_auto_reboot(
             node, self._actor_for(key).state_version, source="core", reason=reason, detail=detail,
+            run_id=run_id, stage=stage, task=task, signal_ts=signal_ts,
             max_auto_reboots_per_run=max_auto_reboots_per_run, cooldown_seconds=cooldown_seconds,
             retrying=_retry,
         )
@@ -4016,11 +4337,18 @@ class TaskCenter:
     async def _execute_or_fuse_auto_reboot(
         self, node: EmulatorNode, expected_state_version: int, *, source: str, reason: str, detail: str = "",
         rule_id: str | None = None, target_window: ActiveWindow | None = None,
+        run_id: str | None = None, stage: str | None = None, task: str | None = None,
+        signal_ts: int | None = None,
         max_auto_reboots_per_run: int | None = None, cooldown_seconds: float = 30.0,
         retrying: bool = False, blind_running: set[int] | None = None,
     ) -> bool:
         key = node.key
         actor = self._actor_for(key)
+        if source == "core" and reason.startswith("script_stuck_"):
+            configured = next((core for core in self.config.cores if core.id == node.core_id), None)
+            if configured is None or configured.ops.runtime_detection_mode != "script_assisted":
+                log.warning(f"ignored script stuck reboot signal for {key}: script-assisted mode is disabled")
+                return False
         generation, start_times = self._lifecycle_generation, node.start_times
         initial_last_reboot_time = node.last_reboot_time
         blind = reason == "inspection_blind_recovery"
@@ -4043,6 +4371,8 @@ class TaskCenter:
                 and node.status and node.start_times == start_times
                 and not node.need_quit and node.need_quit_detected_at is None
                 and key not in self._pending_window_exit_stops
+                and (type(signal_ts) is not int or node.current_run_started_at() is None
+                     or signal_ts >= node.current_run_started_at().timestamp() - 60)
                 and (node.death_time is None or datetime.now() < node.death_time)
             )
 
@@ -4070,7 +4400,24 @@ class TaskCenter:
                 )
                 return False
             if source == "core":
-                await self._capture_script_trace(node, category="abnormal", reason=f"core_reboot:{reason}", timeout_seconds=3.5)
+                async def capture_stuck_preview() -> None:
+                    try:
+                        await self._capture_script_signal_preview(node)
+                    except Exception as error:
+                        log.warning(f"script stuck preview failed for {key}: {type(error).__name__}")
+
+                if reason.startswith("script_stuck_"):
+                    await asyncio.gather(
+                        self._capture_script_trace(
+                            node, category="abnormal", reason=f"core_reboot:{reason}", timeout_seconds=3.5,
+                        ),
+                        capture_stuck_preview(),
+                        return_exceptions=True,
+                    )
+                else:
+                    await self._capture_script_trace(
+                        node, category="abnormal", reason=f"core_reboot:{reason}", timeout_seconds=3.5,
+                    )
                 if not can_dispatch() or actor.state in transition_states:
                     return False
             now = datetime.now()
@@ -4088,7 +4435,14 @@ class TaskCenter:
                     return False
             limit = (self.runtime.max_auto_reboots_per_run if max_auto_reboots_per_run is None
                      else max(1, int(max_auto_reboots_per_run)))
-            trigger_payload = {"detail": detail, **({"rule_id": rule_id} if rule_id else {})}
+            trigger_payload = {
+                "detail": detail,
+                **({"rule_id": rule_id} if rule_id else {}),
+                **({"run_id": run_id} if run_id else {}),
+                **({"stage": stage} if stage else {}),
+                **({"task": task} if task else {}),
+                **({"signal_ts": signal_ts} if signal_ts is not None else {}),
+            }
             if prev_count >= limit:
                 if source == "detection":
                     node.need_reboot = False
@@ -4231,6 +4585,7 @@ class TaskCenter:
                             try:
                                 await self.handle_core_node_reboot_request(
                                     node.core_id, node.node_id, reason, detail, _retry=True,
+                                    run_id=run_id, stage=stage, task=task, signal_ts=signal_ts,
                                     max_auto_reboots_per_run=max_auto_reboots_per_run,
                                     cooldown_seconds=cooldown_seconds,
                                 )
@@ -4256,6 +4611,7 @@ class TaskCenter:
         sample_refreshed: bool = False,
         on_confirmed: Callable[[], None] | None = None,
     ) -> bool | LaunchDeferred:
+        self._script_priority_inspect.pop(node.key, None)
         if event_source == "scheduler" and self._config_guard_in_backoff(node.key):
             return False
         if not sample_refreshed and not node.status and not self.admission.launch_block(node.key):
@@ -5224,6 +5580,7 @@ class TaskCenter:
             node = self.nodes.get(key)
             if node is None:
                 continue
+            self._script_priority_inspect.pop(key, None)
             self.node_tombstones.setdefault(
                 key,
                 NodeTombstone(key=key, requires_quit=True),
@@ -5243,6 +5600,10 @@ class TaskCenter:
             if key not in prepared.removed_keys:
                 node = self.nodes[key]
                 node.reset_core_auto_reboot_backoff()
+                if (node.run_window_key in prepared.reset_window_keys or node.run_plan_id in prepared.reset_plan_ids
+                        or previous_node_plans.get(node.key) in prepared.reset_plan_ids
+                        or self.node_plan_by_index.get(node.key) in prepared.reset_plan_ids):
+                    self._script_priority_inspect.pop(node.key, None)
                 if node.status and node.run_source != "manual":
                     self._detach_node_scheduler_context(node)
                     self._pending_window_exit_stops.add(key)

@@ -5,28 +5,42 @@ import { datetimeLocalInputToMs, toDatetimeLocalInputValue } from "../shared/dat
 import { fetchCoreResourceHistory } from "./api";
 import {
   buildHostResourceSvgGeometry,
+  buildMassDropDrilldownRange,
   computeHostResourceTooltipAlign,
+  findMassDropBucketTelemetry,
+  findMassDropMarkerClusterAtX,
   findNearestHostResourcePointIndex,
   formatHostResourceBucket,
   formatHostResourceError,
   formatHostResourceFullTime,
   formatHostResourcePercent,
   formatHostResourceRangeLabel,
+  formatHostResourceTooltipVmText,
   formatHostResourceVmCount,
+  formatHostResourceVmKpiSub,
+  formatMassDropCrashTooltipParts,
   formatMibToGib,
+  hasHostResourceMemDrop,
+  hasHostResourceVmDrop,
   HOST_RESOURCE_DEFAULT_MAX_POINTS,
   HOST_RESOURCE_DEFAULT_PRESET,
   HOST_RESOURCE_MAIN_PRESETS,
   HOST_RESOURCE_MORE_PRESETS,
   HOST_RESOURCE_REFRESH_MS,
   isLatestRequest,
+  resolveHostResourceCoreSelection,
+  resolveHostResourceMassDropCount,
   shouldAutoRefreshHostResource,
   type HostResourceRangeSelection,
+  type HostResourceRequestedCoreResolution,
+  type MassDropBucketTelemetry,
 } from "./logic";
 import type {
   HostResourceHistoryResponse,
   HostResourcePreset,
+  MassDropEvent,
   OpsHealthResponse,
+  RequestedHostResourceCore,
 } from "./types";
 
 type SeriesVisibility = "all" | "cpu" | "mem" | "vms";
@@ -45,30 +59,70 @@ const DEFAULT_RANGE: HostResourceRangeSelection = {
 
 export function HostResourceMonitorSection({
   health,
+  requestedCore,
+  onConsumeRequestedCore,
 }: {
   health: OpsHealthResponse | null;
+  requestedCore?: RequestedHostResourceCore | null;
+  onConsumeRequestedCore?: (nonce?: number) => void;
 }) {
   const coreEntries = useMemo(
     () => Object.entries(health?.cores ?? {}).sort(([a], [b]) => a.localeCompare(b)),
     [health?.cores],
   );
   const coreIds = useMemo(() => coreEntries.map(([id]) => id), [coreEntries]);
-  const [selectedCoreId, setSelectedCoreId] = useState<string>(() => coreIds[0] ?? "");
+  const [initialSelection] = useState<HostResourceRequestedCoreResolution>(() => resolveHostResourceCoreSelection({
+    coreIds,
+    currentCoreId: "",
+    pendingRequest: requestedCore?.coreId ? requestedCore : null,
+  }));
+  const [selectedCoreId, setSelectedCoreId] = useState<string>(initialSelection.selectedCoreId);
+  const [range, setRange] = useState<HostResourceRangeSelection>(initialSelection.nextRange ?? DEFAULT_RANGE);
+  const pendingRequestedCoreRef = useRef<RequestedHostResourceCore | null>(initialSelection.pendingRequest);
+  const lastRequestedCoreNonceRef = useRef<number | null>(requestedCore?.nonce ?? null);
+  const initialAppliedNonceRef = useRef<number | null>(initialSelection.appliedRequestNonce);
 
   useEffect(() => {
-    if (coreIds.length === 0) {
-      if (selectedCoreId) setSelectedCoreId("");
+    if (initialAppliedNonceRef.current !== null) {
+      const nonce = initialAppliedNonceRef.current;
+      initialAppliedNonceRef.current = null;
+      onConsumeRequestedCore?.(nonce);
+    }
+  }, [onConsumeRequestedCore]);
+
+  useEffect(() => {
+    let pending = pendingRequestedCoreRef.current;
+    if (requestedCore?.coreId && lastRequestedCoreNonceRef.current !== requestedCore.nonce) {
+      lastRequestedCoreNonceRef.current = requestedCore.nonce;
+      pending = requestedCore;
+    }
+    const resolved = resolveHostResourceCoreSelection({
+      coreIds,
+      currentCoreId: selectedCoreId,
+      pendingRequest: pending,
+    });
+    pendingRequestedCoreRef.current = resolved.pendingRequest;
+    if (resolved.appliedRequestNonce !== null) {
+      setHoveredIndex(null);
+      setHoveredClusterId(null);
+      setPinnedClusterId(null);
+      setMoreOpen(false);
+      setCustomError("");
+      setSelectedCoreId(resolved.selectedCoreId);
+      if (resolved.nextRange) {
+        setRange(resolved.nextRange);
+      }
+      onConsumeRequestedCore?.(resolved.appliedRequestNonce);
       return;
     }
-    if (!selectedCoreId || !coreIds.includes(selectedCoreId)) {
-      setSelectedCoreId(coreIds[0]);
+    if (resolved.selectedCoreId !== selectedCoreId) {
+      setSelectedCoreId(resolved.selectedCoreId);
     }
-  }, [coreIds, selectedCoreId]);
+  }, [coreIds, onConsumeRequestedCore, requestedCore, selectedCoreId]);
 
   const selectedCore = selectedCoreId ? health?.cores?.[selectedCoreId] ?? null : null;
   const coreOnline = Boolean(selectedCore?.online);
 
-  const [range, setRange] = useState<HostResourceRangeSelection>(DEFAULT_RANGE);
   const [moreOpen, setMoreOpen] = useState(false);
   const [customStart, setCustomStart] = useState("");
   const [customEnd, setCustomEnd] = useState("");
@@ -81,6 +135,8 @@ export function HostResourceMonitorSection({
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
+  const [hoveredClusterId, setHoveredClusterId] = useState<string | null>(null);
+  const [pinnedClusterId, setPinnedClusterId] = useState<string | null>(null);
   const [chartWidth, setChartWidth] = useState(960);
   const [pageVisible, setPageVisible] = useState(() => (
     typeof document === "undefined" ? true : document.visibilityState === "visible"
@@ -91,6 +147,11 @@ export function HostResourceMonitorSection({
   const reqIdRef = useRef(0);
   const moreWrapRef = useRef<HTMLDivElement | null>(null);
   const chartBoxRef = useRef<HTMLDivElement | null>(null);
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const markerLayerRef = useRef<HTMLDivElement | null>(null);
+  const clusterPopoverRef = useRef<HTMLDivElement | null>(null);
+  const firstClusterOptionRef = useRef<HTMLButtonElement | null>(null);
+  const clusterButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
 
   const rangeKey = range.kind === "preset"
     ? `preset:${range.preset}`
@@ -178,6 +239,8 @@ export function HostResourceMonitorSection({
       setLoading(true);
       setError("");
       setHoveredIndex(null);
+      setHoveredClusterId(null);
+      setPinnedClusterId(null);
     }
 
     try {
@@ -224,6 +287,7 @@ export function HostResourceMonitorSection({
   }, [autoRefreshEnabled, loadHistory, pageVisible, range, selectedCoreId]);
 
   const activeData = isCurrentData ? data : null;
+  const massDropEvents = activeData?.mass_drop_events ?? [];
   const chartHeight = chartWidth < 460 ? 200 : 232;
   const geometry = useMemo(() => {
     if (!activeData) return null;
@@ -232,7 +296,7 @@ export function HostResourceMonitorSection({
       activeData.start_at,
       activeData.end_at,
       activeData.bucket_seconds,
-      { width: chartWidth, height: chartHeight },
+      { width: chartWidth, height: chartHeight, massDropEvents: activeData.mass_drop_events },
     );
   }, [activeData, chartHeight, chartWidth]);
 
@@ -249,7 +313,22 @@ export function HostResourceMonitorSection({
   function selectPreset(preset: HostResourcePreset) {
     setMoreOpen(false);
     setCustomError("");
+    setHoveredIndex(null);
+    setHoveredClusterId(null);
+    setPinnedClusterId(null);
     setRange({ kind: "preset", preset });
+  }
+
+  function drillDownMassDrop(event: MassDropEvent) {
+    const nextRange = buildMassDropDrilldownRange(event.ts, 30);
+    setMoreOpen(false);
+    setCustomError("");
+    setHoveredIndex(null);
+    setHoveredClusterId(null);
+    setPinnedClusterId(null);
+    setCustomStart(toDatetimeLocalInputValue(nextRange.startMs));
+    setCustomEnd(toDatetimeLocalInputValue(nextRange.endMs));
+    setRange(nextRange);
   }
 
   function toggleMorePopover() {
@@ -286,6 +365,9 @@ export function HostResourceMonitorSection({
     }
     setMoreOpen(false);
     setCustomError("");
+    setHoveredIndex(null);
+    setHoveredClusterId(null);
+    setPinnedClusterId(null);
     setRange({
       kind: "custom",
       startIso: new Date(startMs).toISOString(),
@@ -295,11 +377,97 @@ export function HostResourceMonitorSection({
     });
   }
 
-  function handlePointerUpdate(event: React.PointerEvent<SVGSVGElement>) {
-    if (!geometry || geometry.sortedPoints.length === 0) return;
+  const pinnedCluster = pinnedClusterId && geometry
+    ? geometry.massDropMarkerClusters.find((item) => item.id === pinnedClusterId) ?? null
+    : null;
+  const hoveredCluster = !pinnedCluster && hoveredClusterId && geometry
+    ? geometry.massDropMarkerClusters.find((item) => item.id === hoveredClusterId) ?? null
+    : null;
+  const activeCluster = pinnedCluster ?? hoveredCluster;
+  const isClusterPinned = Boolean(pinnedCluster);
+  const activeClusterAlign = activeCluster ? computeHostResourceTooltipAlign(activeCluster.xRatio) : "left";
+  const activeEventIds = useMemo(() => {
+    if (!activeCluster) return null;
+    return new Set(activeCluster.markers.map((item) => item.event.event_id));
+  }, [activeCluster]);
+
+  const closePinnedCluster = useCallback((restoreFocus = false) => {
+    const prevId = pinnedClusterId;
+    setPinnedClusterId(null);
+    setHoveredClusterId(null);
+    if (restoreFocus && prevId) {
+      const triggerBtn = clusterButtonRefs.current.get(prevId);
+      if (triggerBtn && typeof triggerBtn.focus === "function") {
+        triggerBtn.focus({ preventScroll: true });
+      }
+    }
+  }, [pinnedClusterId]);
+
+  const activePinnedClusterId = pinnedCluster?.id ?? null;
+
+  useEffect(() => {
+    if (pinnedClusterId && geometry && !geometry.massDropMarkerClusters.some((item) => item.id === pinnedClusterId)) {
+      setPinnedClusterId(null);
+    }
+  }, [geometry, pinnedClusterId]);
+
+  useEffect(() => {
+    if (!activePinnedClusterId) return;
+    const firstBtn = firstClusterOptionRef.current;
+    if (firstBtn && typeof firstBtn.focus === "function") {
+      firstBtn.focus({ preventScroll: true });
+    }
+  }, [activePinnedClusterId]);
+
+  useEffect(() => {
+    if (!activePinnedClusterId) return undefined;
+    function handleOutsidePointerDown(event: PointerEvent) {
+      const target = event.target;
+      if (typeof Node !== "undefined" && !(target instanceof Node)) return;
+      const targetNode = target as Node;
+      const insidePopover = Boolean(clusterPopoverRef.current?.contains(targetNode));
+      const insideMarkerLayer = Boolean(markerLayerRef.current?.contains(targetNode));
+      const insideSvg = Boolean(svgRef.current?.contains(targetNode));
+      if (!insidePopover && !insideMarkerLayer && !insideSvg) {
+        setPinnedClusterId(null);
+        setHoveredClusterId(null);
+      }
+    }
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        closePinnedCluster(true);
+      }
+    }
+    document.addEventListener("pointerdown", handleOutsidePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", handleOutsidePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [activePinnedClusterId, closePinnedCluster]);
+
+  function getSvgXFromPointer(event: { clientX: number; currentTarget: SVGSVGElement }): number | null {
+    if (!geometry) return null;
     const rect = event.currentTarget.getBoundingClientRect();
-    if (rect.width <= 0) return;
-    const svgX = ((event.clientX - rect.left) / rect.width) * geometry.width;
+    if (rect.width <= 0) return null;
+    return ((event.clientX - rect.left) / rect.width) * geometry.width;
+  }
+
+  function handlePointerUpdate(event: React.PointerEvent<SVGSVGElement>) {
+    if (!geometry || pinnedCluster) return;
+    const svgX = getSvgXFromPointer(event);
+    if (svgX === null) return;
+
+    const hitCluster = findMassDropMarkerClusterAtX(geometry.massDropMarkers, svgX);
+    if (hitCluster) {
+      setHoveredIndex(null);
+      setHoveredClusterId((current) => (current === hitCluster.id ? current : hitCluster.id));
+      return;
+    }
+
+    setHoveredClusterId(null);
+    if (geometry.sortedPoints.length === 0) return;
     const ratio = (svgX - geometry.margin.left) / geometry.plotWidth;
     const clampedRatio = Math.max(0, Math.min(1, ratio));
     const targetTs = geometry.domainStartTs + clampedRatio * geometry.spanSeconds;
@@ -309,8 +477,67 @@ export function HostResourceMonitorSection({
     }
   }
 
-  const activePoint = hoveredIndex !== null && geometry && hoveredIndex < geometry.sortedPoints.length
+  function handleSvgClick(event: React.MouseEvent<SVGSVGElement>) {
+    if (!geometry) return;
+    const svgX = getSvgXFromPointer(event);
+    if (svgX === null) return;
+
+    const hitCluster = findMassDropMarkerClusterAtX(geometry.massDropMarkers, svgX);
+    if (!hitCluster) {
+      if (pinnedClusterId !== null) {
+        setPinnedClusterId(null);
+        setHoveredClusterId(null);
+      }
+      return;
+    }
+
+    if (hitCluster.markers.length === 1) {
+      drillDownMassDrop(hitCluster.markers[0].event);
+      return;
+    }
+
+    setHoveredIndex(null);
+    setHoveredClusterId(hitCluster.id);
+    setPinnedClusterId((current) => (current === hitCluster.id ? null : hitCluster.id));
+  }
+
+  function handleClusterPopoverKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
+    if (event.key === "Escape") {
+      event.stopPropagation();
+      closePinnedCluster(true);
+      return;
+    }
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Home" && event.key !== "End") {
+      return;
+    }
+    const container = clusterPopoverRef.current;
+    if (!container || typeof container.querySelectorAll !== "function") return;
+    const items = Array.from(
+      container.querySelectorAll<HTMLButtonElement>("button.ops-res-cluster-item.is-interactive"),
+    );
+    if (items.length === 0) return;
+    event.preventDefault();
+    const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+    const currentIdx = activeEl ? items.indexOf(activeEl as HTMLButtonElement) : -1;
+    let nextIdx = 0;
+    if (event.key === "Home") {
+      nextIdx = 0;
+    } else if (event.key === "End") {
+      nextIdx = items.length - 1;
+    } else if (event.key === "ArrowDown") {
+      nextIdx = currentIdx < 0 ? 0 : (currentIdx + 1) % items.length;
+    } else {
+      nextIdx = currentIdx <= 0 ? items.length - 1 : currentIdx - 1;
+    }
+    items[nextIdx]?.focus({ preventScroll: true });
+  }
+
+  const activePoint = !activeCluster && hoveredIndex !== null && geometry && hoveredIndex < geometry.sortedPoints.length
     ? geometry.sortedPoints[hoveredIndex]
+    : null;
+  const activePointVmMin = activePoint && hasHostResourceVmDrop(activePoint, activeData?.bucket_seconds)
+    && typeof activePoint.core_running_vms_min === "number"
+    ? activePoint.core_running_vms_min
     : null;
   const activePointX = activePoint && geometry
     ? geometry.margin.left + Math.max(0, Math.min(1, (activePoint.ts - geometry.domainStartTs) / geometry.spanSeconds)) * geometry.plotWidth
@@ -335,6 +562,7 @@ export function HostResourceMonitorSection({
   const currentMemUsedMib = latestPoint?.phys_used_mib ?? liveMem?.phys_used_mib ?? null;
   const currentMemTotalMib = latestPoint?.phys_total_mib ?? summary?.phys_total_mib ?? liveMem?.phys_total_mib ?? null;
   const currentVms = latestPoint?.core_running_vms ?? liveMem?.core_running_vms ?? null;
+  const massDropCount = resolveHostResourceMassDropCount(summary, massDropEvents);
 
   if (coreIds.length === 0) {
     return null;
@@ -354,7 +582,10 @@ export function HostResourceMonitorSection({
                   aria-label="选择趋势图目标 Core"
                   value={selectedCoreId}
                   onChange={(event) => {
+                    pendingRequestedCoreRef.current = null;
                     setHoveredIndex(null);
+                    setHoveredClusterId(null);
+                    setPinnedClusterId(null);
                     setSelectedCoreId(event.target.value);
                   }}
                 >
@@ -525,9 +756,16 @@ export function HostResourceMonitorSection({
             <span>启动节点数</span>
           </span>
           <strong className="ops-res-kpi-value mono">{formatHostResourceVmCount(currentVms)}</strong>
-          <span className="ops-res-kpi-sub mono">
-            峰值 {formatHostResourceVmCount(summary?.peak_running_vms)}
-          </span>
+          <div className="ops-res-kpi-sub-row">
+            <span className="ops-res-kpi-sub mono">
+              {formatHostResourceVmKpiSub(summary)}
+            </span>
+            {massDropCount > 0 && (
+              <span className="ops-res-kpi-drop-tag tabular-nums">
+                集中掉线 {massDropCount} 次
+              </span>
+            )}
+          </div>
         </div>
 
         <div className="ops-res-kpi-cell">
@@ -583,6 +821,12 @@ export function HostResourceMonitorSection({
             <span className="ops-res-legend-line is-vms" aria-hidden="true" />
             <span>启动节点</span>
           </span>
+          {massDropEvents.length > 0 && (
+            <span className="ops-res-legend-item is-drop">
+              <span className="ops-res-legend-line is-drop" aria-hidden="true" />
+              <span>集中掉线</span>
+            </span>
+          )}
         </div>
       </div>
 
@@ -608,11 +852,48 @@ export function HostResourceMonitorSection({
                 {currentVms !== null ? ` · 启动节点 ${formatHostResourceVmCount(currentVms)}` : ""}
               </span>
             )}
+            {massDropEvents.length > 0 && (
+              <div className="ops-res-empty-drops" role="group" aria-label="该时段集中掉线记录">
+                {massDropEvents.map((ev) => {
+                  const timeText = formatHostResourceFullTime(ev.ts, ev.created_at);
+                  const crashParts = ev.crash_summary ? formatMassDropCrashTooltipParts(ev.crash_summary) : null;
+                  const hasCrashDetail = Boolean(crashParts && !crashParts.isEmpty);
+                  return (
+                    <button
+                      key={ev.event_id}
+                      type="button"
+                      className="ops-res-empty-drop-btn tabular-nums"
+                      title={`点击下钻 ${timeText} 前后 30 分钟`}
+                      onClick={() => drillDownMassDrop(ev)}
+                    >
+                      <span className="sq red" aria-hidden="true" />
+                      <span className="mono">{timeText}</span>
+                      <strong>集中掉线 {ev.suddenly_missing} / {ev.logical_running} 台</strong>
+                      {hasCrashDetail && crashParts && (
+                        crashParts.modulesText || crashParts.codesText ? (
+                          <span className="ops-res-empty-drop-crash ops-res-crash-parts mono">
+                            {crashParts.modulesText && (
+                              <span className="ops-res-crash-modules">{crashParts.modulesText}</span>
+                            )}
+                            {crashParts.codesText && (
+                              <span className="ops-res-crash-code">{crashParts.codesText}</span>
+                            )}
+                          </span>
+                        ) : (
+                          <span className="ops-res-empty-drop-crash mono">{crashParts.fallbackText}</span>
+                        )
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         ) : geometry && hasPoints ? (
           <div className={`ops-res-svg-stage ${refreshing ? "is-refreshing" : ""}`.trim()}>
             <svg
-              className="ops-res-svg"
+              ref={svgRef}
+              className={`ops-res-svg ${hoveredCluster ? "is-marker-hit" : ""} ${isClusterPinned ? "is-cluster-pinned" : ""}`.trim()}
               viewBox={`0 0 ${geometry.width} ${geometry.height}`}
               width="100%"
               height={geometry.height}
@@ -620,8 +901,15 @@ export function HostResourceMonitorSection({
               aria-label={`${selectedCoreId} ${rangeLabel} 宿主机 CPU、内存占用与启动节点数趋势图`}
               onPointerMove={handlePointerUpdate}
               onPointerDown={handlePointerUpdate}
-              onPointerLeave={() => setHoveredIndex(null)}
-              onPointerCancel={() => setHoveredIndex(null)}
+              onClick={handleSvgClick}
+              onPointerLeave={() => {
+                setHoveredIndex(null);
+                setHoveredClusterId(null);
+              }}
+              onPointerCancel={() => {
+                setHoveredIndex(null);
+                setHoveredClusterId(null);
+              }}
             >
               {/* Horizontal Gridlines & Left Percentage Ticks */}
               {geometry.yTicks.map((tick) => (
@@ -704,7 +992,28 @@ export function HostResourceMonitorSection({
                 />
               ))}
 
-              {/* Running Nodes Line (Right Count Axis, No Area Wash) */}
+              {/* Running Nodes Bucketed Drop Range Bands, Stems & Min Anchors */}
+              {showVms && geometry.vmDropRanges.map((drop) => (
+                <g key={`vms-drop-${drop.ts}-${drop.index}`} className="ops-res-vms-drop-group" pointerEvents="none">
+                  <rect
+                    x={drop.bandX}
+                    y={drop.yTop}
+                    width={drop.bandWidth}
+                    height={Math.max(1, drop.yBottom - drop.yTop)}
+                    rx={1}
+                    className="ops-res-vms-drop-band"
+                  />
+                  <line
+                    x1={drop.x}
+                    y1={drop.yTop}
+                    x2={drop.x}
+                    y2={drop.yBottom}
+                    className="ops-res-vms-drop-stem"
+                  />
+                </g>
+              ))}
+
+              {/* Running Nodes Line (Right Count Axis, Max Value — No Area Wash) */}
               {showVms && geometry.vms.linePath && (
                 <path d={geometry.vms.linePath} className="ops-res-line is-vms" />
               )}
@@ -717,6 +1026,32 @@ export function HostResourceMonitorSection({
                   className="ops-res-single-dot is-vms"
                 />
               ))}
+              {showVms && geometry.vmDropRanges.map((drop) => (
+                <circle
+                  key={`vms-min-${drop.ts}-${drop.index}`}
+                  cx={drop.x}
+                  cy={drop.yBottom}
+                  r={2.6}
+                  className="ops-res-vms-drop-min-dot"
+                  pointerEvents="none"
+                />
+              ))}
+
+              {/* Mass Drop Vertical Marker Lines */}
+              {geometry.massDropMarkers.map((marker) => {
+                const isActive = activeEventIds ? activeEventIds.has(marker.event.event_id) : false;
+                return (
+                  <line
+                    key={`drop-line-${marker.event.event_id}`}
+                    x1={marker.x}
+                    y1={geometry.margin.top}
+                    x2={marker.x}
+                    y2={geometry.margin.top + geometry.plotHeight}
+                    className={`ops-res-drop-line ${isActive ? "is-active" : ""}`.trim()}
+                    pointerEvents="none"
+                  />
+                );
+              })}
 
               {/* Interactive Crosshair & Active Point Rings */}
               {activePoint && (
@@ -752,9 +1087,362 @@ export function HostResourceMonitorSection({
                       className="ops-res-active-dot is-vms"
                     />
                   )}
+                  {showVms && activePointVmMin !== null && (
+                    <circle
+                      cx={activePointX}
+                      cy={geometry.margin.top + (1 - Math.max(0, Math.min(geometry.vmAxisMax, activePointVmMin)) / geometry.vmAxisMax) * geometry.plotHeight}
+                      r={3.6}
+                      className="ops-res-active-dot is-vms-min"
+                    />
+                  )}
                 </g>
               )}
             </svg>
+
+            {geometry.massDropMarkerClusters.length > 0 && (
+              <div
+                ref={markerLayerRef}
+                className="ops-res-marker-layer"
+                style={{ top: `${geometry.margin.top}px` }}
+                role="group"
+                aria-label="集中掉线事件标记"
+              >
+                {geometry.massDropMarkerClusters.map((cluster) => {
+                  const isActive = activeCluster?.id === cluster.id;
+                  const isPinned = pinnedCluster?.id === cluster.id;
+                  const count = cluster.markers.length;
+                  if (count === 1) {
+                    const ev = cluster.markers[0].event;
+                    const timeText = formatHostResourceFullTime(ev.ts, ev.created_at);
+                    const markerLabel = `集中掉线事件 ${timeText}，掉线 ${ev.suddenly_missing} / ${ev.logical_running} 台，点击下钻前后 30 分钟`;
+                    return (
+                      <button
+                        key={cluster.id}
+                        ref={(el) => {
+                          if (el) clusterButtonRefs.current.set(cluster.id, el);
+                          else clusterButtonRefs.current.delete(cluster.id);
+                        }}
+                        type="button"
+                        className={`ops-res-drop-marker ${isActive ? "is-active" : ""}`.trim()}
+                        style={{ left: `${cluster.percentLeft.toFixed(3)}%` }}
+                        aria-label={markerLabel}
+                        title={markerLabel}
+                        onPointerEnter={() => {
+                          if (pinnedCluster) return;
+                          setHoveredIndex(null);
+                          setHoveredClusterId(cluster.id);
+                        }}
+                        onPointerLeave={() => {
+                          setHoveredClusterId((current) => (current === cluster.id ? null : current));
+                        }}
+                        onFocus={() => {
+                          if (pinnedCluster) return;
+                          setHoveredIndex(null);
+                          setHoveredClusterId(cluster.id);
+                        }}
+                        onBlur={() => {
+                          setHoveredClusterId((current) => (current === cluster.id ? null : current));
+                        }}
+                        onKeyDown={(keyEvent) => {
+                          if (keyEvent.key === "Escape") {
+                            keyEvent.stopPropagation();
+                            setHoveredClusterId(null);
+                            keyEvent.currentTarget.blur();
+                          }
+                        }}
+                        onClick={(clickEvent) => {
+                          clickEvent.stopPropagation();
+                          drillDownMassDrop(ev);
+                        }}
+                      >
+                        <span className="ops-res-drop-marker-pin" aria-hidden="true" />
+                      </button>
+                    );
+                  }
+
+                  const firstEv = cluster.markers[0].event;
+                  const lastEv = cluster.markers[count - 1].event;
+                  const firstTime = formatHostResourceFullTime(firstEv.ts, firstEv.created_at);
+                  const lastTime = formatHostResourceFullTime(lastEv.ts, lastEv.created_at);
+                  const clusterLabel = `重叠集中掉线事件 ${count} 波（${firstTime} 至 ${lastTime}），点击展开选择下钻`;
+                  return (
+                    <button
+                      key={cluster.id}
+                      ref={(el) => {
+                        if (el) clusterButtonRefs.current.set(cluster.id, el);
+                        else clusterButtonRefs.current.delete(cluster.id);
+                      }}
+                      type="button"
+                      className={`ops-res-drop-marker is-cluster ${isActive ? "is-active" : ""} ${isPinned ? "is-pinned" : ""}`.trim()}
+                      style={{ left: `${cluster.percentLeft.toFixed(3)}%` }}
+                      aria-label={clusterLabel}
+                      title={clusterLabel}
+                      aria-expanded={isPinned}
+                      onPointerEnter={() => {
+                        if (pinnedCluster) return;
+                        setHoveredIndex(null);
+                        setHoveredClusterId(cluster.id);
+                      }}
+                      onPointerLeave={() => {
+                        setHoveredClusterId((current) => (current === cluster.id ? null : current));
+                      }}
+                      onFocus={() => {
+                        if (pinnedCluster) return;
+                        setHoveredIndex(null);
+                        setHoveredClusterId(cluster.id);
+                      }}
+                      onBlur={() => {
+                        setHoveredClusterId((current) => (current === cluster.id ? null : current));
+                      }}
+                      onKeyDown={(keyEvent) => {
+                        if (keyEvent.key === "Escape") {
+                          keyEvent.stopPropagation();
+                          if (isPinned) {
+                            closePinnedCluster(false);
+                          } else {
+                            setHoveredClusterId(null);
+                            keyEvent.currentTarget.blur();
+                          }
+                        } else if (keyEvent.key === "ArrowDown" && isPinned) {
+                          keyEvent.preventDefault();
+                          firstClusterOptionRef.current?.focus({ preventScroll: true });
+                        }
+                      }}
+                      onClick={(clickEvent) => {
+                        clickEvent.stopPropagation();
+                        setHoveredIndex(null);
+                        setHoveredClusterId(cluster.id);
+                        setPinnedClusterId((current) => (current === cluster.id ? null : cluster.id));
+                      }}
+                    >
+                      <span className="ops-res-drop-marker-badge mono tabular-nums" aria-hidden="true">
+                        {count}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {activeCluster && activeCluster.markers.length === 1 && (() => {
+              const singleEv = activeCluster.markers[0].event;
+              const crashParts = formatMassDropCrashTooltipParts(singleEv.crash_summary);
+              const bucketTelemetry = findMassDropBucketTelemetry(
+                geometry.sortedPoints,
+                singleEv.ts,
+                activeData?.bucket_seconds,
+              );
+              return (
+                <div
+                  className={`ops-res-tooltip ops-res-marker-tooltip align-${activeClusterAlign} tabular-nums`}
+                  style={{ left: `${activeCluster.percentLeft.toFixed(2)}%` }}
+                  role="status"
+                  aria-live="off"
+                >
+                  <div className="ops-res-tooltip-time ops-res-marker-tooltip-head mono">
+                    <span className="ops-res-marker-tooltip-title">
+                      <span className="sq red" aria-hidden="true" />
+                      <span>集中掉线</span>
+                    </span>
+                    <span>{formatHostResourceFullTime(singleEv.ts, singleEv.created_at)}</span>
+                  </div>
+                  <div className="ops-res-tooltip-row">
+                    <span className="ops-res-tooltip-label">掉线规模</span>
+                    <span className="ops-res-tooltip-val ops-res-tooltip-alert mono">
+                      {singleEv.suddenly_missing} / {singleEv.logical_running} 台
+                    </span>
+                  </div>
+                  {bucketTelemetry?.hasVmDrop && bucketTelemetry.vmText && (
+                    <div className="ops-res-tooltip-row">
+                      <span className="ops-res-tooltip-label">
+                        <span className="ops-res-swatch is-vms" aria-hidden="true" />
+                        <span>桶内节点</span>
+                      </span>
+                      <span className="ops-res-tooltip-val mono">
+                        {bucketTelemetry.vmText}
+                      </span>
+                    </div>
+                  )}
+                  {bucketTelemetry?.hasMemDrop && bucketTelemetry.memMinValueText && (
+                    <div className="ops-res-tooltip-row">
+                      <span className="ops-res-tooltip-label">
+                        <span className="ops-res-swatch is-mem" aria-hidden="true" />
+                        <span>内存谷值</span>
+                      </span>
+                      <span className="ops-res-tooltip-val mono">
+                        <span>{bucketTelemetry.memMinValueText}</span>
+                        {bucketTelemetry.memAvgText && (
+                          <span className="ops-res-tooltip-val-sub"> (均 {bucketTelemetry.memAvgText})</span>
+                        )}
+                      </span>
+                    </div>
+                  )}
+                  <div className="ops-res-tooltip-crash">
+                    <span className="ops-res-tooltip-label">崩溃指纹</span>
+                    {crashParts.modulesText || crashParts.codesText ? (
+                      <span className="ops-res-tooltip-crash-val ops-res-crash-parts mono">
+                        {crashParts.modulesText && (
+                          <span className="ops-res-crash-modules">{crashParts.modulesText}</span>
+                        )}
+                        {crashParts.codesText && (
+                          <span className="ops-res-crash-code">{crashParts.codesText}</span>
+                        )}
+                      </span>
+                    ) : (
+                      <span className={`ops-res-tooltip-crash-val mono ${crashParts.isEmpty ? "is-muted" : ""}`.trim()}>
+                        {crashParts.fallbackText}
+                      </span>
+                    )}
+                  </div>
+                  <div className="ops-res-tooltip-hint">点击下钻 ±30 分钟（30s 原始粒度）</div>
+                </div>
+              );
+            })()}
+
+            {activeCluster && activeCluster.markers.length >= 2 && (() => {
+              const markerTelemetries = activeCluster.markers.map((item) => (
+                findMassDropBucketTelemetry(geometry.sortedPoints, item.event.ts, activeData?.bucket_seconds)
+              ));
+              const dropTelemetries = markerTelemetries.filter(
+                (item): item is MassDropBucketTelemetry => Boolean(item && item.hasDrop),
+              );
+              const uniqueDropPointTs = new Set(dropTelemetries.map((item) => item.point.ts));
+              const sharedClusterTelemetry = dropTelemetries.length > 0
+                && dropTelemetries.length === markerTelemetries.length
+                && uniqueDropPointTs.size === 1
+                ? dropTelemetries[0]
+                : null;
+
+              const renderBucketMetrics = (telemetry: MassDropBucketTelemetry, extraClassName = "") => (
+                <span className={`ops-res-bucket-metrics mono tabular-nums ${extraClassName}`.trim()}>
+                  {telemetry.hasVmDrop && telemetry.vmText && (
+                    <span className="ops-res-bucket-metric">
+                      <span className="ops-res-swatch is-vms" aria-hidden="true" />
+                      <span className="ops-res-bucket-metric-label">桶内节点</span>
+                      <span className="ops-res-bucket-metric-val">{telemetry.vmText}</span>
+                    </span>
+                  )}
+                  {telemetry.hasMemDrop && telemetry.memMinValueText && (
+                    <span className="ops-res-bucket-metric">
+                      <span className="ops-res-swatch is-mem" aria-hidden="true" />
+                      <span className="ops-res-bucket-metric-label">内存谷值</span>
+                      <span className="ops-res-bucket-metric-val">{telemetry.memMinValueText}</span>
+                    </span>
+                  )}
+                </span>
+              );
+
+              return (
+                <div
+                  ref={isClusterPinned ? clusterPopoverRef : undefined}
+                  className={`ops-res-tooltip ops-res-marker-tooltip ops-res-cluster-tooltip align-${activeClusterAlign} ${isClusterPinned ? "is-pinned" : ""} tabular-nums`.trim()}
+                  style={{ left: `${activeCluster.percentLeft.toFixed(2)}%` }}
+                  role={isClusterPinned ? "dialog" : "status"}
+                  aria-label={isClusterPinned ? `重叠集中掉线事件列表（共 ${activeCluster.markers.length} 波）` : undefined}
+                  aria-live={isClusterPinned ? undefined : "off"}
+                  onKeyDown={isClusterPinned ? handleClusterPopoverKeyDown : undefined}
+                >
+                  <div className="ops-res-tooltip-time ops-res-marker-tooltip-head mono">
+                    <span className="ops-res-marker-tooltip-title">
+                      <span className="sq red" aria-hidden="true" />
+                      <span>集中掉线</span>
+                      <span className="ops-res-cluster-count">{activeCluster.markers.length} 波重叠</span>
+                    </span>
+                    {isClusterPinned && (
+                      <button
+                        type="button"
+                        className="ops-res-cluster-close"
+                        aria-label="关闭重叠事件列表"
+                        title="关闭重叠事件列表"
+                        onClick={(clickEvent) => {
+                          clickEvent.stopPropagation();
+                          closePinnedCluster(true);
+                        }}
+                      >
+                        <X size={12} aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+
+                  {sharedClusterTelemetry && (
+                    <div className="ops-res-cluster-telemetry">
+                      {renderBucketMetrics(sharedClusterTelemetry)}
+                    </div>
+                  )}
+
+                  <div
+                    className="ops-res-cluster-list"
+                    role={isClusterPinned ? "group" : undefined}
+                    aria-label={isClusterPinned ? "按时间顺序选择一波下钻" : undefined}
+                  >
+                    {activeCluster.markers.map((item, idx) => {
+                      const ev = item.event;
+                      const timeText = formatHostResourceFullTime(ev.ts, ev.created_at);
+                      const crashParts = formatMassDropCrashTooltipParts(ev.crash_summary);
+                      const itemTelemetry = !sharedClusterTelemetry ? markerTelemetries[idx] : null;
+                      const content = (
+                        <>
+                          <span className="ops-res-cluster-item-top">
+                            <span className="ops-res-cluster-item-time mono">{timeText}</span>
+                            <span className="ops-res-tooltip-alert mono">
+                              {ev.suddenly_missing} / {ev.logical_running} 台
+                            </span>
+                          </span>
+                          {itemTelemetry?.hasDrop && renderBucketMetrics(itemTelemetry, "ops-res-cluster-item-telemetry")}
+                          {crashParts.modulesText || crashParts.codesText ? (
+                            <span className="ops-res-cluster-item-crash ops-res-crash-parts mono">
+                              {crashParts.modulesText && (
+                                <span className="ops-res-crash-modules">{crashParts.modulesText}</span>
+                              )}
+                              {crashParts.codesText && (
+                                <span className="ops-res-crash-code">{crashParts.codesText}</span>
+                              )}
+                            </span>
+                          ) : (
+                            <span className={`ops-res-cluster-item-crash mono ${crashParts.isEmpty ? "is-muted" : ""}`.trim()}>
+                              {crashParts.fallbackText}
+                            </span>
+                          )}
+                        </>
+                      );
+                      return isClusterPinned ? (
+                        <button
+                          key={ev.event_id}
+                          ref={idx === 0 ? firstClusterOptionRef : undefined}
+                          type="button"
+                          className="ops-res-cluster-item is-interactive"
+                          title={`点击下钻 ${timeText} 前后 30 分钟`}
+                          onClick={(clickEvent) => {
+                            clickEvent.stopPropagation();
+                            drillDownMassDrop(ev);
+                          }}
+                        >
+                          {content}
+                        </button>
+                      ) : (
+                        <div key={ev.event_id} className="ops-res-cluster-item">
+                          {content}
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className={`ops-res-tooltip-hint ${isClusterPinned ? "is-split" : ""}`.trim()}>
+                    {isClusterPinned ? (
+                      <>
+                        <span className="ops-res-tooltip-hint-primary">点击或回车下钻 ±30 分钟（30s 原始粒度）</span>
+                        <span className="ops-res-tooltip-hint-kbd">
+                          <kbd>Esc</kbd>
+                          <span>关闭</span>
+                        </span>
+                      </>
+                    ) : (
+                      <span>点击标线或角标固定列表，按波选择下钻</span>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
 
             {activePoint && (
               <div
@@ -799,11 +1487,23 @@ export function HostResourceMonitorSection({
                       <span>启动节点</span>
                     </span>
                     <span className="ops-res-tooltip-val mono">
-                      {formatHostResourceVmCount(activePoint.core_running_vms)}
+                      {formatHostResourceTooltipVmText(activePoint, activeData?.bucket_seconds)}
                     </span>
                   </div>
                 )}
-                {showMem && activePoint.mem_max_percent > activePoint.mem_percent && (
+                {showMem && hasHostResourceMemDrop(activePoint) ? (
+                  <div className="ops-res-tooltip-row is-subtle">
+                    <span className="ops-res-tooltip-label">
+                      {activePoint.mem_max_percent > activePoint.mem_percent ? "内存范围" : "内存谷值"}
+                    </span>
+                    <span className="ops-res-tooltip-val mono">
+                      谷值 {formatHostResourcePercent(activePoint.mem_min_percent)}
+                      {activePoint.mem_max_percent > activePoint.mem_percent
+                        ? ` · 峰值 ${formatHostResourcePercent(activePoint.mem_max_percent)}`
+                        : ""}
+                    </span>
+                  </div>
+                ) : showMem && activePoint.mem_max_percent > activePoint.mem_percent && (
                   <div className="ops-res-tooltip-row is-subtle">
                     <span className="ops-res-tooltip-label">内存峰值</span>
                     <span className="ops-res-tooltip-val mono">{formatHostResourcePercent(activePoint.mem_max_percent)}</span>
@@ -820,7 +1520,9 @@ export function HostResourceMonitorSection({
                 {!showVms && activePoint.core_running_vms !== null && (
                   <div className="ops-res-tooltip-row is-subtle">
                     <span className="ops-res-tooltip-label">启动节点</span>
-                    <span className="ops-res-tooltip-val mono">{formatHostResourceVmCount(activePoint.core_running_vms)}</span>
+                    <span className="ops-res-tooltip-val mono">
+                      {formatHostResourceTooltipVmText(activePoint, activeData?.bucket_seconds)}
+                    </span>
                   </div>
                 )}
                 <div className="ops-res-tooltip-row is-subtle">

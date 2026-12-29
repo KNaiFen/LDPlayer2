@@ -47,12 +47,18 @@ def supports_disk_transactions(version) -> bool:
     return type(version) is int and version >= 2
 
 
+class HeadlessIdentityError(ValueError):
+    """Status 无法确认进程归属，不能回退原版启动。"""
+
+
 class OpsKit:
-    def __init__(self, toolkit_dir, install, work_dir, *, run=async_run_exec):
+    def __init__(self, toolkit_dir, install, work_dir, *, run=async_run_exec,
+                 headless_identity_retry_seconds: float = 0.35):
         self.root = Path(toolkit_dir).absolute() if toolkit_dir else None
         self.install = Path(install).absolute()
         self.work = Path(work_dir).absolute()
         self.run = run
+        self.headless_identity_retry_seconds = headless_identity_retry_seconds
         self._last_status: dict | None = None
 
     def manifest(self) -> dict:
@@ -129,6 +135,29 @@ class OpsKit:
         pwsh = shutil.which("pwsh")
         if not pwsh:
             raise ValueError("需要 PowerShell 7.2 或以上")
+        result = await self._invoke_once(pwsh, tool, action, options, timeout)
+        if tool != FLEET or action != "Status" or result["ok"]:
+            return result
+        code = result.get("error_code")
+        if code in (None, "", "fleet_operation_failed"):
+            message = result["error"]
+            if "Multiple headless processes report VM" in message or "Multiple UI processes report VM" in message:
+                code = "headless_pid_identity_invalid"
+            elif "Cannot identify LD5 headless PID" in message:
+                code = "headless_pid_identity_transient"
+        if code == "headless_pid_identity_invalid":
+            raise HeadlessIdentityError(result["error"])
+        if code == "headless_pid_identity_transient":
+            await asyncio.sleep(self.headless_identity_retry_seconds)
+            try:
+                result = await self._invoke_once(pwsh, tool, action, options, timeout)
+            except (CommandExecutionError, OSError, ValueError) as error:
+                raise HeadlessIdentityError(str(error)) from error
+            if not result["ok"]:
+                raise HeadlessIdentityError(result["error"])
+        return result
+
+    async def _invoke_once(self, pwsh, tool, action, options, timeout) -> dict:
         with tempfile.TemporaryDirectory(prefix="ld5-result-") as folder:
             result_file = Path(folder) / "result.json"
             argv = [pwsh, "-NoProfile", "-NonInteractive", "-File", self.root / "scripts" / f"{tool}.ps1",
@@ -244,6 +273,8 @@ class OpsKit:
                 data = await self.status(checked=True)
             except (CommandExecutionError, OSError, ValueError, KeyError, TypeError) as error:
                 runtime_error = f"无法核对 Vulkan 运行环境：{error}"
+                if isinstance(error, HeadlessIdentityError):
+                    result["headless_identity_failed"] = True
                 check("runtime_status", False, runtime_error)
             else:
                 match = data["com_baseline_matched"] is True

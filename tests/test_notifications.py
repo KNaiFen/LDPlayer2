@@ -144,6 +144,20 @@ class NotificationConfigApiTests(unittest.TestCase):
         self.assertEqual(config.notifications.policies[1].scope.type, "node")
         self.assertEqual(config.notifications.policies[3].trigger.send_time, "08:00")
 
+    def test_parse_config_accepts_node_zero_notification_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_root = Path(temp_dir).resolve()
+            raw = config_to_raw(make_config(str(project_root / "data" / "metrics.sqlite3")))
+            nodes = raw["nodes"]
+            nodes[0].update(node_id=0, id=0, name="基础虚拟机")
+            raw["notifications"] = sample_notifications()
+            raw["notifications"]["policies"][1]["scope"]["node_id"] = 0
+
+            with patch.object(config_module, "PROJECT_ROOT", project_root):
+                config = parse_config(raw)
+
+        self.assertEqual(config.notifications.policies[1].scope.node_id, 0)
+
     def test_parse_config_rejects_notification_scopes_for_missing_core_or_node(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             project_root = Path(temp_dir).resolve()

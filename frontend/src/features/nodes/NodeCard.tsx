@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Camera, RefreshCw } from "lucide-react";
+import { Camera, Check, RefreshCw } from "lucide-react";
 import { fetchCardPreviewObjectUrl, fetchLatestScreenshotObjectUrl, isAbortError } from "../../api";
-import type { NodeInfo, NodePreviewHealth } from "../../types";
+import type { NodeInfo, NodeOperationRecord, NodePreviewHealth } from "../../types";
 import {
   compactRunPlanText,
   formatDateTime,
@@ -13,12 +13,14 @@ import { maskIpsInText } from "../shared/privacy";
 import { cardPreviewScheduler } from "./cardPreviewScheduler";
 import {
   decodeCurrentPreview,
+  formatNodeActiveOpsLabel,
   formatNodeCardRibbonText,
   formatNodeProxyBadge,
   formatNodeProxyIssueSuffix,
   formatPlan,
   isCurrentRunPreviewAvailable,
 } from "./logic";
+import { isNodeOperationActive, nodeOperationPhaseLabel } from "./nodeOperationsLogic";
 import { isActiveNode } from "./utils";
 
 type CardImage = {
@@ -36,6 +38,10 @@ export const NodeCard = React.memo(function NodeCard({
   compact = false,
   privacyMode = false,
   cardPreviewPaused = false,
+  selectionMode = false,
+  selected = false,
+  onToggleSelect,
+  activeOperation = null,
 }: {
   node: NodeInfo;
   previewHealth?: NodePreviewHealth | null;
@@ -44,6 +50,10 @@ export const NodeCard = React.memo(function NodeCard({
   privacyMode?: boolean;
   cardPreviewIntervalSeconds?: number;
   cardPreviewPaused?: boolean;
+  selectionMode?: boolean;
+  selected?: boolean;
+  onToggleSelect?: (node: NodeInfo, shiftKey: boolean) => void;
+  activeOperation?: NodeOperationRecord | null;
 }) {
   const [image, setImage] = useState<CardImage | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -250,16 +260,40 @@ export const NodeCard = React.memo(function NodeCard({
     onOpen(node);
   }
 
-  const ribbonText = formatNodeCardRibbonText(activeNode, node.attention_level);
+  const activeOpPhaseText = activeOperation && isNodeOperationActive(activeOperation)
+    ? nodeOperationPhaseLabel(activeOperation)
+    : "";
+  const activeOpsLabel = formatNodeActiveOpsLabel(node.active_ops);
+  const isOpsRunning = node.active_ops?.state === "running" && Boolean(activeOpsLabel);
+  const isOpsQueued = node.active_ops?.state === "queued" && Boolean(activeOpsLabel);
+  const hasActiveOps = isOpsRunning || isOpsQueued;
+  const displayOpLabel = activeOpPhaseText || activeOpsLabel || "";
+  const isOpPulsing = Boolean(activeOpPhaseText) || isOpsRunning;
+  const ribbonText = isOpsRunning && !activeNode
+    ? "运维中"
+    : isOpsQueued && !activeNode
+      ? "运维排队"
+      : formatNodeCardRibbonText(activeNode, node.attention_level);
+
   const showPreviewHealthBadge = Boolean(
     previewHealth && (activeNode || previewHealth.state !== "not_running"),
   );
 
+  function handleCardPrimaryClick(event: React.MouseEvent) {
+    if (selectionMode && onToggleSelect) {
+      onToggleSelect(node, event.shiftKey);
+      return;
+    }
+    onOpen(node);
+  }
+
   return (
     <article
       ref={cardRef}
-      className={`node-card ${compact ? "compact" : ""} ${activeNode ? "is-running" : "is-stopped"} ${node.health} attention-${node.attention_level}`}
-      onDoubleClick={() => onOpen(node)}
+      className={`node-card ${compact ? "compact" : ""} ${activeNode ? "is-running" : "is-stopped"} ${hasActiveOps ? "is-ops-running" : ""} ${node.health} attention-${node.attention_level} ${selectionMode ? "is-selectable" : ""} ${selectionMode && selected ? "is-selected" : ""}`.trim()}
+      onDoubleClick={() => {
+        if (!selectionMode) onOpen(node);
+      }}
     >
       {activeNode && (
         <div className="node-actions preview-refresh">
@@ -361,9 +395,26 @@ export const NodeCard = React.memo(function NodeCard({
           </div>
         )}
       </div>
-      <div className={`node-preview ${privacyMode && imageUrl ? "privacy-obscured" : ""}`} onClick={() => onOpen(node)}>
-        <div className={`node-id-badge ${activeNode ? "is-running" : "is-stopped"}`}>
-          <span className={`node-run-indicator ${activeNode ? "is-running" : "is-stopped"}`} aria-hidden="true" />
+      <div className={`node-preview ${privacyMode && imageUrl ? "privacy-obscured" : ""}`} onClick={handleCardPrimaryClick}>
+        {selectionMode && (
+          <button
+            type="button"
+            role="checkbox"
+            aria-checked={selected}
+            aria-label={`${selected ? "取消选择" : "选择"}节点 ${node.index}`}
+            title={selected ? "取消选择" : "选择节点（按住 Shift 可连续多选）"}
+            className={`node-select-box ${selected ? "is-selected" : ""}`.trim()}
+            onDoubleClick={(event) => event.stopPropagation()}
+            onClick={(event) => {
+              event.stopPropagation();
+              onToggleSelect?.(node, event.shiftKey);
+            }}
+          >
+            {selected && <Check size={13} strokeWidth={2.75} aria-hidden="true" />}
+          </button>
+        )}
+        <div className={`node-id-badge ${activeNode ? "is-running" : "is-stopped"} ${hasActiveOps ? "is-ops-running" : ""} ${selectionMode ? "is-shifted" : ""}`.trim()}>
+          <span className={`node-run-indicator ${activeNode ? "is-running" : "is-stopped"} ${hasActiveOps ? "is-ops-running" : ""}`.trim()} aria-hidden="true" />
           <span>ID</span>
           <strong>{node.index}</strong>
         </div>
@@ -382,7 +433,7 @@ export const NodeCard = React.memo(function NodeCard({
         {privacyMode && imageUrl && <div className="privacy-preview-mask" aria-hidden="true" />}
         <div className="node-preview-hud-bottom">
           <div
-            className={`attention-ribbon ${node.attention_level} ${activeNode ? "is-running" : "is-stopped"}`}
+            className={`attention-ribbon ${node.attention_level} ${activeNode ? "is-running" : "is-stopped"} ${hasActiveOps && !activeNode ? "is-ops-running" : ""}`.trim()}
             title={ribbonText}
           >
             <span>{ribbonText}</span>
@@ -406,19 +457,34 @@ export const NodeCard = React.memo(function NodeCard({
           )}
         </div>
       </div>
-      <div className="node-body">
+      <div
+        className="node-body"
+        onClick={selectionMode && onToggleSelect ? (event) => onToggleSelect(node, event.shiftKey) : undefined}
+      >
         <div className="node-title">
-          <span className={`status-dot ${node.health}`} aria-hidden="true" />
+          <span className={`status-dot ${node.health} ${hasActiveOps ? "is-ops-running" : ""}`.trim()} aria-hidden="true" />
           <strong className={privacyMode ? "privacy-node-name" : ""}>{node.name || `节点 ${node.index}`}</strong>
           <em>{node.plan_name ?? "未分配计划"}</em>
         </div>
-        <span className={`node-state-text ${activeNode ? "active" : "idle"}`}>
-          {stateText(node.state)}
-          {proxyIssue && (
-            <span className={`node-proxy-issue-suffix is-${proxyIssue.tone}`} title={proxyIssue.title}>
-              {" · "}
-              {proxyIssue.label}
+        <span
+          className={`node-state-text ${displayOpLabel ? "is-op-active" : activeNode ? "active" : "idle"}`}
+          title={displayOpLabel || undefined}
+        >
+          {displayOpLabel ? (
+            <span className="node-card-op-badge">
+              <span className={`sq orange${isOpPulsing ? " is-pulsing" : ""}`} aria-hidden="true" />
+              <span>{displayOpLabel}</span>
             </span>
+          ) : (
+            <>
+              {stateText(node.state)}
+              {proxyIssue && (
+                <span className={`node-proxy-issue-suffix is-${proxyIssue.tone}`} title={proxyIssue.title}>
+                  {" · "}
+                  {proxyIssue.label}
+                </span>
+              )}
+            </>
           )}
         </span>
         <p className={node.attention_level === "critical" ? "is-critical" : node.attention_level === "warning" ? "is-warning" : ""}>

@@ -60,6 +60,7 @@ import type {
   OpsRequest,
   OpsRestartResponse,
   OpsSummaryResponse,
+  SharedSystemVmdkAuditResponse,
   UiSnapshotResponse,
   VmConfigGuardAction,
   VmConfigGuardActionResponse,
@@ -240,6 +241,17 @@ export function probeOpsCore(coreId: string, signal?: AbortSignal): Promise<OpsC
 export function fetchOpsCoreAdblock(coreId: string, signal?: AbortSignal): Promise<OpsAdblockAuditResponse> {
   return request<OpsAdblockAuditResponse>(
     `/ops/cores/${encodeURIComponent(coreId)}/adblock`,
+    { signal },
+    OPS_INSPECT_TIMEOUT_MS,
+  );
+}
+
+export function fetchSharedSystemVmdkAudit(
+  coreId: string,
+  signal?: AbortSignal,
+): Promise<SharedSystemVmdkAuditResponse> {
+  return request<SharedSystemVmdkAuditResponse>(
+    `/ops/cores/${encodeURIComponent(coreId)}/shared-system-vmdk`,
     { signal },
     OPS_INSPECT_TIMEOUT_MS,
   );
@@ -576,12 +588,28 @@ export function uploadLoginTemplateAsset(
     asset_id?: string;
     label?: string;
     crop?: [number, number, number, number];
+    default_region?: [number, number, number, number] | null;
   },
 ): Promise<LoginTemplateAsset> {
   return request<LoginTemplateAsset>(
     `/ops/login-templates/${encodeURIComponent(templateId)}/assets`,
     { method: "POST", body: JSON.stringify(payload) },
     OPS_CONFIG_GUARD_TIMEOUT_MS,
+  );
+}
+
+export function updateLoginTemplateAsset(
+  templateId: string,
+  assetId: string,
+  payload: {
+    label?: string;
+    default_region?: [number, number, number, number] | null;
+  },
+): Promise<LoginTemplateAsset> {
+  return request<LoginTemplateAsset>(
+    `/ops/login-templates/${encodeURIComponent(templateId)}/assets/${encodeURIComponent(assetId)}`,
+    { method: "PATCH", body: JSON.stringify(payload) },
+    OPS_ACTION_TIMEOUT_MS,
   );
 }
 
@@ -640,6 +668,8 @@ export function testLoginTemplateLocator(
     ...(payload.template_id !== undefined ? { template_id: payload.template_id } : {}),
     ...(payload.base_width !== undefined ? { base_width: payload.base_width } : {}),
     ...(payload.base_height !== undefined ? { base_height: payload.base_height } : {}),
+    ...(payload.image_png_base64 !== undefined ? { image_png_base64: payload.image_png_base64 } : {}),
+    ...(payload.crop !== undefined ? { crop: payload.crop } : {}),
   };
   return request<LoginLocatorTestResponse>(
     `/ops/cores/${encodeURIComponent(coreId)}/nodes/${encodeURIComponent(String(nodeId))}/login-templates/test-locator`,

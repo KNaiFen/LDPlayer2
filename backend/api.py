@@ -21,7 +21,7 @@ import re
 from secrets import compare_digest, token_urlsafe
 from threading import Lock
 import time
-from typing import Any, AsyncIterator, Awaitable, Callable, Literal, TypeVar
+from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Literal, TypeVar
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
@@ -29,7 +29,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool, StrictStr
 
 from ldplayer2_core import Mode, TaskCenter
 from ldplayer2_core.auto_restart import consume_backend_restart_marker, peek_backend_restart_marker
@@ -108,6 +108,7 @@ from backend.ops_api import (
     OpsRuntime, _validated_cpu_percent, make_artifact_download_router, make_ops_router,
 )
 from backend.ops_service import OpsRequest, OpsService
+from backend.native_crash import NativeCrashCollector, build_recent_mass_drops
 from ldplayer2_core.android_sdk import ArtifactError
 from backend.ops_store import OpsStore
 from backend.process_lock import BackendProcessLock
@@ -171,6 +172,7 @@ login_attempts: dict[str, _LoginAttemptState] = {}
 login_attempts_lock = Lock()
 last_viewer_seen: datetime | None = None
 ops_runtime: OpsRuntime | None = None
+native_crash_collector: NativeCrashCollector | None = None
 script_trace_store: ScriptTraceStore | None = None
 preview_history_index_task: asyncio.Task | None = None
 preview_wakeup_event: asyncio.Event | None = None
@@ -574,6 +576,11 @@ def _allows_manual_login_live_preview(core_id: str, node_id: int) -> bool:
     return bool(jobs is not None and jobs.has_waiting_manual_login(core_id, node_id))
 
 
+def _allows_active_login_live_preview(core_id: str, node_id: int) -> bool:
+    jobs = ops_runtime.jobs if ops_runtime is not None else None
+    return bool(jobs is not None and jobs.has_active_account_login(core_id, node_id))
+
+
 async def _capture_transient_preview(
     *,
     kind: str,
@@ -584,7 +591,7 @@ async def _capture_transient_preview(
     live_settings: tuple[str, int, int] | None = None,
     expected_connection: CoreConnection | None = None,
 ) -> bytes:
-    if not (kind == "live" and _allows_manual_login_live_preview(core_id, node_id)):
+    if not (kind == "live" and _allows_active_login_live_preview(core_id, node_id)):
         task_center.require_no_maintenance(node_key=node_key(core_id, node_id))
     now = time.monotonic()
     timeout_seconds = LIVE_PREVIEW_COMMAND_TIMEOUT_SECONDS if kind == "live" else CARD_PREVIEW_COMMAND_TIMEOUT_SECONDS
@@ -1141,6 +1148,8 @@ def _record_event(
                     node_id=node_id,
                     node_key=node_key_value,
                     payload=payload,
+                    on_recorded=(native_crash_collector.on_recorded(action, core_id)
+                                 if native_crash_collector is not None else None),
                     on_success=lambda: (
                         running_loop.call_soon_threadsafe(_event_store_write_succeeded)
                         if not running_loop.is_closed() else None
@@ -1384,6 +1393,7 @@ def _initialize_backend_runtime() -> None:
             _record_event, next_notification_service.request_evaluate,
         )
         next_core_registry.node_reboot_request_listener = next_task_center.handle_core_node_reboot_request
+        next_core_registry.node_script_signal_listener = next_task_center.handle_core_node_script_signal
         next_core_registry.node_memory_run_listener = lambda core_id, payload: asyncio.to_thread(
             next_task_center.record_core_memory_run, core_id, payload,
         )
@@ -1430,7 +1440,7 @@ STUCK_PREVIEW_PAGE_LIMIT_MAX = 200
 STUCK_PREVIEW_SOURCE_ORDER = {"operational": 0, "detection": 1}
 TIMELINE_EVENT_KINDS = ("launch", "stop_success", "timeout_stop", "reboot", "other")
 TIMELINE_EVENT_SOURCE_ORDER = {"operational": 0, "detection": 1}
-TIMELINE_EVENT_CURSOR_VERSION = 3
+TIMELINE_EVENT_CURSOR_VERSION = 4
 TIMELINE_EVENT_PAGE_LIMIT_DEFAULT = 2000
 TIMELINE_EVENT_PAGE_LIMIT_MAX = 5000
 TIMELINE_EVENT_QUERY_CHUNK_SIZE = 256
@@ -1722,11 +1732,50 @@ class NodeOperationRequest(BaseModel):
     screenshot_name: str | None = None
 
 
+class BatchNodeOperationTarget(BaseModel):
+    core_id: str = "default"
+    node_id: int = Field(ge=0)
+
+    class Config:
+        extra = "forbid"
+
+
+class BatchNodeOperationsRequest(BaseModel):
+    action: Literal["launch", "quit", "reboot", "screenshot"]
+    targets: list[BatchNodeOperationTarget] = Field(min_length=1, max_length=256)
+    mode: Mode | None = None
+
+    class Config:
+        extra = "forbid"
+
+
+class CancelQueuedNodeOperationsRequest(BaseModel):
+    op_ids: list[str] | None = Field(default=None, max_length=512)
+
+    class Config:
+        extra = "forbid"
+
+
+MAX_CONCURRENT_BATCH_OPS_PER_CORE = 4
+
+
 class NodeManualOperationManager:
     def __init__(self) -> None:
         self.records: dict[str, dict[str, Any]] = {}
         self.active_by_node: dict[str, str] = {}
         self.tasks: dict[str, asyncio.Task[None]] = {}
+        self._core_semaphores: dict[str, asyncio.Semaphore] = {}
+        self._cancel_reasons: dict[str, str] = {}
+
+    def core_semaphore(self, core_id: str) -> asyncio.Semaphore:
+        semaphore = self._core_semaphores.get(core_id)
+        if semaphore is None:
+            semaphore = asyncio.Semaphore(MAX_CONCURRENT_BATCH_OPS_PER_CORE)
+            self._core_semaphores[core_id] = semaphore
+        return semaphore
+
+    def cancel_reason(self, op_id: str) -> str | None:
+        return self._cancel_reasons.pop(op_id, None)
 
     def active(self, key: str) -> dict[str, Any] | None:
         op_id = self.active_by_node.get(key)
@@ -1743,6 +1792,37 @@ class NodeManualOperationManager:
         if self.active_by_node.get(record["node_key"]) == record["op_id"]:
             self.active_by_node.pop(record["node_key"], None)
         self._prune()
+
+    def cancel_queued(
+        self,
+        op_ids: Iterable[str] | None = None,
+        *,
+        reason: str = "已取消排队",
+    ) -> list[dict[str, Any]]:
+        target_ids = set(op_ids) if op_ids is not None else None
+        cancelled: list[dict[str, Any]] = []
+        now = datetime.now(timezone.utc).isoformat()
+        for op_id, record in list(self.records.items()):
+            if target_ids is not None and op_id not in target_ids:
+                continue
+            if record.get("status") != "queued" or record.get("finished_at") is not None:
+                continue
+            task = self.tasks.get(op_id)
+            self._cancel_reasons[op_id] = reason
+            record.update(
+                status="failed",
+                phase="已取消",
+                error=reason,
+                error_code="operation_cancelled",
+                finished_at=now,
+            )
+            if self.active_by_node.get(record["node_key"]) == op_id:
+                self.active_by_node.pop(record["node_key"], None)
+            if task is not None and not task.done():
+                task.cancel()
+            cancelled.append(deepcopy(record))
+        self._prune()
+        return cancelled
 
     def list(self, *, core_id: str | None = None, node_id: int | None = None) -> list[dict[str, Any]]:
         self._prune()
@@ -1768,12 +1848,14 @@ class NodeManualOperationManager:
                 finished_at = finished_at.replace(tzinfo=timezone.utc)
             if (now - finished_at).total_seconds() <= 300:
                 finished.append(record)
-        if len(active_ids) + len(finished) > 50:
+        finished_limit = 50 - len(active_ids) if len(active_ids) <= 25 else 50
+        if len(finished) > finished_limit:
             finished.sort(key=lambda record: record["created_at"], reverse=True)
-            finished = finished[:max(0, 50 - len(active_ids))]
+            finished = finished[:max(0, finished_limit)]
         keep = active_ids | {record["op_id"] for record in finished}
         for op_id in self.records.keys() - keep:
             record = self.records.pop(op_id)
+            self._cancel_reasons.pop(op_id, None)
             if self.active_by_node.get(record["node_key"]) == op_id:
                 del self.active_by_node[record["node_key"]]
 
@@ -1782,6 +1864,8 @@ class NodeManualOperationManager:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        self._core_semaphores.clear()
+        self._cancel_reasons.clear()
 
 
 node_manual_operations = NodeManualOperationManager()
@@ -1873,6 +1957,23 @@ class NodeConfigPatch(BaseModel):
         return patch
 
 
+class PersistentNodeConfigPatch(BaseModel):
+    name: StrictStr | None = Field(default=None, min_length=1, max_length=60)
+    plan_id: StrictStr | None = Field(default=None, min_length=1, max_length=128)
+    automation_enabled: StrictBool | None = None
+
+    class Config:
+        extra = "forbid"
+
+
+class NodeAutomationStateRequest(BaseModel):
+    enabled: StrictBool
+    stop_running: StrictBool = False
+
+    class Config:
+        extra = "forbid"
+
+
 class BatchNodeStatePatch(BaseModel):
     indexes: list[int]
     state: NodeConfigPatch
@@ -1891,8 +1992,8 @@ def _live_stop_condition_still_applies(reason: str, session: dict[str, Any]) -> 
     if reason == "node_stopped":
         key = str(session["node_key"])
         node = task_center.nodes.get(key)
-        manual_takeover = _allows_manual_login_live_preview(str(session["core_id"]), int(session["node_id"]))
-        if manual_takeover:
+        active_login = _allows_active_login_live_preview(str(session["core_id"]), int(session["node_id"]))
+        if active_login:
             return node is None or _node_is_config_tombstone(key)
         return node is None or _node_is_config_tombstone(key) or task_center.is_maintenance_target(key) or not node.status
     if reason == "frame_timeout":
@@ -1911,7 +2012,7 @@ def _live_stop_condition_still_applies(reason: str, session: dict[str, Any]) -> 
 async def _send_live_control(connection: CoreConnection, message_type: str, payload: dict[str, Any]) -> None:
     async with asyncio.timeout(1.0):
         async with connection.send_lock:
-            if message_type == "live.start" and not _allows_manual_login_live_preview(connection.core_id, int(payload["node_id"])):
+            if message_type == "live.start" and not _allows_active_login_live_preview(connection.core_id, int(payload["node_id"])):
                 task_center.require_no_maintenance(node_key=node_key(connection.core_id, payload["node_id"]))
             await connection.websocket.send_json({"type": message_type, "payload": payload})
 
@@ -2803,8 +2904,8 @@ async def start_live_preview(
         or not core_registry.has_configured_node(core_id, node_id)
     ):
         raise HTTPException(status_code=404, detail="node not found")
-    manual_takeover = _allows_manual_login_live_preview(core_id, node_id)
-    if not manual_takeover:
+    active_login = _allows_active_login_live_preview(core_id, node_id)
+    if not active_login:
         task_center.require_no_maintenance(node_key=node_key_value)
         if not bool(node.status):
             raise HTTPException(status_code=409, detail="node is not running")
@@ -2824,13 +2925,13 @@ async def start_live_preview(
         if (node is None or _node_is_config_tombstone(node_key_value)
                 or not core_registry.has_configured_node(core_id, node_id)):
             raise HTTPException(status_code=404, detail="node not found")
-        manual_takeover = _allows_manual_login_live_preview(core_id, node_id)
-        if not manual_takeover and not bool(node.status):
+        active_login = _allows_active_login_live_preview(core_id, node_id)
+        if not active_login and not bool(node.status):
             raise HTTPException(status_code=409, detail="node is not running")
         if (connection is None or connection.revoked_reason is not None or connection.capabilities.get("test_mode")
                 or core_id not in _connected_non_test_core_ids()):
             raise HTTPException(status_code=409, detail="core is not connected")
-        if not manual_takeover:
+        if not active_login:
             task_center.require_no_maintenance(node_key=node_key_value)
         if live_session is not None:
             raise HTTPException(status_code=409, detail="another live preview session is active")
@@ -3361,6 +3462,9 @@ async def _receive_live_viewer(websocket: WebSocket, session: dict[str, Any], to
                         error = "当前连接不支持实时操控"
                     elif command["action"] == "text" and not session["input_text_supported"]:
                         error = "当前连接不支持键盘文本输入"
+                    elif (_allows_active_login_live_preview(str(session["core_id"]), int(session["node_id"]))
+                          and not _allows_manual_login_live_preview(str(session["core_id"]), int(session["node_id"]))):
+                        error = "自动登号执行中，当前仅支持只读直播围观（进入人工接管后自动解锁操控）"
                     elif core_ws is None or not session["core_ws_ready"] or not _live_core_ws_is_current(session, core_ws):
                         error = "发送操控指令失败"
                     else:
@@ -3511,14 +3615,27 @@ def _copy_node_card(node: dict) -> dict:
     return card
 
 
+def _attach_active_ops(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    try:
+        jobs = ops_runtime.jobs if ops_runtime is not None else None
+        active_map = jobs.active_node_ops_map() if jobs is not None else {}
+    except Exception:
+        active_map = {}
+    for card in cards:
+        card["active_ops"] = active_map.get(card.get("node_key"))
+    return cards
+
+
 @router.get("/dashboard/status")
 async def dashboard_status(
     include_nodes: bool = True,
     _: None = Depends(_require_auth),
 ) -> dict[str, Any]:
     async def build_snapshot() -> dict[str, Any]:
-        daily = await _poll_daily()
-        return task_center.get_dashboard_status(daily=daily)
+        daily, drops = await asyncio.gather(
+            _poll_daily(), asyncio.to_thread(build_recent_mass_drops, operational_events),
+        )
+        return {**task_center.get_dashboard_status(daily=daily), "recent_mass_drops": drops}
 
     status = await read_aggregation_limiter.run(
         "dashboard_status",
@@ -3530,6 +3647,8 @@ async def dashboard_status(
                 for key, value in status.items()}
     if not include_nodes and "nodes" not in response:
         response["nodes"] = []
+    if include_nodes and isinstance(response.get("nodes"), list):
+        response["nodes"] = _attach_active_ops(response["nodes"])
     response["event_store_healthy"] = bool(_event_store_health_snapshot()["healthy"])
     response["poll_interval_seconds"] = config.console.poll_interval_seconds
     response["proxy_summary"] = build_dashboard_proxy_summary(config, core_registry)
@@ -3614,6 +3733,7 @@ async def dashboard_events(
     limit: int = 100,
     category: str | None = None,
     severity: str | None = None,
+    actions: str | None = None,
     core_id: str | None = None,
     node_id: int | None = None,
     start_at: str | None = None,
@@ -3647,8 +3767,13 @@ async def dashboard_events(
                 raise ValueError("invalid cursor position")
         except (ValueError, UnicodeError, binascii.Error) as error:
             raise HTTPException(status_code=422, detail="invalid cursor") from error
+    action_values = tuple(dict.fromkeys(item.strip() for item in (actions or "").split(",") if item.strip()))
+    severity_values = tuple(dict.fromkeys(item.strip() for item in (severity or "").split(",") if item.strip()))
+    if any(item not in {"info", "warning", "critical"} for item in severity_values):
+        raise HTTPException(status_code=400, detail="invalid severity")
     filters = dict(
-        category=category, severity=severity, core_id=core_id, node_id=node_id,
+        category=category, severity=severity_values or None, actions=action_values or None,
+        core_id=core_id, node_id=node_id,
         start_at=parsed_start_at, end_at=parsed_end_at,
         exclude_routine_preview=exclude_routine_preview,
     )
@@ -3920,8 +4045,9 @@ async def list_nodes() -> dict[str, list[dict[str, Any]]]:
         "nodes",
         lambda: read_snapshot_cache.shared("nodes", build_snapshot),
     )
-    return {"nodes": attach_nodes_proxy_info([_copy_node_card(node) for node in nodes], config, core_registry,
-                                             proxy_bindings.state.verified)}
+    cards = attach_nodes_proxy_info([_copy_node_card(node) for node in nodes], config, core_registry,
+                                    proxy_bindings.state.verified)
+    return {"nodes": _attach_active_ops(cards)}
 
 
 @router.post("/nodes")
@@ -4457,6 +4583,110 @@ async def screenshot_core_node(core_id: str, node_id: int, screenshot_name: str 
     return await _screenshot_node_action(core_id, node_id, screenshot_name)
 
 
+NODE_OPERATION_RUNNING_PHASE = {
+    "launch": "正在启动",
+    "quit": "正在退出",
+    "reboot": "正在重启",
+    "screenshot": "正在截图",
+}
+
+
+def _schedule_node_manual_operation(
+    core_id: str,
+    node_id: int,
+    *,
+    action: Literal["launch", "quit", "reboot", "screenshot"],
+    mode: Mode | None = None,
+    screenshot_name: str | None = None,
+    queued: bool = False,
+) -> dict[str, Any]:
+    key = node_key(core_id, node_id)
+    node_config = task_center.node_configs.get(key)
+    node_name = str((node_config.name if node_config is not None else "") or node_id)
+    running_phase = NODE_OPERATION_RUNNING_PHASE[action]
+    now = datetime.now(timezone.utc).isoformat()
+    submit_stop_epoch = getattr(task_center, "_stop_epoch", 0)
+    record: dict[str, Any] = {
+        "op_id": token_urlsafe(18), "core_id": core_id, "node_id": node_id, "node_key": key,
+        "node_name": node_name, "action": action,
+        "status": "queued" if queued else "running",
+        "phase": "排队中" if queued else running_phase,
+        "created_at": now,
+        "started_at": None if queued else now,
+        "finished_at": None, "error": None, "error_code": None,
+    }
+
+    async def run_action() -> None:
+        mode_request = ModeRequest(mode=mode) if mode is not None else None
+        if action == "launch":
+            await _launch_node_action(core_id, node_id, mode_request)
+        elif action == "quit":
+            await _quit_node_action(core_id, node_id, mode_request)
+        elif action == "reboot":
+            await _reboot_node_action(core_id, node_id, mode_request)
+        else:
+            await _screenshot_node_action(core_id, node_id, screenshot_name)
+
+    async def execute() -> None:
+        try:
+            if queued:
+                semaphore = node_manual_operations.core_semaphore(core_id)
+                async with semaphore:
+                    if record["finished_at"] is not None:
+                        return
+                    if task_center._hard_stop_in_progress() or getattr(task_center, "_stop_epoch", 0) != submit_stop_epoch:
+                        record.update(
+                            status="failed",
+                            phase="已取消",
+                            error="任务中心已停止，排队操作已取消",
+                            error_code="task_center_stopping",
+                        )
+                        return
+                    record.update(
+                        status="running",
+                        phase=running_phase,
+                        started_at=datetime.now(timezone.utc).isoformat(),
+                    )
+                    await run_action()
+            else:
+                await run_action()
+            record.update(status="succeeded", phase="已完成")
+        except asyncio.CancelledError:
+            if record["finished_at"] is None:
+                reason = node_manual_operations.cancel_reason(record["op_id"]) or "操作已取消（任务中心停止或服务关闭）"
+                record.update(
+                    status="failed",
+                    phase="已取消",
+                    error=reason,
+                    error_code="operation_cancelled",
+                )
+            raise
+        except HTTPException as error:
+            detail = error.detail
+            if isinstance(detail, dict):
+                record.update(status="failed", phase="执行失败", error=str(detail.get("message") or detail),
+                              error_code=str(detail["code"]) if detail.get("code") else None)
+            else:
+                record.update(status="failed", phase="执行失败", error=str(detail))
+        except MaintenanceConflict as error:
+            record.update(status="failed", phase="执行失败", error=str(error), error_code="maintenance_active")
+        except TaskCenterStoppingError as error:
+            record.update(status="failed", phase="执行失败", error=str(error), error_code="task_center_stopping")
+        except RemoteCoreError as error:
+            record.update(status="failed", phase="执行失败", error=str(error), error_code=error.error_code)
+        except Exception as error:
+            record.update(status="failed", phase="执行失败", error=str(error) or type(error).__name__)
+        finally:
+            node_manual_operations.cancel_reason(record["op_id"])
+            if record["finished_at"] is None:
+                record["finished_at"] = datetime.now(timezone.utc).isoformat()
+            node_manual_operations.finish(record)
+
+    task = asyncio.create_task(execute(), name=f"node-operation-{record['op_id']}")
+    node_manual_operations.add(record, task)
+    return deepcopy(record)
+
+
 @router.post("/cores/{core_id}/nodes/{node_id}/operations", status_code=202)
 async def start_core_node_operation(
     core_id: str, node_id: int, payload: NodeOperationRequest,
@@ -4487,61 +4717,103 @@ async def start_core_node_operation(
         raise HTTPException(status_code=409, detail={
             "code": "node_operation_in_progress", "message": "该节点已有手动操作正在执行", "operation": active,
         })
+    record = _schedule_node_manual_operation(
+        core_id,
+        node_id,
+        action=payload.action,
+        mode=payload.mode,
+        screenshot_name=screenshot_name,
+        queued=False,
+    )
+    return {"operation": record}
 
-    node_config = task_center.node_configs.get(key)
-    node_name = str((node_config.name if node_config is not None else "") or node_id)
-    running_phase = {
-        "launch": "正在启动",
-        "quit": "正在退出",
-        "reboot": "正在重启",
-        "screenshot": "正在截图",
-    }[payload.action]
-    now = datetime.now(timezone.utc).isoformat()
-    record: dict[str, Any] = {
-        "op_id": token_urlsafe(18), "core_id": core_id, "node_id": node_id, "node_key": key,
-        "node_name": node_name, "action": payload.action,
-        "status": "running", "phase": running_phase, "created_at": now, "started_at": now,
-        "finished_at": None, "error": None, "error_code": None,
+
+@router.post("/nodes/operations/batch", status_code=202)
+async def start_batch_node_operations(payload: BatchNodeOperationsRequest) -> dict[str, Any]:
+    normalized_targets: list[tuple[str, int, str]] = []
+    seen_keys: set[str] = set()
+    for target in payload.targets:
+        core_id = _validate_core_id_for_http(target.core_id)
+        key = node_key(core_id, target.node_id)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        normalized_targets.append((core_id, target.node_id, key))
+
+    if task_center._hard_stop_in_progress():
+        raise HTTPException(status_code=409, detail={"code": "task_center_stopping", "message": "任务中心正在停止"})
+
+    connected_cores = _connected_non_test_core_ids()
+    accepted: list[dict[str, Any]] = []
+    already_in_progress: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+
+    for core_id, node_id, key in normalized_targets:
+        node_config = task_center.node_configs.get(key)
+        node_name = str((node_config.name if node_config is not None else "") or node_id)
+        if not task_center.has_node(node_id, core_id=core_id):
+            skipped.append({
+                "core_id": core_id,
+                "node_id": node_id,
+                "node_key": key,
+                "node_name": node_name,
+                "code": "node_not_found",
+                "message": "节点不存在或已移除",
+            })
+            continue
+        try:
+            task_center.require_no_maintenance(node_key=key)
+        except MaintenanceConflict as error:
+            skipped.append({
+                "core_id": core_id,
+                "node_id": node_id,
+                "node_key": key,
+                "node_name": node_name,
+                "code": "maintenance_active",
+                "message": str(error),
+            })
+            continue
+        if core_id not in connected_cores:
+            skipped.append({
+                "core_id": core_id,
+                "node_id": node_id,
+                "node_key": key,
+                "node_name": node_name,
+                "code": "core_offline",
+                "message": f"核心 {core_id} 当前离线，无法执行节点操作",
+            })
+            continue
+        active = node_manual_operations.active(key)
+        if active is not None:
+            already_in_progress.append(active)
+            continue
+        record = _schedule_node_manual_operation(
+            core_id,
+            node_id,
+            action=payload.action,
+            mode=payload.mode,
+            queued=True,
+        )
+        accepted.append(record)
+
+    return {
+        "action": payload.action,
+        "accepted": accepted,
+        "already_in_progress": already_in_progress,
+        "skipped": skipped,
     }
 
-    async def execute() -> None:
-        try:
-            mode_request = ModeRequest(mode=payload.mode) if payload.mode is not None else None
-            if payload.action == "launch":
-                await _launch_node_action(core_id, node_id, mode_request)
-            elif payload.action == "quit":
-                await _quit_node_action(core_id, node_id, mode_request)
-            elif payload.action == "reboot":
-                await _reboot_node_action(core_id, node_id, mode_request)
-            else:
-                await _screenshot_node_action(core_id, node_id, screenshot_name)
-            record.update(status="succeeded", phase="已完成")
-        except asyncio.CancelledError:
-            record.update(status="failed", phase="已取消", error="操作已取消（任务中心停止或服务关闭）",
-                          error_code="operation_cancelled")
-            raise
-        except HTTPException as error:
-            detail = error.detail
-            if isinstance(detail, dict):
-                record.update(status="failed", phase="执行失败", error=str(detail.get("message") or detail),
-                              error_code=str(detail["code"]) if detail.get("code") else None)
-            else:
-                record.update(status="failed", phase="执行失败", error=str(detail))
-        except MaintenanceConflict as error:
-            record.update(status="failed", phase="执行失败", error=str(error), error_code="maintenance_active")
-        except TaskCenterStoppingError as error:
-            record.update(status="failed", phase="执行失败", error=str(error), error_code="task_center_stopping")
-        except RemoteCoreError as error:
-            record.update(status="failed", phase="执行失败", error=str(error), error_code=error.error_code)
-        except Exception as error:
-            record.update(status="failed", phase="执行失败", error=str(error) or type(error).__name__)
-        finally:
-            record["finished_at"] = datetime.now(timezone.utc).isoformat()
-            node_manual_operations.finish(record)
 
-    task = asyncio.create_task(execute(), name=f"node-operation-{record['op_id']}")
-    node_manual_operations.add(record, task)
-    return {"operation": deepcopy(record)}
+@router.post("/nodes/operations/cancel-queued")
+async def cancel_queued_node_operations(
+    payload: CancelQueuedNodeOperationsRequest | None = None,
+) -> dict[str, Any]:
+    cancelled = node_manual_operations.cancel_queued(payload.op_ids if payload is not None else None)
+    return {
+        "cancelled_count": len(cancelled),
+        "cancelled": cancelled,
+        "operations": node_manual_operations.list(),
+    }
 
 
 @router.get("/nodes/operations")
@@ -4653,6 +4925,108 @@ async def patch_node(index: int, payload: NodeConfigPatch) -> dict[str, Any]:
         return result
     except KeyError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
+
+
+async def _persist_node_config_fields(core_id: str, node_id: int, changes: dict[str, Any], reason: str):
+    global config
+    key = node_key(core_id, node_id)
+    async with config_apply_lock:
+        if _node_is_config_tombstone(key):
+            raise KeyError(f"unknown emulator node: {key}")
+        if "plan_id" in changes and changes["plan_id"] not in {plan.id for plan in config.scheduler.plans}:
+            raise ValueError(f"unknown scheduler plan: {changes['plan_id']}")
+        previous_raw = load_raw_config()
+        raw = deepcopy(previous_raw)
+        raw_nodes = raw.get("nodes")
+        target = next((item for item in raw_nodes if isinstance(item, dict)
+                       and str(item.get("core_id", "default")) == core_id
+                       and item.get("node_id", item.get("id")) == node_id), None) if isinstance(raw_nodes, list) else None
+        if target is None:
+            raise KeyError(f"unknown emulator node: {key}")
+        target.update(changes)
+        next_config = parse_config(raw)
+        changed_fields = _changed_fields(previous_raw, raw)
+        config_backups.create(previous_raw, reason=reason, changed_fields=changed_fields)
+        await _apply_staged_config_update_locked(
+            raw, next_config, replan_reason=f"node {key} persistent configuration changed",
+        )
+        node = task_center.get_node(node_id, core_id=core_id)
+        if node is None:
+            raise KeyError(f"unknown emulator node: {key}")
+    _invalidate_read_snapshot_cache()
+    return node, changed_fields, target.get("plan_id")
+
+
+@router.patch("/cores/{core_id}/nodes/{node_id}/config", dependencies=[Depends(_require_auth)])
+async def patch_core_node_config(core_id: str, node_id: int, payload: PersistentNodeConfigPatch) -> dict[str, Any]:
+    core_id = _validate_core_id_for_http(core_id)
+    if not 0 <= node_id <= 29990:
+        raise HTTPException(422, "node_id 必须为 0–29990 的整数")
+    patch = {key: value for key, value in payload.model_dump(exclude_unset=True).items() if value is not None}
+    if not patch:
+        raise HTTPException(422, "至少提供一个非空配置字段")
+    if "name" in patch:
+        patch["name"] = patch["name"].strip()
+        if not patch["name"]:
+            raise HTTPException(422, "节点名称不能为空")
+    if "plan_id" in patch and not patch["plan_id"].strip():
+        raise HTTPException(422, "plan_id 不能为空")
+    try:
+        node, _, persisted_plan_id = await _persist_node_config_fields(core_id, node_id, patch, "node_config_saved")
+    except KeyError as error:
+        raise HTTPException(404, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(422, detail=str(error)) from error
+    return {"ok": True, "core_id": core_id, "node_id": node_id, "name": node["name"],
+            "plan_id": persisted_plan_id, "automation_enabled": node["automation_enabled"]}
+
+
+@router.put("/cores/{core_id}/nodes/{node_id}/automation-state", dependencies=[Depends(_require_auth)])
+async def put_core_node_automation_state(core_id: str, node_id: int,
+                                         payload: NodeAutomationStateRequest) -> dict[str, Any]:
+    core_id = _validate_core_id_for_http(core_id)
+    if not 0 <= node_id <= 29990:
+        raise HTTPException(422, "node_id 必须为 0–29990 的整数")
+    try:
+        node, _, _ = await _persist_node_config_fields(
+            core_id, node_id, {"automation_enabled": payload.enabled}, "node_automation_state_saved",
+        )
+    except KeyError as error:
+        raise HTTPException(404, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(422, detail=str(error)) from error
+
+    stop_requested = payload.enabled is False and payload.stop_running is True
+    stop_outcome = "not_requested"
+    if stop_requested:
+        key = node_key(core_id, node_id)
+        connection = core_registry.connections.get(core_id)
+        if (connection is None or not core_registry.is_current_connection(connection)
+                or not core_registry.is_production_core(core_id)):
+            stop_outcome = "core_offline"
+        else:
+            try:
+                running = task_center.nodes[key].status
+                if not running:
+                    indexes = (await task_center._running_indexes_by_core()).get(core_id)
+                    if not core_registry.is_current_connection(connection):
+                        stop_outcome = "core_offline"
+                    elif indexes is None or core_id in task_center.admission.unavailable_cores():
+                        stop_outcome = "stop_failed"
+                    elif node_id in indexes:
+                        running = True
+                    elif task_center.admission.confirm_sampled_idle(key):
+                        stop_outcome = "already_stopped"
+                    else:
+                        stop_outcome = "stop_failed"
+                if running:
+                    await task_center.quit_node(node_id, mode=Mode.Quit, core_id=core_id)
+                    stop_outcome = "stopped"
+            except Exception as error:
+                log.warning("node automation disable could not stop {}:{} ({})", core_id, node_id, type(error).__name__)
+                stop_outcome = "stop_failed"
+    return {"ok": True, "core_id": core_id, "node_id": node_id, "automation_enabled": node["automation_enabled"],
+            "stop_requested": stop_requested, "stop_outcome": stop_outcome}
 
 
 @router.delete("/nodes/{index}")
@@ -6780,6 +7154,7 @@ async def start_task_center() -> dict[str, bool]:
 
 @router.post("/task-center/stop")
 async def stop_task_center() -> dict[str, bool]:
+    node_manual_operations.cancel_queued(reason="任务中心正在停止，排队操作已取消")
     changed = await task_center.stop()
     if changed is not False:
         _record_event(category="task_center", action="stop", message="task center stopped", severity="warning")
@@ -6843,7 +7218,7 @@ def _mount_frontend(application: FastAPI) -> None:
 
 @asynccontextmanager
 async def _backend_lifespan(application: FastAPI) -> AsyncIterator[None]:
-    global ops_runtime
+    global ops_runtime, native_crash_collector
     process_lock = BackendProcessLock(_backend_process_lock_path())
     process_lock.acquire()
     try:
@@ -6853,6 +7228,7 @@ async def _backend_lifespan(application: FastAPI) -> AsyncIterator[None]:
         redact = Redactor(config)
         store = DiagnosticStore(PROJECT_ROOT / "data" / "ldplayer2_diagnostics.sqlite3", redact,
                                 report_failure=log.bind(local_only=True).warning)
+        native_crash_collector = NativeCrashCollector(core_registry, lambda: operational_events, store)
         supervisor = SubsystemSupervisor(redact)
         ops_runtime = OpsRuntime(store, supervisor, proxy_bindings.ops)
         try:
@@ -6872,8 +7248,10 @@ async def _backend_lifespan(application: FastAPI) -> AsyncIterator[None]:
                 finally:
                     await _shutdown_backend_runtime()
         finally:
+            await native_crash_collector.close()
             task_center.supervise_progress(None, None)
             ops_runtime = None
+            native_crash_collector = None
             await asyncio.to_thread(store.close)
     finally:
         process_lock.release()
@@ -6930,6 +7308,7 @@ def create_app() -> FastAPI:
                                                config_guard_action_recorded=_record_config_guard_action,
                                                metrics=lambda: task_center.metrics,
                                                script_trace_store=lambda: script_trace_store,
+                                               operational_events=lambda: operational_events,
                                                on_vault_changed=_broadcast_boot_relogin_hint))
     application.include_router(make_artifact_download_router(lambda: ops_runtime, lambda: core_registry))
     application.include_router(make_boot_relogin_router(

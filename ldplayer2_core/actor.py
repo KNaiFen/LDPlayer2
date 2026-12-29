@@ -507,7 +507,7 @@ class NodeActor:
             self.commands, mode=mode, runtime=self.runtime, on_confirmed=confirmed,
             extend_deadline=event.payload.get("reason") not in {
                 "boot_flow_failed", "script_login_network_error", "inspection_blind_recovery",
-            },
+            } and not str(event.payload.get("reason") or "").startswith("script_stuck_"),
         )
         if deferred:
             self.state = previous_state

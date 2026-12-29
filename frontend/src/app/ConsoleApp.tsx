@@ -9,13 +9,17 @@ import {
   resolveNodeProxyFilter,
   type NodeProxyFilterValue,
 } from "../features/nodes/logic";
+import {
+  formatBatchSubmitNotice,
+  type BatchNodeAction,
+} from "../features/nodes/batchOperationsLogic";
 import { NodeOperationsDock } from "../features/nodes/NodeOperationsDock";
 import { useNodeOperations } from "../features/nodes/useNodeOperations";
 import { nodeIdentity } from "../features/nodes/utils";
 import { BrandMark, ConfirmModal, ModalShell } from "../features/shared/ui";
 import { OpsErrorBoundary } from "../features/ops/OpsErrorBoundary";
 import { OpsHealthBadge, useOpsHealthBadge } from "../features/ops/OpsHealthBadge";
-import type { OpsSubTab } from "../features/ops/types";
+import type { HostResourceRangeHint, OpsSubTab } from "../features/ops/types";
 import { TASK_CENTER_CONFIRMATION, UNSAVED_SETTINGS_CONFIRMATION, STALE_SYNC_MS } from "./constants";
 import { Sidebar } from "./Sidebar";
 import { useConsoleData } from "./useConsoleData";
@@ -44,6 +48,8 @@ export function ConsoleApp({
   const [selectedNodeKey, setSelectedNodeKey] = useState<string | null>(null);
   const [selectedNodeSnapshot, setSelectedNodeSnapshot] = useState<NodeInfo | null>(null);
   const [batchOpen, setBatchOpen] = useState(false);
+  const [batchInitialNodes, setBatchInitialNodes] = useState<NodeInfo[] | undefined>(undefined);
+  const [cancellingQueuedOps, setCancellingQueuedOps] = useState(false);
   const [query, setQuery] = useState("");
   const [nodeSortMode, setNodeSortMode] = useState<NodeSortMode>("attention");
   const [nodeStatusFilter, setNodeStatusFilter] = useState<NodeStatusFilter>("all");
@@ -71,7 +77,12 @@ export function ConsoleApp({
     coreId?: string;
     nonce: number;
   } | null>(null);
-  const [requestedOpsTab, setRequestedOpsTab] = useState<{ tab: OpsSubTab; nonce: number } | null>(null);
+  const [requestedOpsTab, setRequestedOpsTab] = useState<{
+    tab: OpsSubTab;
+    coreId?: string;
+    rangeHint?: HostResourceRangeHint;
+    nonce: number;
+  } | null>(null);
   const [requestedProxyCore, setRequestedProxyCore] = useState<{ coreId: string; nonce: number } | null>(null);
   const [pendingLifecycleAction, setPendingLifecycleAction] = useState<TaskCenterLifecycleAction | null>(null);
   const [pendingSettingsDiscard, setPendingSettingsDiscard] = useState<SettingsDiscardAction | null>(null);
@@ -83,6 +94,7 @@ export function ConsoleApp({
   const lifecycleRequestInFlightRef = useRef(false);
   const dockNoticeTimerRef = useRef<number | null>(null);
   const nodesRef = useRef<NodeInfo[]>([]);
+  const requestedOpsTabNonceRef = useRef(0);
 
   const autoRefreshPaused = selectedNodeKey !== null;
   const {
@@ -117,6 +129,11 @@ export function ConsoleApp({
   const handleRefreshOpsHealth = useCallback(() => opsHealth.refreshHealth(), [opsHealth.refreshHealth]);
   const handleConsumeRequestedTab = useCallback(() => setRequestedSettingsTab(null), []);
   const handleConsumeRequestedCore = useCallback(() => setRequestedProxyCore(null), []);
+  const handleConsumeRequestedOpsTab = useCallback((nonce?: number) => {
+    setRequestedOpsTab((current) => (
+      current && (nonce === undefined || current.nonce === nonce) ? null : current
+    ));
+  }, []);
   const nodeOperations = useNodeOperations({
     onOperationSettled: handleRefresh,
   });
@@ -129,6 +146,7 @@ export function ConsoleApp({
 
   function applyPageChange(nextPage: Page) {
     if (page === "settings") setSettingsDirty(false);
+    if (nextPage !== "ops") setRequestedOpsTab(null);
     setPage(nextPage);
     window.scrollTo({ top: 0, left: 0 });
     void opsHealth.refreshHealth();
@@ -138,12 +156,22 @@ export function ConsoleApp({
   function applyPageIntent(intent?: {
     proxyCoreId?: string;
     opsTab?: OpsSubTab;
+    opsCoreId?: string;
+    opsRangeHint?: HostResourceRangeHint;
     settingsTab?: SettingsTab;
     settingsProxyTab?: "egresses" | "receivers" | "cores";
     settingsCoreId?: string;
   }) {
     if (!intent) return;
-    const { settingsTab, settingsProxyTab, settingsCoreId, proxyCoreId, opsTab } = intent;
+    const {
+      settingsTab,
+      settingsProxyTab,
+      settingsCoreId,
+      proxyCoreId,
+      opsTab,
+      opsCoreId,
+      opsRangeHint,
+    } = intent;
     if (settingsTab !== undefined) {
       setRequestedSettingsTab((current) => ({
         tab: settingsTab,
@@ -156,7 +184,13 @@ export function ConsoleApp({
       setRequestedProxyCore((current) => ({ coreId: proxyCoreId, nonce: (current?.nonce ?? 0) + 1 }));
     }
     if (opsTab !== undefined) {
-      setRequestedOpsTab((current) => ({ tab: opsTab, nonce: (current?.nonce ?? 0) + 1 }));
+      const nextNonce = ++requestedOpsTabNonceRef.current;
+      setRequestedOpsTab({
+        tab: opsTab,
+        ...(opsCoreId ? { coreId: opsCoreId } : {}),
+        ...(opsRangeHint ? { rangeHint: opsRangeHint } : {}),
+        nonce: nextNonce,
+      });
     }
   }
 
@@ -165,6 +199,8 @@ export function ConsoleApp({
     intent?: {
       proxyCoreId?: string;
       opsTab?: OpsSubTab;
+      opsCoreId?: string;
+      opsRangeHint?: HostResourceRangeHint;
       settingsTab?: SettingsTab;
       settingsProxyTab?: "egresses" | "receivers" | "cores";
       settingsCoreId?: string;
@@ -218,6 +254,27 @@ export function ConsoleApp({
 
   function openOpsHealth() {
     openOpsTab("health");
+  }
+
+  function openOpsResource(coreId: string, options?: { latestAtUtc?: string }): boolean {
+    const trimmed = coreId.trim();
+    const anchorUtc = options?.latestAtUtc?.trim() || undefined;
+    const opsRangeHint: HostResourceRangeHint = {
+      kind: "last24h",
+      ...(anchorUtc ? { anchorUtc } : {}),
+    };
+    const intent = {
+      opsTab: "health" as const,
+      ...(trimmed ? { opsCoreId: trimmed } : {}),
+      opsRangeHint,
+    };
+    if (page === "ops") {
+      applyPageIntent(intent);
+      window.scrollTo({ top: 0, left: 0 });
+      void opsHealth.refreshHealth();
+      return true;
+    }
+    return changePage("ops", intent);
   }
 
   function handleLogout() {
@@ -315,12 +372,65 @@ export function ConsoleApp({
   }, []);
 
   const openBatchModal = useCallback(() => {
+    setBatchInitialNodes(undefined);
+    setBatchOpen(true);
+  }, []);
+
+  const openBatchModalWithSelection = useCallback((selected: NodeInfo[]) => {
+    setBatchInitialNodes(selected);
     setBatchOpen(true);
   }, []);
 
   const closeBatchModal = useCallback(() => {
     setBatchOpen(false);
+    setBatchInitialNodes(undefined);
   }, []);
+
+  const showDockNotice = useCallback((message: string, durationMs = 4500) => {
+    setDockNotice(message);
+    if (dockNoticeTimerRef.current !== null) {
+      window.clearTimeout(dockNoticeTimerRef.current);
+      dockNoticeTimerRef.current = null;
+    }
+    if (message) {
+      dockNoticeTimerRef.current = window.setTimeout(() => {
+        dockNoticeTimerRef.current = null;
+        setDockNotice("");
+      }, durationMs);
+    }
+  }, []);
+
+  const handleSubmitBatchNodeOperation = useCallback(async (
+    targets: NodeInfo[],
+    payload: { action: BatchNodeAction },
+    options?: { pauseTaskCenterFirst?: boolean },
+  ) => {
+    if (options?.pauseTaskCenterFirst) {
+      await pauseTaskCenter();
+    }
+    const result = await nodeOperations.submitBatchNodeOperations(targets, payload);
+    const notice = formatBatchSubmitNotice(result);
+    if (notice) showDockNotice(notice, 6000);
+    if (options?.pauseTaskCenterFirst) {
+      void refresh({ force: true });
+    }
+    return result;
+  }, [nodeOperations.submitBatchNodeOperations, refresh, showDockNotice]);
+
+  const handleCancelQueuedOperations = useCallback(async () => {
+    if (cancellingQueuedOps) return;
+    setCancellingQueuedOps(true);
+    try {
+      const result = await nodeOperations.cancelQueuedOperations();
+      if (result.cancelled_count > 0) {
+        showDockNotice(`已取消 ${result.cancelled_count} 项排队操作`);
+      }
+    } catch (err) {
+      showDockNotice(err instanceof Error ? `取消排队失败：${err.message}` : "取消排队失败", 5000);
+    } finally {
+      setCancellingQueuedOps(false);
+    }
+  }, [cancellingQueuedOps, nodeOperations.cancelQueuedOperations, showDockNotice]);
 
   const openNodeByKey = useCallback(async (nodeKey: string) => {
     const matched = nodesRef.current.find((item) => nodeIdentity(item) === nodeKey)
@@ -394,6 +504,9 @@ export function ConsoleApp({
         : "等待";
   const cardPreviewPaused = selectedNodeKey !== null || livePreviewActive || Boolean(previewHealth?.worker.paused);
   const cardPreviewIntervalSeconds = previewHealth?.worker.active_interval_seconds ?? 30;
+  const taskCenterState = dashboard?.task_center.state
+    ?? dashboard?.task_center.scheduler.lifecycle_state
+    ?? (dashboard?.task_center.running ? "running" : "stopped");
 
   return (
     <div className={`app-shell ${privacyMode ? "privacy-mode" : ""}`.trim()}>
@@ -490,6 +603,7 @@ export function ConsoleApp({
               <Suspense fallback={<div className="loading-state">加载运维页面...</div>}>
                 <LazyOpsPage
                   requestedTab={requestedOpsTab}
+                  onConsumeRequestedTab={handleConsumeRequestedOpsTab}
                   health={opsHealth.health}
                   healthLoading={opsHealth.loading}
                   healthRefreshing={opsHealth.refreshing}
@@ -533,11 +647,13 @@ export function ConsoleApp({
               privacyMode={privacyMode}
               onOpenNode={openNodeModal}
               onOpenProxy={() => changePage("proxy")}
+              onOpenOpsResource={openOpsResource}
             />
           ) : page === "nodes" ? (
             <Suspense fallback={<div className="loading-state">加载节点...</div>}>
               <LazyNodesPage
                 nodes={filteredNodes}
+                allNodes={nodes}
                 previewHealth={previewHealth}
                 query={query}
                 sortMode={nodeSortMode}
@@ -549,6 +665,8 @@ export function ConsoleApp({
                 privacyMode={privacyMode}
                 cardPreviewPaused={cardPreviewPaused}
                 cardPreviewIntervalSeconds={cardPreviewIntervalSeconds}
+                taskCenterState={taskCenterState}
+                activeOperations={nodeOperations.activeOperations}
                 loadError={!nodesLoaded ? nodesError : ""}
                 onQuery={setQuery}
                 onSortModeChange={setNodeSortMode}
@@ -557,6 +675,8 @@ export function ConsoleApp({
                 onProxyFilterChange={setNodeProxyFilter}
                 onOpenNode={openNodeModal}
                 onBatch={openBatchModal}
+                onBatchWithSelection={openBatchModalWithSelection}
+                onSubmitBatchOperation={handleSubmitBatchNodeOperation}
               />
             </Suspense>
           ) : page === "proxy" ? (
@@ -616,7 +736,9 @@ export function ConsoleApp({
         syncError={nodeOperations.syncError}
         notice={dockNotice}
         privacyMode={privacyMode}
+        cancellingQueued={cancellingQueuedOps}
         onOpenNodeByKey={openNodeByKey}
+        onCancelQueued={handleCancelQueuedOperations}
         onDismissOperation={nodeOperations.dismissOperation}
         onClearFinished={nodeOperations.clearFinishedOperations}
       />
@@ -653,6 +775,7 @@ export function ConsoleApp({
           <LazyBatchModal
             nodes={nodes}
             visibleNodes={visibleNodes}
+            initialSelectionNodes={batchInitialNodes}
             onClose={closeBatchModal}
             onChanged={handleRefresh}
           />

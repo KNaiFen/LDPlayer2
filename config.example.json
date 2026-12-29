@@ -79,6 +79,7 @@
         "launch_mode": "standard",
         "graceful_shutdown_enabled": false,
         "vm_config_guard_enabled": false,
+        "headless_shared_system_vmdk_enabled": false,
         "maintenance_concurrency": 4,
         "boot_flow": {
           "mode": "record",

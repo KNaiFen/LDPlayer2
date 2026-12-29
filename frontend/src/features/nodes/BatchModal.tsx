@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { X } from "lucide-react";
 import { setNodesWindows } from "../../api";
 import type { NodeInfo } from "../../types";
@@ -11,11 +11,13 @@ import { nodeIdentity } from "./utils";
 export function BatchModal({
   nodes,
   visibleNodes = nodes,
+  initialSelectionNodes,
   onClose,
   onChanged,
 }: {
   nodes: NodeInfo[];
   visibleNodes?: NodeInfo[];
+  initialSelectionNodes?: NodeInfo[];
   onClose: () => void;
   onChanged: () => void;
 }) {
@@ -26,6 +28,14 @@ export function BatchModal({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (initialSelectionNodes && initialSelectionNodes.length > 0) {
+      setIndexes(initialSelectionNodes.map((node) => nodeIdentity(node)).join(","));
+      setNotice("");
+      setError("");
+    }
+  }, [initialSelectionNodes]);
 
   const selectionAnalysis = useMemo(
     () => analyzeNodeSelectionTokens(nodes, indexes),

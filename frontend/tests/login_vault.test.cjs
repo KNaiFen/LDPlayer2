@@ -28,6 +28,8 @@ test("relogin_detection normalization clamps bounds and filters coords/none", ()
     enabled: true,
     detect_timeout_seconds: 999,
     poll_interval_seconds: 0.1,
+    pre_tap_cooldown_seconds: 99,
+    pre_tap_max_triggers: 100,
     on_detect_timeout: "reboot",
     logged_in_locators: [
       { type: "coords", x: 100, y: 200 },
@@ -41,8 +43,10 @@ test("relogin_detection normalization clamps bounds and filters coords/none", ()
   });
 
   assert.equal(normalized.enabled, true);
-  assert.equal(normalized.detect_timeout_seconds, 120);
+  assert.equal(normalized.detect_timeout_seconds, 300);
   assert.equal(normalized.poll_interval_seconds, 0.5);
+  assert.equal(normalized.pre_tap_cooldown_seconds, 30);
+  assert.equal(normalized.pre_tap_max_triggers, 30);
   assert.equal(normalized.on_detect_timeout, "reboot");
   assert.deepStrictEqual(normalized.logged_in_locators, [{ type: "ui", text_contains: "主城" }]);
   assert.equal(normalized.logged_out_locators.length, 8);

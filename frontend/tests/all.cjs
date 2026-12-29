@@ -25,3 +25,4 @@ require("./script_trace.test.cjs");
 require("./login_vault.test.cjs");
 require("./login_recorder.test.cjs");
 require("./dashboard_wave1d.test.cjs");
+require("./mass_drop_observability.test.cjs");

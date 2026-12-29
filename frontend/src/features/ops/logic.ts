@@ -1,5 +1,11 @@
 import { formatHttpErrorMessage, HttpStatusError } from "../../api";
-import type { DiskCompactScheduleConfig, PendingRuntimeSwitchItem } from "../../types";
+import type { CrashSummary, DiskCompactScheduleConfig, LaunchMode, PendingRuntimeSwitchItem } from "../../types";
+import {
+  extractCrashSummary,
+  formatCrashExceptionCodesSummary,
+  formatCrashModulesSummary,
+  formatCrashSummaryText,
+} from "../events/formatters";
 import type {
   ApkInstallResult,
   ApkPermissionStatus,
@@ -28,12 +34,15 @@ import type {
   HostResourceHistoryQuery,
   HostResourcePoint,
   HostResourcePreset,
+  HostResourceRangeHint,
+  HostResourceSummary,
   JobBreakawayVerified,
   LoginLocator,
   LoginReloginDetection,
   LoginReloginTimeoutPolicy,
   LoginStep,
   LoginTemplate,
+  MassDropEvent,
   MemoryProbeNodeRow,
   MemoryProbeRating,
   NodeGuestTrimSummary,
@@ -61,6 +70,11 @@ import type {
   OpsState,
   OpsSubTab,
   OpsVerifiedRuntimeMode,
+  RequestedHostResourceCore,
+  SharedSystemVmdkAuditResponse,
+  SharedSystemVmdkReason,
+  SharedSystemVmdkRuntimeInstance,
+  SharedSystemVmdkStatus,
   StartRuntimeSvcStatus,
   SubsystemState,
   VmConfigGuardAction,
@@ -795,6 +809,7 @@ const OPS_PHASE_LABELS: Record<string, string> = {
   accepted: "已受理",
   executing: "执行中",
   launching_game: "启动游戏",
+  detecting_login_state: "检测登录界面",
   waiting_manual: "等待人工接管",
   resumed_after_manual: "人工处理完成，继续执行",
   manual_confirmed: "人工确认已登成功",
@@ -1503,8 +1518,15 @@ export function summarizeLatestGuestTrimByNode(
   return latest;
 }
 
-export function formatOpsInspectError(error: unknown, scope: "probe" | "adblock"): string {
-  const prefix = scope === "probe" ? "工具包校验" : "去广告审计";
+export function formatOpsInspectError(
+  error: unknown,
+  scope: "probe" | "adblock" | "shared_system_vmdk",
+): string {
+  const prefix = scope === "probe"
+    ? "工具包校验"
+    : scope === "shared_system_vmdk"
+      ? "共享系统盘审计"
+      : "去广告审计";
   if (error instanceof HttpStatusError) {
     if (error.status === 401) return "登录会话已失效，请重新登录。";
     if (error.status === 409) {
@@ -1562,6 +1584,9 @@ export const OPS_ERROR_CODE_LABELS: Record<string, string> = {
   step_timeout_manual: "无人值守模式步骤超时触发人工接管",
   repeated_password_input: "检测到重复输入密码，已中止以防误锁账号",
   login_step_no_point: "未找到可点击的目标坐标或控件",
+  already_logged_in: "节点当前已有已登录的账号，请先退出旧账号后再执行登号",
+  login_state_detect_timeout: "登录态前置检测超时，未检测到登录界面特征",
+  login_state_ambiguous: "同时匹配到已登录和掉登录特征，无法判定登录界面",
   relogin_timeout: "托管自动重登超时（90s）",
   relogin_failed: "托管自动重登执行失败",
   credential_session_missing_or_expired: "一次性内存登录凭据缺失或已过期，请重新输入账号密码",
@@ -3497,12 +3522,259 @@ export function summarizeAdblockDetail(
 }
 
 /* -------------------------------------------------------------------------- */
+/* Headless Shared Readonly system.vmdk (Scheme A) Audit Helpers              */
+/* -------------------------------------------------------------------------- */
+
+export const SHARED_SYSTEM_VMDK_REASON_LABELS: Record<SharedSystemVmdkReason, string> = {
+  source_missing: "安装目录源系统盘缺失",
+  invalid_vmdk: "VMDK 头或映射结构非法",
+  unsupported_vmdk_layout: "VMDK 布局不受支持",
+  unclean_shutdown: "VMDK 标记为非正常关闭",
+  compressed_vmdk: "压缩型 VMDK 不支持",
+  source_uuid_unreadable: "源盘 UUID 不可读取",
+  copy_failed: "受管共享副本准备失败",
+  uuid_assignment_failed: "共享副本 UUID 赋值失败",
+  shared_uuid_invalid: "共享副本 UUID 校验失败",
+  shared_copy_invalid: "共享副本逻辑内容校验失败",
+  node_disk_missing: "节点自身系统盘缺失",
+  node_disk_source_alias: "节点系统盘指向安装目录原始盘",
+  capacity_mismatch: "源盘与节点盘容量不一致",
+  logical_content_mismatch: "逻辑虚拟盘内容不一致",
+  node_disk_changed_during_audit: "审计期间节点盘发生变化",
+};
+
+export function resolveSharedSystemVmdkReasonLabel(
+  reason: SharedSystemVmdkReason | string | null | undefined,
+): string {
+  if (!reason) return "";
+  const trimmed = String(reason).trim();
+  if (!trimmed) return "";
+  return (SHARED_SYSTEM_VMDK_REASON_LABELS as Record<string, string>)[trimmed] ?? trimmed;
+}
+
+export type SharedSystemVmdkStatusMeta = {
+  label: string;
+  squareTone: "green" | "orange" | "red" | "yellow" | "gray";
+  className: string;
+  description: string;
+};
+
+export function resolveSharedSystemVmdkStatusMeta(
+  status: SharedSystemVmdkStatus,
+): SharedSystemVmdkStatusMeta {
+  switch (status) {
+    case "ready":
+      return {
+        label: "已就绪",
+        squareTone: "green",
+        className: "is-succeeded",
+        description: "受管只读共享系统盘已准备完成。",
+      };
+    case "not_prepared":
+      return {
+        label: "待准备",
+        squareTone: "yellow",
+        className: "is-degraded",
+        description: "已开启，将在下次合格无头实例启动时自动准备受管只读副本。",
+      };
+    case "preparation_failed":
+      return {
+        label: "准备失败",
+        squareTone: "red",
+        className: "is-failed",
+        description: "受管共享副本准备失败，新无头实例已安全回退独立盘。",
+      };
+    case "not_headless":
+      return {
+        label: "非纯无头未生效",
+        squareTone: "yellow",
+        className: "is-degraded",
+        description: "开关已启用，但当前启动形态非纯无头，新启动不生效。",
+      };
+    case "disabled":
+      return {
+        label: "未启用",
+        squareTone: "gray",
+        className: "is-stopped",
+        description: "共享只读系统盘开关未启用。",
+      };
+    case "not_configured":
+      return {
+        label: "未配置工具包",
+        squareTone: "gray",
+        className: "is-stopped",
+        description: "尚未配置独立工具包目录，请在设置中配置并校验工具包。",
+      };
+    case "unsupported":
+      return {
+        label: "当前 Core 不支持",
+        squareTone: "yellow",
+        className: "is-degraded",
+        description: "当前 Core 版本不支持共享只读系统盘查询，或当前为测试 Core。",
+      };
+    case "offline":
+    default:
+      return {
+        label: "Core 离线",
+        squareTone: "red",
+        className: "is-failed",
+        description: "目标 Core 当前离线，无法查询共享系统盘状态。",
+      };
+  }
+}
+
+export function resolveSharedSystemVmdkInstanceModeMeta(
+  mode: SharedSystemVmdkRuntimeInstance["mode"] | string,
+): {
+  label: string;
+  squareTone: "green" | "yellow" | "gray";
+  className: string;
+} {
+  switch (mode) {
+    case "shared_readonly":
+      return { label: "共享只读", squareTone: "green", className: "is-succeeded" };
+    case "own_normal":
+      return { label: "独立盘", squareTone: "yellow", className: "is-degraded" };
+    case "unknown":
+    default:
+      return { label: "未知", squareTone: "gray", className: "is-stopped" };
+  }
+}
+
+export function resolveSharedSystemVmdkLaunchModeLabel(mode: LaunchMode | string | null | undefined): string {
+  switch (mode) {
+    case "headless":
+      return "纯无头";
+    case "hidden":
+      return "隐身窗口";
+    case "standard":
+    default:
+      return "标准窗口";
+  }
+}
+
+export type SharedSystemVmdkIntentMeta = {
+  intentLabel: string;
+  appliedLabel: string;
+  pendingSync: boolean;
+  launchModeLabel: string;
+};
+
+export function resolveSharedSystemVmdkIntentMeta(
+  audit: Pick<SharedSystemVmdkAuditResponse, "online" | "supported" | "enabled" | "applied_enabled" | "launch_mode">,
+): SharedSystemVmdkIntentMeta {
+  const intentLabel = audit.enabled ? "配置：已开启" : "配置：未开启";
+  const launchModeLabel = resolveSharedSystemVmdkLaunchModeLabel(audit.launch_mode);
+  if (!audit.online || !audit.supported) {
+    return {
+      intentLabel,
+      appliedLabel: "",
+      pendingSync: false,
+      launchModeLabel,
+    };
+  }
+  if (audit.applied_enabled === null) {
+    return {
+      intentLabel,
+      appliedLabel: "Core 应用态：待同步",
+      pendingSync: true,
+      launchModeLabel,
+    };
+  }
+  const pendingSync = audit.applied_enabled !== audit.enabled;
+  const appliedLabel = pendingSync
+    ? (audit.applied_enabled ? "Core 已应用：开启（待同步）" : "Core 已应用：关闭（待同步）")
+    : (audit.applied_enabled ? "Core 已应用：开启" : "Core 已应用：关闭");
+  return {
+    intentLabel,
+    appliedLabel,
+    pendingSync,
+    launchModeLabel,
+  };
+}
+
+export function formatSharedSystemVmdkHash(
+  sha256: string | null | undefined,
+  length = 12,
+): string {
+  if (!sha256) return "—";
+  const trimmed = sha256.trim();
+  if (!trimmed) return "—";
+  return trimmed.length > length ? `${trimmed.slice(0, length)}…` : trimmed;
+}
+
+export type SharedSystemVmdkAuditSummary = {
+  runtimeTotal: number;
+  runtimeShared: number;
+  runtimeOwn: number;
+  runtimeUnknown: number;
+  runtimeFallbackCount: number;
+  cacheTotal: number;
+  cacheCompatible: number;
+  cacheIncompatible: number;
+  hasAttention: boolean;
+  shouldDefaultExpand: boolean;
+};
+
+export function summarizeSharedSystemVmdkAudit(
+  audit: SharedSystemVmdkAuditResponse | null | undefined,
+): SharedSystemVmdkAuditSummary {
+  if (!audit) {
+    return {
+      runtimeTotal: 0,
+      runtimeShared: 0,
+      runtimeOwn: 0,
+      runtimeUnknown: 0,
+      runtimeFallbackCount: 0,
+      cacheTotal: 0,
+      cacheCompatible: 0,
+      cacheIncompatible: 0,
+      hasAttention: false,
+      shouldDefaultExpand: false,
+    };
+  }
+  const instances = Array.isArray(audit.runtime?.instances) ? audit.runtime.instances : [];
+  const entries = Array.isArray(audit.cache?.entries) ? audit.cache.entries : [];
+  const runtimeShared = Math.max(0, Math.floor(audit.runtime?.shared_readonly ?? 0));
+  const runtimeOwn = Math.max(0, Math.floor(audit.runtime?.own_normal ?? 0));
+  const runtimeUnknown = Math.max(0, Math.floor(audit.runtime?.unknown ?? 0));
+  const runtimeTotal = Math.max(instances.length, runtimeShared + runtimeOwn + runtimeUnknown);
+  const runtimeFallbackCount = instances.filter((item) => Boolean(item.fallback_reason && String(item.fallback_reason).trim())).length;
+
+  const cacheCompatible = Math.max(0, Math.floor(audit.cache?.compatible ?? 0));
+  const cacheIncompatible = Math.max(0, Math.floor(audit.cache?.incompatible ?? 0));
+  const cacheTotal = Math.max(entries.length, Math.floor(audit.cache?.cached ?? 0));
+
+  const hasAttention = audit.status === "preparation_failed"
+    || cacheIncompatible > 0
+    || runtimeFallbackCount > 0;
+
+  return {
+    runtimeTotal,
+    runtimeShared,
+    runtimeOwn,
+    runtimeUnknown,
+    runtimeFallbackCount,
+    cacheTotal,
+    cacheCompatible,
+    cacheIncompatible,
+    hasAttention,
+    shouldDefaultExpand: hasAttention,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
 /* Host System Resource History (CPU & Memory Trend Monitor) Helpers          */
 /* -------------------------------------------------------------------------- */
 
 export const HOST_RESOURCE_DEFAULT_PRESET: HostResourcePreset = "6h";
 export const HOST_RESOURCE_DEFAULT_MAX_POINTS = 180;
 export const HOST_RESOURCE_REFRESH_MS = 30_000;
+export const HOST_RESOURCE_MASS_DROP_OVERVIEW_WINDOW_MS = 24 * 60 * 60 * 1000;
+export const HOST_RESOURCE_MASS_DROP_ANCHOR_PAD_MS = 30 * 60 * 1000;
+export const HOST_RESOURCE_MAX_CUSTOM_SPAN_MS = 14 * 24 * 60 * 60 * 1000;
+export const HOST_RESOURCE_MARKER_CLUSTER_GAP_PX = 12;
+export const HOST_RESOURCE_MARKER_HIT_RADIUS_PX = 10;
 
 export const HOST_RESOURCE_MAIN_PRESETS: ReadonlyArray<{ value: HostResourcePreset; label: string }> = [
   { value: "1h", label: "1h" },
@@ -3572,6 +3844,339 @@ export function formatHostResourcePercent(value: number | null | undefined, deci
 export function formatHostResourceVmCount(value: number | null | undefined): string {
   if (typeof value !== "number" || !Number.isFinite(value)) return "—";
   return `${Math.max(0, Math.round(value))} 台`;
+}
+
+export function isBucketedHostResourcePoint(
+  point: Pick<HostResourcePoint, "sample_count">,
+  bucketSeconds: number | null | undefined,
+): boolean {
+  const bucketedByWindow = typeof bucketSeconds === "number" && Number.isFinite(bucketSeconds) && bucketSeconds > 30;
+  const bucketedBySamples = typeof point.sample_count === "number" && Number.isFinite(point.sample_count) && point.sample_count > 1;
+  return bucketedByWindow || bucketedBySamples;
+}
+
+export function hasHostResourceVmDrop(
+  point: Pick<HostResourcePoint, "core_running_vms" | "core_running_vms_min" | "sample_count">,
+  bucketSeconds: number | null | undefined,
+): boolean {
+  if (!isBucketedHostResourcePoint(point, bucketSeconds)) return false;
+  if (typeof point.core_running_vms !== "number" || !Number.isFinite(point.core_running_vms)) return false;
+  if (typeof point.core_running_vms_min !== "number" || !Number.isFinite(point.core_running_vms_min)) return false;
+  return point.core_running_vms_min < point.core_running_vms;
+}
+
+export function hasHostResourceMemDrop(
+  point: Pick<HostResourcePoint, "mem_percent" | "mem_min_percent">,
+): boolean {
+  if (typeof point.mem_min_percent !== "number" || !Number.isFinite(point.mem_min_percent)) return false;
+  if (typeof point.mem_percent !== "number" || !Number.isFinite(point.mem_percent)) return false;
+  return point.mem_min_percent < point.mem_percent;
+}
+
+export function formatHostResourceTooltipVmText(
+  point: Pick<HostResourcePoint, "core_running_vms" | "core_running_vms_min" | "sample_count">,
+  bucketSeconds: number | null | undefined,
+): string {
+  if (
+    hasHostResourceVmDrop(point, bucketSeconds)
+    && typeof point.core_running_vms_min === "number"
+    && typeof point.core_running_vms === "number"
+  ) {
+    return `最低 ${Math.max(0, Math.round(point.core_running_vms_min))} / 最高 ${Math.max(0, Math.round(point.core_running_vms))} 台`;
+  }
+  return formatHostResourceVmCount(point.core_running_vms);
+}
+
+export function formatHostResourceVmKpiSub(summary: HostResourceSummary | null | undefined): string {
+  const peak = summary?.peak_running_vms;
+  const min = summary?.min_running_vms;
+  const hasPeak = typeof peak === "number" && Number.isFinite(peak);
+  const hasMin = typeof min === "number" && Number.isFinite(min);
+  if (hasMin && hasPeak) {
+    return `谷值 ${formatHostResourceVmCount(min)} · 峰值 ${formatHostResourceVmCount(peak)}`;
+  }
+  return `峰值 ${formatHostResourceVmCount(peak)}`;
+}
+
+export function resolveHostResourceMassDropCount(
+  summary: HostResourceSummary | null | undefined,
+  events?: ReadonlyArray<MassDropEvent> | null,
+): number {
+  if (typeof summary?.mass_drop_count === "number" && Number.isFinite(summary.mass_drop_count)) {
+    return Math.max(0, Math.round(summary.mass_drop_count));
+  }
+  return Array.isArray(events) ? events.length : 0;
+}
+
+export function buildMassDropDrilldownRange(
+  eventTsSeconds: number,
+  halfWindowMinutes = 30,
+): Extract<HostResourceRangeSelection, { kind: "custom" }> {
+  const safeHalfMin = Number.isFinite(halfWindowMinutes) && halfWindowMinutes > 0 ? halfWindowMinutes : 30;
+  const centerMs = Math.round(eventTsSeconds * 1000);
+  const halfMs = Math.round(safeHalfMin * 60 * 1000);
+  const startMs = centerMs - halfMs;
+  const endMs = centerMs + halfMs;
+  return {
+    kind: "custom",
+    startIso: new Date(startMs).toISOString(),
+    endIso: new Date(endMs).toISOString(),
+    startMs,
+    endMs,
+  };
+}
+
+export function buildMassDropOverviewRange(
+  anchorUtc?: string | null,
+  nowMs = Date.now(),
+): Extract<HostResourceRangeSelection, { kind: "custom" }> {
+  const safeNowMs = Number.isFinite(nowMs) ? Math.round(nowMs) : Date.now();
+  let startMs = safeNowMs - HOST_RESOURCE_MASS_DROP_OVERVIEW_WINDOW_MS;
+  let endMs = safeNowMs;
+
+  const parsedAnchorMs = typeof anchorUtc === "string" && anchorUtc.trim()
+    ? Date.parse(anchorUtc.trim())
+    : NaN;
+  if (Number.isFinite(parsedAnchorMs)) {
+    const anchorMs = Math.round(parsedAnchorMs);
+    const anchorStartMs = anchorMs - HOST_RESOURCE_MASS_DROP_ANCHOR_PAD_MS;
+    if (anchorStartMs < startMs) {
+      startMs = anchorStartMs;
+    }
+    if (anchorMs > endMs && anchorMs - endMs <= 60 * 60 * 1000) {
+      endMs = anchorMs + 1000;
+    }
+  }
+
+  if (endMs - startMs > HOST_RESOURCE_MAX_CUSTOM_SPAN_MS) {
+    startMs = endMs - HOST_RESOURCE_MAX_CUSTOM_SPAN_MS;
+  }
+
+  return {
+    kind: "custom",
+    startIso: new Date(startMs).toISOString(),
+    endIso: new Date(endMs).toISOString(),
+    startMs,
+    endMs,
+  };
+}
+
+export function resolveRequestedHostResourceRange(
+  rangeHint?: HostResourceRangeHint | null,
+  nowMs = Date.now(),
+): HostResourceRangeSelection | null {
+  if (!rangeHint) return null;
+  if (rangeHint.kind === "last24h") {
+    return buildMassDropOverviewRange(rangeHint.anchorUtc, nowMs);
+  }
+  return null;
+}
+
+export type HostResourceRequestedCoreResolution = {
+  selectedCoreId: string;
+  nextRange: HostResourceRangeSelection | null;
+  pendingRequest: RequestedHostResourceCore | null;
+  appliedRequestNonce: number | null;
+};
+
+export function resolveHostResourceCoreSelection(params: {
+  coreIds: readonly string[];
+  currentCoreId: string;
+  pendingRequest: RequestedHostResourceCore | null;
+  nowMs?: number;
+}): HostResourceRequestedCoreResolution {
+  const { coreIds, currentCoreId, pendingRequest, nowMs } = params;
+  const targetCoreId = pendingRequest?.coreId.trim() ?? "";
+  const normalizedPending = pendingRequest && targetCoreId
+    ? { ...pendingRequest, coreId: targetCoreId }
+    : null;
+
+  if (coreIds.length === 0) {
+    return {
+      selectedCoreId: "",
+      nextRange: null,
+      pendingRequest: normalizedPending,
+      appliedRequestNonce: null,
+    };
+  }
+
+  if (normalizedPending && coreIds.includes(normalizedPending.coreId)) {
+    return {
+      selectedCoreId: normalizedPending.coreId,
+      nextRange: resolveRequestedHostResourceRange(normalizedPending.rangeHint, nowMs),
+      pendingRequest: null,
+      appliedRequestNonce: normalizedPending.nonce,
+    };
+  }
+
+  const fallbackCoreId = currentCoreId && coreIds.includes(currentCoreId) ? currentCoreId : coreIds[0];
+  return {
+    selectedCoreId: fallbackCoreId,
+    nextRange: null,
+    pendingRequest: normalizedPending,
+    appliedRequestNonce: null,
+  };
+}
+
+export function formatMassDropCrashTooltipText(summary: CrashSummary | null | undefined): string {
+  return formatCrashSummaryText(summary, {
+    maxModules: 3,
+    maxCodes: 2,
+    separator: ", ",
+    includeExceptionCodes: true,
+    emptyText: "未采集到原生崩溃指纹",
+  });
+}
+
+export type MassDropCrashTooltipParts = {
+  modulesText: string;
+  codesText: string;
+  fallbackText: string;
+  isEmpty: boolean;
+};
+
+export function formatMassDropCrashTooltipParts(
+  summary: CrashSummary | null | undefined,
+): MassDropCrashTooltipParts {
+  const normalized = extractCrashSummary(summary);
+  if (!normalized) {
+    return {
+      modulesText: "",
+      codesText: "",
+      fallbackText: "未采集到原生崩溃指纹",
+      isEmpty: true,
+    };
+  }
+  const modulesText = formatCrashModulesSummary(normalized.modules, {
+    maxItems: 3,
+    separator: ", ",
+  });
+  const codesText = formatCrashExceptionCodesSummary(normalized.exception_codes, {
+    maxItems: 2,
+    separator: ", ",
+  });
+  if (modulesText || codesText) {
+    return {
+      modulesText,
+      codesText,
+      fallbackText: "",
+      isEmpty: false,
+    };
+  }
+  if (normalized.hit_count > 0) {
+    return {
+      modulesText: "",
+      codesText: "",
+      fallbackText: `命中 ${normalized.hit_count} 台原生崩溃`,
+      isEmpty: false,
+    };
+  }
+  return {
+    modulesText: "",
+    codesText: "",
+    fallbackText: "未采集到原生崩溃指纹",
+    isEmpty: true,
+  };
+}
+
+export type MassDropBucketTelemetry = {
+  point: HostResourcePoint;
+  hasVmDrop: boolean;
+  vmText: string | null;
+  hasMemDrop: boolean;
+  memMinPercent: number | null;
+  memPercent: number | null;
+  memMinText: string | null;
+  memMinValueText: string | null;
+  memAvgText: string | null;
+  hasDrop: boolean;
+};
+
+export function findMassDropBucketTelemetry(
+  points: ReadonlyArray<HostResourcePoint> | null | undefined,
+  eventTs: number,
+  bucketSeconds: number | null | undefined,
+): MassDropBucketTelemetry | null {
+  if (!Array.isArray(points) || points.length === 0 || !Number.isFinite(eventTs)) {
+    return null;
+  }
+  const safeBucket = typeof bucketSeconds === "number" && Number.isFinite(bucketSeconds) && bucketSeconds > 0
+    ? bucketSeconds
+    : 0;
+
+  let matched: HostResourcePoint | null = null;
+  if (safeBucket > 30) {
+    // Backend buckets stamp pt.ts with the bucket's latest sample, covering [pt.ts - safeBucket, pt.ts].
+    // Prefer the earliest covering bucket unconditionally; only fall back to the nearest trailing bucket
+    // within min(safeBucket, 60)s when no covering bucket exists (e.g. after the chart's final point).
+    const trailingTolerance = Math.min(safeBucket, 60);
+    let next: HostResourcePoint | null = null;
+    let prev: HostResourcePoint | null = null;
+
+    for (const pt of points) {
+      if (!Number.isFinite(pt.ts)) continue;
+      if (pt.ts >= eventTs) {
+        if (pt.ts - eventTs <= safeBucket && (!next || pt.ts < next.ts)) {
+          next = pt;
+        }
+      } else if (eventTs - pt.ts <= trailingTolerance && (!prev || pt.ts > prev.ts)) {
+        prev = pt;
+      }
+    }
+
+    matched = next ?? prev;
+  } else {
+    const rawTolerance = 60;
+    let prev: HostResourcePoint | null = null;
+    let next: HostResourcePoint | null = null;
+
+    for (const pt of points) {
+      if (!Number.isFinite(pt.ts)) continue;
+      if (pt.ts < eventTs) {
+        if (eventTs - pt.ts <= rawTolerance && (!prev || pt.ts > prev.ts)) {
+          prev = pt;
+        }
+      } else if (pt.ts - eventTs <= rawTolerance && (!next || pt.ts < next.ts)) {
+        next = pt;
+      }
+    }
+
+    if (prev && next) {
+      matched = (next.ts - eventTs) <= (eventTs - prev.ts) ? next : prev;
+    } else {
+      matched = next ?? prev;
+    }
+  }
+
+  if (!matched) return null;
+
+  const hasVmDrop = hasHostResourceVmDrop(matched, bucketSeconds);
+  const vmText = typeof matched.core_running_vms === "number" && Number.isFinite(matched.core_running_vms)
+    ? formatHostResourceTooltipVmText(matched, bucketSeconds)
+    : null;
+  const hasMemDrop = hasHostResourceMemDrop(matched);
+  const memMinPercent = hasMemDrop && typeof matched.mem_min_percent === "number"
+    ? matched.mem_min_percent
+    : null;
+  const memPercent = typeof matched.mem_percent === "number" && Number.isFinite(matched.mem_percent)
+    ? matched.mem_percent
+    : null;
+  const memMinValueText = memMinPercent !== null ? formatHostResourcePercent(memMinPercent) : null;
+  const memMinText = memMinValueText !== null ? `谷值 ${memMinValueText}` : null;
+  const memAvgText = memPercent !== null ? formatHostResourcePercent(memPercent) : null;
+
+  return {
+    point: matched,
+    hasVmDrop,
+    vmText,
+    hasMemDrop,
+    memMinPercent,
+    memPercent,
+    memMinText,
+    memMinValueText,
+    memAvgText,
+    hasDrop: hasVmDrop || hasMemDrop,
+  };
 }
 
 const HOST_RESOURCE_VM_AXIS_STEPS: readonly number[] = [1, 2, 3, 4, 5, 8, 10, 15, 20, 25, 30, 40, 50];
@@ -3674,6 +4279,36 @@ export type HostResourceSeriesGeometry = {
   validCount: number;
 };
 
+export type HostResourceVmDropRange = {
+  index: number;
+  ts: number;
+  x: number;
+  maxValue: number;
+  minValue: number;
+  avgValue: number | null;
+  yTop: number;
+  yBottom: number;
+  bandX: number;
+  bandWidth: number;
+};
+
+export type HostResourceMassDropMarker = {
+  event: MassDropEvent;
+  x: number;
+  xRatio: number;
+  percentLeft: number;
+};
+
+export type HostResourceMassDropMarkerCluster = {
+  id: string;
+  markers: HostResourceMassDropMarker[];
+  x: number;
+  minX: number;
+  maxX: number;
+  xRatio: number;
+  percentLeft: number;
+};
+
 export type HostResourceSvgGeometry = {
   width: number;
   height: number;
@@ -3691,7 +4326,120 @@ export type HostResourceSvgGeometry = {
   cpu: HostResourceSeriesGeometry;
   mem: HostResourceSeriesGeometry;
   vms: HostResourceSeriesGeometry;
+  vmDropRanges: HostResourceVmDropRange[];
+  massDropMarkers: HostResourceMassDropMarker[];
+  massDropMarkerClusters: HostResourceMassDropMarkerCluster[];
 };
+
+export function buildHostResourceMassDropMarkers(
+  events: ReadonlyArray<MassDropEvent> | null | undefined,
+  domainStartTs: number,
+  domainEndTs: number,
+  margin: { left: number },
+  plotWidth: number,
+  width: number,
+): HostResourceMassDropMarker[] {
+  if (!Array.isArray(events) || events.length === 0) return [];
+  const spanSeconds = domainEndTs - domainStartTs;
+  if (!Number.isFinite(spanSeconds) || spanSeconds <= 0 || plotWidth <= 0 || width <= 0) return [];
+  return [...events]
+    .filter((ev) => Number.isFinite(ev.ts) && ev.ts >= domainStartTs && ev.ts <= domainEndTs)
+    .sort((left, right) => left.ts - right.ts || left.event_id - right.event_id)
+    .map((event) => {
+      const ratio = Math.max(0, Math.min(1, (event.ts - domainStartTs) / spanSeconds));
+      const x = margin.left + ratio * plotWidth;
+      return {
+        event,
+        x,
+        xRatio: ratio,
+        percentLeft: (x / width) * 100,
+      };
+    });
+}
+
+export function clusterMassDropMarkers(
+  markers: ReadonlyArray<HostResourceMassDropMarker>,
+  clusterGapPx = HOST_RESOURCE_MARKER_CLUSTER_GAP_PX,
+): HostResourceMassDropMarkerCluster[] {
+  if (!Array.isArray(markers) || markers.length === 0) return [];
+  const safeGap = Number.isFinite(clusterGapPx) && clusterGapPx >= 0
+    ? clusterGapPx
+    : HOST_RESOURCE_MARKER_CLUSTER_GAP_PX;
+  const sorted = [...markers]
+    .filter((item) => Number.isFinite(item.x))
+    .sort((left, right) => (
+      left.x - right.x
+      || left.event.ts - right.event.ts
+      || left.event.event_id - right.event.event_id
+    ));
+  if (sorted.length === 0) return [];
+
+  const groups: HostResourceMassDropMarker[][] = [[sorted[0]]];
+  for (let i = 1; i < sorted.length; i += 1) {
+    const marker = sorted[i];
+    const currentGroup = groups[groups.length - 1];
+    const prev = currentGroup[currentGroup.length - 1];
+    if (marker.x - prev.x <= safeGap) {
+      currentGroup.push(marker);
+    } else {
+      groups.push([marker]);
+    }
+  }
+
+  return groups.map((group) => {
+    const first = group[0];
+    const last = group[group.length - 1];
+    const orderedMarkers = [...group].sort(
+      (left, right) => left.event.ts - right.event.ts || left.event.event_id - right.event.event_id,
+    );
+    return {
+      id: orderedMarkers.map((item) => item.event.event_id).join(","),
+      markers: orderedMarkers,
+      x: (first.x + last.x) / 2,
+      minX: first.x,
+      maxX: last.x,
+      xRatio: (first.xRatio + last.xRatio) / 2,
+      percentLeft: (first.percentLeft + last.percentLeft) / 2,
+    };
+  });
+}
+
+export function findMassDropMarkerClusterAtX(
+  markers: ReadonlyArray<HostResourceMassDropMarker>,
+  svgX: number,
+  hitRadiusPx = HOST_RESOURCE_MARKER_HIT_RADIUS_PX,
+  clusterGapPx = HOST_RESOURCE_MARKER_CLUSTER_GAP_PX,
+): HostResourceMassDropMarkerCluster | null {
+  if (
+    !Array.isArray(markers)
+    || markers.length === 0
+    || !Number.isFinite(svgX)
+    || !Number.isFinite(hitRadiusPx)
+    || hitRadiusPx < 0
+  ) {
+    return null;
+  }
+  const clusters = clusterMassDropMarkers(markers, clusterGapPx);
+  let best: HostResourceMassDropMarkerCluster | null = null;
+  let bestDist = Infinity;
+  let bestCenterDist = Infinity;
+
+  for (const cluster of clusters) {
+    const spanDist = svgX < cluster.minX
+      ? cluster.minX - svgX
+      : svgX > cluster.maxX
+        ? svgX - cluster.maxX
+        : 0;
+    if (spanDist > hitRadiusPx) continue;
+    const centerDist = Math.abs(svgX - cluster.x);
+    if (spanDist < bestDist || (spanDist === bestDist && centerDist < bestCenterDist)) {
+      best = cluster;
+      bestDist = spanDist;
+      bestCenterDist = centerDist;
+    }
+  }
+  return best;
+}
 
 function buildSeriesPaths(
   segments: ReadonlyArray<ReadonlyArray<HostResourcePoint>>,
@@ -3755,7 +4503,7 @@ export function buildHostResourceSvgGeometry(
   startAtIso: string | null | undefined,
   endAtIso: string | null | undefined,
   bucketSeconds: number | null | undefined,
-  options: { width?: number; height?: number } = {},
+  options: { width?: number; height?: number; massDropEvents?: ReadonlyArray<MassDropEvent> | null } = {},
 ): HostResourceSvgGeometry {
   const width = Math.max(280, Math.round(options.width ?? 960));
   const height = Math.max(180, Math.round(options.height ?? 232));
@@ -3843,6 +4591,48 @@ export function buildHostResourceSvgGeometry(
     });
   }
 
+  const bucketPx = typeof bucketSeconds === "number" && Number.isFinite(bucketSeconds) && bucketSeconds > 0
+    ? (bucketSeconds / spanSeconds) * plotWidth
+    : 8;
+  const bandWidth = Math.max(4, Math.min(12, bucketPx * 0.65));
+  const vmDropRanges: HostResourceVmDropRange[] = [];
+  sortedPoints.forEach((pt, idx) => {
+    if (!hasHostResourceVmDrop(pt, bucketSeconds)) return;
+    if (typeof pt.core_running_vms !== "number" || typeof pt.core_running_vms_min !== "number") return;
+    const x = xOf(pt.ts);
+    const yTop = yOfVm(pt.core_running_vms);
+    const yBottom = yOfVm(pt.core_running_vms_min);
+    const rawBandX = x - bandWidth / 2;
+    const bandX = Math.max(margin.left, Math.min(margin.left + plotWidth - bandWidth, rawBandX));
+    vmDropRanges.push({
+      index: idx,
+      ts: pt.ts,
+      x,
+      maxValue: pt.core_running_vms,
+      minValue: pt.core_running_vms_min,
+      avgValue: typeof pt.core_running_vms_avg === "number" && Number.isFinite(pt.core_running_vms_avg)
+        ? pt.core_running_vms_avg
+        : null,
+      yTop,
+      yBottom,
+      bandX,
+      bandWidth,
+    });
+  });
+
+  const massDropMarkers = buildHostResourceMassDropMarkers(
+    options.massDropEvents,
+    domainStartTs,
+    domainEndTs,
+    margin,
+    plotWidth,
+    width,
+  );
+  const massDropMarkerClusters = clusterMassDropMarkers(
+    massDropMarkers,
+    HOST_RESOURCE_MARKER_CLUSTER_GAP_PX,
+  );
+
   return {
     width,
     height,
@@ -3860,6 +4650,9 @@ export function buildHostResourceSvgGeometry(
     cpu: buildSeriesPaths(segments, indexByPoint, (pt) => pt.cpu_percent, xOf, yOf, baselineY),
     mem: buildSeriesPaths(segments, indexByPoint, (pt) => pt.mem_percent, xOf, yOf, baselineY),
     vms: buildSeriesPaths(segments, indexByPoint, (pt) => pt.core_running_vms, xOf, yOfVm, baselineY, vmAxisMax),
+    vmDropRanges,
+    massDropMarkers,
+    massDropMarkerClusters,
   };
 }
 
@@ -4030,8 +4823,10 @@ export function normalizeReloginDetection(
   };
   return {
     enabled: Boolean(raw?.enabled),
-    detect_timeout_seconds: clampFinite(raw?.detect_timeout_seconds, 5, 120, 30),
+    detect_timeout_seconds: clampFinite(raw?.detect_timeout_seconds, 5, 300, 30),
     poll_interval_seconds: clampFinite(raw?.poll_interval_seconds, 0.5, 5, 1.5),
+    pre_tap_cooldown_seconds: clampFinite(raw?.pre_tap_cooldown_seconds, 0.5, 30, 2.5),
+    pre_tap_max_triggers: Math.round(clampFinite(raw?.pre_tap_max_triggers, 1, 30, 6)),
     on_detect_timeout: policy,
     pre_detect_taps: sanitizePreTaps(raw?.pre_detect_taps),
     logged_in_locators: sanitizeList(raw?.logged_in_locators),

@@ -10,7 +10,7 @@ import json
 import re
 import sqlite3
 from time import monotonic
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
@@ -23,6 +23,7 @@ from ldplayer2_core.config import _ANDROID_PACKAGE_RE, parse_performance_mode
 from ldplayer2_core.disk_maintenance import DISK_JOBS, DISK_OPTIONS, DISK_TYPES, UNSAFE_DISK, window_open
 from ldplayer2_core.logger import log
 from ldplayer2_core.login_templates import (LoginTemplateError, LoginTemplateStore, validate_template_id,
+                                            validate_template_for_auto_verification,
                                             validate_template_for_unattended_relogin)
 from ldplayer2_core.operation_records import GateBudget
 from ldplayer2_core.ops_executor import KIND_MODES
@@ -63,7 +64,8 @@ _BUSINESS_PARAMS = {"performance_mode_switch": {"target_enabled", "options", "ta
                     "executor_config_push": {"config_file", "values", "mode", "merge_ids", "artifact_id",
                                              "ui_sha256", "concurrency"},
                     "account_login": {"template_id", "credential_session_id", "concurrency", "game_package_override",
-                                      "use_saved_credential", "save_credentials_to_vault"},
+                                      "use_saved_credential", "save_credentials_to_vault", "verification_mode",
+                                      "allow_remote_challenge"},
                     **{kind: {"artifact_id", "sha256"} | options for kind, options in _DISTRIBUTION_OPTIONS.items()}}
 _FEATURES = {"guest_trim": "guest_trim", "host_adblock": "host_adblock",
              "performance_mode_switch": "runtime_vulkan"}
@@ -258,6 +260,10 @@ class OpsRequest(BaseModel):
             save_to_vault = params.get("save_credentials_to_vault", False)
             if type(saved) is not bool or type(save_to_vault) is not bool:
                 raise ValueError("凭据来源和保存开关必须为布尔值")
+            if params.get("verification_mode", "standard") not in ("standard", "auto"):
+                raise ValueError("verification_mode 必须为 standard 或 auto")
+            if type(params.get("allow_remote_challenge", False)) is not bool:
+                raise ValueError("allow_remote_challenge 必须为布尔值")
             if saved:
                 if csid is not None or save_to_vault:
                     raise ValueError("使用已保存凭据时不能同时指定内存会话或重复保存")
@@ -418,7 +424,8 @@ class OpsService:
                 result = await self.registry.request(core_id, "ops_inspect", **kwargs)
             else:
                 result = await self.registry.request(core_id, "ops_inspect", {"scope": scope},
-                                                     timeout=8 if scope == "disks" else 80, expected_connection=conn)
+                                                     timeout=8 if scope in {"disks", "shared_system_vmdk"} else 80,
+                                                     expected_connection=conn)
         except _RPC_ERRORS as error:
             raise HTTPException(503, "Core did not acknowledge maintenance inspection") from error
         if not self.registry.is_current_connection(conn):
@@ -433,6 +440,10 @@ class OpsService:
                 raise HTTPException(409, result)
             if "config_applied" not in result:
                 raise HTTPException(409, "Core 版本不支持去广告审计")
+        elif scope == "shared_system_vmdk":
+            if not isinstance(result, dict) or not all(
+                    key in result for key in ("shared", "preparation_error", "runtime", "cache")):
+                raise HTTPException(409, "Core 返回的共享 system.vmdk 审计结构无效")
         else:
             self.observe_gate(conn, result)
             if scope == "disks":
@@ -629,7 +640,9 @@ class OpsService:
                 if conn.capabilities.get("ops_manual_decision") is not True:
                     conflicts.append({"core_id": core_id, "code": "core_offline_or_unsupported"})
                 try:
-                    self.login_templates.build_execution_bundle(str(body.params["template_id"]))
+                    bundle = self.login_templates.build_execution_bundle(str(body.params["template_id"]))
+                    if body.params.get("verification_mode", "standard") == "auto":
+                        validate_template_for_auto_verification(bundle["template"])
                 except LoginTemplateError as error:
                     conflicts.append({"core_id": core_id, "code": error.code, "detail": error.message})
                 try:
@@ -884,6 +897,8 @@ class OpsService:
                 **({"credential_session_id": csid} if csid else {"use_saved_credential": True}),
                 **({"save_credentials_to_vault": True} if params.get("save_credentials_to_vault") else {}),
                 "concurrency": int(params.get("concurrency", params.get("maintenance_concurrency", 1))),
+                "verification_mode": params.get("verification_mode", "standard"),
+                "allow_remote_challenge": params.get("allow_remote_challenge", False),
                 "username_hints": hints,
                 **({"game_package_override": str(params["game_package_override"]).strip()}
                    if params.get("game_package_override") else {}),
@@ -1500,6 +1515,39 @@ class OpsService:
                 return True
         return False
 
+    def has_active_account_login(self, core_id: str, node_id: int) -> bool:
+        target = node_key(core_id, node_id)
+        for item in self.store.pending():
+            if (
+                item["core_id"] == core_id
+                and item["kind"] == "account_login"
+                and item["target_key"] == target
+                and item["state"] == "running"
+            ):
+                return True
+        return False
+
+    def active_node_ops_map(self) -> dict[str, dict[str, Any]]:
+        active: dict[str, dict[str, Any]] = {}
+        for item in self.store.pending():
+            state = item["state"]
+            target_key = item["target_key"]
+            if state not in {"queued", "running"} or not isinstance(target_key, str) or ":" not in target_key:
+                continue
+            existing = active.get(target_key)
+            if existing is not None and (existing["state"] == "running" or state == "queued"):
+                continue
+            active[target_key] = {
+                "job_id": str(item["job_id"]),
+                "item_id": str(item["id"]),
+                "kind": str(item["kind"]),
+                "state": str(state),
+                "phase": str(item.get("phase") or state),
+                "wait_reason": item.get("wait_reason"),
+                "live_preview_available": bool(item["kind"] == "account_login" and state == "running"),
+            }
+        return active
+
     async def send_manual_decision(self, job_id: str, item_id: str, action: str) -> dict:
         if action not in {"resume", "mark_succeeded", "cancel"}:
             raise HTTPException(422, "无效的人工接管指令")
@@ -1534,6 +1582,39 @@ class OpsService:
             payload={"job_id": job_id, "item_id": item_id, "target_key": item["target_key"], "action": action},
         )
         return {"ok": True, "job_id": job_id, "item_id": item_id, "action": action}
+
+    async def send_challenge_input(self, job_id: str, item_id: str, challenge_id: str, code: str) -> dict:
+        job = self.get(job_id)
+        if job["kind"] != "account_login":
+            raise HTTPException(409, "仅自动登号任务支持远程挑战输入")
+        item = next((entry for entry in job["items"] if entry["id"] == item_id), None)
+        if item is None:
+            raise HTTPException(404, "找不到对应的任务项")
+        if item["state"] != "running" or item.get("phase") != "waiting_challenge":
+            raise HTTPException(409, "当前任务项未处于等待远程挑战状态")
+        metadata = item.get("result") or {}
+        max_length = metadata.get("max_length")
+        if metadata.get("challenge_id") != challenge_id:
+            raise HTTPException(409, "远程挑战已过期或不匹配")
+        if (type(max_length) is not int or not isinstance(code, str) or not code.isascii()
+                or not 1 <= len(code) <= max_length
+                or metadata.get("digits_only") is True and not code.isdigit()):
+            raise HTTPException(422, "验证码格式无效")
+        conn = self._connection(job["core_id"])
+        if conn is None:
+            raise HTTPException(409, "目标 Core 已离线")
+        try:
+            result = await self.registry.request(
+                job["core_id"], "ops_challenge_input",
+                {"job_id": job_id, "item_id": item_id, "attempt": item["attempt"],
+                 "challenge_id": challenge_id, "code": code},
+                timeout=10, expected_connection=conn,
+            )
+        except _RPC_ERRORS as error:
+            raise HTTPException(409, "目标 Core 已离线或远程挑战已失效") from error
+        if not isinstance(result, dict) or result.get("accepted") is not True:
+            raise HTTPException(409, (result.get("error") if isinstance(result, dict) else None) or "Core 拒绝了验证码")
+        return {"ok": True, "job_id": job_id, "item_id": item_id, "challenge_id": challenge_id}
 
     async def _finalize_vm_remove(self, core_id: str, job: dict, item: dict) -> None:
         result = item.get("result")
@@ -1938,6 +2019,8 @@ class OpsService:
             tpl_id = str(first["params"]["template_id"])
             try:
                 bundle = self.login_templates.build_execution_bundle(tpl_id)
+                if first["params"].get("verification_mode", "standard") == "auto":
+                    validate_template_for_auto_verification(bundle["template"])
             except LoginTemplateError as error:
                 self._fail_dispatched_items(conn.core_id, items, attempts, error.code, error.message)
                 return

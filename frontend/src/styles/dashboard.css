@@ -974,6 +974,72 @@
   font-weight: 700;
 }
 
+.mass-drop-alert-row {
+  width: 100%;
+  border-top: 0;
+  border-left: 0;
+  border-right: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+}
+
+.mass-drop-alert-row.is-clickable {
+  cursor: pointer;
+  transition:
+    background-color var(--motion-fast) var(--ease-out),
+    transform 120ms var(--ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .mass-drop-alert-row.is-clickable:hover {
+    background: var(--hover-tint);
+  }
+
+  .mass-drop-alert-row.is-clickable:hover .mass-drop-alert-stat > svg {
+    transform: translateX(2px);
+    color: var(--foreground);
+  }
+}
+
+.mass-drop-alert-row.is-clickable:active {
+  transform: scale(0.992);
+}
+
+.mass-drop-alert-row.is-clickable:focus-visible {
+  outline: 2px solid var(--focus-border);
+  outline-offset: -2px;
+}
+
+.mass-drop-alert-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px 10px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.mass-drop-alert-time {
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.mass-drop-alert-stat {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.mass-drop-alert-stat > svg {
+  color: var(--faint);
+  flex-shrink: 0;
+  transition: transform var(--motion-fast) var(--ease-out), color var(--motion-fast) var(--ease-out);
+}
+
 /* Anomaly Ranking Section (Right Column) */
 .anomaly-list {
   display: grid;
@@ -1406,6 +1472,10 @@
 
   .burst-alert-stat {
     text-align: left;
+  }
+
+  .mass-drop-alert-stat {
+    justify-content: flex-start;
   }
 }
 

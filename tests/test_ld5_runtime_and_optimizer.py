@@ -572,7 +572,120 @@ class LD5RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("归属不明", await agent._process_restart_refusal())
 
 
+class LD5HeadlessLaunchOrderingTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.work = Path(temp.name)
+        root = self.work / "bundle"
+        install = self.work / "install"
+        (root / "runtime").mkdir(parents=True)
+        (root / "bin").mkdir()
+        install.mkdir()
+        self.kit = SimpleNamespace(
+            root=root, install=install, work=self.work,
+            probe=AsyncMock(return_value={
+                "features": {
+                    "runtime_vulkan": {"available": True},
+                    "headless_broker": {"available": True},
+                },
+                "active_service": None,
+                "running_instances": [],
+                "verified_runtime_mode": "unknown",
+            }),
+            _last_status={"verified_runtime_mode": "vulkan", "Instances": ["stale"]},
+        )
+        self.ops = CoreOpsConfig(
+            launch_mode="headless",
+            performance_mode=PerformanceModeConfig(enabled=True),
+            headless_shared_system_vmdk_enabled=True,
+        )
+        self.runtime = LD5Runtime(test_paths, lambda: self.ops, lambda: self.kit,
+                                  global_settings=lambda: None, run=AsyncMock(return_value=""))
+        self.runtime.processes = AsyncMock(return_value=[])
+        self.runtime._try_fast_verified_vulkan = AsyncMock(return_value=False)
+
+    async def test_cold_headless_preparation_finishes_before_isolated_service_start(self):
+        from ldplayer2_core.ld5_headless import HeadlessSpec
+
+        folder = self.work / "headless" / "leidian0"
+        folder.mkdir(parents=True)
+        spec = HeadlessSpec(
+            0, "vm-uuid", "vm-0", folder / "leidian.vbox", folder / "stop.flag",
+            folder / "broker.json", 5555, 1280, 720,
+        )
+        events = []
+
+        async def prepare_shared(*_args, **_kwargs):
+            events.append("prepare_shared_system_vmdk")
+            return SimpleNamespace(path=self.work / "shared.vmdk", uuid="shared-uuid")
+
+        def check_compatibility(*_args, **_kwargs):
+            events.append("check_node_compatibility")
+            return {"compatible": True}
+
+        def prepare_ephemeral(*_args, **_kwargs):
+            events.append("prepare_ephemeral_vbox")
+            return spec
+
+        async def prepare_launch(*_args, **_kwargs):
+            events.append("prepare_launch")
+            self.assertIsNone(self.kit._last_status)
+            return True
+
+        self.runtime._prepare_launch = AsyncMock(side_effect=prepare_launch)
+        self.runtime._unregister_vm = AsyncMock(side_effect=lambda *_args, **_kwargs: events.append("unregistervm"))
+        self.runtime._register_vm = AsyncMock(side_effect=lambda *_args, **_kwargs: events.append("registervm"))
+        with patch("ldplayer2_core.ld5_runtime.prepare_shared_system_vmdk", side_effect=prepare_shared), \
+                patch("ldplayer2_core.ld5_runtime.check_node_compatibility", side_effect=check_compatibility), \
+                patch("ldplayer2_core.ld5_runtime.prepare_ephemeral_vbox", side_effect=prepare_ephemeral), \
+                patch("ldplayer2_core.ld5_runtime.spawn_detached", side_effect=[(101, 1001), (102, 1002)]):
+            await self.runtime.launch(0)
+
+        self.assertEqual(events[:5], [
+            "prepare_shared_system_vmdk", "check_node_compatibility",
+            "prepare_ephemeral_vbox", "prepare_launch", "unregistervm",
+        ])
+        self.assertLess(events.index("prepare_ephemeral_vbox"), events.index("prepare_launch"))
+        self.assertIsNone(self.kit._last_status)
+
+    async def test_string_shared_system_error_reason_is_persisted_without_attribute_error(self):
+        from ldplayer2_core.ld5_headless import HeadlessSpec, load_states
+        from ldplayer2_core.ld5_shared_system import SharedSystemVmdkError
+
+        folder = self.work / "headless" / "leidian1"
+        folder.mkdir(parents=True)
+        spec = HeadlessSpec(
+            1, "vm-uuid", "vm-1", folder / "leidian.vbox", folder / "stop.flag",
+            folder / "broker.json", 5557, 1280, 720,
+        )
+        self.runtime._try_fast_verified_vulkan = AsyncMock(return_value=True)
+        self.runtime._unregister_vm = AsyncMock()
+        self.runtime._register_vm = AsyncMock()
+        with patch("ldplayer2_core.ld5_runtime.prepare_shared_system_vmdk",
+                   side_effect=SharedSystemVmdkError("source_missing")), \
+                patch("ldplayer2_core.ld5_runtime.prepare_ephemeral_vbox", return_value=spec), \
+                patch("ldplayer2_core.ld5_runtime.spawn_detached", side_effect=[(201, 2001), (202, 2002)]):
+            await self.runtime.launch(1)
+        self.assertEqual(load_states(self.work)[1]["system_disk_fallback_reason"], "source_missing")
+
+
 class OptimizerSettingsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_shared_system_audit_scope_uses_read_only_rpc_with_short_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            connection = SimpleNamespace(core_id="c", capabilities={"ops_v1": True}, revoked_reason=None)
+            registry = SimpleNamespace(
+                connections={"c": connection}, is_current_connection=lambda value: value is connection,
+                request=AsyncMock(return_value={"shared": None, "preparation_error": None,
+                                                "runtime": {"instances": []}, "cache": {"entries": []}}),
+            )
+            service = OpsService(OpsStore(Path(tmp) / "ops.sqlite"), registry,
+                                 SimpleNamespace(admission=SimpleNamespace()), Mock())
+            result = await service.inspect("c", "shared_system_vmdk")
+        self.assertIn("runtime", result)
+        registry.request.assert_awaited_once_with("c", "ops_inspect", {"scope": "shared_system_vmdk"},
+                                                  timeout=8, expected_connection=connection)
+
     async def test_save_with_running_vm_is_pending_without_config_write_or_broadcast(self):
         app = make_config("data/test-optimizer-settings.sqlite3")
         raw = config_to_raw(app)

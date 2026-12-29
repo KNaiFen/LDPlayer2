@@ -1,4 +1,5 @@
 import { HttpStatusError } from "../../api";
+import type { LiveInputKey } from "../../types";
 import { extractDetailString, normalizeReloginDetection } from "./logic";
 import type {
   LoginLocator,
@@ -269,6 +270,132 @@ export function toBaseCoords(
   };
 }
 
+export function isValidRegion(value: unknown): value is [number, number, number, number] {
+  if (!Array.isArray(value) || value.length !== 4) return false;
+  const [x1, y1, x2, y2] = value;
+  return (
+    typeof x1 === "number" && Number.isFinite(x1)
+    && typeof y1 === "number" && Number.isFinite(y1)
+    && typeof x2 === "number" && Number.isFinite(x2)
+    && typeof y2 === "number" && Number.isFinite(y2)
+    && x1 >= 0 && y1 >= 0
+    && x2 > x1 && y2 > y1
+  );
+}
+
+export function cloneRegion(
+  region: [number, number, number, number] | null | undefined,
+): [number, number, number, number] | undefined {
+  if (!isValidRegion(region)) return undefined;
+  return [
+    Math.round(region[0]),
+    Math.round(region[1]),
+    Math.round(region[2]),
+    Math.round(region[3]),
+  ];
+}
+
+export function regionsEqual(
+  a: [number, number, number, number] | null | undefined,
+  b: [number, number, number, number] | null | undefined,
+): boolean {
+  const validA = isValidRegion(a);
+  const validB = isValidRegion(b);
+  if (!validA && !validB) return true;
+  if (!validA || !validB) return false;
+  return (
+    Math.round(a[0]) === Math.round(b[0])
+    && Math.round(a[1]) === Math.round(b[1])
+    && Math.round(a[2]) === Math.round(b[2])
+    && Math.round(a[3]) === Math.round(b[3])
+  );
+}
+
+export function srcRectToBaseRegion(
+  rect: [number, number, number, number],
+  srcWidth: number,
+  srcHeight: number,
+  baseWidth: number,
+  baseHeight: number,
+): [number, number, number, number] {
+  const x1Raw = Math.min(rect[0], rect[2]);
+  const y1Raw = Math.min(rect[1], rect[3]);
+  const x2Raw = Math.max(rect[0], rect[2]);
+  const y2Raw = Math.max(rect[1], rect[3]);
+  if (srcWidth <= 0 || srcHeight <= 0 || baseWidth <= 0 || baseHeight <= 0) {
+    const x1 = Math.max(0, Math.round(x1Raw));
+    const y1 = Math.max(0, Math.round(y1Raw));
+    return [x1, y1, Math.max(x1 + 1, Math.round(x2Raw)), Math.max(y1 + 1, Math.round(y2Raw))];
+  }
+  const p1 = toBaseCoords(x1Raw, y1Raw, srcWidth, srcHeight, baseWidth, baseHeight);
+  const p2 = toBaseCoords(x2Raw, y2Raw, srcWidth, srcHeight, baseWidth, baseHeight);
+  const x1 = Math.max(0, Math.min(baseWidth - 1, p1.x));
+  const y1 = Math.max(0, Math.min(baseHeight - 1, p1.y));
+  const x2 = Math.max(x1 + 1, Math.min(baseWidth, p2.x));
+  const y2 = Math.max(y1 + 1, Math.min(baseHeight, p2.y));
+  return [x1, y1, x2, y2];
+}
+
+export function computeExpandedRegion(
+  cropRect: [number, number, number, number],
+  srcWidth: number,
+  srcHeight: number,
+  baseWidth: number,
+  baseHeight: number,
+  regionPadPx = 40,
+): [number, number, number, number] {
+  const pad = Number.isFinite(regionPadPx) ? Math.max(0, regionPadPx) : 40;
+  const x1 = Math.min(cropRect[0], cropRect[2]);
+  const y1 = Math.min(cropRect[1], cropRect[3]);
+  const x2 = Math.max(cropRect[0], cropRect[2]);
+  const y2 = Math.max(cropRect[1], cropRect[3]);
+  if (srcWidth <= 0 || srcHeight <= 0) {
+    return srcRectToBaseRegion(
+      [Math.max(0, x1 - pad), Math.max(0, y1 - pad), x2 + pad, y2 + pad],
+      srcWidth,
+      srcHeight,
+      baseWidth,
+      baseHeight,
+    );
+  }
+  return srcRectToBaseRegion(
+    [
+      Math.max(0, x1 - pad),
+      Math.max(0, y1 - pad),
+      Math.min(srcWidth, x2 + pad),
+      Math.min(srcHeight, y2 + pad),
+    ],
+    srcWidth,
+    srcHeight,
+    baseWidth,
+    baseHeight,
+  );
+}
+
+export function baseRegionToSrcRect(
+  region: [number, number, number, number] | null | undefined,
+  baseWidth: number,
+  baseHeight: number,
+  srcWidth: number,
+  srcHeight: number,
+): [number, number, number, number] | null {
+  if (!isValidRegion(region) || baseWidth <= 0 || baseHeight <= 0 || srcWidth <= 0 || srcHeight <= 0) {
+    return null;
+  }
+  const rx = srcWidth / baseWidth;
+  const ry = srcHeight / baseHeight;
+  const x1 = Math.max(0, Math.min(srcWidth - 1, region[0] * rx));
+  const y1 = Math.max(0, Math.min(srcHeight - 1, region[1] * ry));
+  const x2 = Math.max(x1 + 1, Math.min(srcWidth, region[2] * rx));
+  const y2 = Math.max(y1 + 1, Math.min(srcHeight, region[3] * ry));
+  return [x1, y1, x2, y2];
+}
+
+export function formatRegionReadout(region: [number, number, number, number]): string {
+  const [x1, y1, x2, y2] = region.map((v) => Math.round(v));
+  return `[${x1}, ${y1}, ${x2}, ${y2}] · ${Math.max(0, x2 - x1)}×${Math.max(0, y2 - y1)}`;
+}
+
 export function buildImageCropLocator(params: {
   assetId: string;
   cropRect: [number, number, number, number];
@@ -298,24 +425,7 @@ export function buildImageCropLocator(params: {
     threshold: Math.round(safeThreshold * 100) / 100,
   };
   if (withRegion && srcWidth > 0 && srcHeight > 0) {
-    const [x1, y1, x2, y2] = cropRect;
-    const p1 = toBaseCoords(
-      Math.max(0, x1 - regionPadPx),
-      Math.max(0, y1 - regionPadPx),
-      srcWidth,
-      srcHeight,
-      baseWidth,
-      baseHeight,
-    );
-    const p2 = toBaseCoords(
-      Math.min(srcWidth, x2 + regionPadPx),
-      Math.min(srcHeight, y2 + regionPadPx),
-      srcWidth,
-      srcHeight,
-      baseWidth,
-      baseHeight,
-    );
-    locator.region = [p1.x, p1.y, Math.max(p1.x + 1, p2.x), Math.max(p1.y + 1, p2.y)];
+    locator.region = computeExpandedRegion(cropRect, srcWidth, srcHeight, baseWidth, baseHeight, regionPadPx);
   }
   return locator;
 }
@@ -456,7 +566,59 @@ export function mergeCapturedLocator(
   };
 }
 
-export function updateImageLocatorAsset(locator: LoginLocator, nextAssetId: string): LoginLocator {
+export function resolveAssetDefaultRegion(
+  assetId: string,
+  assets: readonly LoginTemplateAsset[],
+  template?: Pick<LoginTemplate, "steps" | "manual_guards" | "relogin_detection" | "remote_challenges"> | null,
+): [number, number, number, number] | undefined {
+  const trimmed = assetId.trim();
+  if (!trimmed) return undefined;
+  const asset = assets.find((item) => item.asset_id === trimmed);
+  const direct = cloneRegion(asset?.default_region);
+  if (direct) return direct;
+  if (!template) return undefined;
+
+  for (const step of template.steps) {
+    if (step.locator?.type === "image" && step.locator.asset_id === trimmed) {
+      const region = cloneRegion(step.locator.region);
+      if (region) return region;
+    }
+  }
+  const detection = normalizeReloginDetection(template.relogin_detection);
+  for (const list of [
+    detection.logged_in_locators,
+    detection.logged_out_locators,
+    detection.pre_detect_taps ?? [],
+  ]) {
+    for (const loc of list) {
+      if (loc.type === "image" && loc.asset_id === trimmed) {
+        const region = cloneRegion(loc.region);
+        if (region) return region;
+      }
+    }
+  }
+  for (const guard of template.manual_guards) {
+    if (guard.locator?.type === "image" && guard.locator.asset_id === trimmed) {
+      const region = cloneRegion(guard.locator.region);
+      if (region) return region;
+    }
+  }
+  for (const rule of template.remote_challenges ?? []) {
+    for (const loc of [rule.locator, rule.input_locator, rule.submit_locator]) {
+      if (loc?.type === "image" && loc.asset_id === trimmed) {
+        const region = cloneRegion(loc.region);
+        if (region) return region;
+      }
+    }
+  }
+  return undefined;
+}
+
+export function updateImageLocatorAsset(
+  locator: LoginLocator,
+  nextAssetId: string,
+  inheritedRegion?: [number, number, number, number] | null,
+): LoginLocator {
   if (locator.type !== "image") {
     return { ...locator, asset_id: nextAssetId };
   }
@@ -469,7 +631,81 @@ export function updateImageLocatorAsset(locator: LoginLocator, nextAssetId: stri
     offset_y: _droppedOffsetY,
     ...rest
   } = locator;
+  const cloned = nextAssetId ? cloneRegion(inheritedRegion) : undefined;
+  if (cloned) {
+    return { ...rest, asset_id: nextAssetId, region: cloned };
+  }
   return { ...rest, asset_id: nextAssetId };
+}
+
+export function applyRegionToLocator(
+  locator: LoginLocator,
+  region: [number, number, number, number] | null | undefined,
+): LoginLocator {
+  const cloned = cloneRegion(region);
+  if (cloned) {
+    return { ...locator, region: cloned };
+  }
+  if (!locator.region) return locator;
+  const { region: _droppedRegion, ...rest } = locator;
+  return rest;
+}
+
+export function resolveKeyeventToLiveKey(rawKey: string | undefined): LiveInputKey | null {
+  const normalized = (rawKey ?? "back").trim().toLowerCase();
+  if (normalized === "back" || normalized === "escape" || normalized === "4") return "back";
+  if (normalized === "home" || normalized === "3") return "home";
+  if (normalized === "app_switch" || normalized === "187") return "app_switch";
+  if (normalized === "enter" || normalized === "66") return "enter";
+  if (normalized === "del" || normalized === "67") return "del";
+  if (normalized === "tab" || normalized === "61") return "tab";
+  return null;
+}
+
+export function computeNormalizedTapFromBase(
+  x: number | undefined,
+  y: number | undefined,
+  baseWidth: number,
+  baseHeight: number,
+): { x: number; y: number } | null {
+  if (
+    typeof x !== "number" || !Number.isFinite(x)
+    || typeof y !== "number" || !Number.isFinite(y)
+    || baseWidth <= 0 || baseHeight <= 0
+  ) {
+    return null;
+  }
+  return {
+    x: Math.round(Math.max(0, Math.min(1, x / baseWidth)) * 10_000) / 10_000,
+    y: Math.round(Math.max(0, Math.min(1, y / baseHeight)) * 10_000) / 10_000,
+  };
+}
+
+export function computeNormalizedTapFromTestResult(
+  result: Pick<LoginLocatorTestResponse, "matched" | "point" | "base_point" | "screen_width" | "screen_height">,
+  baseWidth: number,
+  baseHeight: number,
+): { x: number; y: number } | null {
+  if (!result.matched) return null;
+  if (result.point && result.screen_width > 0 && result.screen_height > 0) {
+    return {
+      x: Math.round(Math.max(0, Math.min(1, result.point[0] / result.screen_width)) * 10_000) / 10_000,
+      y: Math.round(Math.max(0, Math.min(1, result.point[1] / result.screen_height)) * 10_000) / 10_000,
+    };
+  }
+  if (result.base_point && baseWidth > 0 && baseHeight > 0) {
+    return computeNormalizedTapFromBase(result.base_point[0], result.base_point[1], baseWidth, baseHeight);
+  }
+  return null;
+}
+
+export function clampStepTimeoutSeconds(
+  step: Pick<LoginStep, "timeout_seconds">,
+  templateStepTimeoutSeconds: number,
+): number {
+  const raw = step.timeout_seconds ?? templateStepTimeoutSeconds;
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return 25;
+  return Math.max(1, Math.min(180, raw));
 }
 
 export function clearImageLocatorRegion(locator: LoginLocator): LoginLocator {
@@ -616,6 +852,31 @@ export function moveArrayItem<T>(items: readonly T[], index: number, delta: -1 |
   return next;
 }
 
+export function reorderSteps<T>(steps: readonly T[], fromIndex: number, toIndex: number): T[] {
+  if (
+    fromIndex < 0
+    || fromIndex >= steps.length
+    || toIndex < 0
+    || toIndex >= steps.length
+    || fromIndex === toIndex
+  ) {
+    return [...steps];
+  }
+  const next = [...steps];
+  const [moved] = next.splice(fromIndex, 1);
+  next.splice(toIndex, 0, moved);
+  return next;
+}
+
+export function computeReorderedIndex(
+  fromIndex: number,
+  targetIndex: number,
+  position: "before" | "after",
+): number {
+  const rawInsert = position === "before" ? targetIndex : targetIndex + 1;
+  return fromIndex < rawInsert ? rawInsert - 1 : rawInsert;
+}
+
 function formatOffsetSuffix(locator: LoginLocator): string {
   const ox = clampOffsetValue(locator.offset_x) ?? 0;
   const oy = clampOffsetValue(locator.offset_y) ?? 0;
@@ -681,7 +942,7 @@ export function summarizeStepLocator(
 }
 
 export function findAssetReferences(
-  template: Pick<LoginTemplate, "steps" | "manual_guards" | "relogin_detection"> | null | undefined,
+  template: Pick<LoginTemplate, "steps" | "manual_guards" | "relogin_detection" | "remote_challenges"> | null | undefined,
   assetId: string,
 ): string[] {
   if (!template || !assetId) return [];
@@ -694,6 +955,18 @@ export function findAssetReferences(
   template.manual_guards.forEach((guard, idx) => {
     if (guard.locator?.type === "image" && guard.locator.asset_id === assetId) {
       refs.push(`守卫 #${idx + 1}「${guard.name || guard.id}」`);
+    }
+  });
+  (template.remote_challenges ?? []).forEach((rule, idx) => {
+    const label = `远程验证码 #${idx + 1}「${rule.name || rule.id}」`;
+    if (rule.locator?.type === "image" && rule.locator.asset_id === assetId) {
+      refs.push(`${label}（触发图）`);
+    }
+    if (rule.input_locator?.type === "image" && rule.input_locator.asset_id === assetId) {
+      refs.push(`${label}（输入框）`);
+    }
+    if (rule.submit_locator?.type === "image" && rule.submit_locator.asset_id === assetId) {
+      refs.push(`${label}（提交按钮）`);
     }
   });
   const detection = normalizeReloginDetection(template.relogin_detection);
@@ -875,6 +1148,8 @@ export function createNewRecorderDraft(count: number): LoginTemplate {
       enabled: false,
       detect_timeout_seconds: 30,
       poll_interval_seconds: 1.5,
+      pre_tap_cooldown_seconds: 2.5,
+      pre_tap_max_triggers: 6,
       on_detect_timeout: "fallback_start",
       logged_in_locators: [],
       logged_out_locators: [],

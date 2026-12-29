@@ -27,14 +27,8 @@ BOUNDS_RE = re.compile(r"^\[(\d+),(\d+)\]\[(\d+),(\d+)\]$")
 CURRENT_FOCUS_RE = re.compile(r"mCurrentFocus=Window\{[^\r\n]*?\s+([A-Za-z0-9_.]+/[A-Za-z0-9_.$]+)\}")
 FOCUSED_APP_RE = re.compile(r"mFocusedApp=[^\r\n]*?\s+([A-Za-z0-9_.]+/[A-Za-z0-9_.$]+)\b")
 CLEAR_TEXT_DEL_COUNT = 32
-UI_POLL_INTERVAL_SECONDS = 0.8
+UI_POLL_INTERVAL_SECONDS = 1.0
 MAX_UI_NODES_RETURNED = 300
-PRE_DETECT_TAP_COOLDOWN_SECONDS = 2.5
-PRE_DETECT_COORDS_COOLDOWN_SECONDS = 3.0
-PRE_DETECT_TAP_MAX_TRIGGERS = 3
-PRE_DETECT_COORDS_MAX_TRIGGERS = 8
-
-
 class LoginAutomationError(RuntimeError):
     def __init__(self, code: str, message: str):
         super().__init__(message)
@@ -392,6 +386,8 @@ class LoginAutomationRunner:
         cancelled: Callable[[], bool] = lambda: False,
         on_progress: Callable[[str, dict[str, Any]], None] | None = None,
         on_waiting_manual: Callable[[dict[str, Any]], Awaitable[str]] | None = None,
+        allow_remote_challenge: bool = False,
+        on_remote_challenge: Callable[[dict[str, Any]], Awaitable[str]] | None = None,
     ) -> None:
         self.adb_path = adb_path
         self.node_id = node_id
@@ -408,6 +404,9 @@ class LoginAutomationRunner:
         self.cancelled = cancelled
         self.on_progress = on_progress
         self.on_waiting_manual = on_waiting_manual
+        self.allow_remote_challenge = allow_remote_challenge
+        self.on_remote_challenge = on_remote_challenge
+        self._remote_challenge_attempts: dict[str, int] = {}
 
         self.base_width = int(template.get("base_width") or 1280)
         self.base_height = int(template.get("base_height") or 720)
@@ -622,12 +621,18 @@ class LoginAutomationRunner:
         self,
         relogin_detection: dict[str, Any],
         *,
-        pre_tap_cooldown: float = PRE_DETECT_TAP_COOLDOWN_SECONDS,
-        pre_coords_cooldown: float = PRE_DETECT_COORDS_COOLDOWN_SECONDS,
-        pre_tap_max_triggers: int = PRE_DETECT_TAP_MAX_TRIGGERS,
-        pre_coords_max_triggers: int = PRE_DETECT_COORDS_MAX_TRIGGERS,
+        pre_tap_cooldown: float | None = None,
+        pre_coords_cooldown: float | None = None,
+        pre_tap_max_triggers: int | None = None,
+        pre_coords_max_triggers: int | None = None,
     ) -> dict[str, Any]:
         pre_taps = list(relogin_detection.get("pre_detect_taps") or ())
+        configured_cooldown = float(relogin_detection.get("pre_tap_cooldown_seconds") or 2.5)
+        configured_max_triggers = int(relogin_detection.get("pre_tap_max_triggers") or 6)
+        pre_tap_cooldown = configured_cooldown if pre_tap_cooldown is None else pre_tap_cooldown
+        pre_coords_cooldown = configured_cooldown if pre_coords_cooldown is None else pre_coords_cooldown
+        pre_tap_max_triggers = configured_max_triggers if pre_tap_max_triggers is None else pre_tap_max_triggers
+        pre_coords_max_triggers = configured_max_triggers if pre_coords_max_triggers is None else pre_coords_max_triggers
         tap_counts = [0] * len(pre_taps)
         last_tap_at: list[float | None] = [None] * len(pre_taps)
         try:
@@ -719,6 +724,7 @@ class LoginAutomationRunner:
         Returns (match_result, control_signal) where control_signal is None | 'mark_succeeded' | 'cancelled'.
         """
         deadline = monotonic() + timeout
+        challenge_attempts = self._remote_challenge_attempts
         while True:
             if self.cancelled():
                 return None, "cancelled"
@@ -742,6 +748,59 @@ class LoginAutomationRunner:
                 deadline = monotonic() + timeout
                 await asyncio.sleep(0.5)
                 continue
+            if self.allow_remote_challenge:
+                for rule in self.template.get("remote_challenges", ()):
+                    if not rule.get("enabled", True):
+                        continue
+                    challenge_hit = await self._evaluate_locator(rule["locator"], cache=cache)
+                    if challenge_hit is None:
+                        continue
+                    used = challenge_attempts.get(rule["id"], 0)
+                    if used >= rule["max_attempts"]:
+                        return None, "challenge_max_attempts"
+                    if self.on_remote_challenge is None:
+                        return None, "challenge_timeout"
+                    try:
+                        code = await self.on_remote_challenge({
+                            "rule_id": rule["id"], "rule_name": rule["name"], "challenge_type": rule["challenge_type"],
+                            "prompt": rule["prompt"], "max_length": rule["max_length"],
+                            "digits_only": rule["digits_only"], "timeout_seconds": rule["timeout_seconds"],
+                            "attempts_used": used, "max_attempts": rule["max_attempts"],
+                        })
+                    except LoginAutomationError as error:
+                        return None, error.code
+                    if self.cancelled():
+                        return None, "cancelled"
+                    challenge_attempts[rule["id"]] = used + 1
+                    input_hit = await self._evaluate_locator(rule["input_locator"], cache={})
+                    if input_hit is None:
+                        deadline = monotonic() + timeout
+                        continue
+                    if point := input_hit.get("point"):
+                        await self.guest.shell("input", "tap", str(point[0]), str(point[1]), timeout=8)
+                    if rule["clear_first"]:
+                        clear_keys = " ".join(["123", *("67" for _ in range(CLEAR_TEXT_DEL_COUNT))])
+                        await self.guest.shell("input", "keyevent", *clear_keys.split(), timeout=10)
+                    try:
+                        await self._run_secret_shell(_encode_android_input_text(code), timeout=15)
+                    finally:
+                        code = ""
+                    if rule.get("submit_locator"):
+                        submit_hit = await self._evaluate_locator(rule["submit_locator"], cache={})
+                        if submit_hit and (point := submit_hit.get("point")):
+                            await self.guest.shell("input", "tap", str(point[0]), str(point[1]), timeout=8)
+                    await self._delay(float(rule["after_delay_seconds"]))
+                    deadline = monotonic() + timeout
+                    break
+                else:
+                    hit = await self._evaluate_locator(locator, cache=cache)
+                    if hit is not None:
+                        return hit, None
+                    if monotonic() >= deadline:
+                        return None, None
+                    await asyncio.sleep(min(UI_POLL_INTERVAL_SECONDS, max(0.05, deadline - monotonic())))
+                    continue
+                continue
             hit = await self._evaluate_locator(locator, cache=cache)
             if hit is not None:
                 return hit, None
@@ -749,7 +808,13 @@ class LoginAutomationRunner:
                 return None, None
             await asyncio.sleep(min(UI_POLL_INTERVAL_SECONDS, max(0.05, deadline - monotonic())))
 
-    async def run_flow(self, *, skip_launch_game: bool = False, unattended: bool = False) -> dict[str, Any]:
+    async def run_flow(
+        self, *, skip_launch_game: bool = False, unattended: bool = False,
+        allow_remote_challenge: bool | None = None,
+    ) -> dict[str, Any]:
+        if allow_remote_challenge is not None:
+            self.allow_remote_challenge = allow_remote_challenge
+        self._remote_challenge_attempts.clear()
         try:
             validate_template_executable(self.template)
         except LoginTemplateError as error:
@@ -762,9 +827,19 @@ class LoginAutomationRunner:
         marked_manual_success = False
         password_entered = success_verified = False
 
-        def aborted(outcome: str, code: str, *, guard: dict[str, Any] | None = None) -> dict[str, Any]:
-            return {"ok": False, "outcome": outcome, "matched_guard": guard["name"] if guard else None,
-                    "guard_id": guard["id"] if guard else None, "error_code": code, "completed_steps": completed_steps}
+        def aborted(
+            outcome: str,
+            code: str,
+            *,
+            guard: dict[str, Any] | None = None,
+            error: str | None = None,
+        ) -> dict[str, Any]:
+            result = {"ok": False, "outcome": outcome, "matched_guard": guard["name"] if guard else None,
+                      "guard_id": guard["id"] if guard else None, "error_code": code,
+                      "completed_steps": completed_steps}
+            if error is not None:
+                result["error"] = error
+            return result
 
         if unattended and not self.credentials["password"].isascii():
             return aborted("manual_required", "non_ascii_input_unsupported")
@@ -774,6 +849,81 @@ class LoginAutomationRunner:
             launched_package = await self._launch_target_game()
 
         idx = 0
+        relogin_detection = self.template.get("relogin_detection") or {}
+        if (
+            not skip_launch_game
+            and relogin_detection.get("enabled")
+            and relogin_detection.get("logged_out_locators")
+        ):
+            timeout_seconds = relogin_detection.get("detect_timeout_seconds") or 30
+            timeout_label = f"{timeout_seconds:g}"
+            while True:
+                if self.cancelled():
+                    return {
+                        "ok": False,
+                        "cancelled": True,
+                        "template_id": self.template["id"],
+                        "game_package": launched_package,
+                        "completed_steps": completed_steps,
+                        "manual_interventions": manual_interventions,
+                    }
+                self._emit("detecting_login_state", {
+                    "template_id": self.template["id"], "step_name": "检测登录界面",
+                })
+                detect = await self.detect_login_state(relogin_detection)
+                if self.cancelled():
+                    return {
+                        "ok": False,
+                        "cancelled": True,
+                        "template_id": self.template["id"],
+                        "game_package": launched_package,
+                        "completed_steps": completed_steps,
+                        "manual_interventions": manual_interventions,
+                    }
+                detect_state = detect.get("state")
+                if detect_state == "logged_out":
+                    break
+                if detect_state == "logged_in":
+                    return aborted(
+                        "failed",
+                        "already_logged_in",
+                        error="节点当前已有已登录的账号，请先退出旧账号后再执行登号",
+                    )
+
+                if detect_state == "timeout":
+                    error_code = "login_state_detect_timeout"
+                    prompt = f"在 {timeout_label} 秒内未检测到登录界面特征，请打开直播窗检查登录状态后选择继续"
+                else:
+                    error_code = "login_state_ambiguous"
+                    prompt = "同时匹配到已登录和掉登录特征，无法判定登录界面，请打开直播窗检查后选择继续"
+                if unattended:
+                    error = (
+                        f"在 {timeout_label} 秒内未检测到登录界面特征"
+                        if detect_state == "timeout"
+                        else "同时匹配到已登录和掉登录特征，无法判定登录界面"
+                    )
+                    return aborted("manual_required", error_code, error=error)
+                manual_interventions += 1
+                decision = await self._request_manual(
+                    step_index=-1,
+                    step_name="检测登录界面",
+                    prompt=prompt,
+                    reason=f"detect_{detect_state}",
+                )
+                if decision == "cancel":
+                    return {
+                        "ok": False,
+                        "cancelled": True,
+                        "template_id": self.template["id"],
+                        "game_package": launched_package,
+                        "completed_steps": completed_steps,
+                        "manual_interventions": manual_interventions,
+                    }
+                if decision == "mark_succeeded":
+                    marked_manual_success = True
+                    idx = len(steps)
+                    break
+
         while idx < len(steps):
             if self.cancelled():
                 return {
@@ -856,6 +1006,10 @@ class LoginAutomationRunner:
             )
             if signal == "guard_triggered":
                 return aborted("guard_triggered", "login_guard_triggered", guard=hit)
+            if signal == "cancelled":
+                return {"ok": False, "cancelled": True, "template_id": self.template["id"], "completed_steps": completed_steps}
+            if signal in {"challenge_timeout", "challenge_max_attempts"}:
+                return aborted(signal, signal)
             if signal == "cancelled":
                 return {"ok": False, "cancelled": True, "template_id": self.template["id"], "completed_steps": completed_steps}
             if signal == "mark_succeeded":
@@ -982,6 +1136,7 @@ class LoginAutomationRunner:
             "completed_steps": completed_steps,
             "manual_interventions": manual_interventions,
             "marked_manual_success": marked_manual_success,
+            "success_verified": success_verified,
         }
 
     async def _delay(self, seconds: float) -> None:

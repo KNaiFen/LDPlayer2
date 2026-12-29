@@ -1,4 +1,6 @@
-import type { DiskCompactScheduleConfig } from "../../types";
+import type { CrashSummary, DiskCompactScheduleConfig, LaunchMode } from "../../types";
+
+export type { CrashSummary } from "../../types";
 
 export type SubsystemState = "healthy" | "degraded" | "restarting" | "failed" | "stopped";
 
@@ -367,6 +369,96 @@ export type OpsAdblockConflictItem = {
   present?: boolean;
   current_json?: string | null;
   applied_json?: string | null;
+};
+
+/* -------------------------------------------------------------------------- */
+/* Headless Shared Readonly system.vmdk (Scheme A) Audit Types                */
+/* -------------------------------------------------------------------------- */
+
+export type SharedSystemVmdkStatus =
+  | "offline"
+  | "unsupported"
+  | "not_configured"
+  | "disabled"
+  | "not_headless"
+  | "not_prepared"
+  | "ready"
+  | "preparation_failed";
+
+export type SharedSystemVmdkReason =
+  | "source_missing"
+  | "invalid_vmdk"
+  | "unsupported_vmdk_layout"
+  | "unclean_shutdown"
+  | "compressed_vmdk"
+  | "source_uuid_unreadable"
+  | "copy_failed"
+  | "uuid_assignment_failed"
+  | "shared_uuid_invalid"
+  | "shared_copy_invalid"
+  | "node_disk_missing"
+  | "node_disk_source_alias"
+  | "capacity_mismatch"
+  | "logical_content_mismatch"
+  | "node_disk_changed_during_audit";
+
+export type SharedSystemVmdkInfo = {
+  version_id: string;
+  source_path: string;
+  source_uuid: string;
+  source_size_bytes: number;
+  source_mtime_ns: number;
+  path: string;
+  uuid: string;
+  capacity_bytes: number;
+  logical_sha256: string;
+  prepared_at: string;
+};
+
+export type SharedSystemVmdkRuntimeInstance = {
+  node_id: number;
+  mode: "shared_readonly" | "own_normal" | "unknown";
+  path: string | null;
+  uuid: string | null;
+  fallback_reason: SharedSystemVmdkReason | string | null;
+};
+
+export type SharedSystemVmdkCacheEntry = {
+  node_id: number;
+  disk_path: string;
+  disk_size_bytes: number;
+  disk_mtime_ns: number;
+  shared_logical_sha256: string;
+  compatible: boolean;
+  reason: SharedSystemVmdkReason | string | null;
+  node_logical_sha256: string | null;
+  checked_at: string;
+};
+
+export type SharedSystemVmdkAuditResponse = {
+  schema_version: 1;
+  core_id: string;
+  online: boolean;
+  supported: boolean;
+  enabled: boolean;
+  launch_mode: LaunchMode;
+  applied_enabled: boolean | null;
+  effective: boolean;
+  status: SharedSystemVmdkStatus;
+  reason: SharedSystemVmdkReason | string | null;
+  shared: SharedSystemVmdkInfo | null;
+  runtime: {
+    shared_readonly: number;
+    own_normal: number;
+    unknown: number;
+    instances: SharedSystemVmdkRuntimeInstance[];
+  };
+  cache: {
+    cached: number;
+    compatible: number;
+    incompatible: number;
+    entries: SharedSystemVmdkCacheEntry[];
+  };
 };
 
 export type GuestTrimAction = "audit" | "apply" | "restore" | "reenforce";
@@ -947,6 +1039,27 @@ export interface CoreMemoryProbeResponse {
 
 export type HostResourcePreset = "1h" | "6h" | "12h" | "today" | "yesterday" | "3d" | "7d";
 
+export type HostResourceRangeHint = {
+  kind: "last24h";
+  anchorUtc?: string;
+};
+
+export type RequestedHostResourceCore = {
+  coreId: string;
+  nonce: number;
+  rangeHint?: HostResourceRangeHint;
+};
+
+export type MassDropEvent = {
+  event_id: number;
+  ts: number; // UTC Unix 秒
+  created_at: string; // 本地 naive 字符串
+  occurred_at_utc: string; // UTC ISO 8601 (Z 后缀)
+  suddenly_missing: number;
+  logical_running: number;
+  crash_summary: CrashSummary | null;
+};
+
 export interface HostResourcePoint {
   ts: number;
   recorded_at: string;
@@ -954,11 +1067,14 @@ export interface HostResourcePoint {
   cpu_max_percent: number | null;
   mem_percent: number;
   mem_max_percent: number;
+  mem_min_percent?: number | null;
   phys_used_mib: number;
   phys_total_mib: number;
   commit_total_mib: number | null;
   commit_limit_mib: number | null;
   core_running_vms: number | null;
+  core_running_vms_min?: number | null;
+  core_running_vms_avg?: number | null;
   sample_count: number;
 }
 
@@ -970,6 +1086,8 @@ export interface HostResourceSummary {
   mem_max_percent: number | null;
   phys_total_mib: number | null;
   peak_running_vms: number | null;
+  min_running_vms?: number | null;
+  mass_drop_count?: number;
 }
 
 export interface HostResourceHistoryResponse {
@@ -981,6 +1099,7 @@ export interface HostResourceHistoryResponse {
   raw_count: number;
   summary: HostResourceSummary;
   points: HostResourcePoint[];
+  mass_drop_events?: MassDropEvent[];
 }
 
 export interface HostResourceHistoryQuery {
@@ -1060,7 +1179,25 @@ export interface LoginTemplateAsset {
   height?: number | null;
   size_bytes: number;
   sha256?: string | null;
+  default_region?: [number, number, number, number] | null;
   created_at?: string | null;
+}
+
+export interface LoginRemoteChallengeRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  challenge_type: string;
+  prompt: string;
+  locator: LoginLocator;
+  input_locator: LoginLocator;
+  submit_locator?: LoginLocator | null;
+  clear_first?: boolean;
+  max_length?: number;
+  digits_only?: boolean;
+  timeout_seconds?: number;
+  max_attempts?: number;
+  after_delay_seconds?: number;
 }
 
 export interface LoginTemplate {
@@ -1078,6 +1215,7 @@ export interface LoginTemplate {
   settle_seconds: number;
   steps: LoginStep[];
   manual_guards: LoginManualGuard[];
+  remote_challenges?: LoginRemoteChallengeRule[];
   relogin_detection?: LoginReloginDetection;
   created_at?: string;
   updated_at?: string;
@@ -1167,8 +1305,10 @@ export type LoginReloginTimeoutPolicy = "fallback_start" | "reboot";
 
 export interface LoginReloginDetection {
   enabled: boolean;
-  detect_timeout_seconds: number; // 5..120, default 30
+  detect_timeout_seconds: number; // 5..300, default 30
   poll_interval_seconds: number;  // 0.5..5, default 1.5
+  pre_tap_cooldown_seconds?: number; // 0.5..30, default 2.5
+  pre_tap_max_triggers?: number;     // 1..30, default 6
   on_detect_timeout: LoginReloginTimeoutPolicy;
   pre_detect_taps?: LoginLocator[];    // max 6, coords/ui/image (no activity/none)
   logged_in_locators: LoginLocator[];  // max 8, no coords/none

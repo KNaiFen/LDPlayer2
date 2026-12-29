@@ -19,6 +19,7 @@ import {
   fetchOpsCoreAdblock,
   fetchOpsJobDetail,
   fetchOpsJobs,
+  fetchSharedSystemVmdkAudit,
   previewOpsJobs,
 } from "./api";
 import {
@@ -26,18 +27,26 @@ import {
   buildHostAdblockPayload,
   extractAdblockConflicts,
   formatAdblockJsonValue,
+  formatDiskBytes,
   formatOpsCompactTimestamp,
   formatOpsInspectError,
   formatOpsQueueError,
+  formatOpsTimestamp,
+  formatSharedSystemVmdkHash,
   formatShortJobId,
   isLatestRequest,
   normalizeAdblockKey,
   normalizeFirewallRule,
   resolveGuestTrimActionLabel,
   resolveOpsStateMeta,
+  resolveSharedSystemVmdkInstanceModeMeta,
+  resolveSharedSystemVmdkIntentMeta,
+  resolveSharedSystemVmdkReasonLabel,
+  resolveSharedSystemVmdkStatusMeta,
   resolveVerifiedRuntimeModeMeta,
   summarizeAdblockDetail,
   summarizeLatestGuestTrimByNode,
+  summarizeSharedSystemVmdkAudit,
 } from "./logic";
 import type {
   GuestTrimAction,
@@ -48,6 +57,7 @@ import type {
   OpsHealthResponse,
   OpsPreviewResponse,
   OpsRequest,
+  SharedSystemVmdkAuditResponse,
 } from "./types";
 
 type PendingAction = {
@@ -87,6 +97,398 @@ async function copyTextSafe(text: string): Promise<boolean> {
   }
 }
 
+export function SharedSystemVmdkSection({
+  audit,
+  loading,
+  error,
+  expanded,
+  onToggleExpanded,
+  onRetry,
+}: {
+  audit: SharedSystemVmdkAuditResponse | null;
+  loading: boolean;
+  error: string;
+  expanded: boolean;
+  onToggleExpanded: () => void;
+  onRetry: () => void;
+}) {
+  const detailsId = "ops-shared-vmdk-details";
+  const summary = useMemo(() => summarizeSharedSystemVmdkAudit(audit), [audit]);
+  const statusMeta = audit ? resolveSharedSystemVmdkStatusMeta(audit.status) : null;
+  const intentMeta = audit ? resolveSharedSystemVmdkIntentMeta(audit) : null;
+  const reasonLabel = audit ? resolveSharedSystemVmdkReasonLabel(audit.reason) : "";
+  const runtimeInstances = audit?.runtime?.instances ?? [];
+  const cacheEntries = audit?.cache?.entries ?? [];
+
+  function renderStatusBanner() {
+    if (!audit || !statusMeta) return null;
+    if (audit.status === "preparation_failed") {
+      return (
+        <div className="ops-shared-vmdk-banner is-error" role="alert">
+          <AlertTriangle size={14} aria-hidden="true" />
+          <span title={audit.reason || undefined}>
+            准备失败：{reasonLabel || "受管共享副本准备异常"}（新无头实例已安全回退独立盘）
+          </span>
+        </div>
+      );
+    }
+    if (audit.status === "offline") {
+      return (
+        <div className="ops-shared-vmdk-banner is-muted" role="status">
+          <span>Core 离线，无法查询共享系统盘状态（运行态与缓存为空）。</span>
+        </div>
+      );
+    }
+    if (audit.status === "unsupported") {
+      return (
+        <div className="ops-shared-vmdk-banner is-warn" role="status">
+          <span>当前 Core 版本不支持共享只读系统盘查询，或当前为测试 Core。</span>
+        </div>
+      );
+    }
+    if (audit.status === "not_configured") {
+      return (
+        <div className="ops-shared-vmdk-banner is-muted" role="status">
+          <span>未配置独立工具包目录，请在设置中配置工具包目录并校验可用性。</span>
+        </div>
+      );
+    }
+    if (audit.status === "disabled") {
+      return (
+        <div className="ops-shared-vmdk-banner is-muted" role="status">
+          <span>
+            共享只读系统盘开关未启用。
+            {summary.runtimeShared > 0
+              ? `当前仍有 ${summary.runtimeShared} 台运行中实例挂载共享盘，重启后将切回独立盘。`
+              : ""}
+          </span>
+        </div>
+      );
+    }
+    if (audit.status === "not_headless") {
+      return (
+        <div className="ops-shared-vmdk-banner is-warn" role="status">
+          <span>开关已启用，但当前启动形态非纯无头，新启动不生效。</span>
+        </div>
+      );
+    }
+    if (audit.status === "not_prepared") {
+      return (
+        <div className="ops-shared-vmdk-banner is-warn" role="status">
+          <span>已开启，将在下次合格无头实例启动时自动准备受管只读副本。</span>
+        </div>
+      );
+    }
+    if (reasonLabel) {
+      return (
+        <div className="ops-shared-vmdk-banner is-warn" role="status">
+          <span title={audit.reason || undefined}>说明：{reasonLabel}</span>
+        </div>
+      );
+    }
+    return null;
+  }
+
+  return (
+    <section
+      className="ops-section ops-opt-section ops-shared-vmdk-section"
+      aria-labelledby="ops-shared-vmdk-heading"
+    >
+      <div className="ops-section-header">
+        <div className="ops-logs-title-group">
+          <h3 id="ops-shared-vmdk-heading" className="ops-opt-heading">
+            共享只读系统盘（<code className="mono">system.vmdk</code>）
+          </h3>
+          {audit && statusMeta && intentMeta && (
+            <div className="ops-opt-status-tags">
+              <span className={`ops-state-chip ${statusMeta.className}`}>
+                <span className={`sq ${statusMeta.squareTone}`} aria-hidden="true" />
+                <span>{statusMeta.label}</span>
+              </span>
+              <span className="ops-cursor-hint">{intentMeta.intentLabel}</span>
+              {intentMeta.appliedLabel && (
+                <span className={`ops-shared-vmdk-applied ${intentMeta.pendingSync ? "is-pending" : ""}`.trim()}>
+                  {intentMeta.appliedLabel}
+                </span>
+              )}
+              {audit.online && audit.supported && (
+                <span className="ops-cursor-hint">形态：{intentMeta.launchModeLabel}</span>
+              )}
+            </div>
+          )}
+        </div>
+        <span className="ops-readonly-mark">只读审计</span>
+      </div>
+
+      {error && (
+        <div className="ops-inline-error" role="alert">
+          <AlertTriangle size={15} aria-hidden="true" />
+          <span>{error}</span>
+          <button
+            className="secondary-button ops-inline-retry"
+            type="button"
+            onClick={onRetry}
+          >
+            重试
+          </button>
+        </div>
+      )}
+
+      {loading && !audit ? (
+        <div className="ops-skeleton-rows" aria-label="正在读取共享只读系统盘审计">
+          <div className="ops-skeleton-line" />
+          <div className="ops-skeleton-line" />
+        </div>
+      ) : audit ? (
+        <>
+          {renderStatusBanner()}
+
+          <div
+            className="ops-collapse-summary-bar tabular-nums"
+            role="region"
+            aria-label="共享只读系统盘汇总"
+          >
+            <div className="ops-collapse-meta">
+              <span
+                className={`ops-collapse-stat ${
+                  summary.runtimeFallbackCount > 0
+                    ? "is-warn"
+                    : summary.runtimeShared > 0
+                      ? "is-ok"
+                      : ""
+                }`.trim()}
+              >
+                运行中 共享 <strong>{summary.runtimeShared}</strong> · 独立 <strong>{summary.runtimeOwn}</strong>
+                {summary.runtimeUnknown > 0 && (
+                  <> · 未知 <strong>{summary.runtimeUnknown}</strong></>
+                )}
+              </span>
+              <span className="ops-collapse-sep" aria-hidden="true">·</span>
+              <span
+                className={`ops-collapse-stat ${
+                  summary.cacheIncompatible > 0
+                    ? "is-warn"
+                    : summary.cacheCompatible > 0
+                      ? "is-ok"
+                      : ""
+                }`.trim()}
+              >
+                缓存 兼容 <strong>{summary.cacheCompatible}</strong> · 回退 <strong>{summary.cacheIncompatible}</strong>
+                {summary.cacheTotal > 0 ? `（共 ${summary.cacheTotal}）` : ""}
+              </span>
+              {audit.shared && (
+                <>
+                  <span className="ops-collapse-sep" aria-hidden="true">·</span>
+                  <span
+                    className="ops-collapse-stat mono"
+                    title={audit.shared.logical_sha256}
+                  >
+                    SHA-256 <strong>{formatSharedSystemVmdkHash(audit.shared.logical_sha256, 12)}</strong>
+                  </span>
+                </>
+              )}
+            </div>
+            <button
+              className="ops-collapse-toggle-btn"
+              type="button"
+              aria-expanded={expanded}
+              aria-controls={detailsId}
+              onClick={onToggleExpanded}
+            >
+              {expanded ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+              <span>{expanded ? "收起明细" : "展开明细"}</span>
+            </button>
+          </div>
+
+          {expanded && (
+            <div id={detailsId} className="ops-shared-vmdk-details">
+              {audit.shared && (
+                <div className="ops-opt-subblock ops-shared-vmdk-base-block">
+                  <div className="ops-opt-subhead">
+                    <h4>受管只读共享盘基盘</h4>
+                    {audit.shared.version_id && (
+                      <span className="ops-opt-boundary mono">版本 {audit.shared.version_id}</span>
+                    )}
+                  </div>
+                  <dl className="ops-shared-vmdk-meta-grid">
+                    <div className="ops-shared-vmdk-meta-item is-wide">
+                      <dt>共享盘路径</dt>
+                      <dd className="mono ops-shared-vmdk-break" title={audit.shared.path}>
+                        {audit.shared.path}
+                      </dd>
+                    </div>
+                    <div className="ops-shared-vmdk-meta-item">
+                      <dt>共享盘 UUID</dt>
+                      <dd className="mono ops-shared-vmdk-break" title={audit.shared.uuid}>
+                        {audit.shared.uuid}
+                      </dd>
+                    </div>
+                    <div className="ops-shared-vmdk-meta-item">
+                      <dt>逻辑 SHA-256</dt>
+                      <dd className="mono ops-shared-vmdk-break" title={audit.shared.logical_sha256}>
+                        {formatSharedSystemVmdkHash(audit.shared.logical_sha256, 16)}
+                      </dd>
+                    </div>
+                    <div className="ops-shared-vmdk-meta-item">
+                      <dt>虚拟容量</dt>
+                      <dd className="mono tabular-nums">{formatDiskBytes(audit.shared.capacity_bytes)}</dd>
+                    </div>
+                    <div className="ops-shared-vmdk-meta-item">
+                      <dt>准备时间</dt>
+                      <dd className="mono tabular-nums">{formatOpsTimestamp(audit.shared.prepared_at)}</dd>
+                    </div>
+                    <div className="ops-shared-vmdk-meta-item is-wide">
+                      <dt>源系统盘路径</dt>
+                      <dd className="mono ops-shared-vmdk-break" title={audit.shared.source_path}>
+                        {audit.shared.source_path}
+                      </dd>
+                    </div>
+                    <div className="ops-shared-vmdk-meta-item">
+                      <dt>源盘大小</dt>
+                      <dd className="mono tabular-nums">{formatDiskBytes(audit.shared.source_size_bytes)}</dd>
+                    </div>
+                    <div className="ops-shared-vmdk-meta-item">
+                      <dt>源盘 UUID</dt>
+                      <dd className="mono ops-shared-vmdk-break" title={audit.shared.source_uuid || undefined}>
+                        {audit.shared.source_uuid || "—"}
+                      </dd>
+                    </div>
+                  </dl>
+                </div>
+              )}
+
+              <div className="ops-opt-subblock">
+                <div className="ops-opt-subhead">
+                  <h4 className="tabular-nums">运行中无头实例（{runtimeInstances.length}）</h4>
+                </div>
+                {runtimeInstances.length === 0 ? (
+                  <div className="ops-group-empty">
+                    {audit.status === "offline"
+                      ? "Core 离线，暂无运行中实例数据。"
+                      : "当前无运行中无头实例。"}
+                  </div>
+                ) : (
+                  <div className="ops-opt-table" role="table" aria-label="共享系统盘运行中无头实例">
+                    <div className="ops-opt-head is-shared-runtime" role="row">
+                      <span role="columnheader">节点</span>
+                      <span role="columnheader">挂载模式</span>
+                      <span role="columnheader">挂载路径 / UUID</span>
+                      <span role="columnheader">回退原因</span>
+                    </div>
+                    {runtimeInstances.map((inst) => {
+                      const modeMeta = resolveSharedSystemVmdkInstanceModeMeta(inst.mode);
+                      const fallbackLabel = resolveSharedSystemVmdkReasonLabel(inst.fallback_reason);
+                      return (
+                        <div className="ops-opt-row is-shared-runtime" key={`rt-${inst.node_id}`} role="row">
+                          <span className="ops-opt-cell mono ops-opt-key tabular-nums" role="cell" data-label="节点">
+                            #{inst.node_id}
+                          </span>
+                          <span className="ops-opt-cell" role="cell" data-label="挂载模式">
+                            <span className={`ops-state-chip ${modeMeta.className}`}>
+                              <span className={`sq ${modeMeta.squareTone}`} aria-hidden="true" />
+                              <span>{modeMeta.label}</span>
+                            </span>
+                          </span>
+                          <span className="ops-opt-cell ops-shared-vmdk-path-cell" role="cell" data-label="路径 / UUID">
+                            <span className="mono ops-shared-vmdk-break" title={inst.path ?? undefined}>
+                              {inst.path ?? "—"}
+                            </span>
+                            {inst.uuid && (
+                              <span className="mono ops-shared-vmdk-submono ops-shared-vmdk-break" title={inst.uuid}>
+                                UUID: {inst.uuid}
+                              </span>
+                            )}
+                          </span>
+                          <span
+                            className={`ops-opt-cell ${fallbackLabel ? "ops-shared-vmdk-reason-text" : "ops-readonly-mark"}`.trim()}
+                            role="cell"
+                            data-label="回退原因"
+                            title={inst.fallback_reason || undefined}
+                          >
+                            {fallbackLabel || "—"}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="ops-opt-subblock">
+                <div className="ops-opt-subhead">
+                  <h4 className="tabular-nums">节点一致性审计缓存（{cacheEntries.length}）</h4>
+                  <span className="ops-opt-boundary">
+                    仅展示已缓存记录，未审计节点将在首次无头启动时自动校验
+                  </span>
+                </div>
+                {cacheEntries.length === 0 ? (
+                  <div className="ops-group-empty">
+                    {audit.status === "offline"
+                      ? "Core 离线，暂无节点审计缓存记录。"
+                      : "暂无已缓存的节点一致性审计记录。"}
+                  </div>
+                ) : (
+                  <div className="ops-opt-table" role="table" aria-label="共享系统盘节点一致性审计缓存">
+                    <div className="ops-opt-head is-shared-cache" role="row">
+                      <span role="columnheader">节点</span>
+                      <span role="columnheader">一致性</span>
+                      <span role="columnheader">原因</span>
+                      <span role="columnheader">节点逻辑 SHA-256</span>
+                      <span role="columnheader">校验时间</span>
+                    </div>
+                    {cacheEntries.map((entry) => {
+                      const entryReasonLabel = resolveSharedSystemVmdkReasonLabel(entry.reason);
+                      return (
+                        <div className="ops-opt-row is-shared-cache" key={`cache-${entry.node_id}`} role="row">
+                          <span className="ops-opt-cell mono ops-opt-key tabular-nums" role="cell" data-label="节点">
+                            #{entry.node_id}
+                          </span>
+                          <span className="ops-opt-cell" role="cell" data-label="一致性">
+                            <span className={`ops-state-chip ${entry.compatible ? "is-succeeded" : "is-degraded"}`}>
+                              <span className={`sq ${entry.compatible ? "green" : "yellow"}`} aria-hidden="true" />
+                              <span>{entry.compatible ? "兼容" : "不兼容（回退）"}</span>
+                            </span>
+                          </span>
+                          <span
+                            className={`ops-opt-cell ${entryReasonLabel ? "ops-shared-vmdk-reason-text" : "ops-readonly-mark"}`.trim()}
+                            role="cell"
+                            data-label="原因"
+                            title={entry.reason || undefined}
+                          >
+                            {entryReasonLabel || "—"}
+                          </span>
+                          <span
+                            className="ops-opt-cell mono ops-opt-path"
+                            role="cell"
+                            data-label="节点 SHA-256"
+                            title={entry.node_logical_sha256 || undefined}
+                          >
+                            {formatSharedSystemVmdkHash(entry.node_logical_sha256, 12)}
+                          </span>
+                          <span
+                            className="ops-opt-cell mono ops-cursor-hint tabular-nums"
+                            role="cell"
+                            data-label="校验时间"
+                            title={entry.checked_at || undefined}
+                          >
+                            {formatOpsCompactTimestamp(entry.checked_at)}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </>
+      ) : !error ? (
+        <div className="ops-group-empty">点击「刷新审计」读取共享只读系统盘状态。</div>
+      ) : null}
+    </section>
+  );
+}
+
 export function OptimizerTab({
   health,
   onOpenQueue,
@@ -103,11 +505,20 @@ export function OptimizerTab({
   const [selectedCoreId, setSelectedCoreId] = useState<string>(() => coreIds[0] ?? "");
 
   useEffect(() => {
-    if (coreIds.length === 0) return;
+    if (coreIds.length === 0) {
+      if (selectedCoreId) setSelectedCoreId("");
+      return;
+    }
     if (!selectedCoreId || !coreIds.includes(selectedCoreId)) {
       setSelectedCoreId(coreIds[0]);
     }
   }, [coreIds, selectedCoreId]);
+
+  const [sharedVmdk, setSharedVmdk] = useState<SharedSystemVmdkAuditResponse | null>(null);
+  const [sharedVmdkLoading, setSharedVmdkLoading] = useState(false);
+  const [sharedVmdkError, setSharedVmdkError] = useState("");
+  const [sharedVmdkExpanded, setSharedVmdkExpanded] = useState(false);
+  const sharedVmdkUserToggledCoreRef = useRef<string>("");
 
   const [adblock, setAdblock] = useState<OpsAdblockAuditResponse | null>(null);
   const [adblockLoading, setAdblockLoading] = useState(false);
@@ -140,6 +551,8 @@ export function OptimizerTab({
   const [submitError, setSubmitError] = useState("");
 
   const mountedRef = useRef(true);
+  const sharedVmdkControllerRef = useRef<AbortController | null>(null);
+  const sharedVmdkReqIdRef = useRef(0);
   const adblockControllerRef = useRef<AbortController | null>(null);
   const adblockReqIdRef = useRef(0);
   const trimControllerRef = useRef<AbortController | null>(null);
@@ -151,6 +564,7 @@ export function OptimizerTab({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      sharedVmdkControllerRef.current?.abort();
       adblockControllerRef.current?.abort();
       trimControllerRef.current?.abort();
       previewControllerRef.current?.abort();
@@ -158,6 +572,39 @@ export function OptimizerTab({
         window.clearTimeout(copyTimerRef.current);
       }
     };
+  }, []);
+
+  const loadSharedVmdk = useCallback(async (coreId: string) => {
+    sharedVmdkControllerRef.current?.abort();
+    if (!coreId) {
+      setSharedVmdk(null);
+      setSharedVmdkError("");
+      return;
+    }
+    const controller = new AbortController();
+    sharedVmdkControllerRef.current = controller;
+    const reqId = ++sharedVmdkReqIdRef.current;
+    setSharedVmdkLoading(true);
+    setSharedVmdkError("");
+
+    try {
+      const result = await fetchSharedSystemVmdkAudit(coreId, controller.signal);
+      if (!mountedRef.current || !isLatestRequest(reqId, sharedVmdkReqIdRef.current, controller.signal.aborted)) {
+        return;
+      }
+      setSharedVmdk(result);
+      setSharedVmdkError("");
+    } catch (err) {
+      if (!mountedRef.current || !isLatestRequest(reqId, sharedVmdkReqIdRef.current, controller.signal.aborted)) {
+        return;
+      }
+      setSharedVmdk(null);
+      setSharedVmdkError(formatOpsInspectError(err, "shared_system_vmdk"));
+    } finally {
+      if (mountedRef.current && reqId === sharedVmdkReqIdRef.current) {
+        setSharedVmdkLoading(false);
+      }
+    }
   }, []);
 
   const loadAdblock = useCallback(async (coreId: string) => {
@@ -287,10 +734,28 @@ export function OptimizerTab({
     setSelectedNodeIds([]);
     setAdblockExpanded(false);
     adblockUserToggledCoreRef.current = "";
-    if (!selectedCoreId) return;
+    setSharedVmdkExpanded(false);
+    sharedVmdkUserToggledCoreRef.current = "";
+    if (!selectedCoreId) {
+      sharedVmdkControllerRef.current?.abort();
+      setSharedVmdk(null);
+      setSharedVmdkError("");
+      return;
+    }
+    void loadSharedVmdk(selectedCoreId);
     void loadAdblock(selectedCoreId);
     void loadTrimData(selectedCoreId);
-  }, [loadAdblock, loadTrimData, selectedCoreId]);
+  }, [loadAdblock, loadSharedVmdk, loadTrimData, selectedCoreId]);
+
+  const sharedVmdkSummary = useMemo(
+    () => summarizeSharedSystemVmdkAudit(sharedVmdk),
+    [sharedVmdk],
+  );
+
+  useEffect(() => {
+    if (!sharedVmdk || sharedVmdkUserToggledCoreRef.current === selectedCoreId) return;
+    setSharedVmdkExpanded(sharedVmdkSummary.shouldDefaultExpand);
+  }, [selectedCoreId, sharedVmdk, sharedVmdkSummary.shouldDefaultExpand]);
 
   const normalizedKeys = useMemo(
     () => (adblock?.keys ?? []).map((row) => normalizeAdblockKey(row)),
@@ -457,6 +922,7 @@ export function OptimizerTab({
 
   function refreshAll() {
     if (!selectedCoreId) return;
+    void loadSharedVmdk(selectedCoreId);
     void loadAdblock(selectedCoreId);
     void loadTrimData(selectedCoreId);
   }
@@ -529,9 +995,9 @@ export function OptimizerTab({
         </div>
         <div className="ops-summary-actions">
           <button
-            className={`secondary-button ops-compact-btn ${adblockLoading || nodesLoading ? "is-refreshing" : ""}`.trim()}
+            className={`secondary-button ops-compact-btn ${sharedVmdkLoading || adblockLoading || nodesLoading ? "is-refreshing" : ""}`.trim()}
             type="button"
-            disabled={adblockLoading || nodesLoading}
+            disabled={sharedVmdkLoading || adblockLoading || nodesLoading}
             onClick={refreshAll}
           >
             <RefreshCw size={14} aria-hidden="true" />
@@ -540,8 +1006,21 @@ export function OptimizerTab({
         </div>
       </div>
 
+      {/* Headless Shared Readonly system.vmdk (Read-only Audit Section) */}
+      <SharedSystemVmdkSection
+        audit={sharedVmdk}
+        loading={sharedVmdkLoading}
+        error={sharedVmdkError}
+        expanded={sharedVmdkExpanded}
+        onToggleExpanded={() => {
+          sharedVmdkUserToggledCoreRef.current = selectedCoreId;
+          setSharedVmdkExpanded((open) => !open);
+        }}
+        onRetry={() => void loadSharedVmdk(selectedCoreId)}
+      />
+
       {/* Upper Section: Host Adblock & Persistent Firewall */}
-      <section className="ops-section ops-opt-section" aria-labelledby="ops-adblock-heading">
+      <section className="ops-section ops-queue-section ops-opt-section" aria-labelledby="ops-adblock-heading">
         <div className="ops-section-header">
           <div className="ops-logs-title-group">
             <h3 id="ops-adblock-heading" className="ops-opt-heading">宿主机去广告 &amp; 防火墙</h3>

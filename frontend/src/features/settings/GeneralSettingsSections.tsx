@@ -30,7 +30,7 @@ import {
 import { renameCoreIdInDraft } from "./nodeConfigUtils";
 import { PATH_FIELDS } from "./constants";
 import { draftRowKey, keepDraftRowKey } from "./draftRowKey";
-import { BootFlowEditor, LaunchModeSelector } from "./BootFlowEditor";
+import { BootFlowEditor, LaunchModeSelector, RuntimeDetectionModeSelector } from "./BootFlowEditor";
 import {
   AFFINITY_MODE_LIVE_SAVE_HINT,
   AFFINITY_MODE_OPTIONS,
@@ -43,6 +43,8 @@ import {
   findHostMemoryConcurrencyWarnings,
   generateCoreToken,
   globalFlagToBool,
+  HEADLESS_SHARED_SYSTEM_VMDK_HINT,
+  HEADLESS_SHARED_SYSTEM_VMDK_REQUIRES_HEADLESS_WARNING,
   HIDDEN_FPS_PRESET_OPTIONS,
   HIDDEN_FPS_REQUIRES_HIDE_WARNING,
   type HiddenFpsPresetId,
@@ -54,6 +56,7 @@ import {
   type RuntimeFieldMeta,
   shouldShowAffinityWarning,
   shouldShowHiddenFpsRequiresHideWarning,
+  shouldShowSharedSystemVmdkRequiresHeadlessWarning,
   validateHiddenFpsConfig,
   VM_CONFIG_GUARD_STRICT_HINT,
 } from "./logic";
@@ -656,6 +659,7 @@ export function EmulatorSettingsSection({
             const perf = ops.performance_mode;
             const showAffinityWarning = shouldShowAffinityWarning({ global_settings: core.global_settings, ops });
             const showHiddenFpsHideWarning = shouldShowHiddenFpsRequiresHideWarning({ ops });
+            const showSharedVmdkNonHeadlessWarning = shouldShowSharedSystemVmdkRequiresHeadlessWarning({ ops });
             const bootFlowWarnings = findBootFlowWarnings(ops);
             const launchModeWarning = bootFlowWarnings.find((item) => item.code === "headless_requires_perf_and_toolkit") ?? null;
             const flowComboWarnings = bootFlowWarnings.filter((item) => item.code !== "headless_requires_perf_and_toolkit");
@@ -749,6 +753,28 @@ export function EmulatorSettingsSection({
                       hide_window_enabled: mode === "hidden",
                     })}
                   />
+
+                  <div className="emulator-shared-vmdk-block">
+                    <label className="sequence-toggle emulator-shared-vmdk-toggle">
+                      <input
+                        type="checkbox"
+                        checked={ops.headless_shared_system_vmdk_enabled}
+                        onChange={(event) => updateCoreOps(index, core, {
+                          headless_shared_system_vmdk_enabled: event.target.checked,
+                        })}
+                      />
+                      <span>
+                        纯无头共享只读系统盘（<code className="mono">system.vmdk</code>）
+                      </span>
+                    </label>
+                    <p className="emulator-memory-patrol-note">{HEADLESS_SHARED_SYSTEM_VMDK_HINT}</p>
+                    {showSharedVmdkNonHeadlessWarning && (
+                      <div className="emulator-affinity-warning" role="status">
+                        <AlertTriangle size={15} aria-hidden="true" />
+                        <span>{HEADLESS_SHARED_SYSTEM_VMDK_REQUIRES_HEADLESS_WARNING}</span>
+                      </div>
+                    )}
+                  </div>
 
                   <div className="emulator-affinity-row">
                     <label className="sequence-toggle emulator-affinity-toggle">
@@ -975,6 +1001,15 @@ export function EmulatorSettingsSection({
                     hashKeys={hashKeys}
                     onChange={(patch) => updateCoreBootFlow(index, core, patch)}
                     onOpenRecognitionSubTab={onOpenRecognitionSubTab}
+                  />
+
+                  <RuntimeDetectionModeSelector
+                    nameKey={rowKey}
+                    value={ops.runtime_detection_mode}
+                    bootFlowMode={ops.boot_flow.mode}
+                    executorPackage={ops.boot_flow.executor_package}
+                    onChangeMode={(mode) => updateCoreOps(index, core, { runtime_detection_mode: mode })}
+                    onChangeExecutorPackage={(pkg) => updateCoreBootFlow(index, core, { executor_package: pkg })}
                   />
                 </div>
               </article>

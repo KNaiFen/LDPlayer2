@@ -941,8 +941,10 @@ class BootReloginBlindAuditHardeningTests(unittest.IsolatedAsyncioTestCase):
         stage = "notice"
         cap_detection = {
             **det_tpl["relogin_detection"],
-            "detect_timeout_seconds": 0.08,
+            "detect_timeout_seconds": 1.15,
             "poll_interval_seconds": 0.01,
+            "pre_tap_cooldown_seconds": 0.5,
+            "pre_tap_max_triggers": 2,
             "pre_detect_taps": [{"type": "ui", "text_contains": "关闭公告"}],
         }
 
@@ -959,10 +961,6 @@ class BootReloginBlindAuditHardeningTests(unittest.IsolatedAsyncioTestCase):
             return ""
 
         sticky_runner = LoginAutomationRunner("adb", 1, det_tpl, {}, {}, run=adb_sticky_notice)
-        res_timeout = await sticky_runner.detect_login_state(
-            cap_detection,
-            pre_tap_cooldown=0.0,
-            pre_tap_max_triggers=2,
-        )
+        res_timeout = await sticky_runner.detect_login_state(cap_detection)
         self.assertEqual(res_timeout["state"], "timeout")
         self.assertEqual(len(taps), 2)

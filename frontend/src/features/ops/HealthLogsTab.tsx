@@ -42,6 +42,7 @@ import type {
   DiagnosticLogItem,
   DiagnosticOrigin,
   OpsHealthResponse,
+  RequestedHostResourceCore,
   SubsystemHealth,
 } from "./types";
 
@@ -78,6 +79,8 @@ const EXPORT_HOUR_OPTIONS = [24, 72, 168] as const;
 
 export function HealthLogsTab({
   health,
+  requestedResourceCore = null,
+  onConsumeRequestedResourceCore,
   healthLoading,
   healthRefreshing,
   healthError,
@@ -87,6 +90,8 @@ export function HealthLogsTab({
   onMarkAllRead,
 }: {
   health: OpsHealthResponse | null;
+  requestedResourceCore?: RequestedHostResourceCore | null;
+  onConsumeRequestedResourceCore?: (nonce?: number) => void;
   healthLoading: boolean;
   healthRefreshing: boolean;
   healthError: string;
@@ -361,7 +366,11 @@ export function HealthLogsTab({
       )}
 
       {/* Host System CPU & Memory Trend Chart */}
-      <HostResourceMonitorSection health={health} />
+      <HostResourceMonitorSection
+        health={health}
+        requestedCore={requestedResourceCore}
+        onConsumeRequestedCore={onConsumeRequestedResourceCore}
+      />
 
       {/* Section 1: Subsystem Health */}
       <section className="ops-section" aria-labelledby="ops-health-heading">

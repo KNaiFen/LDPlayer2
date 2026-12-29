@@ -17,7 +17,7 @@ import type {
   ScreenshotHistorySummaryResponse,
 } from "../../types";
 import { formatDateTime } from "../../utils";
-import { nodeTimelineEventDisplayText, payloadBoolean, payloadString } from "../events/formatters";
+import { nodeTimelineEventDisplayText, payloadString } from "../events/formatters";
 import { datetimeLocalInputToMs, toDatetimeLocalInputValue } from "../shared/date";
 import { useModalLayer } from "../shared/modalStack";
 import {
@@ -32,6 +32,7 @@ import {
   historyEventClass,
   hitTimelineEventBucket,
   isDefaultTimelineFilters,
+  isTimelineEventExcludedFromScreenshotAssociation,
   nearestTimelineSelectionTargetFromIndex,
   nodeTimelinePointLabel,
   ObjectUrlLruCache,
@@ -882,7 +883,8 @@ export function ScreenshotHistoryPanel({
     if (!rect) return;
     if (clientY - rect.top >= MAIN_EVENT_ROW_TOP_PX) {
       setPreviewItem(null);
-      setHoveredEventIndex(hitTimelineEventBucket(clientX, rect, mainEventBuckets, mainBucketCount)?.index ?? null);
+      const clampedEventX = clamp(clientX, rect.left, rect.left + rect.width);
+      setHoveredEventIndex(hitTimelineEventBucket(clampedEventX, rect, mainEventBuckets, mainBucketCount)?.index ?? null);
       return;
     }
     setHoveredEventIndex(null);
@@ -930,7 +932,7 @@ export function ScreenshotHistoryPanel({
 
   async function openMainTimelineEvent(timelineEvent: NodeTimelineEvent) {
     const currentSummary = summaryRef.current;
-    if (!currentSummary || payloadBoolean(timelineEvent.payload, "preview_uploaded") === false) {
+    if (!currentSummary || isTimelineEventExcludedFromScreenshotAssociation(timelineEvent)) {
       setSelectedTimelineEvent(timelineEvent);
       return;
     }
@@ -1305,7 +1307,8 @@ export function ScreenshotHistoryPanel({
     const clientX = pendingClick?.clientX ?? event.clientX;
     const clientY = pendingClick?.clientY ?? event.clientY;
     if (rect && clientY - rect.top >= MAIN_EVENT_ROW_TOP_PX) {
-      const bucket = hitTimelineEventBucket(clientX, rect, mainEventBuckets, mainBucketCount);
+      const clampedEventX = clamp(clientX, rect.left, rect.left + rect.width);
+      const bucket = hitTimelineEventBucket(clampedEventX, rect, mainEventBuckets, mainBucketCount);
       if (bucket?.event) void openMainTimelineEvent(bucket.event);
       return;
     }
@@ -1329,8 +1332,8 @@ export function ScreenshotHistoryPanel({
           endMs: currentSummary.window_end_ms,
           eventPreview,
         });
-        return;
       }
+      return;
     }
     void openNearestMainScreenshot(clientX);
   }
@@ -1754,7 +1757,7 @@ export function ScreenshotHistoryPanel({
                   {hoveredEventBucket.count > 1 && (
                     <small>该处共 {hoveredEventBucket.count} 个事件 · 按住上滑精细查看</small>
                   )}
-                  {payloadBoolean(hoveredEvent.payload, "preview_uploaded") !== false
+                  {!isTimelineEventExcludedFromScreenshotAssociation(hoveredEvent)
                     ? <small>点击查看截图 / 定位脚本日志</small>
                     : <small>点击查看事件 / 定位脚本日志</small>}
                 </div>

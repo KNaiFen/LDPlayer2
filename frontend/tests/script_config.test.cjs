@@ -465,3 +465,45 @@ test("local script presets enforce 20-item cap on load/save, report evictions, a
   assert.equal(failed.ok, false);
   assert.match(failed.error, /QuotaExceededError/);
 });
+
+test("searchable monster picker filters by Chinese, pinyin initials, aliases, and groups reinforcement slots", () => {
+  const mod = loadTsModule("features/ops/scriptConfigLogic.ts");
+  const options = ["自动（首位高练度）", "诡枪", "御空", "神剑古拉姆", "∞", "Joker", "赤虹"];
+  const searchKeys = [
+    "auto|zd|zidong|默认",
+    "gq|guiqiang",
+    "yk|yukong",
+    "sjglm|shenjiangulamu|glm",
+    "wx|wuxian|wuqiong|∞",
+    "joker|xc|xiaochou",
+    "ch|chihong",
+  ];
+
+  assert.deepEqual(mod.filterSearchableOptions(options, searchKeys, ""), [0, 1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(mod.filterSearchableOptions(options, searchKeys, "gq"), [1]);
+  assert.deepEqual(mod.filterSearchableOptions(options, searchKeys, "YK"), [2]);
+  assert.deepEqual(mod.filterSearchableOptions(options, searchKeys, "诡枪"), [1]);
+  assert.deepEqual(mod.filterSearchableOptions(options, searchKeys, "glm"), [3]);
+  assert.deepEqual(mod.filterSearchableOptions(options, searchKeys, "wx"), [4]);
+  assert.deepEqual(mod.filterSearchableOptions(options, searchKeys, "xc"), [5]);
+  assert.deepEqual(mod.filterSearchableOptions(options, searchKeys, "不存在的怪"), []);
+  assert.equal(mod.extractPrimarySearchHint(searchKeys[0]), "");
+  assert.equal(mod.extractPrimarySearchHint(searchKeys[1]), "gq");
+
+  const reinforceControls = [
+    { id: "yhyj", type: "ComboBox", label: "暴走一号援军", page_index: 4, page_title: "援军", options, default_value: "1", searchable: true, search_keys: searchKeys },
+    { id: "buluoyuanjunyihaoui", type: "ComboBox", label: "部落BOSS一号援军", page_index: 4, page_title: "援军", options, default_value: "1", searchable: true, search_keys: searchKeys },
+    { id: "aozhanyuanjun1ui", type: "ComboBox", label: "鏖战一号援军", page_index: 4, page_title: "援军", options, default_value: "1", searchable: true, search_keys: searchKeys },
+    { id: "jixianyuanjun1ui", type: "ComboBox", label: "极限暴走一号援军", page_index: 4, page_title: "援军", options, default_value: "1", searchable: true, search_keys: searchKeys },
+  ];
+  for (const ctrl of reinforceControls) {
+    assert.equal(mod.isReinforcementControl(ctrl), true);
+    assert.equal(mod.isLegacyPositionReinforcementControl(ctrl), false);
+  }
+  const groups = mod.groupReinforcementControls(reinforceControls);
+  assert.deepEqual(groups.map((g) => g.key), ["baozou", "buluo", "aozhan", "jixian"]);
+  assert.equal(mod.formatReinforceSlotLabel(reinforceControls[0], 0), "一号援军");
+  assert.equal(mod.formatReinforceSlotLabel(reinforceControls[1], 0), "一号援军");
+  assert.equal(mod.formatReinforceSlotLabel(reinforceControls[2], 0), "一号援军");
+  assert.equal(mod.formatReinforceSlotLabel(reinforceControls[3], 0), "一号援军");
+});

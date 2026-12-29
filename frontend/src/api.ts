@@ -1,6 +1,8 @@
 import { resolveLiveWebSocketUrl } from "./features/nodes/livePreviewLogic";
 import type {
   AppSettingsConfig,
+  BatchNodeOperationsResponse,
+  CancelQueuedNodeOperationsResponse,
   ConfigBackupsResponse,
   ConfigDiffResponse,
   DashboardStatus,
@@ -150,6 +152,16 @@ export function request<T>(path: string, init?: RequestInit, timeoutMs = init?.m
       const text = await response.text();
       throw new HttpStatusError(response.status, text || `HTTP ${response.status}`);
     }
+    if (response.status === 204 || response.status === 205) {
+      return undefined as T;
+    }
+    if (typeof response.text === "function") {
+      const text = await response.text();
+      if (!text.trim()) {
+        return undefined as T;
+      }
+      return JSON.parse(text) as T;
+    }
     return response.json() as Promise<T>;
   }
   return timeoutMs ? withRequestTimeout(timeoutMs, init?.signal, (signal) => read({ ...init, signal })) : read(init);
@@ -260,29 +272,47 @@ export function fetchStuckPreviews(query: StuckPreviewsQuery = {}, signal?: Abor
   return request<StuckPreviewResponse>(`/dashboard/stuck-previews${suffix ? `?${suffix}` : ""}`, { signal });
 }
 
-type DashboardEventsQuery = {
+export type DashboardEventsQuery = {
   excludeRoutinePreview?: boolean;
   limit?: number;
   startAt?: string;
   endAt?: string;
   category?: string;
-  severity?: string;
+  actions?: readonly string[] | string;
+  severity?: readonly string[] | string;
   coreId?: string;
   nodeId?: number;
   cursor?: string | null;
 };
 
-export function fetchDashboardEvents(query: DashboardEventsQuery = {}, signal?: AbortSignal): Promise<OperationalEventsResponse> {
+function joinCommaSeparatedParam(value: readonly string[] | string | undefined): string {
+  if (Array.isArray(value)) {
+    return value.map((item) => item.trim()).filter(Boolean).join(",");
+  }
+  return typeof value === "string"
+    ? value.split(",").map((item) => item.trim()).filter(Boolean).join(",")
+    : "";
+}
+
+export function buildDashboardEventsSearchParams(query: DashboardEventsQuery = {}): URLSearchParams {
   const params = new URLSearchParams();
   if (query.excludeRoutinePreview) params.set("exclude_routine_preview", "true");
   params.set("limit", String(query.limit ?? 20));
   if (query.startAt) params.set("start_at", query.startAt);
   if (query.endAt) params.set("end_at", query.endAt);
   if (query.category) params.set("category", query.category);
-  if (query.severity) params.set("severity", query.severity);
+  const actionsParam = joinCommaSeparatedParam(query.actions);
+  if (actionsParam) params.set("actions", actionsParam);
+  const severityParam = joinCommaSeparatedParam(query.severity);
+  if (severityParam) params.set("severity", severityParam);
   if (query.coreId) params.set("core_id", query.coreId);
   if (query.nodeId !== undefined) params.set("node_id", String(query.nodeId));
   if (query.cursor) params.set("cursor", query.cursor);
+  return params;
+}
+
+export function fetchDashboardEvents(query: DashboardEventsQuery = {}, signal?: AbortSignal): Promise<OperationalEventsResponse> {
+  const params = buildDashboardEventsSearchParams(query);
   return request<OperationalEventsResponse>(`/dashboard/events?${params.toString()}`, { signal });
 }
 
@@ -518,6 +548,29 @@ export function startNodeOperation(
   return request<NodeOperationResponse>(nodePath(node, "/operations"), {
     method: "POST",
     body: JSON.stringify(payload),
+  }, READ_TIMEOUT_MS);
+}
+
+export function startBatchNodeOperations(
+  nodes: readonly NodeTarget[],
+  payload: { action: NodeOperationAction; mode?: string },
+): Promise<BatchNodeOperationsResponse> {
+  return request<BatchNodeOperationsResponse>("/nodes/operations/batch", {
+    method: "POST",
+    body: JSON.stringify({
+      action: payload.action,
+      ...(payload.mode !== undefined ? { mode: payload.mode } : {}),
+      targets: nodes.map(nodeTarget),
+    }),
+  }, READ_TIMEOUT_MS);
+}
+
+export function cancelQueuedNodeOperations(
+  opIds?: readonly string[],
+): Promise<CancelQueuedNodeOperationsResponse> {
+  return request<CancelQueuedNodeOperationsResponse>("/nodes/operations/cancel-queued", {
+    method: "POST",
+    body: JSON.stringify(opIds ? { op_ids: [...opIds] } : {}),
   }, READ_TIMEOUT_MS);
 }
 

@@ -1012,7 +1012,8 @@ export function TaskQueueTab({
                   const errorSummary = formattedCode || item.error_message
                     ? [formattedCode, item.error_message].filter(Boolean).join(" — ")
                     : "—";
-                  const hasStructuredResult = (
+                  const isRunningAccountLogin = selectedDetail.kind === "account_login" && item.state === "running";
+                  const hasStructuredResult = isRunningAccountLogin || (
                     selectedDetail.kind === "artifact_prefetch"
                     || selectedDetail.kind === "apk_install"
                     || selectedDetail.kind === "executor_script_push"
@@ -1534,16 +1535,25 @@ const OpsItemResultPanel = React.memo(function OpsItemResultPanel({
   onOpenManualLive?: () => void;
   onManualDecision?: (action: ManualDecisionAction) => void;
 }) {
-  if (kind === "account_login" && item.result && typeof item.result === "object") {
-    const detail = item.result as Record<string, unknown>;
-    const waitingManual = item.state === "running" && item.phase === "waiting_manual";
-    const templateName = typeof detail.template_name === "string" ? detail.template_name : String(detail.template_id ?? "—");
+  if (kind === "account_login" && (item.state === "running" || (item.result && typeof item.result === "object"))) {
+    const detail = item.result && typeof item.result === "object"
+      ? (item.result as Record<string, unknown>)
+      : {};
+    const isRunning = item.state === "running";
+    const waitingManual = isRunning && item.phase === "waiting_manual";
+    const hasTemplateMeta = typeof detail.template_name === "string" || detail.template_id !== undefined;
+    const templateName = typeof detail.template_name === "string"
+      ? detail.template_name
+      : detail.template_id !== undefined
+        ? String(detail.template_id)
+        : "—";
     const stepName = typeof detail.step_name === "string" ? detail.step_name : "";
     const matchedGuard = typeof detail.matched_guard === "string" ? detail.matched_guard : "";
     const manualPrompt = typeof detail.manual_prompt === "string" ? detail.manual_prompt : "";
     const gamePackage = typeof detail.game_package === "string" ? detail.game_package : "";
     const completedSteps = Array.isArray(detail.completed_steps) ? detail.completed_steps.length : null;
     const interventions = typeof detail.manual_interventions === "number" ? detail.manual_interventions : 0;
+    const showGrid = hasTemplateMeta || Boolean(stepName) || Boolean(gamePackage) || completedSteps !== null;
 
     return (
       <div
@@ -1551,7 +1561,7 @@ const OpsItemResultPanel = React.memo(function OpsItemResultPanel({
         aria-label={`${item.target_key} 自动登号详情`}
         data-job-id={jobId}
       >
-        {waitingManual && (
+        {waitingManual ? (
           <div className="lt-manual-banner" role="alert">
             <div className="lt-manual-banner-copy">
               <strong>等待人工直播接管{matchedGuard ? ` · ${matchedGuard}` : ""}</strong>
@@ -1595,31 +1605,51 @@ const OpsItemResultPanel = React.memo(function OpsItemResultPanel({
               </button>
             </div>
           </div>
-        )}
-        <div className="ops-item-result-grid tabular-nums">
-          <div className="ops-item-result-kv">
-            <span>登号模板</span>
-            <span>{templateName}</span>
+        ) : isRunning ? (
+          <div className="lt-live-watch-bar" role="status">
+            <div className="lt-live-watch-meta">
+              <span className="sq orange is-pulsing" aria-hidden="true" />
+              <span className="lt-live-watch-text">
+                自动登号 · {resolveOpsPhaseLabel(item.phase)}
+              </span>
+              <span className="lt-live-watch-hint">只读围观</span>
+            </div>
+            <button
+              type="button"
+              className="secondary-button sc-mini-btn lt-live-watch-btn"
+              onClick={onOpenManualLive}
+            >
+              <Radio size={13} aria-hidden="true" />
+              <span>直播围观</span>
+            </button>
           </div>
-          {stepName && (
+        ) : null}
+        {showGrid && (
+          <div className="ops-item-result-grid tabular-nums">
             <div className="ops-item-result-kv">
-              <span>当前步骤</span>
-              <span>{stepName}</span>
+              <span>登号模板</span>
+              <span>{templateName}</span>
             </div>
-          )}
-          {gamePackage && (
-            <div className="ops-item-result-kv">
-              <span>目标游戏包</span>
-              <span className="mono">{gamePackage}</span>
-            </div>
-          )}
-          {completedSteps !== null && (
-            <div className="ops-item-result-kv">
-              <span>已完成步骤 / 人工接管</span>
-              <span className="mono">{completedSteps} 步 · {interventions} 次人工接管</span>
-            </div>
-          )}
-        </div>
+            {stepName && (
+              <div className="ops-item-result-kv">
+                <span>当前步骤</span>
+                <span>{stepName}</span>
+              </div>
+            )}
+            {gamePackage && (
+              <div className="ops-item-result-kv">
+                <span>目标游戏包</span>
+                <span className="mono">{gamePackage}</span>
+              </div>
+            )}
+            {completedSteps !== null && (
+              <div className="ops-item-result-kv">
+                <span>已完成步骤 / 人工接管</span>
+                <span className="mono">{completedSteps} 步 · {interventions} 次人工接管</span>
+              </div>
+            )}
+          </div>
+        )}
       </div>
     );
   }

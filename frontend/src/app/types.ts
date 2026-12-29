@@ -1,4 +1,4 @@
-import type { OpsSubTab } from "../features/ops/types";
+import type { HostResourceRangeHint, OpsSubTab } from "../features/ops/types";
 import type { SettingsTab } from "../features/settings/constants";
 
 export type Theme = "light" | "dark";
@@ -10,6 +10,8 @@ export type SettingsDiscardAction =
     page: Page;
     proxyCoreId?: string;
     opsTab?: OpsSubTab;
+    opsCoreId?: string;
+    opsRangeHint?: HostResourceRangeHint;
     settingsTab?: SettingsTab;
     settingsProxyTab?: "egresses" | "receivers" | "cores";
     settingsCoreId?: string;

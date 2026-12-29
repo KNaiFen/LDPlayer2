@@ -66,7 +66,7 @@ export const PROXY_RECEIVER_TRANSPORT_OPTIONS: ReadonlyArray<{
 
 const STABLE_ID_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 export const DDNS_SOURCE_ID_PATTERN = STABLE_ID_PATTERN;
-const POSITIVE_NODE_PORT_KEY_PATTERN = /^[1-9][0-9]*$/;
+const NON_NEGATIVE_NODE_PORT_KEY_PATTERN = /^(?:0|[1-9][0-9]*)$/;
 const HEADER_NAME_PATTERN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 const SUPPORTED_CIPHER_SET = new Set(PROXY_CIPHER_METHODS.map((item) => item.value));
 const SUPPORTED_PROBE_MODES = new Set(["tcp_connect", "receiver_tcp", "receiver_tcp_udp"]);
@@ -830,8 +830,8 @@ export function validateProxySettings(
     }
 
     for (const [nodeKey, port] of Object.entries(coreProxy.node_ports ?? {})) {
-      if (!POSITIVE_NODE_PORT_KEY_PATTERN.test(nodeKey)) {
-        errors.push(`核心 ${coreId} 节点端口映射键 "${nodeKey}" 必须是无前导零的正整数节点 ID`);
+      if (!NON_NEGATIVE_NODE_PORT_KEY_PATTERN.test(nodeKey)) {
+        errors.push(`核心 ${coreId} 节点端口映射键 "${nodeKey}" 必须是无前导零的非负十进制节点 ID`);
         continue;
       }
       if (!isValidPort(port)) {
@@ -1111,7 +1111,7 @@ export function assignSequentialNodePorts(
   const next: Record<string, number> = {};
   coreNodes.forEach((node, index) => {
     const port = start + index;
-    if (port <= end && Number.isInteger(node.node_id) && node.node_id >= 1) {
+    if (port <= end && Number.isInteger(node.node_id) && node.node_id >= 0) {
       next[String(node.node_id)] = port;
     }
   });

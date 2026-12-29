@@ -235,6 +235,7 @@ class DiskCompactScheduleConfig:
 @dataclass(frozen=True)
 class CoreOpsConfig:
     toolkit_dir: str = ""
+    runtime_detection_mode: str = "screenshot_only"
     hide_window_enabled: bool = False
     launch_mode: str = "standard"
     graceful_shutdown_enabled: bool = False
@@ -244,6 +245,7 @@ class CoreOpsConfig:
     disk_compact_schedule: DiskCompactScheduleConfig = field(default_factory=DiskCompactScheduleConfig)
     vm_config_guard_enabled: bool = False
     memory_pressure_patrol_enabled: bool = False
+    headless_shared_system_vmdk_enabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -917,6 +919,8 @@ def parse_core_ops(raw: Any, *, agent: bool = False) -> CoreOpsConfig:
     if not isinstance(raw, dict):
         raise ValueError("ops must be an object")
     normalized = dict(raw)
+    if normalized.get("runtime_detection_mode") == "":
+        normalized["runtime_detection_mode"] = "screenshot_only"
     if "launch_mode" not in normalized:
         hide = normalized.get("hide_window_enabled", False)
         if type(hide) is not bool:
@@ -925,6 +929,8 @@ def parse_core_ops(raw: Any, *, agent: bool = False) -> CoreOpsConfig:
     value = _parse_ops_fields(normalized, CoreOpsConfig(), "ops", exclude=("disk_compact_schedule",) if agent else ())
     if value.launch_mode not in ("standard", "hidden", "headless"):
         raise ValueError("ops.launch_mode must be standard, hidden, or headless")
+    if value.runtime_detection_mode not in ("screenshot_only", "script_assisted"):
+        raise ValueError("ops.runtime_detection_mode must be screenshot_only or script_assisted")
     if not 1 <= value.maintenance_concurrency <= 12:
         raise ValueError("ops.maintenance_concurrency must be between 1 and 12")
     disk = _parse_ops_fields(raw.get("disk_compact_schedule", {}), DiskCompactScheduleConfig(),
@@ -1146,11 +1152,15 @@ def _parse_node_config(raw: Any) -> NodeConfig:
         raise ValueError("nodes item must be an object")
     _ensure_known_keys(raw, {"core_id", "node_id", "id", "name", "plan_id", "automation_enabled", "runtime_windows"}, "nodes item")
     core_id = validate_core_id(str(raw.get("core_id", "default")))
-    node_id = _required_positive_int(raw.get("node_id", raw.get("id")), "nodes.node_id")
-    legacy_id = _required_positive_int(raw.get("id", node_id), "nodes.id")
+    raw_node_id = raw.get("node_id")
+    if raw_node_id is None:
+        raw_node_id = raw.get("id")
+    node_id = _required_nonnegative_int(raw_node_id, "nodes.node_id")
+    legacy_id = _required_nonnegative_int(raw.get("id", node_id), "nodes.id")
     if legacy_id != node_id:
         raise ValueError(f"nodes.id must match nodes.node_id for {core_id}:{node_id}")
-    name = str(raw.get("name") or node_id).strip()
+    raw_name = raw.get("name")
+    name = str(node_id if raw_name in (None, "") else raw_name).strip()
     if not name:
         raise ValueError(f"node {core_id}:{node_id} name cannot be empty")
     plan_id_raw = raw.get("plan_id")
@@ -1457,7 +1467,7 @@ def _parse_notification_scope(raw: Any, policy_id: str, kind: str) -> Notificati
         if kind == "report":
             raise ValueError(f"notification policy {policy_id!r} report scope cannot target a single node")
         core_id = validate_core_id(str(raw.get("core_id", "")).strip())
-        node_id = _required_positive_int(raw.get("node_id"), f"notification policy {policy_id}.scope.node_id")
+        node_id = _required_nonnegative_int(raw.get("node_id"), f"notification policy {policy_id}.scope.node_id")
         return NotificationScope(type=scope_type, core_id=core_id, node_id=node_id)
     raise ValueError(f"notification policy {policy_id!r} scope.type is invalid: {scope_type!r}")
 

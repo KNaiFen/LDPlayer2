@@ -1207,6 +1207,7 @@ class DailyMetricsStore:
             latest = samples[-1]
             cpu = values(samples, "cpu_percent")
             mem = values(samples, "mem_percent")
+            running = values(samples, "core_running_vms")
             return {
                 "ts": latest["recorded_ts"], "recorded_at": latest["recorded_at"],
                 "cpu_percent": mean(cpu), "cpu_max_percent": max(cpu, default=None),
@@ -1215,19 +1216,24 @@ class DailyMetricsStore:
                 "phys_total_mib": latest["phys_total_mib"],
                 "commit_total_mib": mean(values(samples, "commit_total_mib"), None),
                 "commit_limit_mib": latest["commit_limit_mib"],
-                "core_running_vms": max(values(samples, "core_running_vms"), default=None),
+                "core_running_vms": max(running, default=None),
+                "core_running_vms_min": min(running, default=None),
+                "core_running_vms_avg": mean(running),
+                "mem_min_percent": min(mem, default=None),
                 "sample_count": len(samples),
             }
 
         cpu = values(rows, "cpu_percent")
         mem = values(rows, "mem_percent")
+        running = values(rows, "core_running_vms")
         latest = point(rows[-1:]) if rows else None
         summary = {
             "latest": latest,
             "cpu_avg_percent": mean(cpu), "cpu_max_percent": max(cpu, default=None),
             "mem_avg_percent": mean(mem), "mem_max_percent": max(mem, default=None),
             "phys_total_mib": latest["phys_total_mib"] if latest else None,
-            "peak_running_vms": max(values(rows, "core_running_vms"), default=None),
+            "peak_running_vms": max(running, default=None),
+            "min_running_vms": min(running, default=None),
         }
         bucket_seconds = 30
         if len(rows) <= max_points:

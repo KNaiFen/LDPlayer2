@@ -3,6 +3,7 @@ import { ChevronDown, ChevronUp, X } from "lucide-react";
 import type { NodeOperationRecord } from "../../types";
 import { maskIpsInText } from "../shared/privacy";
 import {
+  countNodeOperationStates,
   dockSummarySquareTone,
   formatOperationElapsed,
   isNodeOperationActive,
@@ -16,7 +17,9 @@ export function NodeOperationsDock({
   syncError = "",
   notice = "",
   privacyMode,
+  cancellingQueued = false,
   onOpenNodeByKey,
+  onCancelQueued,
   onDismissOperation,
   onClearFinished,
 }: {
@@ -24,14 +27,17 @@ export function NodeOperationsDock({
   syncError?: string;
   notice?: string;
   privacyMode: boolean;
+  cancellingQueued?: boolean;
   onOpenNodeByKey: (nodeKey: string) => void;
+  onCancelQueued?: () => void;
   onDismissOperation: (opId: string) => void;
   onClearFinished: () => void;
 }) {
   const [expanded, setExpanded] = useState(true);
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const activeCount = operations.filter(isNodeOperationActive).length;
-  const finishedCount = operations.length - activeCount;
+  const stateCounts = countNodeOperationStates(operations);
+  const activeCount = stateCounts.active;
+  const finishedCount = stateCounts.finished;
 
   useEffect(() => {
     if (activeCount === 0) return undefined;
@@ -45,7 +51,9 @@ export function NodeOperationsDock({
   const summaryTone = syncError && activeCount === 0 && operations.length === 0
     ? "yellow"
     : dockSummarySquareTone(operations);
-  const summaryCountText = `${activeCount}/${operations.length}`;
+  const summaryCountText = stateCounts.queued > 0
+    ? `${stateCounts.running} 运行 · ${stateCounts.queued} 排队`
+    : `${activeCount}/${operations.length}`;
 
   return (
     <aside
@@ -67,6 +75,16 @@ export function NodeOperationsDock({
           <span className="node-ops-dock-count mono tabular-nums">{summaryCountText}</span>
         </button>
         <div className="node-ops-dock-head-actions">
+          {stateCounts.queued > 0 && onCancelQueued && (
+            <button
+              type="button"
+              className="node-ops-dock-clear is-cancel-queue"
+              disabled={cancellingQueued}
+              onClick={onCancelQueued}
+            >
+              {cancellingQueued ? "取消中…" : "取消排队"}
+            </button>
+          )}
           {finishedCount > 0 && (
             <button
               type="button"

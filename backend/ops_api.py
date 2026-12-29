@@ -13,13 +13,14 @@ import cv2
 import numpy as np
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError, field_validator, model_validator
 from starlette.websockets import WebSocketDisconnect
 
 from ldplayer2_core.android_sdk import AndroidSDK, ArtifactError
 from ldplayer2_core.diagnostics import BATCH_LIMIT, DiagnosticStore, committed, diagnostic_event, utc_text
 from ldplayer2_core.identity import validate_core_id
 from ldplayer2_core.ld5_runtime import validated_host_memory
+from ldplayer2_core.ld5_shared_system import REASON_CODES
 from ldplayer2_core.logger import log
 from ldplayer2_core.login_templates import (
     MAX_DISPATCH_ASSETS_B64_BYTES,
@@ -52,6 +53,7 @@ from ldplayer2_core.vm_config_guard import CONFIG_GUARD_COUNTS
 from .artifacts import CORE_DOWNLOAD_ROUTE
 from .login_vault import LoginVaultError
 from .ops_service import JobStatus, OpsRequest, OpsService, RecoverRequest
+from .native_crash import add_resource_history_mass_drops
 
 
 CORE_PROCESS_RESTART_ENABLED = True
@@ -116,6 +118,13 @@ class LoginTemplateAssetUploadRequest(BaseModel):
     asset_id: str | None = Field(default=None, max_length=48)
     label: str | None = Field(default=None, max_length=64)
     crop: list[int] | None = Field(default=None, min_length=4, max_length=4)
+    default_region: list[Annotated[int, Field(strict=True)]] | None = Field(default=None, min_length=4, max_length=4)
+
+
+class LoginTemplateAssetPatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    label: str | None = Field(default=None, max_length=64)
+    default_region: list[Annotated[int, Field(strict=True)]] | None = Field(default=None, min_length=4, max_length=4)
 
 
 class LoginTemplateDuplicateRequest(BaseModel):
@@ -158,6 +167,12 @@ class LoginCredentialSessionRequest(BaseModel):
 class ManualDecisionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     action: Literal["resume", "mark_succeeded", "cancel"]
+
+
+class ChallengeInputRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    challenge_id: StrictStr = Field(min_length=1, max_length=64, repr=False)
+    code: StrictStr = Field(min_length=1, max_length=32, repr=False)
 
 
 class UiSnapshotRequest(BaseModel):
@@ -405,6 +420,7 @@ def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable
                     *, config_guard_action_recorded: Callable[..., None] | None = None,
                     metrics: Callable[[], Any] | None = None,
                     script_trace_store: Callable[[], ScriptTraceStore | None] | None = None,
+                    operational_events: Callable[[], Any] | None = None,
                     on_vault_changed: Callable[[str | None], None] | None = None):
     router = APIRouter(prefix="/ops", dependencies=[Depends(auth)])
 
@@ -423,6 +439,58 @@ def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable
         if store is None:
             raise HTTPException(503, "script trace storage unavailable")
         return store
+
+    @router.get("/cores/{core_id}/shared-system-vmdk")
+    async def shared_system_vmdk_status(core_id: str) -> dict[str, Any]:
+        current = registry()
+        core = next((item for item in current.config.cores if item.id == core_id), None)
+        if core is None:
+            raise HTTPException(404, "找不到 Core")
+        connection = current.connections.get(core_id)
+        online = bool(connection is not None and current.is_current_connection(connection))
+        supported = bool(online and not connection.capabilities.get("test_mode")
+                         and connection.capabilities.get("headless_shared_system_vmdk") is True)
+        applied_enabled = None
+        shared = None
+        preparation_error = None
+        runtime_state = {"shared_readonly": 0, "own_normal": 0, "unknown": 0, "instances": []}
+        cache_state = {"cached": 0, "compatible": 0, "incompatible": 0, "entries": []}
+        if not online:
+            status = "offline"
+        elif not supported:
+            status = "unsupported"
+        else:
+            applied_config = connection.capabilities.get("config")
+            applied = (applied_config.get("headless_shared_system_vmdk_enabled")
+                       if isinstance(applied_config, dict) else None)
+            applied_enabled = applied if type(applied) is bool else None
+            result = await jobs().inspect(core_id, "shared_system_vmdk")
+            shared = result["shared"]
+            reported_error = result["preparation_error"]
+            preparation_error = reported_error if isinstance(reported_error, str) and reported_error in REASON_CODES else None
+            runtime_state = result["runtime"]
+            cache_state = result["cache"]
+            if not core.ops.toolkit_dir.strip():
+                status = "not_configured"
+            elif not core.ops.headless_shared_system_vmdk_enabled:
+                status = "disabled"
+            elif core.ops.launch_mode != "headless":
+                status = "not_headless"
+            elif preparation_error:
+                status = "preparation_failed"
+            elif shared is None:
+                status = "not_prepared"
+            else:
+                status = "ready"
+        enabled = core.ops.headless_shared_system_vmdk_enabled
+        launch_mode = core.ops.launch_mode
+        effective = bool(enabled and applied_enabled is True and launch_mode == "headless"
+                         and supported and status == "ready")
+        return {"schema_version": 1, "core_id": core_id, "online": online, "supported": supported,
+                "enabled": enabled, "launch_mode": launch_mode,
+                "applied_enabled": applied_enabled, "effective": effective, "status": status,
+                "reason": preparation_error if status == "preparation_failed" else None,
+                "shared": shared, "runtime": runtime_state, "cache": cache_state}
 
     trace_cache: dict[tuple[int, int, str, int, int], tuple[float, dict[str, Any]]] = {}
 
@@ -784,6 +852,9 @@ def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable
             metrics().query_host_resource_history, core_id,
             start_ts=math.floor(start_at.timestamp()), end_ts=math.floor(end_at.timestamp()), max_points=max_points,
         )
+        result = await asyncio.to_thread(
+            add_resource_history_mass_drops, result, core_id, start_at, end_at, operational_events,
+        )
         return {"core_id": core_id, "preset": preset, "start_at": start_at.isoformat(),
                 "end_at": end_at.isoformat(), **result}
 
@@ -1070,6 +1141,12 @@ def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable
     async def manual_decision(job_id: str, item_id: str, payload: ManualDecisionRequest) -> dict:
         return await jobs().send_manual_decision(job_id, item_id, payload.action)
 
+    @router.post("/jobs/{job_id}/items/{item_id}/challenge-input")
+    async def challenge_input(job_id: str, item_id: str, payload: ChallengeInputRequest,
+                              response: Response) -> dict:
+        response.headers["Cache-Control"] = "no-store"
+        return await jobs().send_challenge_input(job_id, item_id, payload.challenge_id, payload.code)
+
     @router.get("/login-templates")
     async def list_login_templates() -> dict:
         items = await asyncio.to_thread(jobs().login_templates.list_templates)
@@ -1200,6 +1277,7 @@ def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable
                 png_bytes,
                 asset_id=payload.asset_id,
                 label=payload.label,
+                default_region=payload.default_region,
             )
 
         try:
@@ -1218,6 +1296,27 @@ def make_ops_router(runtime: Callable[[], OpsRuntime | None], registry: Callable
         if raw is None:
             raise HTTPException(404, "找不到参考图素材")
         return Response(raw, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+    @router.patch("/login-templates/{template_id}/assets/{asset_id}")
+    async def patch_login_template_asset(
+        template_id: str,
+        asset_id: str,
+        payload: LoginTemplateAssetPatchRequest,
+    ) -> dict:
+        patch_fields = {
+            key: getattr(payload, key)
+            for key in ("label", "default_region")
+            if key in payload.model_fields_set
+        }
+        try:
+            return await asyncio.to_thread(
+                jobs().login_templates.update_asset_metadata,
+                template_id,
+                asset_id,
+                **patch_fields,
+            )
+        except LoginTemplateError as error:
+            raise HTTPException(error.status_code, error.message) from error
 
     @router.delete("/login-templates/{template_id}/assets/{asset_id}", status_code=204)
     async def delete_login_template_asset(template_id: str, asset_id: str) -> Response:

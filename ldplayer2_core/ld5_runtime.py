@@ -5,7 +5,7 @@ import asyncio
 from collections import defaultdict
 from contextvars import ContextVar
 import ctypes
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 import os
 import re
@@ -21,9 +21,14 @@ from .cpu_affinity import LDPlayerProcessRecord, get_list2_lock, is_non_idle, re
 from .guest_memory import VBoxMemoryLogSummary, find_best_vbox_log_summary
 from . import ld5_headless
 from .ld5_headless import build_headless_env, clear_state, load_states, prepare_ephemeral_vbox, save_state, spawn_detached
+from .ld5_shared_system import (
+    SharedSystemVmdkError,
+    check_node_compatibility,
+    prepare_shared_system_vmdk,
+)
 from .logger import log
 from .live_capture import AdbRawCaptureError
-from .ops_kit import FLEET, STOCK
+from .ops_kit import FLEET, STOCK, HeadlessIdentityError
 from .utils import CommandExecutionError, async_run_exec
 from .vm_config_guard import VMConfigGuard
 
@@ -223,6 +228,11 @@ def host_memory_snapshot(core_running_vms: int) -> dict | None:
             "per_vm_budget_mib": 922, "host_reserve_mib": 2048}
 
 
+def _require_headless_identity(probe: dict) -> None:
+    if probe.get("headless_identity_failed"):
+        raise HeadlessIdentityError(probe["features"]["runtime_vulkan"]["reason"])
+
+
 class LD5Runtime:
     def __init__(self, paths, ops, kit, *, hidden=lambda: False, breakaway=lambda: True,
                  global_settings=lambda: None, run=async_run_exec, config_guard: VMConfigGuard | None = None,
@@ -236,6 +246,7 @@ class LD5Runtime:
         self.global_settings = global_settings
         self.hidden, self.breakaway, self.run = hidden, breakaway, run
         self.launch_lock = asyncio.Lock()
+        self.registry_lock = asyncio.Lock()
         self.tuning = set()
         self._tuning_by_index: dict[int, asyncio.Task] = {}
         self.running_vm_count = 0
@@ -271,6 +282,14 @@ class LD5Runtime:
         if self.run is async_run_exec:
             kwargs["log_error"] = False
         return kwargs
+
+    async def _register_vm(self, vboxmanage: Path, vbox_path: Path) -> None:
+        async with self.registry_lock:
+            await self.run([str(vboxmanage), "registervm", str(vbox_path)], timeout=15, log_output=False)
+
+    async def _unregister_vm(self, vboxmanage: Path, vm_uuid: str) -> None:
+        async with self.registry_lock:
+            await self.run([str(vboxmanage), "unregistervm", vm_uuid], **self._quiet(timeout=10, log_output=False))
 
     def _read_vm_memory_log(self, index: int, kit=None, *, include_rotated: bool = False) -> VBoxMemoryLogSummary | None:
         kit = self.kit() if kit is None else kit
@@ -552,8 +571,7 @@ class LD5Runtime:
             vboxmanage = self._vboxmanage(kit)
             await self._collect_vm_memory_log(int(index), kit)
             try:
-                await self.run([str(vboxmanage), "unregistervm", state["vm_uuid"]],
-                               **self._quiet(timeout=10, log_output=False))
+                await self._unregister_vm(vboxmanage, state["vm_uuid"])
             except CommandExecutionError as error:
                 if not self._vm_not_registered(error):
                     raise
@@ -683,8 +701,7 @@ class LD5Runtime:
             except Exception as error:
                 log.warning("VM {} VBox memory log collection failed: {}", index, error)
         try:
-            await self.run([str(vboxmanage), "unregistervm", state["vm_uuid"]],
-                           **self._quiet(timeout=10, log_output=False))
+            await self._unregister_vm(vboxmanage, state["vm_uuid"])
         except CommandExecutionError as error:
             if not self._vm_not_registered(error):
                 raise
@@ -900,6 +917,7 @@ class LD5Runtime:
 
     async def _prepare_launch(self, kit, mode, *, probe=None):
         probe = await kit.probe() if probe is None else probe
+        _require_headless_identity(probe)
         feature = probe["features"]["runtime_vulkan"]
         headless_available = bool(probe["features"].get("headless_broker", {}).get("available"))
         if not feature["available"]:
@@ -1022,21 +1040,45 @@ class LD5Runtime:
             state = await asyncio.to_thread(ld5_headless.load_state, kit.work, int(index))
             if state is not None and self._matching_headless_process(int(index), state, await self.processes(), kit=kit):
                 raise CommandExecutionError(f"实例 {index} 已在运行中，无法重复启动（请先停止或使用重启）")
-            if not await self._try_fast_verified_vulkan(kit, ops.performance_mode, require_headless=True):
+            fast_verified = await self._try_fast_verified_vulkan(kit, ops.performance_mode, require_headless=True)
+            probe = None
+            if not fast_verified:
+                if kit.root is None:
+                    raise ValueError("纯无头启动需要可用的工具包")
                 probe = await kit.probe()
+                _require_headless_identity(probe)
                 if not probe["features"]["headless_broker"]["available"]:
                     raise ValueError("纯无头启动需要包含 headless_broker 的工具包")
+            vboxmanage = self._vboxmanage(kit)
+            shared_system = None
+            fallback_reason = None
+            prepared_shared = False
+            if ops.headless_shared_system_vmdk_enabled:
+                prepared_shared = True
+                try:
+                    shared_system = await prepare_shared_system_vmdk(kit, vboxmanage, self.run)
+                    compatibility = await asyncio.to_thread(check_node_compatibility, kit, int(index), shared_system)
+                    if not compatibility["compatible"]:
+                        fallback_reason = getattr(compatibility["reason"], "value", compatibility["reason"])
+                        shared_system = None
+                except SharedSystemVmdkError as error:
+                    fallback_reason = getattr(error.reason, "value", str(error.reason))
+                if fallback_reason:
+                    log.warning("VM {} shared system.vmdk fallback to own-normal: {}", index, fallback_reason)
+            spec = prepare_ephemeral_vbox(kit.install, kit.work, int(index), shared_system=shared_system)
+            if fallback_reason:
+                spec = replace(spec, system_disk_fallback_reason=fallback_reason)
+            if not fast_verified:
+                if prepared_shared and not probe.get("running_instances"):
+                    kit._last_status = None
                 if not await self._prepare_launch(kit, ops.performance_mode, probe=probe):
                     raise ValueError("纯无头启动需要成功准备隔离 Vulkan 运行时")
-            spec = prepare_ephemeral_vbox(kit.install, kit.work, int(index))
-            vboxmanage = self._vboxmanage(kit)
             try:
-                await self.run([str(vboxmanage), "unregistervm", spec.vm_uuid],
-                               **self._quiet(timeout=10, log_output=False))
+                await self._unregister_vm(vboxmanage, spec.vm_uuid)
             except CommandExecutionError as error:
                 if not self._vm_not_registered(error):
                     raise
-            await self.run([str(vboxmanage), "registervm", str(spec.vbox_path)], timeout=15, log_output=False)
+            await self._register_vm(vboxmanage, spec.vbox_path)
             spec.stop_file.unlink(missing_ok=True)
             settings = self.global_settings()
             fps = ops.performance_mode.hidden_active_fps or (getattr(settings, "fps", None) if settings else None)
@@ -1062,7 +1104,11 @@ class LD5Runtime:
                      "broker_config_path": str(spec.broker_config_path), "adb_port": spec.adb_port,
                      "headless_pid": None, "headless_start_ticks": None,
                      "broker_pid": None, "broker_start_ticks": None,
-                     "install_dir": str(kit.install)}
+                     "install_dir": str(kit.install),
+                     "system_disk_mode": spec.system_disk_mode,
+                     "system_disk_path": spec.system_disk_path,
+                     "system_disk_uuid": spec.system_disk_uuid,
+                     "system_disk_fallback_reason": spec.system_disk_fallback_reason}
             try:
                 broker_pid, broker_ticks = spawn_detached(
                     [str(broker), "--serve", "--config", str(spec.broker_config_path), "--stop-file",
@@ -1081,8 +1127,7 @@ class LD5Runtime:
                         await self._shutdown_headless(int(index), state)
                     else:
                         spec.stop_file.write_text("stop\n", encoding="ascii")
-                        await self.run([str(vboxmanage), "unregistervm", spec.vm_uuid],
-                                       **self._quiet(timeout=10, log_output=False))
+                        await self._unregister_vm(vboxmanage, spec.vm_uuid)
                 except BaseException as rollback_error:
                     if isinstance(rollback_error, CommandExecutionError) and self._vm_not_registered(rollback_error):
                         pass

@@ -1,3 +1,4 @@
+import asyncio
 from dataclasses import asdict, replace
 import hashlib
 import json
@@ -8,7 +9,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from backend.ops_api import OpsRuntime
-from ldplayer2_core.config import (PerformanceModeConfig, cores_to_public_raw, cores_to_raw,
+from ldplayer2_core.config import (CoreOpsConfig, PerformanceModeConfig, cores_to_public_raw, cores_to_raw,
                                    parse_performance_mode, parse_cores)
 from ldplayer2_core.ld5_runtime import host_memory_snapshot
 from ldplayer2_core.ops_kit import ADBLOCK, FLEET, OpsKit, SCRIPTS, STOCK_FILES
@@ -20,6 +21,12 @@ from tests.test_core_agent_test_mode import test_config
 
 
 class OpsConfigTests(unittest.TestCase):
+    def test_headless_shared_system_switch_defaults_off(self):
+        self.assertFalse(CoreOpsConfig().headless_shared_system_vmdk_enabled)
+        enabled = CoreOpsConfig(headless_shared_system_vmdk_enabled=True)
+        core = replace(make_config("data/test-shared-switch.sqlite3").cores[0], ops=enabled)
+        self.assertTrue(parse_cores(cores_to_raw((core,)))[0].ops.headless_shared_system_vmdk_enabled)
+
     def test_performance_mode_new_fields_validate_and_old_wire_roundtrips(self):
         legacy = parse_performance_mode({"enabled": True, "tune_running": True})
         self.assertEqual(legacy, PerformanceModeConfig(enabled=True, tune_running=True))
@@ -110,19 +117,34 @@ class OpsConfigTests(unittest.TestCase):
                 registry = RemoteCoreRegistry(config=replace(app, cores=cores))
             payload = registry.core_config_payload(core.id, capabilities={
                 "vm_config_guard": True, "guest_memory_monitor": True,
+                "headless_shared_system_vmdk": True, "script_runtime_signals": True,
             })
             self.assertNotIn("disk_compact_schedule", payload["ops"])
             self.assertIs(payload["ops"]["vm_config_guard_enabled"], cores[0].ops.vm_config_guard_enabled)
             self.assertIs(payload["ops"]["memory_pressure_patrol_enabled"], cores[0].ops.memory_pressure_patrol_enabled)
+            old_payload = registry.core_config_payload(core.id, capabilities={"vm_config_guard": True})
+            self.assertNotIn("headless_shared_system_vmdk_enabled", old_payload["ops"])
+            self.assertIs(payload["ops"]["headless_shared_system_vmdk_enabled"], False)
             cache = Path(tmp) / "core_agent.json"
             cache.write_text(json.dumps(core_agent_config_to_raw(test_config())), encoding="utf-8")
             with patch("run_core_agent.LDPlayerCommandAPI"):
                 agent = CoreAgent(test_config(), config_path=cache)
+            self.assertIs(agent._capabilities()["headless_shared_system_vmdk"], True)
+            agent.test_mode = True
+            self.assertNotIn("headless_shared_system_vmdk", agent._capabilities())
+            agent.test_mode = False
             self.assertTrue(agent._handle_config_message({"payload": {"ops": payload["ops"], "global_settings": payload["global_settings"]}}))
             reread = parse_core_agent_config(json.loads(cache.read_bytes()))
             self.assertEqual(reread.ops, agent.config.ops)
             self.assertEqual(reread.global_settings.fps, 75)
             self.assertEqual(core_agent_config_to_raw(reread)["ops"], payload["ops"])
+            updated_ops = dict(payload["ops"])
+            updated_ops["headless_shared_system_vmdk_enabled"] = True
+            agent._send_json = AsyncMock()
+            asyncio.run(agent._apply_config_message(None, {"payload": {
+                "ops": updated_ops, "global_settings": payload["global_settings"],
+            }}))
+            self.assertEqual(agent._send_json.await_args.args[1]["payload"]["headless_shared_system_vmdk_enabled"], True)
 
     def test_legacy_import_preserves_receiver_v2_tcp_protocol(self):
         with tempfile.TemporaryDirectory() as directory:

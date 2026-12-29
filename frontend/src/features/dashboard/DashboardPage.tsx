@@ -109,6 +109,7 @@ export function DashboardPage({
   privacyMode,
   onOpenNode,
   onOpenProxy,
+  onOpenOpsResource,
 }: {
   dashboard: DashboardStatus | null;
   nodes: NodeInfo[];
@@ -132,6 +133,7 @@ export function DashboardPage({
   privacyMode: boolean;
   onOpenNode: (node: NodeInfo) => void;
   onOpenProxy?: () => void;
+  onOpenOpsResource?: (coreId: string, options?: { latestAtUtc?: string }) => void;
 }) {
   const hasSnapshot = dashboard !== null;
   const controlsDisabled = lifecycleBusy || !hasSnapshot;
@@ -392,12 +394,14 @@ export function DashboardPage({
           <DashboardInsightsSidebar
             ranking={dashboard?.anomaly_ranking ?? []}
             burstAlerts={dashboard?.burst_alerts ?? []}
+            recentMassDrops={dashboard?.recent_mass_drops ?? null}
             nodes={nodes}
             privacyMode={privacyMode}
             unavailable={!hasSnapshot}
             error={error}
             onRetry={onRetry}
             onOpenNode={onOpenNode}
+            onOpenOpsResource={onOpenOpsResource}
           />
           <StuckPreviewPanel
             stuckPreviews={stuckPreviews}

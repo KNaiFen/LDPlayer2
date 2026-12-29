@@ -1994,7 +1994,7 @@ class SharedRuntimeConsumersTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(["adb.exe", "disconnect", "127.0.0.1:5575"], retry_calls)
         self.assertEqual(res["steps"], ["android_booted", "game_started", "script_triggered"])
 
-        # 7. build_headless_env forces LD_ANGLE_SKIP_MINIMIZED_PRESENT=1 when hidden FPS pacing is enabled
+        # 7. build_headless_env defaults headless Pbuffer + 8 MiB SHM and forces skip-present while Pbuffer is active
         from ldplayer2_core.ld5_headless import build_headless_env
         work = Path(tempfile.mkdtemp())
         env_paced = build_headless_env(
@@ -2002,14 +2002,24 @@ class SharedRuntimeConsumersTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(env_paced["LD_ANGLE_SKIP_MINIMIZED_PRESENT"], "1")
         self.assertEqual(env_paced["LD_ANGLE_HEADLESS_PBUFFER"], "1")
+        self.assertEqual(env_paced["LD_ANGLE_HOST_SHM_MAX_BYTES"], str(8 * 1024 * 1024))
         self.assertEqual((env_paced["LD_ANGLE_HIDDEN_ACTIVE_FPS"], env_paced["LD_ANGLE_HIDDEN_IDLE_FPS"]), ("12", "6"))
         env_unpaced = build_headless_env(
             None, {"index": 3, "skip_minimized_present": False, "hidden_active_fps": 0, "hidden_idle_fps": 0}, work,
         )
-        self.assertEqual(env_unpaced["LD_ANGLE_SKIP_MINIMIZED_PRESENT"], "0")
+        self.assertEqual(env_unpaced["LD_ANGLE_HEADLESS_PBUFFER"], "1")
+        self.assertEqual(env_unpaced["LD_ANGLE_SKIP_MINIMIZED_PRESENT"], "1")
         with patch.dict(os.environ, {"LD_ANGLE_HEADLESS_PBUFFER": "0"}):
-            env_pbuffer_off = build_headless_env(None, {"index": 3}, work)
+            env_pbuffer_off = build_headless_env(
+                None, {"index": 3, "skip_minimized_present": False, "hidden_active_fps": 0, "hidden_idle_fps": 0}, work,
+            )
         self.assertEqual(env_pbuffer_off["LD_ANGLE_HEADLESS_PBUFFER"], "0")
+        self.assertEqual(env_pbuffer_off["LD_ANGLE_SKIP_MINIMIZED_PRESENT"], "0")
+        env_custom_shm = build_headless_env(None, {"index": 3, "host_shm_max_bytes": 12 * 1024 * 1024}, work)
+        self.assertEqual(env_custom_shm["LD_ANGLE_HOST_SHM_MAX_BYTES"], str(12 * 1024 * 1024))
+        with patch.dict(os.environ, {"LD_ANGLE_HOST_SHM_MAX_BYTES": "16777216"}):
+            env_env_shm = build_headless_env(None, {"index": 3, "host_shm_max_bytes": 12 * 1024 * 1024}, work)
+        self.assertEqual(env_env_shm["LD_ANGLE_HOST_SHM_MAX_BYTES"], "16777216")
 
 
 if __name__ == "__main__":

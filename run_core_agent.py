@@ -4931,6 +4931,7 @@ class CoreAgent:
         if compression_mode not in {"core", "backend"}:
             compression_mode = "core"
         encoded = not event_preview and compression_mode == "core"
+        encode_mode = "core" if encoded else "backend"
         max_edge = 0 if event_preview else max(0, int(payload.get("max_edge") or 0))
         screenshot_kind = "live" if capture_id else "preview"
         screenshot_name_value = payload.get("screenshot_name")
@@ -4963,7 +4964,7 @@ class CoreAgent:
             if encoded:
                 view = resize_image_to_max_edge(view, max_edge)
             bgr = raw_view_to_bgr(view, pixel_format)
-            return encode_bgr_frame(bgr, compression_mode=compression_mode, quality=quality, max_edge=0)[0]
+            return encode_bgr_frame(bgr, compression_mode=encode_mode, quality=quality, max_edge=0)[0]
 
         async with self._capture_gate.shared():
             remaining = capture_deadline - perf_counter() if capture_id and capture_deadline else None
@@ -4979,7 +4980,7 @@ class CoreAgent:
                          > datetime.fromisoformat(latest).astimezone(timezone.utc))):
                 self._inspect_frame_cache.move_to_end(node_id)
                 image_bytes, _, _ = await self._encode_capture(
-                    encode_bgr_frame, cached[1], compression_mode=compression_mode, quality=quality,
+                    encode_bgr_frame, cached[1], compression_mode=encode_mode, quality=quality,
                     max_edge=max_edge if encoded else 0,
                 )
                 if self._inspect_frame_cache.get(node_id) is not cached:
@@ -4991,7 +4992,7 @@ class CoreAgent:
                 captured = await self._try_capture_raw(
                     node_id, raw_timeout, encode_raw, capture_details=capture,
                     from_bgr=lambda pair: encode_bgr_frame(
-                        pair[0], compression_mode=compression_mode, quality=quality, max_edge=max_edge if encoded else 0,
+                        pair[0], compression_mode=encode_mode, quality=quality, max_edge=max_edge if encoded else 0,
                     )[0],
                     frame_timeout_seconds=HOST_SHM_WAIT_TIMEOUT_SECONDS if live_session_id else SINGLE_FRAME_WAIT_SECONDS,
                 )

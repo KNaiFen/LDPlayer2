@@ -2479,12 +2479,12 @@ class TaskCenter:
         else:
             details["preview_publish"] = {"uploaded": False, "error": "invalid publish result"}
 
-    async def _capture_script_signal_preview(self, node: EmulatorNode) -> None:
+    async def _capture_script_signal_preview(self, node: EmulatorNode) -> dict[str, Any]:
         screenshot_name = f"script_event_{node.index}_{int(time.time() * 1000)}"
         capture_preview = getattr(self.commands, "capture_preview", None)
         async with asyncio.timeout(3.0):
             if capture_preview is not None:
-                await capture_preview(
+                result = await capture_preview(
                     node.index,
                     quality=int(getattr(self.config.console, "preview_jpeg_quality", 80)),
                     screenshot_name=screenshot_name,
@@ -2493,15 +2493,44 @@ class TaskCenter:
                     timeout_seconds=3,
                     event_preview=True,
                 )
-                return
+                if isinstance(result, dict):
+                    uploaded = bool(result.get("uploaded"))
+                    captured_at = result.get("captured_at") if isinstance(result.get("captured_at"), str) else None
+                    final_name = (
+                        result.get("screenshot_name")
+                        if isinstance(result.get("screenshot_name"), str) and result.get("screenshot_name")
+                        else screenshot_name
+                    )
+                    error_text = str(result.get("error") or "")[:200]
+                    return {
+                        "screenshot_name": final_name,
+                        **({"screenshot_captured_at": captured_at} if captured_at else {}),
+                        "preview_uploaded": uploaded,
+                        **({"preview_publish_error": error_text} if not uploaded and error_text else {}),
+                    }
+                return {"screenshot_name": screenshot_name, "preview_uploaded": False}
             await self.commands.screencap_to_shared_pictures(
                 node.index, screenshot_name, core_id=node.core_id,
             )
             moved = await self.commands.move_shared_screenshot_to_temp(screenshot_name, core_id=node.core_id)
             if moved:
+                captured_at = datetime.now().isoformat()
+                inspection: dict[str, Any] = {"details": {}}
                 await self._publish_detection_preview(
-                    node, screenshot_name, captured_at=datetime.now().isoformat(), inspection={"details": {}},
+                    node, screenshot_name, captured_at=captured_at, inspection=inspection,
                 )
+                publish = inspection.get("details", {}).get("preview_publish")
+                if isinstance(publish, dict):
+                    uploaded = bool(publish.get("uploaded"))
+                    pub_at = publish.get("captured_at") if isinstance(publish.get("captured_at"), str) else captured_at
+                    pub_error = str(publish.get("error") or "")[:200]
+                    return {
+                        "screenshot_name": str(publish.get("screenshot_name") or screenshot_name),
+                        **({"screenshot_captured_at": pub_at} if pub_at else {}),
+                        "preview_uploaded": uploaded,
+                        **({"preview_publish_error": pub_error} if not uploaded and pub_error else {}),
+                    }
+            return {"screenshot_name": screenshot_name, "preview_uploaded": False}
 
     def _create_actor(self, node: EmulatorNode) -> NodeActor:
         return NodeActor(
@@ -4293,11 +4322,18 @@ class TaskCenter:
 
             if (dedup_key is not None and dedup_key in self._consumed_script_signals) or not can_dispatch() or node.run_require_success is not True:
                 return False
+            preview_meta: dict[str, Any] = {}
+
             async def preview() -> None:
+                nonlocal preview_meta
                 try:
-                    await self._capture_script_signal_preview(node)
+                    result = await self._capture_script_signal_preview(node)
+                    if isinstance(result, dict):
+                        preview_meta = result
                 except Exception as error:
-                    log.warning(f"script completion preview failed for {key}: {type(error).__name__}")
+                    detail_err = f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
+                    log.warning(f"script completion preview failed for {key}: {detail_err}")
+                    preview_meta = {"preview_uploaded": False, "preview_publish_error": detail_err[:200]}
 
             await asyncio.gather(
                 preview(),
@@ -4312,7 +4348,7 @@ class TaskCenter:
                 node, action="script_run_completed", severity="info",
                 message=f"node {key} script run completed",
                 payload={"reason": reason, "task": payload.get("task"), "run_id": payload.get("run_id"),
-                         "seq": payload.get("seq")},
+                         "seq": payload.get("seq"), **preview_meta},
             )
             self._script_priority_inspect.pop(key, None)
             target_window = self._active_window_for_node(key, self.get_active_windows())
@@ -4436,12 +4472,18 @@ class TaskCenter:
                     ),
                 )
                 return False
+            preview_meta: dict[str, Any] = {}
             if source == "core":
                 async def capture_stuck_preview() -> None:
+                    nonlocal preview_meta
                     try:
-                        await self._capture_script_signal_preview(node)
+                        result = await self._capture_script_signal_preview(node)
+                        if isinstance(result, dict):
+                            preview_meta = result
                     except Exception as error:
-                        log.warning(f"script stuck preview failed for {key}: {type(error).__name__}")
+                        detail_err = f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
+                        log.warning(f"script stuck preview failed for {key}: {detail_err}")
+                        preview_meta = {"preview_uploaded": False, "preview_publish_error": detail_err[:200]}
 
                 if reason.startswith("script_stuck_"):
                     await asyncio.gather(
@@ -4486,6 +4528,7 @@ class TaskCenter:
                 return False
             trigger_payload = {
                 "detail": detail,
+                **preview_meta,
                 **({"rule_id": rule_id} if rule_id else {}),
                 **({"run_id": run_id} if run_id else {}),
                 **({"stage": stage} if stage else {}),

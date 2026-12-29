@@ -195,10 +195,18 @@ class ScriptRuntimeSignalAgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(6, agent._signal_watch_tasks)
 
     async def test_capture_preview_event_preview_uploads_lossless_png_with_flag(self) -> None:
+        import numpy as np
+
         config = test_config()
         agent = CoreAgent(config, test_mode=False)
         self.addCleanup(agent.close)
-        agent._try_capture_raw = AsyncMock(return_value=(b"\x89PNG\r\n\x1a\nfake", "host_shm"))
+        bgr = np.full((32, 48, 3), 120, dtype=np.uint8)
+
+        class _FakeHostShm:
+            async def capture_bgr(self, _node_id, **_kwargs):
+                return bgr, 1
+
+        agent._active_host_shm_capturer = lambda: _FakeHostShm()
         uploaded: list[tuple] = []
 
         def fake_upload(node_id, image_bytes, content_type, captured_at, event_preview, request_id):
@@ -213,6 +221,7 @@ class ScriptRuntimeSignalAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.get("event_preview"))
         self.assertEqual(len(uploaded), 1)
         self.assertEqual(uploaded[0][0], 5)
+        self.assertTrue(uploaded[0][1].startswith(b"\x89PNG\r\n\x1a\n"), "event_preview must encode real PNG bytes even in core compression_mode")
         self.assertEqual(uploaded[0][2], "image/png")
         self.assertTrue(uploaded[0][3])
 
@@ -224,15 +233,18 @@ class ScriptRuntimeSignalAgentTests(unittest.IsolatedAsyncioTestCase):
 
             async def fake_capture_preview(node_id, **kwargs):
                 captured.append({"node_id": node_id, **kwargs})
-                return {"uploaded": True}
+                return {"uploaded": True, "screenshot_name": kwargs["screenshot_name"], "captured_at": "2026-12-30T03:10:00+08:00"}
 
             commands.capture_preview = fake_capture_preview
             center = TaskCenter(commands=commands, config=config)
             self.addAsyncCleanup(center._settle_runtime_workers)
             node = center.nodes["default:1"]
-            await center._capture_script_signal_preview(node)
+            meta = await center._capture_script_signal_preview(node)
             self.assertEqual(len(captured), 1)
             self.assertTrue(captured[0]["event_preview"])
+            self.assertTrue(meta["preview_uploaded"])
+            self.assertEqual(meta["screenshot_name"], captured[0]["screenshot_name"])
+            self.assertEqual(meta["screenshot_captured_at"], "2026-12-30T03:10:00+08:00")
             agent = CoreAgent(test_config(), test_mode=False)
             self.addCleanup(agent.close)
             normalized = agent._prepare_screenshot_payload(
@@ -394,9 +406,15 @@ class ScriptRuntimeSignalTaskCenterTests(unittest.IsolatedAsyncioTestCase):
             node.run_require_success = True
             node.run_source = "scheduler"
             node.death_time = datetime.now() + timedelta(minutes=10)
-            center._capture_script_signal_preview = AsyncMock()
+            center._capture_script_signal_preview = AsyncMock(return_value={
+                "screenshot_name": "script_event_1_123",
+                "screenshot_captured_at": "2026-12-30T03:00:00+08:00",
+                "preview_uploaded": True,
+            })
             center._capture_script_trace = AsyncMock()
             center._settle_scheduled_quit = AsyncMock()
+            events: list[dict] = []
+            center.set_operational_event_recorder(lambda **event: events.append(event))
 
             self.assertTrue(await center.handle_core_node_script_signal("default", {
                 "node_id": 1, "signal": "completed", "reason": "run_completed", "run_id": "r2", "seq": 4,
@@ -404,6 +422,10 @@ class ScriptRuntimeSignalTaskCenterTests(unittest.IsolatedAsyncioTestCase):
             center._capture_script_signal_preview.assert_awaited_once()
             center._capture_script_trace.assert_awaited_once()
             center._settle_scheduled_quit.assert_awaited_once()
+            completed_events = [e for e in events if e["action"] == "script_run_completed"]
+            self.assertEqual(len(completed_events), 1)
+            self.assertTrue(completed_events[0]["payload"]["preview_uploaded"])
+            self.assertEqual(completed_events[0]["payload"]["screenshot_name"], "script_event_1_123")
 
     async def test_priority_window_handles_invalid_baseline_and_second_frame_quit_success(self) -> None:
         root = self.enterContext(tempfile.TemporaryDirectory())
@@ -630,6 +652,8 @@ class ScriptRuntimeSignalTaskCenterTests(unittest.IsolatedAsyncioTestCase):
         reboots_recorded: list[dict] = []
         original_record_reboot = center.metrics.record_reboot
         center.metrics.record_reboot = lambda key, **kw: (reboots_recorded.append(kw), original_record_reboot(key, **kw))[1]
+        events: list[dict] = []
+        center.set_operational_event_recorder(lambda **event: events.append(event))
 
         ok1 = await center.handle_core_node_reboot_request(
             "default", 1, "script_stuck_no_color_match", "no color 6m",
@@ -641,6 +665,10 @@ class ScriptRuntimeSignalTaskCenterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(node.core_auto_reboot_count, 1)
         self.assertEqual(len(reboots_recorded), 1)
         self.assertNotIn("proxy_route", reboots_recorded[0])
+        reboot_events = [e for e in events if e["action"] == "core_auto_reboot"]
+        self.assertEqual(len(reboot_events), 1)
+        self.assertIs(reboot_events[0]["payload"]["preview_uploaded"], False)
+        self.assertIn("TimeoutError", reboot_events[0]["payload"]["preview_publish_error"])
 
         # Within 30s cooldown, second request is suppressed.
         ok_cooldown = await center.handle_core_node_reboot_request(

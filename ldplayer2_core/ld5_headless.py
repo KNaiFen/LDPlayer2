@@ -751,15 +751,25 @@ def build_headless_env(kit, mode, work_dir: Path) -> dict[str, str]:
     work_dir = Path(work_dir).resolve()
     active = int(values.get("hidden_active_fps", 0))
     idle = int(values.get("hidden_idle_fps", 0))
-    skip_present = bool(values.get("skip_minimized_present", False)) or active > 0 or idle > 0
     env = os.environ.copy()
+    headless_pbuffer = env.get("LD_ANGLE_HEADLESS_PBUFFER") or "1"
+    skip_present = (
+        bool(values.get("skip_minimized_present", False))
+        or active > 0
+        or idle > 0
+        or headless_pbuffer == "1"
+    )
+    raw_shm_max = values.get("host_shm_max_bytes")
+    default_shm_max = 8 * 1024 * 1024 if raw_shm_max is None else int(raw_shm_max)
+    shm_max_bytes = env.get("LD_ANGLE_HOST_SHM_MAX_BYTES") or str(default_shm_max)
     env.update({"pipeName": f"leidian{index}", "ANDROID_GLESv1_LIB": "<gles2_only_backend>",
                 "LD_ANGLE_BACKEND": "vulkan", "LD_ANGLE_CACHE_DIR": str(work_dir / "angle-cache"),
                 "LD_ANGLE_BLOB_CACHE": "1", "LD_ANGLE_DOWNSAMPLE_FORMAT": str(values.get("downsample_format", "16f")),
                 "LD_ANGLE_ETC_TO_BC": str(int(bool(values.get("etc_to_bc", False)))),
                 "LD_ANGLE_SKIP_MINIMIZED_PRESENT": str(int(skip_present)),
-                "LD_ANGLE_HEADLESS_PBUFFER": env.get("LD_ANGLE_HEADLESS_PBUFFER") or "1",
-                "LD_ANGLE_HOST_SHM_CAPTURE": "1", "LD_ANGLE_HIDDEN_ACTIVE_FPS": str(active),
+                "LD_ANGLE_HEADLESS_PBUFFER": headless_pbuffer,
+                "LD_ANGLE_HOST_SHM_CAPTURE": "1", "LD_ANGLE_HOST_SHM_MAX_BYTES": shm_max_bytes,
+                "LD_ANGLE_HIDDEN_ACTIVE_FPS": str(active),
                 "LD_ANGLE_HIDDEN_IDLE_FPS": str(idle),
                 "LD_ANGLE_HIDDEN_IDLE_DELAY_MS": str(int(values.get("hidden_idle_delay_ms", 3000)))})
     if not values.get("allow_third_party_layers", False):

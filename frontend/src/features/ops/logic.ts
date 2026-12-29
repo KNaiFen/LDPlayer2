@@ -810,6 +810,7 @@ const OPS_PHASE_LABELS: Record<string, string> = {
   executing: "执行中",
   launching_game: "启动游戏",
   detecting_login_state: "检测登录界面",
+  waiting_challenge: "等待验证码",
   waiting_manual: "等待人工接管",
   resumed_after_manual: "人工处理完成，继续执行",
   manual_confirmed: "人工确认已登成功",

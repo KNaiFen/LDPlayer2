@@ -1568,22 +1568,28 @@ class OpsService:
 
     def active_node_ops_map(self) -> dict[str, dict[str, Any]]:
         active: dict[str, dict[str, Any]] = {}
+        priority = {"running": 3, "recovery_required": 2, "queued": 1}
         for item in self.store.pending():
             state = item["state"]
             target_key = item["target_key"]
-            if state not in {"queued", "running"} or not isinstance(target_key, str) or ":" not in target_key:
+            if state not in priority or not isinstance(target_key, str) or ":" not in target_key:
                 continue
             existing = active.get(target_key)
-            if existing is not None and (existing["state"] == "running" or state == "queued"):
+            if existing is not None and priority.get(existing["state"], 0) >= priority[state]:
                 continue
+            phase = str(item.get("phase") or state)
             active[target_key] = {
                 "job_id": str(item["job_id"]),
                 "item_id": str(item["id"]),
                 "kind": str(item["kind"]),
                 "state": str(state),
-                "phase": str(item.get("phase") or state),
+                "phase": phase,
                 "wait_reason": item.get("wait_reason"),
-                "live_preview_available": bool(item["kind"] == "account_login" and state == "running"),
+                "live_preview_available": bool(
+                    item["kind"] == "account_login"
+                    and state == "running"
+                    and phase not in {"queued", "awaiting_slot"}
+                ),
             }
         return active
 

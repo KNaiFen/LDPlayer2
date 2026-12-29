@@ -5,6 +5,7 @@ import { maskIpsInText } from "../shared/privacy";
 import {
   countNodeOperationStates,
   dockSummarySquareTone,
+  formatNodeOperationError,
   formatOperationElapsed,
   isNodeOperationActive,
   nodeOperationActionLabel,
@@ -128,7 +129,8 @@ export function NodeOperationsDock({
             const actionText = nodeOperationActionLabel(op.action);
             const phaseText = nodeOperationPhaseLabel(op);
             const elapsedText = formatOperationElapsed(op, nowMs);
-            const maskedError = op.error ? maskIpsInText(op.error, privacyMode) : "";
+            const rawErrorText = formatNodeOperationError(op);
+            const maskedError = rawErrorText ? maskIpsInText(rawErrorText, privacyMode) : "";
             const nodeDisplayName = op.node_name || `节点 ${op.node_id}`;
 
             return (

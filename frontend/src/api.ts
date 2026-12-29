@@ -97,18 +97,36 @@ function throwIfRequestAborted(signal: AbortSignal): void {
   throw new DOMException("The operation was aborted", "AbortError");
 }
 
+export function localizeKnownBackendError(raw: string): string {
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower === "maintenance is active") {
+    return "当前存在进行中或排队中的运维维护任务，请等待完成或前往运维队列取消后再操作";
+  }
+  if (lower === "maintenance") {
+    return "当前节点正处于运维维护排队或宿主维护中，暂不允许启动或重启";
+  }
+  if (lower === "core is busy") {
+    return "目标 Core 当前正忙，请稍后重试";
+  }
+  if (lower === "taskcenter is changing lifecycle state") {
+    return "任务中心正在切换运行状态，请稍后重试";
+  }
+  return trimmed;
+}
+
 export function formatHttpErrorMessage(error: unknown, fallback = "请求失败"): string {
   if (error instanceof HttpStatusError) {
     const detail = error.detail;
-    if (typeof detail === "string" && detail.trim()) return detail.trim();
+    if (typeof detail === "string" && detail.trim()) return localizeKnownBackendError(detail);
     if (detail && typeof detail === "object" && "message" in detail) {
       const message = (detail as { message: unknown }).message;
-      if (typeof message === "string" && message.trim()) return message.trim();
+      if (typeof message === "string" && message.trim()) return localizeKnownBackendError(message);
     }
-    if (error.message && !error.message.trim().startsWith("{")) return error.message.trim();
+    if (error.message && !error.message.trim().startsWith("{")) return localizeKnownBackendError(error.message);
     return `${fallback}（HTTP ${error.status}）`;
   }
-  if (error instanceof Error && error.message.trim()) return error.message.trim();
+  if (error instanceof Error && error.message.trim()) return localizeKnownBackendError(error.message);
   return fallback;
 }
 

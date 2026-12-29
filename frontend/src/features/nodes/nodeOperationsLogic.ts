@@ -1,4 +1,4 @@
-import { HttpStatusError } from "../../api";
+import { HttpStatusError, localizeKnownBackendError } from "../../api";
 import type {
   NodeOperationAction,
   NodeOperationRecord,
@@ -200,6 +200,23 @@ export function extractConflictNodeOperation(error: unknown): NodeOperationRecor
     return null;
   }
   return op as NodeOperationRecord;
+}
+
+export function formatNodeOperationError(
+  op: Pick<NodeOperationRecord, "action" | "error" | "error_code">,
+): string {
+  const raw = (op.error ?? "").trim();
+  if (raw) {
+    const localized = localizeKnownBackendError(raw);
+    if (localized !== raw) return localized;
+    return raw;
+  }
+  if (op.error_code === "maintenance_active") {
+    return op.action === "launch" || op.action === "reboot"
+      ? "该节点正处于运维维护排队或宿主维护中，暂不允许启动或重启"
+      : "该节点正处于运维维护占位中，完成后可再次操作";
+  }
+  return "";
 }
 
 export function nodeOperationActionLabel(action: NodeOperationAction): string {

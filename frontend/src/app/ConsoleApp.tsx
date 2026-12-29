@@ -1,6 +1,6 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Eye, EyeOff, LogOut, MoonStar, RefreshCw, Sun, X } from "lucide-react";
-import { fetchNode, pauseTaskCenter, resumeTaskCenter, startTaskCenter, stopTaskCenter } from "../api";
+import { fetchNode, formatHttpErrorMessage, pauseTaskCenter, resumeTaskCenter, startTaskCenter, stopTaskCenter } from "../api";
 import { DashboardPage } from "../features/dashboard/DashboardPage";
 import {
   collectNodeProxyEgressOptions,
@@ -319,7 +319,7 @@ export function ConsoleApp({
       await refresh({ force: true });
       return true;
     } catch (err) {
-      const message = err instanceof Error ? err.message : "任务中心状态切换失败";
+      const message = formatHttpErrorMessage(err, "任务中心状态切换失败");
       if (isModalAction) setLifecycleError(message);
       else setActionError(message);
       return false;
@@ -648,6 +648,7 @@ export function ConsoleApp({
               onOpenNode={openNodeModal}
               onOpenProxy={() => changePage("proxy")}
               onOpenOpsResource={openOpsResource}
+              onOpenOpsQueue={() => openOpsTab("jobs")}
             />
           ) : page === "nodes" ? (
             <Suspense fallback={<div className="loading-state">加载节点...</div>}>
@@ -667,6 +668,7 @@ export function ConsoleApp({
                 cardPreviewIntervalSeconds={cardPreviewIntervalSeconds}
                 taskCenterState={taskCenterState}
                 activeOperations={nodeOperations.activeOperations}
+                hostExclusiveCores={dashboard?.ops_maintenance?.host_exclusive_cores}
                 loadError={!nodesLoaded ? nodesError : ""}
                 onQuery={setQuery}
                 onSortModeChange={setNodeSortMode}
@@ -753,6 +755,9 @@ export function ConsoleApp({
             privacyMode={privacyMode}
             activeOperation={selectedNodeKey ? nodeOperations.getActiveOperationForNode(selectedNodeKey) : null}
             latestOperation={selectedNodeKey ? nodeOperations.getLatestOperationForNode(selectedNodeKey) : null}
+            hostExclusiveMaintenance={Boolean(
+              dashboard?.ops_maintenance?.host_exclusive_cores?.includes(selectedNode.core_id ?? "default"),
+            )}
             onSubmitOperation={nodeOperations.submitNodeOperation}
             onDismissOperation={nodeOperations.dismissOperation}
             onLivePreviewActiveChange={setLivePreviewActive}

@@ -202,9 +202,13 @@ export function isNodeRunningForDisplay(node: Pick<NodeInfo, "status" | "state">
   return node.status === true || isActiveNode(node);
 }
 
+export function isNodeOpsRecoveryRequired(node: Pick<NodeInfo, "active_ops">): boolean {
+  return node.active_ops?.state === "recovery_required";
+}
+
 export function isNodeOpsActive(node: Pick<NodeInfo, "active_ops">): boolean {
   const state = node.active_ops?.state;
-  return state === "running" || state === "queued";
+  return state === "running" || state === "queued" || state === "recovery_required";
 }
 
 export function isNodeOpsRunning(node: Pick<NodeInfo, "active_ops">): boolean {
@@ -214,18 +218,39 @@ export function isNodeOpsRunning(node: Pick<NodeInfo, "active_ops">): boolean {
   return phase !== "queued" && phase !== "awaiting_slot";
 }
 
+export function isNodeOpsOccupying(node: Pick<NodeInfo, "active_ops">): boolean {
+  return isNodeOpsRunning(node) || isNodeOpsRecoveryRequired(node);
+}
+
 export function isNodeActiveOrOpsForDisplay(
   node: Pick<NodeInfo, "status" | "state" | "active_ops">,
 ): boolean {
   return isNodeRunningForDisplay(node) || isNodeOpsRunning(node);
 }
 
+const NODE_ACTIVE_OPS_SHORT_KIND_LABELS: Record<string, string> = {
+  executor_script_push: "推送脚本",
+  executor_config_push: "推送配置",
+  apk_install: "APK 安装",
+  proxy_bind: "代理绑定",
+  guest_trim: "客机裁剪",
+  disk_compact: "硬盘瘦身",
+  disk_audit: "磁盘审计",
+  vm_clone_batch: "复制实例",
+  vm_remove: "删除实例",
+};
+
 export function formatNodeActiveOpsLabel(ops: NodeActiveOps | null | undefined): string | null {
   if (!ops) return null;
   const kind = ops.kind.trim();
   const state = ops.state.trim();
   const phase = ops.phase.trim();
-  if (!kind || (state !== "queued" && state !== "running")) return null;
+  if (!kind || (state !== "queued" && state !== "running" && state !== "recovery_required")) return null;
+  if (state === "recovery_required") {
+    if (kind === "account_login") return "自动登号 · 待恢复";
+    const shortKind = NODE_ACTIVE_OPS_SHORT_KIND_LABELS[kind];
+    return shortKind ? `${shortKind} · 待恢复` : "运维维护 · 待恢复";
+  }
   const isQueued = state === "queued" || phase === "queued" || phase === "awaiting_slot";
   if (kind === "account_login") {
     if (isQueued) return "自动登号排队中";
@@ -239,8 +264,9 @@ export function formatNodeActiveOpsLabel(ops: NodeActiveOps | null | undefined):
     if (phase === "settling") return "自动登号 · 登录落盘";
     return "自动登号中";
   }
-  if (kind === "executor_config_push") {
-    return isQueued ? "推送配置排队中" : "推送配置中";
+  const shortKind = NODE_ACTIVE_OPS_SHORT_KIND_LABELS[kind];
+  if (shortKind) {
+    return isQueued ? `${shortKind}排队中` : `${shortKind}中`;
   }
   return isQueued ? "运维排队中" : "运维维护中";
 }

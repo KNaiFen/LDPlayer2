@@ -1554,8 +1554,32 @@ test("formatNodeActiveOpsLabel and canOpenNodeLivePreview handle active ops stat
     "运维维护中",
   );
   assert.equal(
-    formatNodeActiveOpsLabel({ job_id: "j3", item_id: "i3", kind: "disk_compact", state: "queued", phase: "queued" }),
+    formatNodeActiveOpsLabel({ job_id: "j3", item_id: "i3", kind: "custom_ops", state: "queued", phase: "queued" }),
     "运维排队中",
+  );
+  assert.equal(
+    formatNodeActiveOpsLabel({ job_id: "j3", item_id: "i3", kind: "disk_compact", state: "queued", phase: "queued" }),
+    "硬盘瘦身排队中",
+  );
+  assert.equal(
+    formatNodeActiveOpsLabel({ job_id: "j4", item_id: "i4", kind: "executor_script_push", state: "running", phase: "executing" }),
+    "推送脚本中",
+  );
+  assert.equal(
+    formatNodeActiveOpsLabel({ job_id: "j4", item_id: "i4", kind: "executor_script_push", state: "queued", phase: "queued" }),
+    "推送脚本排队中",
+  );
+  assert.equal(
+    formatNodeActiveOpsLabel({ job_id: "j5", item_id: "i5", kind: "apk_install", state: "running", phase: "executing" }),
+    "APK 安装中",
+  );
+  assert.equal(
+    formatNodeActiveOpsLabel({ job_id: "j6", item_id: "i6", kind: "proxy_bind", state: "queued", phase: "queued" }),
+    "代理绑定排队中",
+  );
+  assert.equal(
+    formatNodeActiveOpsLabel({ job_id: "j7", item_id: "i7", kind: "guest_trim", state: "recovery_required", phase: "recovery" }),
+    "客机裁剪 · 待恢复",
   );
 
   assert.equal(canOpenNodeLivePreview({ state: "running", status: false, active_ops: null }), true);
@@ -1592,17 +1616,22 @@ test("formatNodeActiveOpsLabel and canOpenNodeLivePreview handle active ops stat
   );
   assert.equal(canOpenNodeLivePreview({ state: "idle", status: false, active_ops: null }), false);
 
-  // Only actively executing ops nodes (excluding queued / awaiting_slot) surface in running counts, filter, partition,
-  // and top sort group; queued ops nodes remain in stopped while batch launch/quit/reboot still skips all ops nodes as busy.
+  // Only actively executing ops nodes (excluding queued / awaiting_slot / recovery_required) surface in running counts,
+  // filter, partition, and top sort group; batch quit allows queued running nodes to yield slots while skipping claimed/recovery nodes,
+  // whereas batch launch/reboot skips all active ops and host-exclusive cores.
   const {
     countNodesByRunState,
     filterNodesByStatus,
     isNodeOpsActive,
+    isNodeOpsOccupying,
+    isNodeOpsRecoveryRequired,
     isNodeOpsRunning,
     partitionNodesByRunState,
     nodeSortGroup,
   } = loadTsModule("features/nodes/logic.ts");
   const { planBatchNodeAction } = loadTsModule("features/nodes/batchOperationsLogic.ts");
+  const { formatNodeOperationError } = loadTsModule("features/nodes/nodeOperationsLogic.ts");
+  const { HttpStatusError, formatHttpErrorMessage } = loadTsModule("api.ts");
   const opsRunningNode = {
     core_id: "Core_1",
     node_id: 0,
@@ -1640,6 +1669,8 @@ test("formatNodeActiveOpsLabel and canOpenNodeLivePreview handle active ops stat
     node_id: 3,
     index: 3,
     node_key: "Core_1:3",
+    state: "running",
+    status: true,
     active_ops: {
       job_id: "j3",
       item_id: "i3",
@@ -1648,6 +1679,28 @@ test("formatNodeActiveOpsLabel and canOpenNodeLivePreview handle active ops stat
       phase: "awaiting_slot",
       live_preview_available: false,
     },
+  };
+  const opsRecoveryNode = {
+    ...opsRunningNode,
+    node_id: 4,
+    index: 4,
+    node_key: "Core_1:4",
+    active_ops: {
+      job_id: "j4",
+      item_id: "i4",
+      kind: "executor_script_push",
+      state: "recovery_required",
+      phase: "recovery",
+      live_preview_available: false,
+    },
+  };
+  const runningQueuedNode = {
+    ...opsQueuedNode,
+    node_id: 5,
+    index: 5,
+    node_key: "Core_1:5",
+    state: "running",
+    status: true,
   };
   const idleNode = {
     ...opsRunningNode,
@@ -1659,23 +1712,54 @@ test("formatNodeActiveOpsLabel and canOpenNodeLivePreview handle active ops stat
   assert.equal(isNodeOpsRunning(opsRunningNode), true);
   assert.equal(isNodeOpsRunning(opsQueuedNode), false);
   assert.equal(isNodeOpsRunning(opsAwaitingSlotNode), false);
+  assert.equal(isNodeOpsRecoveryRequired(opsRecoveryNode), true);
+  assert.equal(isNodeOpsOccupying(opsRunningNode), true);
+  assert.equal(isNodeOpsOccupying(opsRecoveryNode), true);
+  assert.equal(isNodeOpsOccupying(opsQueuedNode), false);
   assert.equal(isNodeOpsActive(opsQueuedNode), true);
-  assert.equal(isNodeOpsActive(opsAwaitingSlotNode), true);
-  const sampleNodes = [idleNode, opsQueuedNode, opsAwaitingSlotNode, opsRunningNode];
+  assert.equal(isNodeOpsActive(opsRecoveryNode), true);
+  const sampleNodes = [idleNode, opsQueuedNode, opsRecoveryNode, opsRunningNode];
   assert.deepStrictEqual(countNodesByRunState(sampleNodes), { all: 4, running: 1, stopped: 3, abnormal: 0 });
   assert.deepStrictEqual(filterNodesByStatus(sampleNodes, "running").map((n) => n.node_id), [0]);
-  assert.deepStrictEqual(filterNodesByStatus(sampleNodes, "stopped").map((n) => n.node_id), [2, 1, 3]);
+  assert.deepStrictEqual(filterNodesByStatus(sampleNodes, "stopped").map((n) => n.node_id), [2, 1, 4]);
   const parts = partitionNodesByRunState(sampleNodes);
   assert.deepStrictEqual(parts.running.map((n) => n.node_id), [0]);
-  assert.deepStrictEqual(parts.stopped.map((n) => n.node_id), [2, 1, 3]);
+  assert.deepStrictEqual(parts.stopped.map((n) => n.node_id), [2, 1, 4]);
   assert.equal(nodeSortGroup(opsRunningNode, "running"), 0);
   assert.equal(nodeSortGroup(opsQueuedNode, "running"), 3);
-  assert.equal(nodeSortGroup(opsAwaitingSlotNode, "running"), 3);
+  assert.equal(nodeSortGroup(opsRecoveryNode, "running"), 3);
   assert.equal(nodeSortGroup(idleNode, "running"), 3);
-  const quitPlan = planBatchNodeAction([opsRunningNode, opsQueuedNode, opsAwaitingSlotNode, idleNode], "quit", []);
-  assert.deepStrictEqual(quitPlan.executable, []);
-  assert.deepStrictEqual(quitPlan.skippedBusy.map((n) => n.node_id), [0, 1, 3]);
-  assert.deepStrictEqual(quitPlan.skippedAlreadyStopped.map((n) => n.node_id), [2]);
+
+  // Batch quit allows queued running nodes (including on host-exclusive cores) to yield slots,
+  // while skipping actively executing or recovery-required nodes.
+  const quitPlan = planBatchNodeAction(
+    [opsRunningNode, opsRecoveryNode, opsQueuedNode, runningQueuedNode, opsAwaitingSlotNode, idleNode],
+    "quit",
+    [],
+    ["Core_1"],
+  );
+  assert.deepStrictEqual(quitPlan.executable.map((n) => n.node_id), [5, 3]);
+  assert.deepStrictEqual(quitPlan.skippedBusy.map((n) => n.node_id), [0, 4]);
+  assert.deepStrictEqual(quitPlan.skippedAlreadyStopped.map((n) => n.node_id), [1, 2]);
+
+  // Batch launch/reboot blocks all active ops (queued/running/recovery) and host-exclusive cores.
+  const launchPlan = planBatchNodeAction([opsRunningNode, opsRecoveryNode, opsQueuedNode, idleNode], "launch", []);
+  assert.deepStrictEqual(launchPlan.executable.map((n) => n.node_id), [2]);
+  assert.deepStrictEqual(launchPlan.skippedBusy.map((n) => n.node_id), [0, 4, 1]);
+  const hostLockedLaunchPlan = planBatchNodeAction([idleNode], "launch", [], ["Core_1"]);
+  assert.deepStrictEqual(hostLockedLaunchPlan.executable, []);
+  assert.deepStrictEqual(hostLockedLaunchPlan.skippedBusy.map((n) => n.node_id), [2]);
+
+  // Error localization covers maintenance conflicts and node operation errors.
+  assert.ok(
+    formatHttpErrorMessage(new HttpStatusError(409, '{"detail":"maintenance is active"}', "maintenance is active")).includes("运维维护"),
+  );
+  assert.ok(
+    formatNodeOperationError({ action: "launch", error: "maintenance is active", error_code: "maintenance_active" }).includes("运维维护"),
+  );
+  assert.ok(
+    formatNodeOperationError({ action: "launch", error: null, error_code: "maintenance_active" }).includes("启动或重启"),
+  );
 });
 
 test("login detection normalization and progress labels cover configurable pre-tap settings", () => {
@@ -1700,6 +1784,7 @@ test("login detection normalization and progress labels cover configurable pre-t
   assert.equal(configured.pre_tap_cooldown_seconds, 30);
   assert.equal(configured.pre_tap_max_triggers, 30);
   assert.equal(resolveOpsPhaseLabel("detecting_login_state"), "检测登录界面");
+  assert.equal(resolveOpsPhaseLabel("waiting_challenge"), "等待验证码");
   assert.equal(formatNodeActiveOpsLabel({
     job_id: "j1", item_id: "i1", kind: "account_login", state: "running", phase: "detecting_login_state",
   }), "自动登号 · 检测登录态");

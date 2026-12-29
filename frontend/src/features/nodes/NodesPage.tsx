@@ -77,6 +77,7 @@ export function NodesPage({
   cardPreviewIntervalSeconds,
   taskCenterState = null,
   activeOperations = EMPTY_ACTIVE_OPERATIONS,
+  hostExclusiveCores,
   loadError = "",
   onQuery,
   onSortModeChange,
@@ -103,6 +104,7 @@ export function NodesPage({
   cardPreviewIntervalSeconds: number;
   taskCenterState?: string | null;
   activeOperations?: readonly NodeOperationRecord[];
+  hostExclusiveCores?: readonly string[];
   loadError?: string;
   onQuery: (value: string) => void;
   onSortModeChange: (value: NodeSortMode) => void;
@@ -249,20 +251,20 @@ export function NodesPage({
   const allVisibleSelected = orderedNodes.length > 0
     && orderedNodes.every((node) => selectedKeys.has(nodeIdentity(node)));
   const launchPlan = useMemo(
-    () => planBatchNodeAction(selectedNodes, "launch", activeOperations),
-    [activeOperations, selectedNodes],
+    () => planBatchNodeAction(selectedNodes, "launch", activeOperations, hostExclusiveCores),
+    [activeOperations, hostExclusiveCores, selectedNodes],
   );
   const rebootPlan = useMemo(
-    () => planBatchNodeAction(selectedNodes, "reboot", activeOperations),
-    [activeOperations, selectedNodes],
+    () => planBatchNodeAction(selectedNodes, "reboot", activeOperations, hostExclusiveCores),
+    [activeOperations, hostExclusiveCores, selectedNodes],
   );
   const quitPlan = useMemo(
-    () => planBatchNodeAction(selectedNodes, "quit", activeOperations),
-    [activeOperations, selectedNodes],
+    () => planBatchNodeAction(selectedNodes, "quit", activeOperations, hostExclusiveCores),
+    [activeOperations, hostExclusiveCores, selectedNodes],
   );
   const pausedQuitPlan = useMemo(
-    () => planBatchNodeAction(allRunningNodes, "quit", activeOperations),
-    [activeOperations, allRunningNodes],
+    () => planBatchNodeAction(allRunningNodes, "quit", activeOperations, hostExclusiveCores),
+    [activeOperations, allRunningNodes, hostExclusiveCores],
   );
   const runningAbnormalCount = useMemo(
     () => groupedSections.running.filter((node) => isNodeAbnormalForDisplay(node)).length,

@@ -1139,6 +1139,14 @@ export interface DashboardProxySummary {
   ddns_error_cores: number;
 }
 
+export interface DashboardOpsMaintenance {
+  blocking_task_center: boolean;
+  active_jobs: number;
+  recovery_required_jobs: number;
+  host_exclusive_cores: string[];
+  maintenance_occupied: number;
+}
+
 export interface NodeActiveOps {
   job_id: string;
   item_id: string;
@@ -1654,6 +1662,7 @@ export type DashboardStatus = {
   burst_alerts?: DashboardBurstAlert[];
   recent_mass_drops?: RecentMassDrops;
   proxy_summary?: DashboardProxySummary;
+  ops_maintenance?: DashboardOpsMaintenance | null;
   nodes: NodeInfo[];
 };
 

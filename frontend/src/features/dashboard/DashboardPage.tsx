@@ -110,6 +110,7 @@ export function DashboardPage({
   onOpenNode,
   onOpenProxy,
   onOpenOpsResource,
+  onOpenOpsQueue,
 }: {
   dashboard: DashboardStatus | null;
   nodes: NodeInfo[];
@@ -134,6 +135,7 @@ export function DashboardPage({
   onOpenNode: (node: NodeInfo) => void;
   onOpenProxy?: () => void;
   onOpenOpsResource?: (coreId: string, options?: { latestAtUtc?: string }) => void;
+  onOpenOpsQueue?: () => void;
 }) {
   const hasSnapshot = dashboard !== null;
   const controlsDisabled = lifecycleBusy || !hasSnapshot;
@@ -209,6 +211,25 @@ export function DashboardPage({
   const showProxySummary = Boolean(proxySummary && proxySummary.configured_cores > 0);
   const proxySummarySquareTone = resolveProxySummarySquareTone(proxySummary);
   const monitoredEgressTotal = proxySummary ? resolveProxySummaryMonitoredTotal(proxySummary) : 0;
+  const opsMaintenance = dashboard?.ops_maintenance ?? null;
+  const maintenanceBlockingTaskCenter = Boolean(opsMaintenance?.blocking_task_center);
+  const maintenanceNoticeText = (() => {
+    if (!maintenanceBlockingTaskCenter) return "";
+    const parts: string[] = [];
+    if ((opsMaintenance?.recovery_required_jobs ?? 0) > 0) {
+      parts.push(`${opsMaintenance?.recovery_required_jobs} 个待恢复维护任务`);
+    }
+    if ((opsMaintenance?.active_jobs ?? 0) > 0) {
+      parts.push(`${opsMaintenance?.active_jobs} 个进行中/排队中维护任务`);
+    }
+    const hostCores = opsMaintenance?.host_exclusive_cores ?? [];
+    if (hostCores.length > 0) {
+      parts.push(`宿主机独占维护（${hostCores.join("、")}）`);
+    }
+    const detail = parts.length > 0 ? parts.join("、") : "运维维护占位";
+    return `当前存在${detail}，任务中心暂无法启动或继续；如需解除请等待完成或前往运维队列处理。`;
+  })();
+  const startResumeDisabledTitle = maintenanceBlockingTaskCenter ? maintenanceNoticeText : undefined;
 
   return (
     <div className="dashboard-page">
@@ -233,6 +254,19 @@ export function DashboardPage({
           </div>
         </div>
       )}
+      {maintenanceBlockingTaskCenter && (
+        <div className="dashboard-operations-notice" role="status">
+          <div className="dashboard-notice-copy">
+            <AlertCircle size={15} aria-hidden="true" />
+            <span>{maintenanceNoticeText}</span>
+          </div>
+          {onOpenOpsQueue && (
+            <button className="secondary-button" type="button" onClick={onOpenOpsQueue}>
+              查看运维队列
+            </button>
+          )}
+        </div>
+      )}
 
       <section className="command-strip" aria-label="任务中心指挥舱">
         <div className="command-status-group">
@@ -250,14 +284,21 @@ export function DashboardPage({
             className="ghost-button cmd-btn-resume"
             type="button"
             onClick={onResume}
-            disabled={controlsDisabled || (!canResume && taskCenterState !== "paused")}
+            disabled={controlsDisabled || maintenanceBlockingTaskCenter || (!canResume && taskCenterState !== "paused")}
+            title={startResumeDisabledTitle}
           >
             <RefreshCw size={14} aria-hidden="true" /> 继续
           </button>
           <button className="secondary-button cmd-btn-stop" type="button" onClick={onStop} disabled={controlsDisabled}>
             <Power size={14} aria-hidden="true" /> 停止
           </button>
-          <button className="primary-button cmd-btn-start" type="button" onClick={onStart} disabled={controlsDisabled}>
+          <button
+            className="primary-button cmd-btn-start"
+            type="button"
+            onClick={onStart}
+            disabled={controlsDisabled || maintenanceBlockingTaskCenter}
+            title={startResumeDisabledTitle}
+          >
             <Play size={14} aria-hidden="true" /> 启动
           </button>
         </div>

@@ -70,6 +70,8 @@ import {
   formatNodeActiveOpsLabel,
   formatNodeProxyDetailHealth,
   formatPlan,
+  isNodeOpsActive,
+  isNodeOpsRecoveryRequired,
   isNodeOpsRunning,
   isNodeRunningForDisplay,
   nodeRuntimeMetricGroupsForNode,
@@ -128,6 +130,7 @@ import type {
 } from "../ops/types";
 import { nodeIdentity, syncWindowsFromNode } from "./utils";
 import {
+  formatNodeOperationError,
   formatOperationElapsed,
   isNodeOperationActive,
   isRequestTimeoutError,
@@ -150,6 +153,7 @@ export function NodeModal({
   privacyMode,
   activeOperation = null,
   latestOperation = null,
+  hostExclusiveMaintenance = false,
   onSubmitOperation,
   onDismissOperation,
   onLivePreviewActiveChange,
@@ -166,6 +170,7 @@ export function NodeModal({
   privacyMode: boolean;
   activeOperation?: NodeOperationRecord | null;
   latestOperation?: NodeOperationRecord | null;
+  hostExclusiveMaintenance?: boolean;
   onSubmitOperation: (node: NodeInfo, payload: SubmitNodeOperationPayload) => Promise<SubmitNodeOperationResult>;
   onDismissOperation: (opId: string) => void;
   onLivePreviewActiveChange: (active: boolean) => void;
@@ -248,8 +253,28 @@ export function NodeModal({
   const nodeRunning = isNodeRunningForDisplay(nodeState);
   const activeOpsLabel = formatNodeActiveOpsLabel(nodeState.active_ops);
   const isOpsRunning = isNodeOpsRunning(nodeState) && Boolean(activeOpsLabel);
+  const isOpsRecovery = isNodeOpsRecoveryRequired(nodeState) && Boolean(activeOpsLabel);
+  const isOpsActive = isNodeOpsActive(nodeState);
   const isOpsLivePreviewAvailable = Boolean(nodeState.active_ops?.live_preview_available);
   const canLivePreview = canOpenNodeLivePreview(nodeState);
+  const launchRebootOpsReason = isOpsRecovery
+    ? `该节点存在待恢复运维占位（${activeOpsLabel}），请先到运维队列处理`
+    : isOpsRunning
+      ? `该节点正在执行${activeOpsLabel}，完成后可再次操作`
+      : isOpsActive
+        ? `该节点已排入${activeOpsLabel || "运维维护"}，暂不允许启动或重启（仍可退出让槽或前往运维队列取消）`
+        : hostExclusiveMaintenance
+          ? "所属 Core 正处于宿主机独占维护中，暂不允许启动或重启"
+          : undefined;
+  const quitScreenshotOpsReason = isOpsRecovery
+    ? `该节点存在待恢复运维占位（${activeOpsLabel}），请先到运维队列处理`
+    : isOpsRunning
+      ? `该节点正在执行${activeOpsLabel}，完成后可再次操作`
+      : undefined;
+  const launchRebootDisabled = nodeActionDisabled || Boolean(launchRebootOpsReason);
+  const launchRebootDisabledTitle = nodeActionDisabledTitle ?? launchRebootOpsReason;
+  const quitScreenshotDisabled = nodeActionDisabled || Boolean(quitScreenshotOpsReason);
+  const quitScreenshotDisabledTitle = nodeActionDisabledTitle ?? quitScreenshotOpsReason;
   const autoRebootBackoffText = formatAutoRebootBackoff(nodeState);
   const matchedNodeRuntimeMetrics = runtimeMetricsMatchesRange(nodeRuntimeMetricsData, nodeRuntimeMetricsRange)
     ? nodeRuntimeMetricsData
@@ -260,7 +285,9 @@ export function NodeModal({
     nodeState.plan_name ?? "未分配计划",
     nodeState.automation_enabled ? "自动化已启用" : "自动化停用",
     `状态：${stateText(nodeState.state)}`,
-    activeOpsLabel ? (isOpsRunning ? `运维中：${activeOpsLabel}` : `运维排队：${activeOpsLabel}`) : "",
+    activeOpsLabel
+      ? (isOpsRunning ? `运维中：${activeOpsLabel}` : isOpsRecovery ? `运维待恢复：${activeOpsLabel}` : `运维排队：${activeOpsLabel}`)
+      : "",
     nodeState.health !== "idle" ? `健康：${healthText(nodeState.health)}` : "",
   ].filter(Boolean);
   const subtitleText = subtitleParts.join(" · ");
@@ -760,7 +787,7 @@ export function NodeModal({
   }
 
   async function triggerScreenshotOperation() {
-    if (nodeActionDisabled) return;
+    if (quitScreenshotDisabled) return;
     setSubmittingAction("screenshot");
     setError("");
     setConflictNotice("");
@@ -831,16 +858,16 @@ export function NodeModal({
           >
             <Radio size={14} aria-hidden="true" /><span>直播</span>
           </button>
-          <button className="secondary-button node-action-button" type="button" disabled={nodeActionDisabled} title={nodeActionDisabledTitle} onClick={() => setPendingAction("launch")}>
+          <button className="secondary-button node-action-button" type="button" disabled={launchRebootDisabled} title={launchRebootDisabledTitle} onClick={() => setPendingAction("launch")}>
             <Play size={14} aria-hidden="true" /><span>启动</span>
           </button>
-          <button className="secondary-button node-action-button" type="button" disabled={nodeActionDisabled} title={nodeActionDisabledTitle} onClick={() => setPendingAction("reboot")}>
+          <button className="secondary-button node-action-button" type="button" disabled={launchRebootDisabled} title={launchRebootDisabledTitle} onClick={() => setPendingAction("reboot")}>
             <RotateCw size={14} aria-hidden="true" /><span>重启</span>
           </button>
-          <button className="secondary-button node-action-button" type="button" disabled={nodeActionDisabled} title={nodeActionDisabledTitle} onClick={() => void triggerScreenshotOperation()}>
+          <button className="secondary-button node-action-button" type="button" disabled={quitScreenshotDisabled} title={quitScreenshotDisabledTitle} onClick={() => void triggerScreenshotOperation()}>
             <Camera size={14} aria-hidden="true" /><span>截图</span>
           </button>
-          <button className="danger-button node-action-button node-action-quit" type="button" disabled={nodeActionDisabled} title={nodeActionDisabledTitle} onClick={() => setPendingAction("quit")}>
+          <button className="danger-button node-action-button node-action-quit" type="button" disabled={quitScreenshotDisabled} title={quitScreenshotDisabledTitle} onClick={() => setPendingAction("quit")}>
             <Power size={14} aria-hidden="true" /><span>退出</span>
           </button>
         </div>
@@ -851,7 +878,8 @@ export function NodeModal({
           const opActionText = nodeOperationActionLabel(statusBarOp.action);
           const opPhaseText = nodeOperationPhaseLabel(statusBarOp);
           const opElapsed = formatOperationElapsed(statusBarOp, operationNowMs);
-          const opErrorText = statusBarOp.error ? maskIpsInText(statusBarOp.error, privacyMode) : "";
+          const rawOpError = formatNodeOperationError(statusBarOp);
+          const opErrorText = rawOpError ? maskIpsInText(rawOpError, privacyMode) : "";
           return (
             <div
               className={`node-op-bar is-${statusBarOp.status}`.trim()}
@@ -944,9 +972,23 @@ export function NodeModal({
           </button>
         </div>
 
-        {(busy || error || conflictNotice) && (
+        {(busy || error || conflictNotice || launchRebootOpsReason) && (
           <div className="node-modal-feedback" aria-live="polite">
             {busy && <div className="node-modal-busy">正在执行：{busy}</div>}
+            {launchRebootOpsReason && (
+              <div className="node-modal-info-notice" role="status">
+                <span>{launchRebootOpsReason}</span>
+                {onOpenOpsQueue && (
+                  <button
+                    className="secondary-button"
+                    type="button"
+                    onClick={onOpenOpsQueue}
+                  >
+                    查看运维队列
+                  </button>
+                )}
+              </div>
+            )}
             {conflictNotice && (
               <div className="node-modal-info-notice" role="status">
                 <span>{conflictNotice}</span>

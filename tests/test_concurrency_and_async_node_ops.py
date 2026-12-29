@@ -709,6 +709,86 @@ class AsyncNodeOperationsApiTests(unittest.TestCase):
                 self.assertTrue(tc.resume_available)
                 self.assertEqual(tc.window_node_completed.get("default:1"), {1})
 
+    def test_node_operations_maintenance_precheck_distinguishes_quit_vs_launch_and_dashboard_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            base = make_config(str(Path(temp_dir) / "metrics.sqlite3"))
+            node3 = replace(base.nodes[-1], node_id=3, id=3, name="Node 3")
+            config = replace(base, nodes=(*base.nodes, node3))
+            tc = TaskCenter(commands=FakeCommands(config), config=config)
+            tc.admission.set_intercept("default:1", True)
+            tc.admission.restore_node_online("default:2")
+
+            async def fake_quit(core_id: str, node_id: int, payload: object) -> dict[str, object]:
+                return {"core_id": core_id, "node_id": node_id, "status": False}
+
+            with (
+                patch.object(api, "task_center", tc),
+                patch.object(api, "_connected_non_test_core_ids", return_value={"default"}),
+                patch.object(api, "_quit_node_action", side_effect=fake_quit),
+                TestClient(api.app, raise_server_exceptions=False) as client,
+            ):
+                headers = auth_headers(client)
+                # Queued intercept blocks launch/reboot with Chinese message, but allows quit.
+                single_launch = client.post(
+                    "/cores/default/nodes/1/operations",
+                    headers=headers,
+                    json={"action": "launch"},
+                )
+                self.assertEqual(single_launch.status_code, 409, single_launch.text)
+                self.assertEqual(single_launch.json()["detail"]["code"], "maintenance_active")
+                self.assertIn("运维维护", single_launch.json()["detail"]["message"])
+
+                batch_launch = client.post(
+                    "/nodes/operations/batch",
+                    headers=headers,
+                    json={
+                        "action": "reboot",
+                        "targets": [
+                            {"core_id": "default", "node_id": 1},
+                            {"core_id": "default", "node_id": 2},
+                        ],
+                    },
+                )
+                self.assertEqual(batch_launch.status_code, 202, batch_launch.text)
+                self.assertEqual(batch_launch.json()["accepted"], [])
+                self.assertEqual({item["node_key"] for item in batch_launch.json()["skipped"]}, {"default:1", "default:2"})
+                self.assertTrue(all("运维维护" in item["message"] for item in batch_launch.json()["skipped"]))
+
+                # Quit allows queued intercept (default:1) while rejecting owned maintenance node (default:2).
+                batch_quit = client.post(
+                    "/nodes/operations/batch",
+                    headers=headers,
+                    json={
+                        "action": "quit",
+                        "targets": [
+                            {"core_id": "default", "node_id": 1},
+                            {"core_id": "default", "node_id": 2},
+                        ],
+                    },
+                )
+                self.assertEqual(batch_quit.status_code, 202, batch_quit.text)
+                self.assertEqual([op["node_key"] for op in batch_quit.json()["accepted"]], ["default:1"])
+                self.assertEqual([item["node_key"] for item in batch_quit.json()["skipped"]], ["default:2"])
+                self.assertIn("占位", batch_quit.json()["skipped"][0]["message"])
+
+                # Host-exclusive maintenance blocks launch/reboot on node 3 and appears in /dashboard/status.
+                tc.admission.register_host_exclusive("default")
+                host_launch = client.post(
+                    "/cores/default/nodes/3/operations",
+                    headers=headers,
+                    json={"action": "launch"},
+                )
+                self.assertEqual(host_launch.status_code, 409, host_launch.text)
+                self.assertEqual(host_launch.json()["detail"]["code"], "maintenance_active")
+
+                dash = client.get("/dashboard/status?include_nodes=false", headers=headers)
+                self.assertEqual(dash.status_code, 200, dash.text)
+                ops_maint = dash.json().get("ops_maintenance")
+                self.assertIsInstance(ops_maint, dict)
+                self.assertTrue(ops_maint["blocking_task_center"])
+                self.assertEqual(ops_maint["host_exclusive_cores"], ["default"])
+                self.assertEqual(ops_maint["maintenance_occupied"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

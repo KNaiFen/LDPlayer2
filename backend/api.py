@@ -3626,6 +3626,30 @@ def _attach_active_ops(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return cards
 
 
+def _build_dashboard_ops_maintenance() -> dict[str, Any]:
+    admission_obj = getattr(task_center, "admission", None)
+    admission = admission_obj.snapshot() if admission_obj is not None else {}
+    active_jobs = 0
+    recovery_jobs = 0
+    try:
+        jobs = ops_runtime.jobs if ops_runtime is not None else None
+        if jobs is not None:
+            summary = jobs.summary()
+            active_jobs = int(summary.get("active_jobs") or 0)
+            recovery_jobs = int(summary.get("recovery_required_jobs") or 0)
+    except Exception:
+        pass
+    host_exclusive_cores = [str(core_id) for core_id in (admission.get("host_exclusive_cores") or ())]
+    blocking = bool(admission_obj.maintenance_conflicts()) if admission_obj is not None else False
+    return {
+        "blocking_task_center": blocking,
+        "active_jobs": active_jobs,
+        "recovery_required_jobs": recovery_jobs,
+        "host_exclusive_cores": host_exclusive_cores,
+        "maintenance_occupied": int(admission.get("maintenance_occupied") or 0),
+    }
+
+
 @router.get("/dashboard/status")
 async def dashboard_status(
     include_nodes: bool = True,
@@ -3652,6 +3676,7 @@ async def dashboard_status(
     response["event_store_healthy"] = bool(_event_store_health_snapshot()["healthy"])
     response["poll_interval_seconds"] = config.console.poll_interval_seconds
     response["proxy_summary"] = build_dashboard_proxy_summary(config, core_registry)
+    response["ops_maintenance"] = _build_dashboard_ops_maintenance()
     return response
 
 
@@ -4669,7 +4694,12 @@ def _schedule_node_manual_operation(
             else:
                 record.update(status="failed", phase="执行失败", error=str(detail))
         except MaintenanceConflict as error:
-            record.update(status="failed", phase="执行失败", error=str(error), error_code="maintenance_active")
+            record.update(
+                status="failed",
+                phase="执行失败",
+                error=_format_manual_op_maintenance_error(error, action=action),
+                error_code="maintenance_active",
+            )
         except TaskCenterStoppingError as error:
             record.update(status="failed", phase="执行失败", error=str(error), error_code="task_center_stopping")
         except RemoteCoreError as error:
@@ -4685,6 +4715,33 @@ def _schedule_node_manual_operation(
     task = asyncio.create_task(execute(), name=f"node-operation-{record['op_id']}")
     node_manual_operations.add(record, task)
     return deepcopy(record)
+
+
+def _format_manual_op_maintenance_error(error: Any, *, action: str | None = None) -> str:
+    raw = str(error or "").strip()
+    lower = raw.lower()
+    if lower in {"", "maintenance is active"}:
+        return "该节点正处于运维维护占位中，完成后可再次操作"
+    if lower == "maintenance":
+        if action in {"launch", "reboot"}:
+            return "该节点正处于运维维护排队或宿主维护中，暂不允许启动或重启"
+        return "该节点正处于运维维护中，完成后可再次操作"
+    if lower == "core is busy":
+        return "目标 Core 当前正忙，请稍后重试"
+    return raw
+
+
+def _manual_node_op_maintenance_conflict_message(action: str, key: str) -> str | None:
+    try:
+        task_center.require_no_maintenance(node_key=key)
+    except MaintenanceConflict as error:
+        return _format_manual_op_maintenance_error(error, action=action)
+    if action in {"launch", "reboot"}:
+        admission_obj = getattr(task_center, "admission", None)
+        blocked = admission_obj.launch_block(key) if admission_obj is not None else None
+        if blocked is not None and blocked.reason == "maintenance":
+            return _format_manual_op_maintenance_error(blocked.reason, action=action)
+    return None
 
 
 @router.post("/cores/{core_id}/nodes/{node_id}/operations", status_code=202)
@@ -4704,10 +4761,11 @@ async def start_core_node_operation(
     if task_center._hard_stop_in_progress():
         raise HTTPException(status_code=409, detail={"code": "task_center_stopping", "message": "任务中心正在停止"})
     key = node_key(core_id, node_id)
-    try:
-        task_center.require_no_maintenance(node_key=key)
-    except MaintenanceConflict as error:
-        raise HTTPException(status_code=409, detail={"code": "maintenance_active", "message": str(error)}) from error
+    if maintenance_error := _manual_node_op_maintenance_conflict_message(payload.action, key):
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "maintenance_active", "message": maintenance_error},
+        )
     if core_id not in _connected_non_test_core_ids():
         raise HTTPException(status_code=409, detail={
             "code": "core_offline", "message": f"核心 {core_id} 当前离线，无法执行节点操作",
@@ -4761,16 +4819,14 @@ async def start_batch_node_operations(payload: BatchNodeOperationsRequest) -> di
                 "message": "节点不存在或已移除",
             })
             continue
-        try:
-            task_center.require_no_maintenance(node_key=key)
-        except MaintenanceConflict as error:
+        if maintenance_error := _manual_node_op_maintenance_conflict_message(payload.action, key):
             skipped.append({
                 "core_id": core_id,
                 "node_id": node_id,
                 "node_key": key,
                 "node_name": node_name,
                 "code": "maintenance_active",
-                "message": str(error),
+                "message": maintenance_error,
             })
             continue
         if core_id not in connected_cores:

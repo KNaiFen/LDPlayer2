@@ -3,7 +3,7 @@ import type {
   NodeInfo,
   NodeOperationRecord,
 } from "../../types";
-import { isNodeOpsActive, isNodeRunningForDisplay } from "./logic";
+import { isNodeOpsActive, isNodeOpsOccupying, isNodeRunningForDisplay } from "./logic";
 import { isNodeOperationActive } from "./nodeOperationsLogic";
 import { nodeIdentity } from "./utils";
 
@@ -25,12 +25,14 @@ export function planBatchNodeAction(
   selectedNodes: readonly NodeInfo[],
   action: BatchNodeAction,
   activeOperations: readonly NodeOperationRecord[] = [],
+  hostExclusiveCores: readonly string[] = [],
 ): BatchNodeActionPlan {
   const activeKeys = new Set(
     activeOperations
       .filter(isNodeOperationActive)
       .map((op) => op.node_key),
   );
+  const hostExclusiveSet = new Set(hostExclusiveCores);
   const executable: NodeInfo[] = [];
   const skippedAlreadyRunning: NodeInfo[] = [];
   const skippedAlreadyStopped: NodeInfo[] = [];
@@ -40,11 +42,15 @@ export function planBatchNodeAction(
 
   for (const node of selectedNodes) {
     const key = nodeIdentity(node);
+    const coreId = node.core_id ?? "default";
     if (node.core_online === false) {
       skippedOffline.push(node);
       continue;
     }
-    if (activeKeys.has(key) || isNodeOpsActive(node)) {
+    const maintenanceBusy = action === "quit"
+      ? isNodeOpsOccupying(node)
+      : (isNodeOpsActive(node) || hostExclusiveSet.has(coreId));
+    if (activeKeys.has(key) || maintenanceBusy) {
       skippedBusy.push(node);
       continue;
     }

@@ -19,6 +19,7 @@ import {
   formatNodeProxyIssueSuffix,
   formatPlan,
   isCurrentRunPreviewAvailable,
+  isNodeOpsRecoveryRequired,
   isNodeOpsRunning,
 } from "./logic";
 import { isNodeOperationActive, nodeOperationPhaseLabel } from "./nodeOperationsLogic";
@@ -266,14 +267,17 @@ export const NodeCard = React.memo(function NodeCard({
     : "";
   const activeOpsLabel = formatNodeActiveOpsLabel(node.active_ops);
   const isOpsRunning = isNodeOpsRunning(node) && Boolean(activeOpsLabel);
-  const isOpsQueued = Boolean(activeOpsLabel) && !isOpsRunning;
+  const isOpsRecovery = isNodeOpsRecoveryRequired(node) && Boolean(activeOpsLabel);
+  const isOpsQueued = Boolean(activeOpsLabel) && !isOpsRunning && !isOpsRecovery;
   const displayOpLabel = activeOpPhaseText || activeOpsLabel || "";
   const isOpPulsing = Boolean(activeOpPhaseText) || isOpsRunning;
   const ribbonText = isOpsRunning && !activeNode
     ? "运维中"
-    : isOpsQueued && !activeNode
-      ? "运维排队"
-      : formatNodeCardRibbonText(activeNode, node.attention_level);
+    : isOpsRecovery && !activeNode
+      ? "运维待恢复"
+      : isOpsQueued && !activeNode
+        ? "运维排队"
+        : formatNodeCardRibbonText(activeNode, node.attention_level);
 
   const showPreviewHealthBadge = Boolean(
     previewHealth && (activeNode || previewHealth.state !== "not_running"),

@@ -1279,10 +1279,26 @@ class ActiveOpsStateTests(unittest.TestCase):
             "kind": "executor_config_push", "target_key": "Core_1:15", "state": "running",
             "phase": "writing", "wait_reason": None,
         }
+        recovery_push = {
+            "job_id": "job-recovery", "id": "item-recovery", "core_id": "Core_1",
+            "kind": "executor_script_push", "target_key": "Core_1:16", "state": "recovery_required",
+            "phase": "recovery", "wait_reason": "core_restarted",
+        }
+        queued_under_recovery = {
+            "job_id": "job-queued-16", "id": "item-queued-16", "core_id": "Core_1",
+            "kind": "executor_config_push", "target_key": "Core_1:16", "state": "queued",
+            "phase": "queued", "wait_reason": None,
+        }
+        awaiting_login = {
+            "job_id": "job-awaiting-login", "id": "item-awaiting-login", "core_id": "Core_1",
+            "kind": "account_login", "target_key": "Core_1:17", "state": "running",
+            "phase": "awaiting_slot", "wait_reason": "awaiting_slot",
+        }
         whole_core = {**queued, "id": "item-core", "target_key": "Core_1"}
         terminal = {**queued, "id": "item-done", "target_key": "Core_1:13", "state": "succeeded"}
         service = self.service_with_pending([
-            queued, running, queued_after, manual, config, queued_login, running_config, whole_core, terminal,
+            queued, running, queued_after, manual, config, queued_login, running_config,
+            queued_under_recovery, recovery_push, awaiting_login, whole_core, terminal,
         ])
 
         self.assertEqual(service.active_node_ops_map(), {
@@ -1306,6 +1322,16 @@ class ActiveOpsStateTests(unittest.TestCase):
             "Core_1:15": {
                 "job_id": "job-running-config", "item_id": "item-running-config", "kind": "executor_config_push",
                 "state": "running", "phase": "writing", "wait_reason": None, "live_preview_available": False,
+            },
+            "Core_1:16": {
+                "job_id": "job-recovery", "item_id": "item-recovery", "kind": "executor_script_push",
+                "state": "recovery_required", "phase": "recovery", "wait_reason": "core_restarted",
+                "live_preview_available": False,
+            },
+            "Core_1:17": {
+                "job_id": "job-awaiting-login", "item_id": "item-awaiting-login", "kind": "account_login",
+                "state": "running", "phase": "awaiting_slot", "wait_reason": "awaiting_slot",
+                "live_preview_available": False,
             },
         })
 

@@ -111,6 +111,8 @@ export function DashboardPage({
   onOpenProxy,
   onOpenOpsResource,
   onOpenOpsQueue,
+  onAcknowledgeAlerts,
+  acknowledgingAlerts = false,
 }: {
   dashboard: DashboardStatus | null;
   nodes: NodeInfo[];
@@ -136,6 +138,8 @@ export function DashboardPage({
   onOpenProxy?: () => void;
   onOpenOpsResource?: (coreId: string, options?: { latestAtUtc?: string }) => void;
   onOpenOpsQueue?: () => void;
+  onAcknowledgeAlerts?: () => Promise<void> | void;
+  acknowledgingAlerts?: boolean;
 }) {
   const hasSnapshot = dashboard !== null;
   const controlsDisabled = lifecycleBusy || !hasSnapshot;
@@ -443,6 +447,8 @@ export function DashboardPage({
             onRetry={onRetry}
             onOpenNode={onOpenNode}
             onOpenOpsResource={onOpenOpsResource}
+            onAcknowledgeAlerts={onAcknowledgeAlerts}
+            acknowledgingAlerts={acknowledgingAlerts}
           />
           <StuckPreviewPanel
             stuckPreviews={stuckPreviews}

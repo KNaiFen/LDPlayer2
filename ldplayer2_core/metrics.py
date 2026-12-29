@@ -263,6 +263,91 @@ class DailyMetricsStore:
 
         self._write_telemetry("record node stability event", _record)
 
+    def record_stability_resets(self, node_keys: Iterable[str], *, when: datetime | None = None) -> None:
+        keys = [str(key) for key in dict.fromkeys(node_keys) if str(key)]
+        if not keys:
+            return
+        when = when or datetime.now()
+        created_at = when.isoformat()
+        cutoff = (when - timedelta(hours=48)).isoformat()
+
+        def _record_batch(conn: sqlite3.Connection) -> None:
+            conn.executemany(
+                """
+                INSERT INTO node_stability_events (created_at, node_key, event_type, current_reboot_count)
+                VALUES (?, ?, 'reset', 0)
+                """,
+                [(created_at, key) for key in keys],
+            )
+            conn.execute("DELETE FROM node_stability_events WHERE created_at < ?", (cutoff,))
+
+        self._write("record node stability resets", _record_batch)
+
+    def get_alert_ack_state(self) -> dict[str, Any]:
+        def _read(conn: sqlite3.Connection) -> dict[str, Any]:
+            row = conn.execute(
+                "SELECT value_json FROM alert_ack_state WHERE key = 'dashboard'",
+            ).fetchone()
+            if row is None:
+                return {"burst_ack_before": None, "mass_drop_ack_event_id": 0}
+            try:
+                payload = json.loads(row["value_json"])
+            except Exception:
+                return {"burst_ack_before": None, "mass_drop_ack_event_id": 0}
+            if not isinstance(payload, dict):
+                return {"burst_ack_before": None, "mass_drop_ack_event_id": 0}
+            burst = payload.get("burst_ack_before")
+            try:
+                mass_drop_id = max(0, int(payload.get("mass_drop_ack_event_id") or 0))
+            except (TypeError, ValueError):
+                mass_drop_id = 0
+            return {
+                "burst_ack_before": burst if isinstance(burst, str) and burst.strip() else None,
+                "mass_drop_ack_event_id": mass_drop_id,
+            }
+
+        return self._read("get alert ack state", _read)
+
+    def save_alert_ack_state(
+        self,
+        *,
+        burst_ack_before: str | None = None,
+        mass_drop_ack_event_id: int | None = None,
+    ) -> dict[str, Any]:
+        updated_at = datetime.now().isoformat()
+
+        def _save(conn: sqlite3.Connection) -> dict[str, Any]:
+            existing = {"burst_ack_before": None, "mass_drop_ack_event_id": 0}
+            row = conn.execute(
+                "SELECT value_json FROM alert_ack_state WHERE key = 'dashboard'",
+            ).fetchone()
+            if row is not None:
+                try:
+                    loaded = json.loads(row["value_json"])
+                    if isinstance(loaded, dict):
+                        if isinstance(loaded.get("burst_ack_before"), str) and loaded["burst_ack_before"].strip():
+                            existing["burst_ack_before"] = loaded["burst_ack_before"].strip()
+                        existing["mass_drop_ack_event_id"] = max(0, int(loaded.get("mass_drop_ack_event_id") or 0))
+                except Exception:
+                    pass
+            if burst_ack_before:
+                prev = existing["burst_ack_before"]
+                if prev is None or burst_ack_before > prev:
+                    existing["burst_ack_before"] = burst_ack_before
+            if mass_drop_ack_event_id is not None:
+                existing["mass_drop_ack_event_id"] = max(existing["mass_drop_ack_event_id"], max(0, int(mass_drop_ack_event_id)))
+            conn.execute(
+                """
+                INSERT INTO alert_ack_state (key, value_json, updated_at)
+                VALUES ('dashboard', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                """,
+                (json.dumps(existing, ensure_ascii=False), updated_at),
+            )
+            return existing
+
+        return self._write("save alert ack state", _save)
+
     def list_recent_stability_events(self, *, since: datetime, limit: int = 20000) -> list[dict[str, Any]]:
         def _list(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             rows = conn.execute(
@@ -951,6 +1036,15 @@ class DailyMetricsStore:
                     node_key TEXT NOT NULL,
                     event_type TEXT NOT NULL,
                     current_reboot_count INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS alert_ack_state (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
                 )
                 """
             )

@@ -198,7 +198,7 @@ class NodeStabilityTaskCenterTests(unittest.IsolatedAsyncioTestCase):
         await center.status_check((window,))
 
         self.assertTrue(await center._run_node(node, deadline, plan=plan))
-        await center.reboot_node(node.index)
+        self.assertTrue(await center._reboot_node(node, event_source="scheduler", reason="detection_reboot"))
         commands.running.discard((node.core_id, node.index))
         self.assertTrue(await center._relaunch_unexpected_stopped_node(node, window, window.mode))
         self.assertEqual(node.current_reboot_count, 2)
@@ -452,6 +452,42 @@ class NodeStabilityTaskCenterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((live.level, live.score, live.errors_24h), ("warning", 30, 1))
         self.assertEqual(cold, live)
 
+    async def test_manual_reboot_is_isolated_from_stability_and_abnormal_reboot_metrics(self) -> None:
+        commands = FakeCommands(self.config)
+        center = TaskCenter(commands=commands, config=self.config)
+        node = center.nodes[NODE]
+        actor = center.actors[NODE]
+        self.addAsyncCleanup(actor.stop)
+        window = center.get_active_window(NOW)
+        assert window is not None
+        plan = center._resolve_run_plan(node, window.mode, window, now=NOW)
+        assert plan is not None
+        deadline = NOW + timedelta(minutes=30)
+
+        self.assertTrue(await center._run_node(node, deadline, plan=plan))
+        for _ in range(4):
+            await center.reboot_node(node.index)
+        await asyncio.to_thread(flush_sqlite_background_writes)
+
+        card = center.get_node(node.index)
+        self.assertEqual(node.current_reboot_count, 0)
+        self.assertEqual(node.health_status, "healthy")
+        self.assertEqual((card["health"], card["attention_level"], card["attention_reasons"]), ("healthy", "active", []))
+        self.assertFalse(card["has_clearable_anomaly"])
+        self.assertEqual(center.metrics.get_node_daily(NODE).reboot_count, 0)
+        self.assertEqual(center.metrics.list_recent_stability_events(since=NOW - timedelta(hours=24)), [])
+        self.assertEqual(center.get_dashboard_status()["anomaly_ranking"], [])
+        self.assertEqual(center.get_dashboard_status()["summary"]["total_reboots"], 0)
+        self.assertTrue(all(item["reboot_count"] == 0 for item in center.get_dashboard_status()["reboot_ranking"]))
+
+        # Scheduler/automatic reboot still counts toward stability and daily reboot metrics.
+        self.assertTrue(await center._reboot_node(node, event_source="scheduler", reason="detection_reboot"))
+        await asyncio.to_thread(flush_sqlite_background_writes)
+        self.assertEqual(node.current_reboot_count, 1)
+        self.assertEqual(center.metrics.get_node_daily(NODE).reboot_count, 1)
+        rows = center.metrics.list_recent_stability_events(since=NOW - timedelta(hours=24))
+        self.assertEqual([(row["event_type"], row["current_reboot_count"]) for row in rows], [("reboot", 1)])
+
     async def test_rolling_critical_reason_precedes_minor_realtime_warning(self) -> None:
         center = TaskCenter(commands=FakeCommands(self.config), config=self.config)
         node = center.nodes[NODE]
@@ -502,3 +538,124 @@ class NodeStabilityApiTests(unittest.TestCase):
                 ranking = dashboard.json()["anomaly_ranking"]
                 self.assertEqual([entry["node_key"] for entry in ranking], [NODE])
                 self.assertEqual(ranking[0]["attention_reasons"], ["近6小时重启 3 次"])
+
+    def test_acknowledge_alerts_clears_history_preserves_live_faults_and_persists_across_restart(self) -> None:
+        from ldplayer2_core.operational_events import OperationalEventStore
+
+        api.read_snapshot_cache.invalidate()
+        self.addCleanup(api.read_snapshot_cache.invalidate)
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            patch("ldplayer2_core.task_center.datetime", frozen_datetime(NOW)),
+            patch("ldplayer2_core.metrics.datetime", frozen_datetime(NOW)),
+            patch.object(api, "active_auth_tokens", set()),
+            patch.object(api, "login_attempts", {}),
+        ):
+            config = make_config(str(Path(temp_dir) / "metrics.sqlite3"))
+            store = DailyMetricsStore(config.console.metrics_db)
+            ops_events = OperationalEventStore(config.console.metrics_db)
+            for minutes in (30, 20, 10):
+                store.record_stability_event(NODE, "reboot", when=NOW - timedelta(minutes=minutes))
+                store.record_stability_event("default:2", "error", when=NOW - timedelta(minutes=minutes))
+            ops_events.record(
+                category="scheduler",
+                action="core_mass_drop_detected",
+                severity="critical",
+                core_id="default",
+                message="Core default 集中掉线",
+                payload={
+                    "core_id": "default",
+                    "suddenly_missing": 6,
+                    "logical_running": 10,
+                    "node_keys": [NODE, "default:2"],
+                },
+            )
+
+            center = TaskCenter(commands=FakeCommands(config), config=config)
+            center.nodes[NODE].status = True
+            center.nodes[NODE].current_reboot_count = 2
+            center.nodes[NODE].health_status = "warning"
+            # Give default:2 both historical errors and a real live fault + fuse backoff.
+            center.nodes["default:2"].screenshot_warn = 2
+            center.nodes["default:2"].core_auto_reboot_count = 2
+            center.nodes["default:2"].core_auto_reboot_fuse_count = 1
+            center.nodes["default:2"].core_auto_reboot_backoff_until = NOW + timedelta(minutes=5)
+            # Inject burst alert events matching 4 unique node keys? Use 2-node config, so check burst_ack_before directly + via _recent_burst_events.
+            center._recent_burst_events.append((NOW - timedelta(minutes=2), "default", NODE, "stuck_rule", "reboot"))
+
+            with (
+                patch.object(api, "task_center", center),
+                patch.object(api, "operational_events", ops_events),
+                closing(TestClient(api.app)) as client,
+            ):
+                headers = auth_headers(client)
+                before = client.get("/dashboard/status", headers=headers).json()
+                self.assertEqual(before["recent_mass_drops"]["total_count"], 1)
+                cards_before = {item["node_key"]: item for item in before["nodes"]}
+                self.assertTrue(cards_before[NODE]["has_clearable_anomaly"])
+                self.assertTrue(cards_before["default:2"]["has_clearable_anomaly"])
+
+                # 1. Single-node ack clears only default:1 and reports remaining_realtime_abnormal=0 for target node.
+                single = client.post(
+                    "/dashboard/alerts/acknowledge",
+                    headers=headers,
+                    json={"scope": "node", "core_id": "default", "node_id": 1},
+                )
+                self.assertEqual(single.status_code, 200, single.text)
+                single_body = single.json()
+                self.assertEqual(single_body["scope"], "node")
+                self.assertEqual(single_body["cleared_nodes"], 1)
+                self.assertEqual(single_body["remaining_realtime_abnormal"], 0)
+                self.assertEqual(center.nodes[NODE].current_reboot_count, 0)
+                self.assertEqual(center.nodes[NODE].health_status, "healthy")
+                self.assertFalse(center.get_node(1)["has_clearable_anomaly"])
+                # default:2 and mass drops are untouched by single-node ack.
+                self.assertTrue(center.get_node(2)["has_clearable_anomaly"])
+                self.assertEqual(client.get("/dashboard/status", headers=headers).json()["recent_mass_drops"]["total_count"], 1)
+
+                # 2. Global ack clears default:2 history, burst buffer, and mass-drop card, while keeping live faults & fuse state.
+                global_resp = client.post(
+                    "/dashboard/alerts/acknowledge",
+                    headers=headers,
+                    json={"scope": "all"},
+                )
+                self.assertEqual(global_resp.status_code, 200, global_resp.text)
+                global_body = global_resp.json()
+                self.assertEqual(global_body["cleared_nodes"], 1)
+                self.assertEqual(global_body["cleared_mass_drops"], 1)
+                self.assertEqual(global_body["remaining_realtime_abnormal"], 1)
+                self.assertEqual(center.nodes["default:2"].core_auto_reboot_count, 2)
+                self.assertEqual(center.nodes["default:2"].core_auto_reboot_backoff_until, NOW + timedelta(minutes=5))
+                self.assertEqual(len(center._recent_burst_events), 0)
+
+                after = client.get("/dashboard/status", headers=headers).json()
+                self.assertEqual(after["recent_mass_drops"]["total_count"], 0)
+                self.assertEqual(after["recent_mass_drops"]["cores"], [])
+                cards_after = {item["node_key"]: item for item in after["nodes"]}
+                self.assertEqual(cards_after[NODE]["attention_level"], "active")
+                self.assertEqual(cards_after["default:2"]["attention_level"], "critical")
+                self.assertFalse(cards_after["default:2"]["has_clearable_anomaly"])
+                # Operational events audit history is preserved.
+                retained_events, retained_total = ops_events.list_and_count(actions=("core_mass_drop_detected",))
+                self.assertGreaterEqual(retained_total, 1)
+                self.assertGreaterEqual(len(retained_events), 1)
+
+                # 3. Restarting TaskCenter preserves both stability resets and mass-drop/burst watermarks.
+                restarted = TaskCenter(commands=FakeCommands(config), config=config)
+                self.assertEqual(restarted.get_node(1)["attention_level"], "normal")
+                self.assertEqual(restarted.get_node(2)["attention_level"], "normal")
+                self.assertEqual(restarted.mass_drop_ack_event_id, center.mass_drop_ack_event_id)
+                self.assertEqual(restarted._burst_ack_before, NOW)
+
+                # 4. New mass drop recorded after acknowledgement surfaces immediately.
+                ops_events.record(
+                    category="scheduler",
+                    action="core_mass_drop_detected",
+                    severity="critical",
+                    core_id="default",
+                    message="Core default 新一波集中掉线",
+                    payload={"core_id": "default", "suddenly_missing": 5, "logical_running": 8, "node_keys": [NODE]},
+                )
+                api.read_snapshot_cache.invalidate()
+                resurfaced = client.get("/dashboard/status", headers=headers).json()
+                self.assertEqual(resurfaced["recent_mass_drops"]["total_count"], 1)

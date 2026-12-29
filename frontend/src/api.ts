@@ -1,5 +1,6 @@
 import { resolveLiveWebSocketUrl } from "./features/nodes/livePreviewLogic";
 import type {
+  AcknowledgeAlertsResponse,
   AppSettingsConfig,
   BatchNodeOperationsResponse,
   CancelQueuedNodeOperationsResponse,
@@ -204,6 +205,15 @@ export async function authedFetch(path: string, init?: RequestInit): Promise<Res
 
 export function fetchDashboard(signal?: AbortSignal, includeNodes = true): Promise<DashboardStatus> {
   return request<DashboardStatus>(`/dashboard/status?include_nodes=${includeNodes}`, { signal });
+}
+
+export function acknowledgeDashboardAlerts(
+  payload: { scope?: "all" | "node"; core_id?: string; node_id?: number } = { scope: "all" },
+): Promise<AcknowledgeAlertsResponse> {
+  return request<AcknowledgeAlertsResponse>("/dashboard/alerts/acknowledge", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  }, READ_TIMEOUT_MS);
 }
 
 export function fetchNodes(signal?: AbortSignal): Promise<NodesResponse> {

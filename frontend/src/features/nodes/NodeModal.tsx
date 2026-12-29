@@ -18,6 +18,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  acknowledgeDashboardAlerts,
   fetchDetectionEvents,
   fetchNode,
   fetchNodeActionImpact,
@@ -807,6 +808,25 @@ export function NodeModal({
     }
   }
 
+  async function handleClearHistoricalAnomaly() {
+    if (busyFlag || !nodeState.has_clearable_anomaly) return;
+    await runAction("清除历史异常", async () => {
+      const result = await acknowledgeDashboardAlerts({
+        scope: "node",
+        core_id: nodeCoreId,
+        node_id: targetNodeId,
+      });
+      detailRequestGenerationRef.current += 1;
+      const refreshed = await fetchNode(nodeStateRef.current);
+      setNodeState(refreshed);
+      setConflictNotice(
+        result.remaining_realtime_abnormal > 0
+          ? "已清除历史异常，该节点仍有实时故障未恢复"
+          : "已清除该节点历史异常",
+      );
+    });
+  }
+
   async function saveRuntimeWindows() {
     const editVersion = windowsEditVersionRef.current;
     await runAction("windows", async () => {
@@ -972,9 +992,22 @@ export function NodeModal({
           </button>
         </div>
 
-        {(busy || error || conflictNotice || launchRebootOpsReason) && (
+        {(busy || error || conflictNotice || launchRebootOpsReason || nodeState.has_clearable_anomaly) && (
           <div className="node-modal-feedback" aria-live="polite">
             {busy && <div className="node-modal-busy">正在执行：{busy}</div>}
+            {nodeState.has_clearable_anomaly && (
+              <div className="node-modal-info-notice" role="status">
+                <span>存在历史异常告警（已处理可一键清除，不影响实时故障与日志）</span>
+                <button
+                  className="secondary-button"
+                  type="button"
+                  disabled={busyFlag}
+                  onClick={() => void handleClearHistoricalAnomaly()}
+                >
+                  清除历史异常
+                </button>
+              </div>
+            )}
             {launchRebootOpsReason && (
               <div className="node-modal-info-notice" role="status">
                 <span>{launchRebootOpsReason}</span>

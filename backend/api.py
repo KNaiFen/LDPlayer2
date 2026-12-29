@@ -29,7 +29,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, StrictBool, StrictStr
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr
 
 from ldplayer2_core import Mode, TaskCenter
 from ldplayer2_core.auto_restart import consume_backend_restart_marker, peek_backend_restart_marker
@@ -3650,14 +3650,78 @@ def _build_dashboard_ops_maintenance() -> dict[str, Any]:
     }
 
 
+class AcknowledgeAlertsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    scope: Literal["all", "node"] = "all"
+    core_id: str | None = None
+    node_id: int | None = Field(default=None, ge=0, le=29990)
+
+
+@router.post("/dashboard/alerts/acknowledge")
+async def acknowledge_dashboard_alerts(
+    payload: AcknowledgeAlertsRequest | None = None,
+    _: None = Depends(_require_auth),
+) -> dict[str, Any]:
+    req = payload or AcknowledgeAlertsRequest()
+    core_id: str | None = None
+    node_id: int | None = None
+    if req.scope == "node":
+        if req.node_id is None:
+            raise HTTPException(status_code=422, detail="单节点清除必须指定 node_id")
+        core_id = _validate_core_id_for_http(req.core_id or "default")
+        node_id = int(req.node_id)
+        if not task_center.has_node(node_id, core_id=core_id):
+            raise HTTPException(status_code=404, detail="node not found")
+
+    cleared_mass_drops = 0
+    mass_drop_latest_event_id = 0
+    if req.scope == "all":
+        mass_drops = await asyncio.to_thread(
+            build_recent_mass_drops,
+            operational_events,
+            after_event_id=int(getattr(task_center, "mass_drop_ack_event_id", 0) or 0),
+        )
+        cleared_mass_drops = int(mass_drops.get("total_count") or 0)
+        for core_entry in mass_drops.get("cores") or ():
+            event_id = int(core_entry.get("latest_event_id") or 0)
+            if event_id > mass_drop_latest_event_id:
+                mass_drop_latest_event_id = event_id
+
+    result = task_center.acknowledge_alerts(
+        scope=req.scope,
+        core_id=core_id,
+        node_id=node_id,
+        mass_drop_latest_event_id=mass_drop_latest_event_id,
+    )
+    result["cleared_mass_drops"] = cleared_mass_drops
+    read_snapshot_cache.invalidate()
+    operational_events.record(
+        category="system",
+        action="alerts_acknowledged",
+        severity="info",
+        core_id=core_id,
+        node_id=node_id,
+        node_key=node_key(core_id, node_id) if core_id is not None and node_id is not None else None,
+        message=(
+            f"已清除节点 {core_id}:{node_id} 历史异常告警"
+            if req.scope == "node"
+            else f"已一键清除历史异常告警（节点 {result['cleared_nodes']}、爆发 {result['cleared_burst_alerts']}、集中掉线 {cleared_mass_drops}）"
+        ),
+        payload=result,
+    )
+    return result
+
+
 @router.get("/dashboard/status")
 async def dashboard_status(
     include_nodes: bool = True,
     _: None = Depends(_require_auth),
 ) -> dict[str, Any]:
     async def build_snapshot() -> dict[str, Any]:
+        mass_drop_ack_id = int(getattr(task_center, "mass_drop_ack_event_id", 0) or 0)
         daily, drops = await asyncio.gather(
-            _poll_daily(), asyncio.to_thread(build_recent_mass_drops, operational_events),
+            _poll_daily(),
+            asyncio.to_thread(build_recent_mass_drops, operational_events, after_event_id=mass_drop_ack_id),
         )
         return {**task_center.get_dashboard_status(daily=daily), "recent_mass_drops": drops}
 

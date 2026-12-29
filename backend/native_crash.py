@@ -94,9 +94,16 @@ def add_resource_history_mass_drops(
     return result
 
 
-def build_recent_mass_drops(store: OperationalEventStore, *, now: datetime | None = None) -> dict:
+def build_recent_mass_drops(
+    store: OperationalEventStore,
+    *,
+    now: datetime | None = None,
+    after_event_id: int = 0,
+) -> dict:
     current = now or datetime.now(timezone.utc)
     rows = _window_drops(store, current - timedelta(hours=24), current)
+    if after_event_id > 0:
+        rows = [(core_id, row) for core_id, row in rows if int(row.get("event_id") or 0) > after_event_id]
     grouped = defaultdict(list)
     for core_id, row in rows:
         grouped[core_id].append(row)

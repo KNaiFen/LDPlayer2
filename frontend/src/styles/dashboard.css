@@ -401,8 +401,20 @@
   transition: color var(--motion-fast) var(--ease-smooth);
 }
 
-.inline-link-button:hover {
+.section-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.inline-link-button:hover:not(:disabled) {
   color: var(--accent-text);
+}
+
+.inline-link-button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .inline-link-button:focus-visible {

@@ -17,6 +17,8 @@ export function DashboardInsightsSidebar({
   onRetry,
   onOpenNode,
   onOpenOpsResource,
+  onAcknowledgeAlerts,
+  acknowledgingAlerts = false,
 }: {
   ranking: DashboardStatus["anomaly_ranking"];
   burstAlerts?: DashboardBurstAlert[];
@@ -28,11 +30,18 @@ export function DashboardInsightsSidebar({
   onRetry?: () => void;
   onOpenNode: (node: NodeInfo) => void;
   onOpenOpsResource?: (coreId: string, options?: { latestAtUtc?: string }) => void;
+  onAcknowledgeAlerts?: () => Promise<void> | void;
+  acknowledgingAlerts?: boolean;
 }) {
   const [expandedOpen, setExpandedOpen] = useState(false);
   const massDropCores = recentMassDrops?.cores ?? [];
   const massDropTotalCount = recentMassDrops?.total_count
     ?? massDropCores.reduce((sum, item) => sum + item.count, 0);
+  const hasClearableAlerts = !unavailable && (
+    nodes.some((node) => Boolean(node.has_clearable_anomaly))
+    || burstAlerts.length > 0
+    || massDropCores.length > 0
+  );
 
   function openRankingNode(item: DashboardStatus["anomaly_ranking"][number]) {
     const node = findNodeForRanking(nodes, item);
@@ -54,10 +63,25 @@ export function DashboardInsightsSidebar({
               <span className="section-count mono">{unavailable ? "—" : ranking.length}</span>
             </div>
           </div>
-          {!unavailable && ranking.length > 0 && (
-            <button className="inline-link-button" type="button" onClick={() => setExpandedOpen(true)}>
-              全部 →
-            </button>
+          {!unavailable && ((hasClearableAlerts && onAcknowledgeAlerts) || ranking.length > 0) && (
+            <div className="section-header-actions">
+              {hasClearableAlerts && onAcknowledgeAlerts && (
+                <button
+                  className="inline-link-button"
+                  type="button"
+                  disabled={acknowledgingAlerts}
+                  title="将已处理的历史异常、爆发提示与 24 小时掉线摘要标为已读（保留仍在发生的实时故障与历史日志）"
+                  onClick={() => void onAcknowledgeAlerts()}
+                >
+                  {acknowledgingAlerts ? "清除中…" : "已读清除"}
+                </button>
+              )}
+              {ranking.length > 0 && (
+                <button className="inline-link-button" type="button" onClick={() => setExpandedOpen(true)}>
+                  全部 →
+                </button>
+              )}
+            </div>
           )}
         </div>
 

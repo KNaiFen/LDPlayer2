@@ -698,7 +698,10 @@ class AdbRawScreencapCapturer:
 
     @staticmethod
     async def _request(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, service: str) -> None:
-        writer.write(f"{len(service):04x}{service}".encode("ascii"))
+        payload = service.encode("utf-8")
+        if len(payload) > 0xFFFF:
+            raise ValueError("ADB service request exceeds 65535 bytes")
+        writer.write(f"{len(payload):04x}".encode("ascii") + payload)
         await writer.drain()
         status = await reader.readexactly(4)
         if status == b"FAIL":

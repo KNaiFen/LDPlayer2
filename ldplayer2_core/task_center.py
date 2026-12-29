@@ -218,7 +218,19 @@ class TaskCenter:
         )
         self.stability = NodeStabilityTracker()
         self._recent_burst_events: deque[tuple[datetime, str, str, str, str]] = deque(maxlen=BURST_MAX_BUFFER_EVENTS)
+        self._burst_ack_before: datetime | None = None
+        self.mass_drop_ack_event_id: int = 0
         now = datetime.now()
+        try:
+            ack_state = self.metrics.get_alert_ack_state()
+            burst_ack_raw = ack_state.get("burst_ack_before")
+            if isinstance(burst_ack_raw, str) and burst_ack_raw.strip():
+                parsed_ack = datetime.fromisoformat(burst_ack_raw.strip())
+                if parsed_ack.tzinfo is None:
+                    self._burst_ack_before = parsed_ack
+            self.mass_drop_ack_event_id = max(0, int(ack_state.get("mass_drop_ack_event_id") or 0))
+        except Exception as error:
+            log.warning(f"failed to load alert ack state: {error}")
         try:
             self.hydrate_node_stability(self.metrics.list_recent_stability_events(since=now - HYDRATION_WINDOW), now=now)
         except Exception as error:
@@ -314,13 +326,102 @@ class TaskCenter:
 
     def hydrate_burst_events(self, rows: Iterable[Mapping[str, Any]], *, now: datetime) -> None:
         cutoff = now - BURST_WINDOW
+        if self._burst_ack_before is not None and self._burst_ack_before > cutoff:
+            cutoff = self._burst_ack_before
         for row in rows:
             created_at = datetime.fromisoformat(row["created_at"])
             result = row["result"]
-            if created_at >= cutoff and result in BURST_DETECTION_RESULTS:
+            if created_at > cutoff and result in BURST_DETECTION_RESULTS:
                 self._recent_burst_events.append((
                     created_at, row["core_id"], row["node_key"], str(row["matched_rule_id"] or result), result,
                 ))
+
+    def acknowledge_alerts(
+        self,
+        *,
+        scope: str = "all",
+        core_id: str | None = None,
+        node_id: int | None = None,
+        mass_drop_latest_event_id: int = 0,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        now = now or datetime.now()
+        today = now.date().isoformat()
+        if scope == "node":
+            if node_id is None:
+                raise KeyError("node_id is required")
+            target_node = self._require_node(node_id, core_id or "default")
+            target_keys = [target_node.key]
+        else:
+            target_keys = list(self.nodes.keys())
+
+        cleared_nodes = 0
+        reset_keys: list[str] = []
+        for key in target_keys:
+            node = self.nodes.get(key)
+            if node is None:
+                continue
+            actor = self.actors.get(key)
+            had_stability = self.stability.has_history(key, now=now)
+            had_round_reboots = node.current_reboot_count > 0
+            had_stale_conn = False
+            if actor is not None and self._core_available(node.core_id):
+                if actor.connection_error_count > 0 or actor.connection_error_day == today:
+                    had_stale_conn = actor.connection_error_count > 0
+                    actor.connection_error_count = 0
+                    actor.connection_error_day = None
+                if (
+                    actor.state != NodeState.ERROR
+                    and actor.last_error
+                    and self._is_transient_connection_error_message(actor.last_error)
+                ):
+                    had_stale_conn = True
+                    actor.last_error = None
+                    actor.last_error_time = None
+            if had_stability:
+                self.stability.record(key, "reset", now)
+                reset_keys.append(key)
+            if had_round_reboots:
+                node.current_reboot_count = 0
+                if node.health_status == "warning":
+                    node.health_status = "healthy" if node.status else "idle"
+            if had_stability or had_round_reboots or had_stale_conn:
+                cleared_nodes += 1
+
+        if reset_keys:
+            self.metrics.record_stability_resets(reset_keys, when=now)
+
+        cleared_burst_alerts = 0
+        if scope == "all":
+            cleared_burst_alerts = len(self._build_burst_alerts(now=now))
+            self._burst_ack_before = now
+            self._recent_burst_events = deque(
+                (item for item in self._recent_burst_events if item[0] > now),
+                maxlen=BURST_MAX_BUFFER_EVENTS,
+            )
+            next_mass_drop_id = max(self.mass_drop_ack_event_id, max(0, int(mass_drop_latest_event_id or 0)))
+            self.mass_drop_ack_event_id = next_mass_drop_id
+            self.metrics.save_alert_ack_state(
+                burst_ack_before=now.isoformat(),
+                mass_drop_ack_event_id=next_mass_drop_id,
+            )
+
+        target_key_set = set(target_keys)
+        cards = self.list_nodes()
+        remaining_realtime_abnormal = sum(
+            1
+            for card in cards
+            if (scope != "node" or card.get("node_key") in target_key_set)
+            and card.get("attention_level") in {"warning", "critical"}
+        )
+        return {
+            "ok": True,
+            "scope": scope,
+            "cleared_nodes": cleared_nodes,
+            "cleared_burst_alerts": cleared_burst_alerts,
+            "remaining_realtime_abnormal": remaining_realtime_abnormal,
+            "acknowledged_at": now.isoformat(),
+        }
 
     def _record_stability_event(
         self, node_key: str, event_type: str, current_reboot_count: int, when: datetime
@@ -3398,8 +3499,11 @@ class TaskCenter:
         now = now or datetime.now()
         cutoff = now - BURST_WINDOW
         self._prune_burst_events(cutoff)
+        ack_before = self._burst_ack_before
         groups: dict[tuple[str, str], list[tuple[datetime, str, str]]] = {}
         for when, core_id, key, rule_id, result in self._recent_burst_events:
+            if ack_before is not None and when <= ack_before:
+                continue
             if cutoff <= when <= now and key in self.nodes and key not in self.node_tombstones:
                 groups.setdefault((core_id, rule_id), []).append((when, key, result))
 
@@ -5186,6 +5290,18 @@ class TaskCenter:
                 realtime.append((80, "已超过计划结束时间"))
 
         stability = self.stability.evaluate(node.key, now=now, running=node.status, current_reboot_count=node.current_reboot_count)
+        stale_conn_clearable = bool(
+            data["core_online"] is not False
+            and last_error
+            and self._is_transient_connection_error_message(last_error)
+            and data["connection_error_day"] == now.date().isoformat()
+            and data["connection_error_count"] >= 2
+        )
+        has_clearable_anomaly = bool(
+            stability.level in {"warning", "critical"}
+            or (node.status and node.current_reboot_count >= 2)
+            or stale_conn_clearable
+        )
         realtime_score = max((score for score, _ in realtime), default=0)
         if realtime_score >= 80 or stability.level == "critical":
             health = level = "critical"
@@ -5206,6 +5322,7 @@ class TaskCenter:
             "attention_level": level,
             "attention_score": score,
             "attention_reasons": list(reasons),
+            "has_clearable_anomaly": has_clearable_anomaly,
         }
 
     @staticmethod

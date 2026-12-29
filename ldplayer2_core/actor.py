@@ -477,6 +477,7 @@ class NodeActor:
 
     async def _reboot(self, event: NodeEvent) -> LaunchDeferred | None:
         mode = event.payload.get("mode", Mode.ReBoot)
+        is_manual = event.payload.get("event_source") == "manual"
         previous_state = self.state
         self.state = NodeState.REBOOTING
         self.current_action = mode.value if isinstance(mode, Mode) else str(mode)
@@ -486,12 +487,13 @@ class NodeActor:
         def confirmed() -> None:
             if callback := event.payload.get("on_confirmed"):
                 callback()
-            if event.payload.get("event_source") == "manual":
+            if is_manual:
                 self.node.reset_core_auto_reboot_backoff()
                 self.node.core_auto_reboot_count = 0
                 self.node.core_auto_reboot_run_identity = None
                 self.node.core_auto_reboot_last_at = None
                 self.node.core_auto_reboot_fused = False
+                return
             now = datetime.now()
             self._emit_stability_event("reboot", self.node.current_reboot_count, now)
             proxy = {}
@@ -508,6 +510,7 @@ class NodeActor:
             extend_deadline=event.payload.get("reason") not in {
                 "boot_flow_failed", "script_login_network_error", "inspection_blind_recovery",
             } and not str(event.payload.get("reason") or "").startswith("script_stuck_"),
+            count_as_abnormal=not is_manual,
         )
         if deferred:
             self.state = previous_state

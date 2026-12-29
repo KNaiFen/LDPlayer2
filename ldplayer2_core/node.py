@@ -274,6 +274,7 @@ class EmulatorNode:
         on_confirmed: Callable[[], None] | None = None,
         *,
         extend_deadline: bool = True,
+        count_as_abnormal: bool = True,
     ) -> LaunchDeferred | None:
         try:
             result = await commands.reboot(self.index, core_id=self.core_id)
@@ -284,11 +285,17 @@ class EmulatorNode:
         if isinstance(result, LaunchDeferred):
             return result
         if mode == Mode.ReBoot:
-            log.warning(f"client {self.label()}[{get_time_interval(self.start_times)}]: suspected stuck, reboot")
+            if count_as_abnormal:
+                log.warning(f"client {self.label()}[{get_time_interval(self.start_times)}]: suspected stuck, reboot")
+            else:
+                log.info(f"client {self.label()}[{get_time_interval(self.start_times)}]: manual reboot")
         now = datetime.now()
-        self.current_reboot_count += 1
+        if count_as_abnormal:
+            self.current_reboot_count += 1
+            self.health_status = "warning"
+        else:
+            self.health_status = "healthy" if self.status else "idle"
         self.last_reboot_time = now
-        self.health_status = "warning"
         self.init_screen()
         self.last_screen_time = now
         self.run_action_epoch_started_at = now

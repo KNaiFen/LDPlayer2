@@ -1,6 +1,14 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Eye, EyeOff, LogOut, MoonStar, RefreshCw, Sun, X } from "lucide-react";
-import { fetchNode, formatHttpErrorMessage, pauseTaskCenter, resumeTaskCenter, startTaskCenter, stopTaskCenter } from "../api";
+import {
+  acknowledgeDashboardAlerts,
+  fetchNode,
+  formatHttpErrorMessage,
+  pauseTaskCenter,
+  resumeTaskCenter,
+  startTaskCenter,
+  stopTaskCenter,
+} from "../api";
 import { DashboardPage } from "../features/dashboard/DashboardPage";
 import {
   collectNodeProxyEgressOptions,
@@ -87,6 +95,7 @@ export function ConsoleApp({
   const [pendingLifecycleAction, setPendingLifecycleAction] = useState<TaskCenterLifecycleAction | null>(null);
   const [pendingSettingsDiscard, setPendingSettingsDiscard] = useState<SettingsDiscardAction | null>(null);
   const [lifecycleBusy, setLifecycleBusy] = useState(false);
+  const [acknowledgingAlerts, setAcknowledgingAlerts] = useState(false);
   const [lifecycleError, setLifecycleError] = useState("");
   const [actionError, setActionError] = useState("");
   const [livePreviewActive, setLivePreviewActive] = useState(false);
@@ -417,6 +426,31 @@ export function ConsoleApp({
     return result;
   }, [nodeOperations.submitBatchNodeOperations, refresh, showDockNotice]);
 
+  const handleAcknowledgeAllAlerts = useCallback(async () => {
+    if (acknowledgingAlerts) return;
+    setAcknowledgingAlerts(true);
+    setActionError("");
+    try {
+      const result = await acknowledgeDashboardAlerts({ scope: "all" });
+      await refresh({ force: true });
+      const clearedParts: string[] = [];
+      if (result.cleared_nodes > 0) clearedParts.push(`${result.cleared_nodes} 台节点`);
+      if (result.cleared_burst_alerts > 0) clearedParts.push(`${result.cleared_burst_alerts} 条爆发提示`);
+      if (result.cleared_mass_drops > 0) clearedParts.push(`${result.cleared_mass_drops} 条掉线摘要`);
+      const base = clearedParts.length > 0
+        ? `已清除历史异常（${clearedParts.join("、")}）`
+        : "当前没有可清除的历史异常";
+      const suffix = result.remaining_realtime_abnormal > 0
+        ? `，另有 ${result.remaining_realtime_abnormal} 台实时故障未恢复`
+        : "";
+      showDockNotice(`${base}${suffix}`, 5500);
+    } catch (err) {
+      setActionError(formatHttpErrorMessage(err, "清除历史异常失败"));
+    } finally {
+      setAcknowledgingAlerts(false);
+    }
+  }, [acknowledgingAlerts, refresh, showDockNotice]);
+
   const handleCancelQueuedOperations = useCallback(async () => {
     if (cancellingQueuedOps) return;
     setCancellingQueuedOps(true);
@@ -649,6 +683,8 @@ export function ConsoleApp({
               onOpenProxy={() => changePage("proxy")}
               onOpenOpsResource={openOpsResource}
               onOpenOpsQueue={() => openOpsTab("jobs")}
+              onAcknowledgeAlerts={handleAcknowledgeAllAlerts}
+              acknowledgingAlerts={acknowledgingAlerts}
             />
           ) : page === "nodes" ? (
             <Suspense fallback={<div className="loading-state">加载节点...</div>}>
@@ -679,6 +715,8 @@ export function ConsoleApp({
                 onBatch={openBatchModal}
                 onBatchWithSelection={openBatchModalWithSelection}
                 onSubmitBatchOperation={handleSubmitBatchNodeOperation}
+                onAcknowledgeAlerts={handleAcknowledgeAllAlerts}
+                acknowledgingAlerts={acknowledgingAlerts}
               />
             </Suspense>
           ) : page === "proxy" ? (

@@ -80,6 +80,12 @@ class NodeStabilityTracker:
         if pen_6h >= 60 or pen_24h >= 120 or current_reboot_count >= 4:
             state.escalated_critical_at = when
 
+    def has_history(self, node_key: str, *, now: datetime) -> bool:
+        state = self._states.get(node_key)
+        if state is None or not state.events:
+            return False
+        return any(now - event.ts <= RETENTION_WINDOW for event in state.events)
+
     def evaluate(
         self, node_key: str, *, now: datetime, running: bool = False, current_reboot_count: int = 0
     ) -> NodeStabilityEvaluation:

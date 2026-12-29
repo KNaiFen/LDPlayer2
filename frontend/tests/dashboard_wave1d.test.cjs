@@ -160,3 +160,111 @@ test("dashboard CSS keeps 1.85:1 split proportion, preserves right gutter, botto
   assert.match(css, /\.pulse-events-list > \.section-empty-caption\s*\{[\s\S]*?padding:\s*16px 0 4px;/);
   assert.match(css, /@media \(max-width: 480px\)\s*\{\s*\.command-controls\s*\{\s*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\);/);
 });
+
+test("DashboardInsightsSidebar shows 已读清除 only when clearable historical alerts exist", () => {
+  const { DashboardInsightsSidebar } = loadTsModule("features/dashboard/DashboardInsightsSidebar.tsx");
+  const baseNode = {
+    core_id: "Core_1",
+    node_id: 1,
+    node_key: "Core_1:1",
+    index: 1,
+    state: "idle",
+    health: "warning",
+    attention_level: "warning",
+    attention_score: 30,
+    attention_reasons: ["近6小时重启 3 次"],
+    has_clearable_anomaly: true,
+    name: "VM01",
+    automation_enabled: true,
+    runtime_windows: null,
+    current_reboot_count: 0,
+    last_reboot_time: null,
+    current_run_seconds: 0,
+    daily_metrics: {},
+    current_plan: null,
+    current_action: null,
+    last_error: null,
+    next_screenshot_at: null,
+    screenshot_detection_paused_reason: null,
+    cooldown_until: null,
+    pending_events: 0,
+    last_actor_event: null,
+    last_actor_event_time: null,
+    death_time: null,
+    start_times: null,
+    last_screen_time: null,
+    screenshot_before: null,
+    screenshot_now: null,
+    screenshot_warn: 0,
+    times: 0,
+    last_end_time: "",
+    group_id: null,
+    group_name: null,
+    plan_id: null,
+    plan_name: null,
+  };
+  const ranking = [{
+    index: 1,
+    core_id: "Core_1",
+    node_id: 1,
+    node_key: "Core_1:1",
+    name: "VM01",
+    group_name: null,
+    health: "warning",
+    state: "idle",
+    attention_level: "warning",
+    attention_score: 30,
+    attention_reasons: ["近6小时重启 3 次"],
+    current_action: null,
+    success_count: 0,
+    timeout_count: 0,
+    reboot_count: 3,
+    last_event_time: null,
+  }];
+
+  const withClearable = renderToStaticMarkup(
+    React.createElement(DashboardInsightsSidebar, {
+      ranking,
+      nodes: [baseNode],
+      privacyMode: false,
+      onOpenNode: () => {},
+      onAcknowledgeAlerts: () => {},
+    }),
+  );
+  assert.ok(withClearable.includes("已读清除"));
+
+  const realtimeOnly = renderToStaticMarkup(
+    React.createElement(DashboardInsightsSidebar, {
+      ranking,
+      nodes: [{ ...baseNode, has_clearable_anomaly: false }],
+      privacyMode: false,
+      onOpenNode: () => {},
+      onAcknowledgeAlerts: () => {},
+    }),
+  );
+  assert.ok(!realtimeOnly.includes("已读清除"));
+
+  const massDropOnly = renderToStaticMarkup(
+    React.createElement(DashboardInsightsSidebar, {
+      ranking: [],
+      recentMassDrops: {
+        window_hours: 24,
+        total_count: 2,
+        cores: [{
+          core_id: "Core_1",
+          count: 2,
+          latest_event_id: 42,
+          latest_at_local: "2026-12-29T21:58:00",
+          latest_at_utc: "2026-12-29T13:58:00Z",
+          max_single_drop: { suddenly_missing: 12, logical_running: 30 },
+          crash_summary: null,
+        }],
+      },
+      nodes: [{ ...baseNode, has_clearable_anomaly: false }],
+      privacyMode: false,
+      onOpenNode: () => {},
+      onAcknowledgeAlerts: () => {},
+    }),
+  );
+  assert.ok(massDropOnly.includes("已读清除"));
+});

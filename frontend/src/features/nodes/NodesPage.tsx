@@ -88,6 +88,8 @@ export function NodesPage({
   onBatch,
   onBatchWithSelection,
   onSubmitBatchOperation,
+  onAcknowledgeAlerts,
+  acknowledgingAlerts = false,
 }: {
   nodes: NodeInfo[];
   allNodes?: NodeInfo[];
@@ -119,6 +121,8 @@ export function NodesPage({
     payload: { action: BatchNodeAction },
     options?: { pauseTaskCenterFirst?: boolean },
   ) => Promise<BatchNodeOperationsResponse>;
+  onAcknowledgeAlerts?: () => Promise<void> | void;
+  acknowledgingAlerts?: boolean;
 }) {
   const [proxyMenuOpen, setProxyMenuOpen] = useState(false);
   const [stoppedCollapsed, setStoppedCollapsed] = useState(false);
@@ -230,6 +234,10 @@ export function NodesPage({
   const filteredAbnormalNodes = useMemo(
     () => nodes.filter((node) => isNodeAbnormalForDisplay(node)),
     [nodes],
+  );
+  const clearableAnomalyCount = useMemo(
+    () => canonicalNodes.filter((node) => Boolean(node.has_clearable_anomaly)).length,
+    [canonicalNodes],
   );
   const selectedNodes = useMemo(
     () => canonicalNodes.filter((node) => selectedKeys.has(nodeIdentity(node))),
@@ -413,6 +421,17 @@ export function NodesPage({
               );
             })}
           </div>
+          {clearableAnomalyCount > 0 && onAcknowledgeAlerts && (
+            <button
+              type="button"
+              className="inline-link-button"
+              disabled={acknowledgingAlerts}
+              title="清除已处理的历史异常告警（保留实时故障与历史日志）"
+              onClick={() => void onAcknowledgeAlerts()}
+            >
+              {acknowledgingAlerts ? "清除中…" : `清除历史异常 (${clearableAnomalyCount})`}
+            </button>
+          )}
         </div>
         <div className="nodes-toolbar-controls">
           <div className="nodes-sort-toggle" role="group" aria-label="节点排序与视图">

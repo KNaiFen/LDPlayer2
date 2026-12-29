@@ -357,3 +357,39 @@ test("rebaseSettingsDraftAfterSave keys multi-core nodes by core_id+id and trims
   assert.strictEqual(rebased.proxy.receivers[0].token, undefined);
   assert.strictEqual(rebased.proxy.cores.Core_1.shadowsocks.password, undefined);
 });
+
+test("acknowledgeDashboardAlerts posts scope payload to /dashboard/alerts/acknowledge", async (t) => {
+  const { acknowledgeDashboardAlerts } = loadTsModule("api.ts");
+  mockGlobal(t, "localStorage", { getItem: () => "tok" });
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (path, init) => {
+    calls.push({ path, method: init.method, body: JSON.parse(init.body) });
+    return {
+      ok: true,
+      text: async () => JSON.stringify({
+        ok: true,
+        scope: JSON.parse(init.body).scope ?? "all",
+        cleared_nodes: 2,
+        cleared_burst_alerts: 1,
+        cleared_mass_drops: 1,
+        remaining_realtime_abnormal: 0,
+        acknowledged_at: "2026-12-30T05:00:00",
+      }),
+    };
+  });
+
+  const allResult = await acknowledgeDashboardAlerts();
+  assert.strictEqual(allResult.cleared_nodes, 2);
+  assert.deepStrictEqual(calls[0], {
+    path: "/dashboard/alerts/acknowledge",
+    method: "POST",
+    body: { scope: "all" },
+  });
+
+  await acknowledgeDashboardAlerts({ scope: "node", core_id: "Core_1", node_id: 7 });
+  assert.deepStrictEqual(calls[1], {
+    path: "/dashboard/alerts/acknowledge",
+    method: "POST",
+    body: { scope: "node", core_id: "Core_1", node_id: 7 },
+  });
+});

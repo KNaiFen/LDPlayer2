@@ -261,6 +261,69 @@ class GuestScriptConfigAdbTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(read_back["exists"])
         self.assertEqual(read_back["raw_text"], payload.decode("utf-8"))
 
+    async def test_adb_tcp_shell_encodes_utf8_chinese_paths_with_byte_length_header(self):
+        import asyncio
+        from ldplayer2_core.live_capture import AdbRawCaptureError, AdbRawScreencapCapturer
+
+        received_services: list[bytes] = []
+
+        async def handle_adb(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                while True:
+                    try:
+                        raw_len = await reader.readexactly(4)
+                    except asyncio.IncompleteReadError:
+                        break
+                    byte_len = int(raw_len.decode("ascii"), 16)
+                    payload = await reader.readexactly(byte_len)
+                    received_services.append(payload)
+                    text = payload.decode("utf-8")
+                    if text == "host:devices":
+                        body = b"127.0.0.1:5557\tdevice\n"
+                        writer.write(b"OKAY" + f"{len(body):04x}".encode("ascii") + body)
+                        await writer.drain()
+                        break
+                    if text.startswith("host:transport:"):
+                        writer.write(b"OKAY")
+                        await writer.drain()
+                        continue
+                    if text.startswith("exec:"):
+                        marker_prefix = "__LDP_RC_"
+                        marker_idx = text.index(marker_prefix)
+                        marker_end = text.index("__", marker_idx + len(marker_prefix)) + 2
+                        marker = text[marker_idx:marker_end]
+                        writer.write(b"OKAY" + f'[{{"id":"xmzr","value":3}}]\n{marker}:0\n'.encode("utf-8"))
+                        await writer.drain()
+                        break
+                    writer.write(b"FAIL0004oops")
+                    await writer.drain()
+                    break
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        server = await asyncio.start_server(handle_adb, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        try:
+            client = AdbRawScreencapCapturer(port=port)
+            stdout, rc = await client.run_shell_checked(
+                1,
+                "cat '/storage/emulated/0/Android/data/com.xxexecutor.app/files/abc/save_超进化物语.dat'",
+                prefer_network_serial=True,
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(stdout, '[{"id":"xmzr","value":3}]')
+            exec_frames = [frame.decode("utf-8") for frame in received_services if frame.startswith(b"exec:")]
+            self.assertEqual(len(exec_frames), 1)
+            self.assertIn("save_超进化物语.dat", exec_frames[0])
+
+            # Reject requests whose UTF-8 byte length exceeds 65535 bytes cleanly.
+            with self.assertRaisesRegex(AdbRawCaptureError, "65535"):
+                await client.run_shell_checked(1, "echo " + ("超" * 22000), prefer_network_serial=True)
+        finally:
+            server.close()
+            await server.wait_closed()
+
 
 class ScriptConfigOpsAndApiTests(unittest.TestCase):
     def test_ops_request_validates_executor_config_push(self):

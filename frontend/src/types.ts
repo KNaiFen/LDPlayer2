@@ -1206,6 +1206,7 @@ export type NodeInfo = {
   attention_level: "critical" | "warning" | "active" | "normal" | string;
   attention_score: number;
   attention_reasons: string[];
+  has_clearable_anomaly?: boolean;
   core_online?: boolean;
   config_tombstone?: boolean;
   config_tombstone_error?: string | null;
@@ -1700,6 +1701,16 @@ export type DashboardBurstAlert = {
   window_minutes: number;
   latest_at: string;
   node_keys: string[];
+};
+
+export type AcknowledgeAlertsResponse = {
+  ok: boolean;
+  scope: "all" | "node" | string;
+  cleared_nodes: number;
+  cleared_burst_alerts: number;
+  cleared_mass_drops: number;
+  remaining_realtime_abnormal: number;
+  acknowledged_at: string;
 };
 
 export type NodesResponse = {

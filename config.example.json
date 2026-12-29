@@ -38,6 +38,7 @@
   },
   "runtime": {
     "max_running_nodes": 1,
+    "max_total_running_nodes": 1,
     "screenshot_interval_seconds": 60,
     "loop_interval_seconds": 5,
     "idle_reset_sleep_seconds": 60,

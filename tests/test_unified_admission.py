@@ -44,7 +44,8 @@ class UnifiedAdmissionTests(unittest.TestCase):
             self.assertIsNone(self.admission.reserve_regular("a:3", allow_over_capacity=True))
             self.admission.release_regular("a:3")
             self.admission.set_intercept("a:4")
-            self.assertEqual(self.admission.claim_node_group("a"), ("a:4",))
+            # Maintenance claims now share the total T=D capacity and stay blocked by the memory guard.
+            self.assertEqual(self.admission.claim_node_group("a"), ())
 
             clock.return_value = 30
             self.admission.record_host_memory("a", self.connections["a"], {"phys_avail_mib": 5500}, sample_seq=2)
@@ -106,7 +107,7 @@ class UnifiedAdmissionTests(unittest.TestCase):
 
     def test_full_capacity_table(self) -> None:
         for business, maintenance, expected in (
-            (16, 0, Slots(1, 0)), (16, 1, Slots(0, 0)),
+            (16, 0, Slots(0, 0)), (16, 1, Slots(0, 0)),
             (15, 0, Slots(1, 0)), (15, 1, Slots(0, 0)),
             (12, 0, Slots(4, 0)), (11, 0, Slots(4, 1)),
             (12, 4, Slots(0, 0)), (14, 1, Slots(1, 0)),
@@ -190,10 +191,11 @@ class UnifiedAdmissionTests(unittest.TestCase):
         self.sample()
         self.admission.set_intercept("a:16")
         self.admission.set_intercept("a:17")
-        self.assertEqual(self.admission.claim_node_online(), "a:16")
+        # Option A keeps T=D strict; a full daily pool cannot borrow a maintenance slot.
+        self.assertIsNone(self.admission.claim_node_online())
         self.assertIsNone(self.admission.claim_node_online())
         self.business.remove("a:15")
-        self.assertIsNone(self.admission.claim_node_online())
+        self.assertEqual(self.admission.claim_node_online(), "a:16")
         self.assertEqual(self.admission.reserve_regular("a:15"), LaunchDeferred("capacity"))
         self.admission.record_sample("a", self.connections["a"], self.admission.begin_sample(), None)
         self.assertFalse(self.admission.compute_occupancy().sample_trusted)

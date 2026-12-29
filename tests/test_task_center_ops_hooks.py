@@ -278,13 +278,16 @@ class TaskCenterOpsHooksTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(center.admission.changed.is_set())
         self.assertFalse(node.status)
         await center._running_indexes_by_core()
-        self.assertEqual(center.admission.claim_node_online(), node.key)
+        # Option A keeps T=D strict while the external node still occupies the daily pool.
+        self.assertIsNone(center.admission.claim_node_online())
         self.assertIn(("default", 2), commands.running)
-        with patch.object(api, "task_center", center), patch.object(api.remote_commands, "sort_window", new=AsyncMock()) as sort:
+        with patch.object(api, "task_center", center), patch.object(
+            api.remote_commands, "sort_window", new=AsyncMock(return_value=None),
+        ) as sort:
             self.assertEqual(await api.sort_window(), {"output": None})
-            sort.assert_not_awaited()
+            sort.assert_awaited()
         status = center.admission.snapshot()
-        self.assertEqual((status["regular_occupied"], status["maintenance_occupied"]), (1, 1))
+        self.assertEqual((status["regular_occupied"], status["maintenance_occupied"]), (1, 0))
 
     async def test_core_wire_sample_distinguishes_android_started_pids_and_legacy_reply(self) -> None:
         core_commands = LDPlayerCommandAPI(config=self.config)

@@ -23,6 +23,8 @@ from . import ld5_headless
 from .ld5_headless import (
     build_headless_env,
     clear_state,
+    cleanup_ephemeral_disks,
+    create_ephemeral_disks,
     ensure_instance_vbox_initialized,
     load_states,
     prepare_ephemeral_vbox,
@@ -583,6 +585,7 @@ class LD5Runtime:
             except CommandExecutionError as error:
                 if not self._vm_not_registered(error):
                     raise
+            cleanup_ephemeral_disks(kit.work, int(index), tuple(state.get("ephemeral_disk_paths") or ()))
             Path(state["stop_file"]).unlink(missing_ok=True)
             clear_state(kit.work, int(index))
             await self._disconnect_headless_adb(int(index), state)
@@ -713,6 +716,7 @@ class LD5Runtime:
         except CommandExecutionError as error:
             if not self._vm_not_registered(error):
                 raise
+        cleanup_ephemeral_disks(kit.work, int(index), tuple(state.get("ephemeral_disk_paths") or ()))
         stop_file.unlink(missing_ok=True)
         clear_state(kit.work, index)
         await self._disconnect_headless_adb(index, state)
@@ -1033,15 +1037,21 @@ class LD5Runtime:
             return output
 
     async def launch(self, index, *, hidden=False, command="launch", allow_headless=True,
-                     skip_config_guard=False):
+                     skip_config_guard=False, ephemeral_data: bool = False):
         async with self.launch_lock:
             ops = self.ops()
+            if ephemeral_data and (ops.launch_mode != "headless" or not ops.performance_mode.enabled):
+                raise ValueError("ephemeral_data_requires_headless")
             if ops.vm_config_guard_enabled and not skip_config_guard:
                 await self.check_launch_config(index)
-            return await self._launch_locked(index, ops, hidden=hidden, command=command, allow_headless=allow_headless)
+            return await self._launch_locked(index, ops, hidden=hidden, command=command,
+                                             allow_headless=allow_headless, ephemeral_data=ephemeral_data)
 
-    async def _launch_locked(self, index, ops, *, hidden=False, command="launch", allow_headless=True):
+    async def _launch_locked(self, index, ops, *, hidden=False, command="launch", allow_headless=True,
+                             ephemeral_data: bool = False):
         kit = self.kit()
+        if ephemeral_data and (ops.launch_mode != "headless" or not ops.performance_mode.enabled):
+            raise ValueError("ephemeral_data_requires_headless")
         if allow_headless and ops.launch_mode == "headless":
             if not ops.performance_mode.enabled:
                 raise ValueError("纯无头启动必须启用性能模式")
@@ -1093,7 +1103,29 @@ class LD5Runtime:
             except CommandExecutionError as error:
                 if not self._vm_not_registered(error):
                     raise
-            await self._register_vm(vboxmanage, spec.vbox_path)
+            cleanup_ephemeral_disks(kit.work, int(index))
+            if ephemeral_data:
+                try:
+                    ephemeral_paths = await create_ephemeral_disks(
+                        kit.install, kit.work, int(index), vboxmanage, run=self.run,
+                    )
+                    spec = prepare_ephemeral_vbox(
+                        kit.install, kit.work, int(index), shared_system=shared_system,
+                        ephemeral_data=True, ephemeral_disk_paths=ephemeral_paths,
+                    )
+                except BaseException:
+                    cleanup_ephemeral_disks(kit.work, int(index))
+                    raise
+            try:
+                await self._register_vm(vboxmanage, spec.vbox_path)
+            except BaseException:
+                try:
+                    await self._unregister_vm(vboxmanage, spec.vm_uuid)
+                except CommandExecutionError as error:
+                    if not self._vm_not_registered(error):
+                        raise
+                cleanup_ephemeral_disks(kit.work, int(index), tuple(spec.ephemeral_disk_paths))
+                raise
             spec.stop_file.unlink(missing_ok=True)
             settings = self.global_settings()
             fps = ops.performance_mode.hidden_active_fps or (getattr(settings, "fps", None) if settings else None)
@@ -1123,7 +1155,9 @@ class LD5Runtime:
                      "system_disk_mode": spec.system_disk_mode,
                      "system_disk_path": spec.system_disk_path,
                      "system_disk_uuid": spec.system_disk_uuid,
-                     "system_disk_fallback_reason": spec.system_disk_fallback_reason}
+                     "system_disk_fallback_reason": spec.system_disk_fallback_reason,
+                     "ephemeral_data": bool(ephemeral_data),
+                     "ephemeral_disk_paths": list(spec.ephemeral_disk_paths)}
             try:
                 broker_pid, broker_ticks = spawn_detached(
                     [str(broker), "--serve", "--config", str(spec.broker_config_path), "--stop-file",
@@ -1143,6 +1177,7 @@ class LD5Runtime:
                     else:
                         spec.stop_file.write_text("stop\n", encoding="ascii")
                         await self._unregister_vm(vboxmanage, spec.vm_uuid)
+                        cleanup_ephemeral_disks(kit.work, int(index), tuple(spec.ephemeral_disk_paths))
                 except BaseException as rollback_error:
                     if isinstance(rollback_error, CommandExecutionError) and self._vm_not_registered(rollback_error):
                         pass

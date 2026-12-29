@@ -18,6 +18,16 @@ export function SchedulerPreviewPanel({
   const blockedDisplay = preview ? blockedCount : "—";
   const runningCount = preview ? preview.capacity.running_nodes : "—";
   const maxRunningCount = preview ? preview.capacity.max_running_nodes : "—";
+  const maxTotalCount = preview
+    ? (preview.capacity.max_total_running_nodes ?? preview.capacity.max_running_nodes)
+    : "—";
+  const maintenanceReserved = preview
+    ? (preview.capacity.maintenance_reserved_slots ?? Math.max(
+        0,
+        (preview.capacity.max_total_running_nodes ?? preview.capacity.max_running_nodes)
+          - preview.capacity.max_running_nodes,
+      ))
+    : "—";
   const availableSlots = preview ? preview.capacity.available_slots : "—";
 
   if (mode === "summary") return (
@@ -28,11 +38,11 @@ export function SchedulerPreviewPanel({
       </span>
       <span className="metric-sep" aria-hidden="true">·</span>
       <span>
-        容量 <strong>{runningCount}/{maxRunningCount}</strong>
+        日常 <strong>{runningCount}/{maxRunningCount}</strong>
       </span>
       <span className="metric-sep" aria-hidden="true">·</span>
       <span>
-        空位 <strong>{availableSlots}</strong>
+        维护预留 <strong>{maintenanceReserved}</strong> · 总上限 <strong>{maxTotalCount}</strong> · 空位 <strong>{availableSlots}</strong>
       </span>
       <span className="metric-sep" aria-hidden="true">·</span>
       <span className={blockedCount > 0 ? "is-warning" : ""}>

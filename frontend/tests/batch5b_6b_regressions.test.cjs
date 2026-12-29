@@ -700,7 +700,7 @@ test("Wave 1-C settings logic fixes: references, runtime-switch dedup, tab-tagge
     },
     ["quick", "normal"],
   );
-  assert.ok(detailed.some((item) => item.tab === "runtime" && item.message.includes("最大并发节点")));
+  assert.ok(detailed.some((item) => item.tab === "runtime" && item.message.includes("日常挂机上限")));
   assert.ok(detailed.some((item) => item.tab === "console" && item.message.includes("登录用户名")));
   assert.ok(detailed.some((item) => item.tab === "nodes" && item.message.includes("deleted-core")));
 });

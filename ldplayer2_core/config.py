@@ -158,6 +158,11 @@ class RuntimeSettings:
     host_memory_guard_min_avail_mib: int = 3584
     host_memory_guard_resume_hysteresis_mib: int = 1024
     host_memory_guard_per_vm_reserve_mib: int = 1331
+    max_total_running_nodes: int | None = None
+
+    @property
+    def effective_max_total_running_nodes(self) -> int:
+        return self.max_running_nodes if self.max_total_running_nodes is None else self.max_total_running_nodes
 
 
 @dataclass(frozen=True)
@@ -658,8 +663,9 @@ def _parse_runtime_settings(value: Any) -> RuntimeSettings:
     memory_fields = ("host_memory_guard_min_avail_mib", "host_memory_guard_resume_hysteresis_mib",
                      "host_memory_guard_per_vm_reserve_mib")
     limit_field = "max_auto_reboots_per_run"
+    total_limit_field = "max_total_running_nodes"
     raw = _required_config_object(value, "runtime", tuple(RUNTIME_MINIMUMS),
-                                  optional_fields=(limit_field, *memory_fields))
+                                  optional_fields=(limit_field, total_limit_field, *memory_fields))
     settings = {
         field: _config_int_at_least(raw[field], f"runtime.{field}", minimum)
         for field, minimum in RUNTIME_MINIMUMS.items()
@@ -669,6 +675,11 @@ def _parse_runtime_settings(value: Any) -> RuntimeSettings:
             settings[field] = _config_int_at_least(raw[field], f"runtime.{field}", 0)
     if limit_field in raw:
         settings[limit_field] = _config_int_between(raw[limit_field], f"runtime.{limit_field}", 1, 10)
+    if total_limit_field in raw and raw[total_limit_field] is not None:
+        total_limit = _config_int_at_least(raw[total_limit_field], f"runtime.{total_limit_field}", settings["max_running_nodes"])
+        settings[total_limit_field] = total_limit
+    else:
+        settings[total_limit_field] = None
     return RuntimeSettings(**settings)
 
 

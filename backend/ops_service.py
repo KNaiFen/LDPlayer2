@@ -65,7 +65,7 @@ _BUSINESS_PARAMS = {"performance_mode_switch": {"target_enabled", "options", "ta
                                              "ui_sha256", "concurrency"},
                     "account_login": {"template_id", "credential_session_id", "concurrency", "game_package_override",
                                       "use_saved_credential", "save_credentials_to_vault", "verification_mode",
-                                      "allow_remote_challenge"},
+                                      "allow_remote_challenge", "ephemeral_data"},
                     **{kind: {"artifact_id", "sha256"} | options for kind, options in _DISTRIBUTION_OPTIONS.items()}}
 _FEATURES = {"guest_trim": "guest_trim", "host_adblock": "host_adblock",
              "performance_mode_switch": "runtime_vulkan"}
@@ -263,6 +263,8 @@ class OpsRequest(BaseModel):
             save_to_vault = params.get("save_credentials_to_vault", False)
             if type(saved) is not bool or type(save_to_vault) is not bool:
                 raise ValueError("凭据来源和保存开关必须为布尔值")
+            if "ephemeral_data" in params and type(params["ephemeral_data"]) is not bool:
+                raise ValueError("ephemeral_data 必须为布尔值")
             if params.get("verification_mode", "standard") not in ("standard", "auto"):
                 raise ValueError("verification_mode 必须为 standard 或 auto")
             if type(params.get("allow_remote_challenge", False)) is not bool:
@@ -553,6 +555,12 @@ class OpsService:
         return preview
 
     async def preview(self, body: OpsRequest) -> dict:
+        if body.kind == "account_login" and body.params.get("ephemeral_data"):
+            if body.params.get("save_credentials_to_vault"):
+                raise HTTPException(422, detail={
+                    "code": "ephemeral_data_forbids_vault_save",
+                    "message": "无痕验号禁止保存凭据到节点凭据库",
+                })
         if body.kind in _DISK_KINDS:
             return await self._disk_preview(body, {})
         targets = self._targets(body)
@@ -640,6 +648,26 @@ class OpsService:
                     if not self.login_credentials.has_any_profile(csid, expected_indices):
                         conflicts.append({"core_id": core_id, "code": "credential_session_missing_or_expired"})
             if body.kind == "account_login":
+                if body.params.get("ephemeral_data"):
+                    core = next(core for core in self.registry.config.cores if core.id == core_id)
+                    if core.ops.launch_mode != "headless" or not core.ops.performance_mode.enabled:
+                        conflicts.append({"core_id": core_id, "code": "ephemeral_data_requires_headless"})
+                    for key in keys:
+                        node_id = int(key.rsplit(":", 1)[1])
+                        node_config = next((node for node in self.registry.config.nodes if node.key == key), None)
+                        if node_config is not None and node_config.automation_enabled:
+                            conflicts.append({"core_id": core_id, "node_id": node_id,
+                                              "code": "ephemeral_data_forbids_formal_node"})
+                            continue
+                        try:
+                            summary = self.login_vault.get_node_summary(core_id, node_id)
+                        except LoginVaultError as error:
+                            conflicts.append({"core_id": core_id, "node_id": node_id,
+                                              "code": error.code})
+                            continue
+                        if summary and summary.get("has_credential") is True:
+                            conflicts.append({"core_id": core_id, "node_id": node_id,
+                                              "code": "ephemeral_data_forbids_formal_node"})
                 if conn.capabilities.get("ops_manual_decision") is not True:
                     conflicts.append({"core_id": core_id, "code": "core_offline_or_unsupported"})
                 try:
@@ -720,6 +748,11 @@ class OpsService:
     async def submit(self, body: OpsRequest) -> dict:
         if body.kind in _DISK_KINDS:
             return await self._submit_disk(body)
+        if body.kind == "account_login" and body.params.get("ephemeral_data") and body.params.get("save_credentials_to_vault"):
+            raise HTTPException(422, detail={
+                "code": "ephemeral_data_forbids_vault_save",
+                "message": "无痕验号禁止保存凭据到节点凭据库",
+            })
         if self.login_vault.vault_error and (body.params.get("use_saved_credential") or body.params.get("save_credentials_to_vault")):
             raise LoginVaultError("login_vault_unavailable", "节点凭据库不可用", 503)
         preview = await self.preview(body)
@@ -902,6 +935,7 @@ class OpsService:
                 "concurrency": int(params.get("concurrency", params.get("maintenance_concurrency", 1))),
                 "verification_mode": params.get("verification_mode", "standard"),
                 "allow_remote_challenge": params.get("allow_remote_challenge", False),
+                "ephemeral_data": bool(params.get("ephemeral_data", False)),
                 "username_hints": hints,
                 **({"game_package_override": str(params["game_package_override"]).strip()}
                    if params.get("game_package_override") else {}),
@@ -1112,7 +1146,9 @@ class OpsService:
             gate = self._gate_states.get(core.id, "idle")
             cores[core.id] = {"online": conn is not None, "B": b, "C": c, "M": m, "K": k,
                               "extra_slot_active": b + m > c, "launch_gate": gate,
-                              "sample_trusted": level["sample_trusted"]}
+                              "sample_trusted": level["sample_trusted"],
+                              "total_capacity": level.get("total_capacity", c),
+                              "maintenance_reserved_slots": level.get("maintenance_reserved_slots", 0)}
         return {**counts, "cores": cores}
 
     def recent(self, hours, core_ids):

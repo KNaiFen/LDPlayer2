@@ -52,7 +52,8 @@ export type RuntimeFieldMeta = {
 };
 
 export const RUNTIME_FIELDS: RuntimeFieldMeta[] = [
-  { key: "max_running_nodes", label: "最大并发节点", min: 1 },
+  { key: "max_running_nodes", label: "日常挂机上限", min: 1 },
+  { key: "max_total_running_nodes", label: "全部节点总上限（含维护）", min: 1, optional: true },
   { key: "screenshot_interval_seconds", label: "截图间隔（秒）", min: 1 },
   { key: "loop_interval_seconds", label: "主循环间隔（秒）", min: 1 },
   { key: "idle_reset_sleep_seconds", label: "空闲重置等待（秒）", min: 0 },
@@ -74,6 +75,10 @@ export function normalizeRuntimeSettings(
   const src: Record<string, unknown> = isPlainRecord(raw) ? raw : {};
   return {
     ...(src as AppSettingsConfig["runtime"]),
+    max_total_running_nodes: finiteNumberOr(
+      src.max_total_running_nodes,
+      finiteNumberOr(src.max_running_nodes, 1),
+    ),
     max_auto_reboots_per_run: finiteNumberOr(
       src.max_auto_reboots_per_run,
       RUNTIME_DEFAULTS.max_auto_reboots_per_run,
@@ -1491,7 +1496,7 @@ export function validateSettingsDraftDetailed(
 
   for (const field of RUNTIME_FIELDS) {
     const value = config.runtime[field.key];
-    if (field.optional && value === undefined) continue;
+    if (field.optional && (value === undefined || value === null)) continue;
     if (
       typeof value !== "number"
       || !Number.isInteger(value)
@@ -1505,6 +1510,12 @@ export function validateSettingsDraftDetailed(
           : `${field.label} 必须 >= ${field.min}`,
       );
     }
+  }
+  const dailyLimit = config.runtime.max_running_nodes;
+  const totalLimit = config.runtime.max_total_running_nodes;
+  if (typeof dailyLimit === "number" && typeof totalLimit === "number"
+      && Number.isInteger(dailyLimit) && Number.isInteger(totalLimit) && totalLimit < dailyLimit) {
+    push("runtime", "全部节点总上限必须大于等于日常挂机上限");
   }
   for (const [key, value] of Object.entries(config.global_settings)) {
     if (!Number.isInteger(value) || (key === "fps" ? value < 1 : value < 0 || value > 1)) {
@@ -2086,6 +2097,8 @@ const CORE_OPS_DIFF_LABEL_MAP = new Map<string, string>([
 ]);
 
 const RUNTIME_DIFF_LABEL_MAP = new Map<string, string>([
+  ["runtime.max_running_nodes", "运行参数 · 日常挂机上限"],
+  ["runtime.max_total_running_nodes", "运行参数 · 全部节点总上限（含维护）"],
   ["runtime.patch_death_extra_minutes", "运行参数 · 补丁额外超时（分钟）"],
   ["runtime.max_auto_reboots_per_run", "运行参数 · 单轮自动重启上限（次）"],
   ["runtime.host_memory_guard_min_avail_mib", "运行参数 · 内存护栏触发阈值（MiB）"],

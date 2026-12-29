@@ -273,6 +273,7 @@ export function RuntimeSettingsSection({
   >;
   const loopFields: Array<keyof AppSettingsConfig["runtime"]> = [
     "max_running_nodes",
+    "max_total_running_nodes",
     "screenshot_interval_seconds",
     "loop_interval_seconds",
     "idle_reset_sleep_seconds",
@@ -301,10 +302,16 @@ export function RuntimeSettingsSection({
     ?? RUNTIME_DEFAULTS.host_memory_guard_per_vm_reserve_mib;
   const resumeTargetMib = Math.max(0, minAvailMib) + Math.max(0, resumeHysteresisMib);
   const reserveFloorMib = Math.max(0, minAvailMib) + Math.max(0, perVmReserveMib);
+  const dailyLimit = normalizedRuntime.max_running_nodes;
+  const totalLimit = normalizedRuntime.max_total_running_nodes ?? dailyLimit;
+  const maintenanceReserved = Math.max(0, totalLimit - dailyLimit);
 
   function renderFieldHint(key: keyof AppSettingsConfig["runtime"]): string | null {
     if (key === "patch_death_extra_minutes") {
       return "0 = 重启不延寿；> 0 时单轮总延寿封顶 1×";
+    }
+    if (key === "max_total_running_nodes") {
+      return maintenanceReserved > 0 ? `维护预留 ${maintenanceReserved} 位` : "不预留维护位";
     }
     if (key === "host_memory_guard_min_avail_mib") {
       if (minAvailMib <= 0) {
@@ -332,7 +339,24 @@ export function RuntimeSettingsSection({
         value={value}
         min={field.min}
         max={field.max}
-        onChange={(nextValue) => onChange({ ...normalizedRuntime, [field.key]: nextValue })}
+        onChange={(nextValue) => {
+          if (field.key === "max_running_nodes") {
+            onChange({
+              ...normalizedRuntime,
+              max_running_nodes: nextValue,
+              max_total_running_nodes: Math.max(nextValue, totalLimit),
+            });
+            return;
+          }
+          if (field.key === "max_total_running_nodes") {
+            onChange({
+              ...normalizedRuntime,
+              max_total_running_nodes: Math.max(dailyLimit, nextValue),
+            });
+            return;
+          }
+          onChange({ ...normalizedRuntime, [field.key]: nextValue });
+        }}
       />
     );
     if (!hint) return control;
@@ -350,7 +374,7 @@ export function RuntimeSettingsSection({
         <div className="settings-form-grid">
           {loopFields.map(renderField)}
         </div>
-        <HostMemoryConcurrencyWarningNote opsHealth={opsHealth} maxRunningNodes={runtime.max_running_nodes} />
+        <HostMemoryConcurrencyWarningNote opsHealth={opsHealth} maxRunningNodes={totalLimit} />
       </SettingCard>
       <SettingCard title="补丁与冷却">
         <div className="settings-form-grid">

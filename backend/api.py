@@ -5538,7 +5538,6 @@ async def put_settings_config(payload: SettingsConfigRequest) -> dict[str, Any]:
 async def _put_settings_config(payload: SettingsConfigRequest, *, _expected_raw=None) -> dict[str, Any]:
     global config
     async with config_apply_lock:
-        task_center.require_no_maintenance()
         current_raw = load_raw_config()
         if _expected_raw is not None and current_raw != _expected_raw:
             raise HTTPException(409, "配置已修改，请重新编辑")
@@ -5560,6 +5559,13 @@ async def _put_settings_config(payload: SettingsConfigRequest, *, _expected_raw=
             raise HTTPException(status_code=409, detail=str(error)) from error
         except (TypeError, ValueError) as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
+
+        capacity_only = bool(changed_fields) and all(
+            field in {"runtime.max_running_nodes", "runtime.max_total_running_nodes"}
+            for field in changed_fields
+        )
+        if not (capacity_only and not task_center.admission.snapshot()["host_exclusive_cores"]):
+            task_center.require_no_maintenance()
 
         changes = _performance_mode_changes(next_config)
         if not changes:
@@ -6228,7 +6234,7 @@ def _apply_legacy_top_level_core_values(
     return result
 
 
-def _validate_runtime(value: Any, current: dict[str, Any]) -> dict[str, int]:
+def _validate_runtime(value: Any, current: dict[str, Any]) -> dict[str, Any]:
     return asdict(_parse_runtime_settings(_merge_object(value, current, "runtime")))
 
 

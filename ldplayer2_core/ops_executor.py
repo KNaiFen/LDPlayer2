@@ -699,6 +699,7 @@ class OpsExecutor:
     async def _account_login(self, entry, params, gate):
         node = entry["target"]
         item_id = entry["item_id"]
+        ephemeral_data = bool(params.get("ephemeral_data", False))
         try:
             creds = self._transient_credentials.get(item_id)
             if not creds or not creds.get("username") or not creds.get("password"):
@@ -710,8 +711,14 @@ class OpsExecutor:
             paths = next(paths for candidate, paths in self._gates.values() if candidate is gate)
             guest = GuestMaintenance(paths.adb, node, self.run)
             gate.mark_launch(node)
+            if ephemeral_data and (
+                self.runtime is None
+                or self.runtime.ops().launch_mode != "headless"
+                or not self.runtime.ops().performance_mode.enabled
+            ):
+                raise LoginAutomationError("ephemeral_data_requires_headless", "无痕验号要求 Core 启用纯无头性能模式")
             async with asyncio.timeout(gate.budget.boot):
-                await self.runtime.launch(node, hidden=True)
+                await self.runtime.launch(node, hidden=True, ephemeral_data=ephemeral_data)
                 sample_list2 = self.runtime.list2 if self.runtime is not None else gate.list2
                 while not (row := (await sample_list2()).get(node)) or not row.android_started:
                     await asyncio.sleep(1)

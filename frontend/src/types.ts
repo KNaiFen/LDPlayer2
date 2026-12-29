@@ -285,6 +285,7 @@ export type SettingsSaveResult =
 
 export type RuntimeSettingsConfig = {
   max_running_nodes: number;
+  max_total_running_nodes?: number | null;
   screenshot_interval_seconds: number;
   loop_interval_seconds: number;
   idle_reset_sleep_seconds: number;
@@ -1764,6 +1765,8 @@ export type SchedulerPreview = {
   active_windows: ActiveWindowInfo[];
   capacity: {
     max_running_nodes: number;
+    max_total_running_nodes?: number;
+    maintenance_reserved_slots?: number;
     running_nodes: number;
     available_slots: number;
   };

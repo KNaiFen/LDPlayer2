@@ -11,14 +11,14 @@ import stat
 import subprocess
 import time
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 from uuid import NAMESPACE_DNS, UUID, uuid5
 import xml.etree.ElementTree as ET
 
 from .config_recovery import atomic_write_bytes, serialize_json
 from .disk_maintenance import unlinked
 from .logger import log
-from .utils import async_run_exec
+from .utils import CommandExecutionError, async_run_exec
 
 
 @dataclass(frozen=True)
@@ -36,6 +36,8 @@ class HeadlessSpec:
     system_disk_path: str | None = None
     system_disk_uuid: str | None = None
     system_disk_fallback_reason: str | None = None
+    ephemeral_data: bool = False
+    ephemeral_disk_paths: tuple[str, ...] = ()
 
 
 def read_vmdk_uuid(path: Path, vboxmanage: Path | None = None) -> str | None:
@@ -417,7 +419,61 @@ async def ensure_instance_vbox_initialized(
     }
 
 
-def prepare_ephemeral_vbox(install_dir: Path, work_dir: Path, index: int, *, shared_system=None) -> HeadlessSpec:
+async def create_ephemeral_disks(
+    install_dir: Path,
+    work_dir: Path,
+    index: int,
+    vboxmanage: Path,
+    *,
+    run: Callable[..., Any] = async_run_exec,
+) -> dict[str, Path]:
+    source_dir = Path(install_dir).resolve() / "vms" / f"leidian{index}"
+    folder = Path(work_dir).resolve() / "headless" / f"leidian{index}"
+    folder.mkdir(parents=True, exist_ok=True)
+    result: dict[str, Path] = {}
+    suffix = secrets.token_hex(8)
+    for name in ("data.vmdk", "sdcard.vmdk"):
+        source = source_dir / name
+        if not source.is_file():
+            continue
+        target = folder / f"ephemeral_{Path(name).stem}_{suffix}.vmdk"
+        await run([str(vboxmanage), "createmedium", "disk", "--filename", str(target),
+                   "--diffparent", str(source), "--format", "VMDK"], timeout=60, log_output=False)
+        for medium in (target, source):
+            try:
+                await run([str(vboxmanage), "closemedium", "disk", str(medium)], timeout=30, log_output=False)
+            except CommandExecutionError as error:
+                detail = str(error).casefold()
+                if "not found" not in detail and "object_not_found" not in detail and "vbox_e_object_not_found" not in detail:
+                    raise
+        if not target.is_file():
+            raise OSError(f"差异盘创建后文件不存在：{target}")
+        result[name] = target
+    return result
+
+
+def cleanup_ephemeral_disks(work_dir: Path, index: int, paths: tuple[str, ...] | list[str] = ()) -> None:
+    folder = Path(work_dir).resolve() / "headless" / f"leidian{index}"
+    candidates = {Path(path).resolve() for path in paths}
+    if folder.is_dir():
+        candidates.update(path.resolve() for path in folder.glob("ephemeral_*.vmdk"))
+    for path in sorted(candidates):
+        if not path.is_relative_to(folder) or not path.name.startswith("ephemeral_") or path.suffix.casefold() != ".vmdk":
+            raise ValueError(f"无头差异盘路径不在实例工作目录：{path}")
+        path.unlink(missing_ok=True)
+        if path.exists():
+            raise OSError(f"无头差异盘清理失败：{path}")
+
+
+def prepare_ephemeral_vbox(
+    install_dir: Path,
+    work_dir: Path,
+    index: int,
+    *,
+    shared_system=None,
+    ephemeral_data: bool = False,
+    ephemeral_disk_paths: Mapping[str, Path] | None = None,
+) -> HeadlessSpec:
     install_dir = Path(install_dir).resolve()
     source_dir = install_dir / "vms" / f"leidian{index}"
     source_vbox = source_dir / "leidian.vbox"
@@ -520,7 +576,55 @@ def prepare_ephemeral_vbox(install_dir: Path, work_dir: Path, index: int, *, sha
         images[0].set("uuid", shared_uuid)
     attached_by_port = {(item.get("port"), item.get("device")): item for item in sata
                         if _local(item.tag) == "AttachedDevice"}
+
+    ephemeral_paths = dict(ephemeral_disk_paths or {})
+    if ephemeral_data and not ephemeral_paths:
+        raise ValueError("无痕验号缺少差异盘")
+    if ephemeral_data:
+        for name, diff_path in ephemeral_paths.items():
+            if name not in ("data.vmdk", "sdcard.vmdk") or not Path(diff_path).is_file():
+                raise ValueError(f"无效的无痕差异盘：{name}")
+            parent = media_by_name.get(name)
+            if parent is None and name == "sdcard.vmdk":
+                base_path = source_dir / name
+                base_uuid = read_vmdk_uuid(base_path)
+                if base_uuid:
+                    parent = ET.SubElement(hard_disks, tag("HardDisk"), {
+                        "uuid": "{" + base_uuid + "}", "location": str(base_path.resolve()),
+                        "format": "VMDK", "type": "Normal",
+                    })
+                    media_by_name[name] = parent
+            if parent is None:
+                raise ValueError(f"模板缺少可写磁盘：{name}")
+            parent_path = source_dir / name
+            parent_uuid = (parent.get("uuid", "").strip().strip("{}") or read_vmdk_uuid(parent_path))
+            diff_uuid = read_vmdk_uuid(Path(diff_path))
+            if not parent_uuid or not diff_uuid:
+                raise ValueError(f"无法读取无痕差异盘 UUID：{name}")
+            for child in list(parent):
+                if _local(child.tag) == "HardDisk":
+                    parent.remove(child)
+            parent.set("uuid", "{" + parent_uuid + "}")
+            parent.set("location", str(parent_path.resolve()))
+            parent.set("type", "Normal")
+            ET.SubElement(parent, tag("HardDisk"), {
+                "uuid": "{" + diff_uuid + "}", "location": str(Path(diff_path).resolve()),
+                "format": "VMDK",
+            })
+            port = "1" if name == "data.vmdk" else "2"
+            attached = attached_by_port.get((port, "0"))
+            if attached is None:
+                attached = ET.SubElement(sata, tag("AttachedDevice"), {
+                    "type": "HardDisk", "hotpluggable": "false", "port": port, "device": "0",
+                })
+            image = next((item for item in attached if _local(item.tag) == "Image"), None)
+            if image is None:
+                image = ET.SubElement(attached, tag("Image"))
+            image.set("uuid", "{" + diff_uuid + "}")
+            attached_by_port[(port, "0")] = attached
     for port, name in ((0, "system.vmdk"), (1, "data.vmdk")):
+        if ephemeral_data and name in ephemeral_paths:
+            continue
         disk = media_by_name.get(name)
         attached = attached_by_port.get((str(port), "0"))
         if disk is not None and attached is None:
@@ -604,7 +708,7 @@ def prepare_ephemeral_vbox(install_dir: Path, work_dir: Path, index: int, *, sha
                         "shared_readonly" if shared_system is not None else "own_normal",
                         str(Path(shared_system.path).resolve()) if shared_system is not None else str((source_dir / "system.vmdk").resolve()),
                         str(shared_system.uuid).strip().strip("{}") if shared_system is not None else own_uuid,
-                        None)
+                        None, ephemeral_data, tuple(str(Path(path).resolve()) for path in ephemeral_paths.values()))
 
 
 def _state_path(work_dir: Path, index: int) -> Path:

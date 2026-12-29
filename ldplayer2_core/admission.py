@@ -30,17 +30,15 @@ class Slots:
 def allocate_slots(
     capacity: int, concurrency: int, regular: int, maintenance: int, ready: int,
     *, sample_trusted: bool, launch_gate_allows_regular: bool = True, host_exclusive: bool = False,
+    total_capacity: int | None = None,
 ) -> Slots:
     if host_exclusive or not sample_trusted:
         return Slots(0, 0)
-    free = capacity - regular - maintenance
-    if regular < capacity:
-        extra = min(ready, max(0, concurrency - maintenance), max(0, free))
-    elif regular == capacity and maintenance == 0:
-        extra = min(ready, concurrency, 1)
-    else:
-        extra = 0
-    return Slots(extra, max(0, free - extra) if launch_gate_allows_regular else 0)
+    effective_total = capacity if total_capacity is None else total_capacity
+    free_total = max(0, effective_total - regular - maintenance)
+    extra = min(ready, max(0, concurrency - maintenance), free_total)
+    regular_slots = min(max(0, capacity - regular), max(0, free_total - extra)) if launch_gate_allows_regular else 0
+    return Slots(extra, regular_slots)
 
 
 class UnifiedAdmission:
@@ -52,6 +50,7 @@ class UnifiedAdmission:
         self._lock = RLock()
         self._concurrency = maintenance_concurrency
         self._capacity: Callable[[], int] = lambda: 0
+        self._total_capacity: Callable[[], int] = self._capacity
         self._sources: Callable[[], Iterable[str]] = tuple
         self._connections: Callable[[], Mapping[str, object | None]] = dict
         self.changed = asyncio.Event()
@@ -78,11 +77,13 @@ class UnifiedAdmission:
     def bind(
         self, capacity: Callable[[], int], sources: Callable[[], Iterable[str]],
         connections: Callable[[], Mapping[str, object | None]], *,
+        total_capacity: Callable[[], int] | None = None,
         memory_guard_config: Callable[[], tuple[int, int, int]] | None = None,
         on_memory_guard_transition: Callable[[str, bool, dict], None] | None = None,
     ) -> None:
         with self._lock:
             self._capacity, self._sources, self._connections = capacity, sources, connections
+            self._total_capacity = total_capacity or capacity
             if memory_guard_config is not None:
                 self._memory_guard_config = memory_guard_config
             if on_memory_guard_transition is not None:
@@ -199,6 +200,7 @@ class UnifiedAdmission:
         return [
             key for key, ready in self._intercepts.items()
             if ready and key not in busy and key.split(":", 1)[0] in available
+            and not ((self._memory_detail(key.split(":", 1)[0]) or {}).get("paused", False))
             and sum(item.startswith(key.split(":", 1)[0] + ":") for item in self._online)
             < self._limits.get(key, self._concurrency)
         ]
@@ -220,6 +222,10 @@ class UnifiedAdmission:
             slots = self._slots(occupancy)
             return {
                 "capacity": self._capacity(), "maintenance_concurrency": self._concurrency,
+                "total_capacity": self._total_capacity(),
+                "max_running_nodes": self._capacity(),
+                "max_total_running_nodes": self._total_capacity(),
+                "maintenance_reserved_slots": max(0, self._total_capacity() - self._capacity()),
                 "regular_occupied": len(occupancy.regular), "maintenance_occupied": len(occupancy.maintenance),
                 "sample_trusted": occupancy.sample_trusted, "drain": self._drain,
                 "regular_slots": slots.regular if self._has_regular_target() else 0,
@@ -237,7 +243,7 @@ class UnifiedAdmission:
         return allocate_slots(
             self._capacity(), self._concurrency if concurrency is None else concurrency,
             len(occupancy.regular), len(occupancy.maintenance), ready,
-            sample_trusted=occupancy.sample_trusted,
+            sample_trusted=occupancy.sample_trusted, total_capacity=self._total_capacity(),
         )
 
     def set_drain(self, active: bool) -> None:
@@ -332,8 +338,11 @@ class UnifiedAdmission:
             budget = self._concurrency if concurrency is None else concurrency
             slots = self._slots(occupancy, len(candidates), budget).maintenance
             claimed = tuple(candidates[:min(12, limit, slots, max(0, budget - active))])
+            _, _, memory_budget = self._memory_guard_config()
             for key in claimed:
                 self._online[key] = (invisible, None)
+                if memory_budget > 0:
+                    self._memory_reservations[key] = (monotonic(), memory_budget)
             if claimed:
                 self.changed.set()
             return claimed
@@ -346,6 +355,7 @@ class UnifiedAdmission:
     def release_confirmed_online(self, key: str) -> None:
         with self._lock:
             del self._online[key]
+            self._memory_reservations.pop(key, None)
             self.changed.set()
 
     def release_node_online(self, key: str) -> bool:
@@ -357,6 +367,7 @@ class UnifiedAdmission:
                     or self._sample_versions[core_id] <= exit_barrier):
                 return False
             del self._online[key]
+            self._memory_reservations.pop(key, None)
             self._intercepts.pop(key, None)
             self._limits.pop(key, None)
             self.changed.set()

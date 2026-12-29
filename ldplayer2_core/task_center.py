@@ -204,6 +204,7 @@ class TaskCenter:
         self._script_trace_last_captured: dict[tuple[str, int, str], float] = {}
         self.admission.bind(
             lambda: self.runtime.max_running_nodes, self._admission_sources, self._admission_connections,
+            total_capacity=lambda: self.runtime.effective_max_total_running_nodes,
             memory_guard_config=lambda: (
                 self.runtime.host_memory_guard_min_avail_mib,
                 self.runtime.host_memory_guard_resume_hysteresis_mib,
@@ -2667,6 +2668,7 @@ class TaskCenter:
             },
             "runtime": {
                 "max_running_nodes": self.runtime.max_running_nodes,
+                "max_total_running_nodes": self.runtime.effective_max_total_running_nodes,
                 "cooldown_minutes": self.runtime.cooldown_minutes,
             },
         }
@@ -3266,6 +3268,10 @@ class TaskCenter:
             )
         capacity = {
             "max_running_nodes": self.runtime.max_running_nodes,
+            "max_total_running_nodes": self.runtime.effective_max_total_running_nodes,
+            "maintenance_reserved_slots": max(
+                0, self.runtime.effective_max_total_running_nodes - self.runtime.max_running_nodes,
+            ),
             "running_nodes": len(capacity_running_nodes),
             "available_slots": max(0, self.runtime.max_running_nodes - len(capacity_running_nodes)),
         }
@@ -5581,6 +5587,7 @@ class TaskCenter:
         )
 
         self.config = next_config
+        previous_runtime = self.runtime
         self.runtime = next_config.runtime
         self.hash_list = next_config.hash_list
         self.click_targets = next_config.click_targets
@@ -5683,6 +5690,10 @@ class TaskCenter:
             actor.runtime = self.runtime
 
         self._config_generation += 1
+        if previous_runtime != self.runtime:
+            self.admission.changed.set()
+            self.replan_event.set()
+            self.rebuild_launch_queue(self.current_windows)
         prepared.committed = True
         self._save_runtime_snapshot(sync=True)
 

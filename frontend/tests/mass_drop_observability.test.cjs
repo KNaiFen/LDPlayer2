@@ -206,7 +206,8 @@ test("host resource bucketed drop ranges, mem_min_percent tooltip helpers, and l
   );
   assert.deepStrictEqual(unbucketedGeom.vmDropRanges, []);
 
-  // 2. Bucketed points: equal min/max emits no drop; min < max emits vertical range band + stem + bottom anchor.
+  // 2. Routine bucketed points (no mass-drop event) keep min/max tooltip helpers but emit no static dots;
+  //    only buckets matched by a mass-drop event emit persistent range band + stem + bottom anchor.
   const steadyBucket = {
     ...rawPoint,
     ts: baseTs + 120,
@@ -219,10 +220,22 @@ test("host resource bucketed drop ranges, mem_min_percent tooltip helpers, and l
     mem_min_percent: 66,
     sample_count: 4,
   };
+  const routineRampBucket = {
+    ...rawPoint,
+    ts: baseTs + 180,
+    recorded_at: new Date((baseTs + 180) * 1000).toISOString(),
+    core_running_vms: 28,
+    core_running_vms_min: 18,
+    core_running_vms_avg: 23,
+    mem_percent: 58,
+    mem_max_percent: 62,
+    mem_min_percent: 52,
+    sample_count: 4,
+  };
   const dropBucket = {
     ...rawPoint,
-    ts: baseTs + 240,
-    recorded_at: new Date((baseTs + 240) * 1000).toISOString(),
+    ts: baseTs + 360,
+    recorded_at: new Date((baseTs + 360) * 1000).toISOString(),
     core_running_vms: 32,
     core_running_vms_min: 5,
     core_running_vms_avg: 18.5,
@@ -233,20 +246,62 @@ test("host resource bucketed drop ranges, mem_min_percent tooltip helpers, and l
   };
   assert.equal(opsLogic.isBucketedHostResourcePoint(steadyBucket, 120), true);
   assert.equal(opsLogic.hasHostResourceVmDrop(steadyBucket, 120), false);
+  assert.equal(opsLogic.hasHostResourceVmDrop(routineRampBucket, 120), true);
   assert.equal(opsLogic.hasHostResourceVmDrop(dropBucket, 120), true);
   assert.equal(opsLogic.hasHostResourceMemDrop(dropBucket), true);
   assert.equal(opsLogic.formatHostResourceTooltipVmText(steadyBucket, 120), "32 台");
+  assert.equal(opsLogic.formatHostResourceTooltipVmText(routineRampBucket, 120), "最低 18 / 最高 28 台");
   assert.equal(opsLogic.formatHostResourceTooltipVmText(dropBucket, 120), "最低 5 / 最高 32 台");
 
-  const bucketedGeom = opsLogic.buildHostResourceSvgGeometry(
-    [steadyBucket, dropBucket],
+  const routineOnlyGeom = opsLogic.buildHostResourceSvgGeometry(
+    [steadyBucket, routineRampBucket, dropBucket],
     new Date(baseTs * 1000).toISOString(),
     new Date((baseTs + 600) * 1000).toISOString(),
     120,
     { width: 960, height: 232 },
   );
-  assert.equal(bucketedGeom.vmDropRanges.length, 1);
+  assert.deepStrictEqual(
+    routineOnlyGeom.vmDropRanges,
+    [],
+    "routine buckets without mass-drop events should not clutter the chart with static min dots",
+  );
+
+  const incidentEvents = [
+    {
+      event_id: 901,
+      ts: baseTs + 300,
+      created_at: new Date((baseTs + 300) * 1000).toISOString(),
+      occurred_at_utc: new Date((baseTs + 300) * 1000).toISOString(),
+      logical_running: 32,
+      suddenly_missing: 27,
+      node_keys: [],
+      crash_summary: null,
+    },
+    {
+      event_id: 902,
+      ts: baseTs + 330,
+      created_at: new Date((baseTs + 330) * 1000).toISOString(),
+      occurred_at_utc: new Date((baseTs + 330) * 1000).toISOString(),
+      logical_running: 32,
+      suddenly_missing: 27,
+      node_keys: [],
+      crash_summary: null,
+    },
+  ];
+  const bucketedGeom = opsLogic.buildHostResourceSvgGeometry(
+    [steadyBucket, routineRampBucket, dropBucket],
+    new Date(baseTs * 1000).toISOString(),
+    new Date((baseTs + 600) * 1000).toISOString(),
+    120,
+    { width: 960, height: 232, massDropEvents: incidentEvents },
+  );
+  assert.equal(
+    bucketedGeom.vmDropRanges.length,
+    1,
+    "only the bucket matched by mass-drop events should emit a deduplicated drop marker",
+  );
   const drop = bucketedGeom.vmDropRanges[0];
+  assert.equal(drop.ts, dropBucket.ts);
   assert.equal(drop.maxValue, 32);
   assert.equal(drop.minValue, 5);
   assert.equal(drop.avgValue, 18.5);

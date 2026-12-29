@@ -4591,35 +4591,6 @@ export function buildHostResourceSvgGeometry(
     });
   }
 
-  const bucketPx = typeof bucketSeconds === "number" && Number.isFinite(bucketSeconds) && bucketSeconds > 0
-    ? (bucketSeconds / spanSeconds) * plotWidth
-    : 8;
-  const bandWidth = Math.max(4, Math.min(12, bucketPx * 0.65));
-  const vmDropRanges: HostResourceVmDropRange[] = [];
-  sortedPoints.forEach((pt, idx) => {
-    if (!hasHostResourceVmDrop(pt, bucketSeconds)) return;
-    if (typeof pt.core_running_vms !== "number" || typeof pt.core_running_vms_min !== "number") return;
-    const x = xOf(pt.ts);
-    const yTop = yOfVm(pt.core_running_vms);
-    const yBottom = yOfVm(pt.core_running_vms_min);
-    const rawBandX = x - bandWidth / 2;
-    const bandX = Math.max(margin.left, Math.min(margin.left + plotWidth - bandWidth, rawBandX));
-    vmDropRanges.push({
-      index: idx,
-      ts: pt.ts,
-      x,
-      maxValue: pt.core_running_vms,
-      minValue: pt.core_running_vms_min,
-      avgValue: typeof pt.core_running_vms_avg === "number" && Number.isFinite(pt.core_running_vms_avg)
-        ? pt.core_running_vms_avg
-        : null,
-      yTop,
-      yBottom,
-      bandX,
-      bandWidth,
-    });
-  });
-
   const massDropMarkers = buildHostResourceMassDropMarkers(
     options.massDropEvents,
     domainStartTs,
@@ -4632,6 +4603,48 @@ export function buildHostResourceSvgGeometry(
     massDropMarkers,
     HOST_RESOURCE_MARKER_CLUSTER_GAP_PX,
   );
+
+  // Only keep persistent vertical drop range/stem/min-dot markers on buckets tied to
+  // confirmed mass-drop incidents; routine buckets still expose min/max in hover tooltips.
+  const massDropBucketTs = new Set<number>();
+  for (const marker of massDropMarkers) {
+    const telemetry = findMassDropBucketTelemetry(sortedPoints, marker.event.ts, bucketSeconds);
+    if (telemetry && telemetry.hasVmDrop) {
+      massDropBucketTs.add(telemetry.point.ts);
+    }
+  }
+
+  const bucketPx = typeof bucketSeconds === "number" && Number.isFinite(bucketSeconds) && bucketSeconds > 0
+    ? (bucketSeconds / spanSeconds) * plotWidth
+    : 8;
+  const bandWidth = Math.max(4, Math.min(12, bucketPx * 0.65));
+  const vmDropRanges: HostResourceVmDropRange[] = [];
+  if (massDropBucketTs.size > 0) {
+    sortedPoints.forEach((pt, idx) => {
+      if (!massDropBucketTs.has(pt.ts)) return;
+      if (!hasHostResourceVmDrop(pt, bucketSeconds)) return;
+      if (typeof pt.core_running_vms !== "number" || typeof pt.core_running_vms_min !== "number") return;
+      const x = xOf(pt.ts);
+      const yTop = yOfVm(pt.core_running_vms);
+      const yBottom = yOfVm(pt.core_running_vms_min);
+      const rawBandX = x - bandWidth / 2;
+      const bandX = Math.max(margin.left, Math.min(margin.left + plotWidth - bandWidth, rawBandX));
+      vmDropRanges.push({
+        index: idx,
+        ts: pt.ts,
+        x,
+        maxValue: pt.core_running_vms,
+        minValue: pt.core_running_vms_min,
+        avgValue: typeof pt.core_running_vms_avg === "number" && Number.isFinite(pt.core_running_vms_avg)
+          ? pt.core_running_vms_avg
+          : null,
+        yTop,
+        yBottom,
+        bandX,
+        bandWidth,
+      });
+    });
+  }
 
   return {
     width,

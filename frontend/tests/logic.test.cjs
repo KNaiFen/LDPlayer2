@@ -1592,11 +1592,13 @@ test("formatNodeActiveOpsLabel and canOpenNodeLivePreview handle active ops stat
   );
   assert.equal(canOpenNodeLivePreview({ state: "idle", status: false, active_ops: null }), false);
 
-  // Active ops nodes (running or queued) surface in running counts, filter, partition, and top sort group,
-  // while batch launch/quit/reboot skips them safely as busy.
+  // Only actively executing ops nodes (excluding queued / awaiting_slot) surface in running counts, filter, partition,
+  // and top sort group; queued ops nodes remain in stopped while batch launch/quit/reboot still skips all ops nodes as busy.
   const {
     countNodesByRunState,
     filterNodesByStatus,
+    isNodeOpsActive,
+    isNodeOpsRunning,
     partitionNodesByRunState,
     nodeSortGroup,
   } = loadTsModule("features/nodes/logic.ts");
@@ -1633,6 +1635,20 @@ test("formatNodeActiveOpsLabel and canOpenNodeLivePreview handle active ops stat
       live_preview_available: false,
     },
   };
+  const opsAwaitingSlotNode = {
+    ...opsRunningNode,
+    node_id: 3,
+    index: 3,
+    node_key: "Core_1:3",
+    active_ops: {
+      job_id: "j3",
+      item_id: "i3",
+      kind: "executor_script_push",
+      state: "running",
+      phase: "awaiting_slot",
+      live_preview_available: false,
+    },
+  };
   const idleNode = {
     ...opsRunningNode,
     node_id: 2,
@@ -1640,19 +1656,25 @@ test("formatNodeActiveOpsLabel and canOpenNodeLivePreview handle active ops stat
     node_key: "Core_1:2",
     active_ops: null,
   };
-  const sampleNodes = [idleNode, opsQueuedNode, opsRunningNode];
-  assert.deepStrictEqual(countNodesByRunState(sampleNodes), { all: 3, running: 2, stopped: 1, abnormal: 0 });
-  assert.deepStrictEqual(filterNodesByStatus(sampleNodes, "running").map((n) => n.node_id), [1, 0]);
-  assert.deepStrictEqual(filterNodesByStatus(sampleNodes, "stopped").map((n) => n.node_id), [2]);
+  assert.equal(isNodeOpsRunning(opsRunningNode), true);
+  assert.equal(isNodeOpsRunning(opsQueuedNode), false);
+  assert.equal(isNodeOpsRunning(opsAwaitingSlotNode), false);
+  assert.equal(isNodeOpsActive(opsQueuedNode), true);
+  assert.equal(isNodeOpsActive(opsAwaitingSlotNode), true);
+  const sampleNodes = [idleNode, opsQueuedNode, opsAwaitingSlotNode, opsRunningNode];
+  assert.deepStrictEqual(countNodesByRunState(sampleNodes), { all: 4, running: 1, stopped: 3, abnormal: 0 });
+  assert.deepStrictEqual(filterNodesByStatus(sampleNodes, "running").map((n) => n.node_id), [0]);
+  assert.deepStrictEqual(filterNodesByStatus(sampleNodes, "stopped").map((n) => n.node_id), [2, 1, 3]);
   const parts = partitionNodesByRunState(sampleNodes);
-  assert.deepStrictEqual(parts.running.map((n) => n.node_id), [1, 0]);
-  assert.deepStrictEqual(parts.stopped.map((n) => n.node_id), [2]);
+  assert.deepStrictEqual(parts.running.map((n) => n.node_id), [0]);
+  assert.deepStrictEqual(parts.stopped.map((n) => n.node_id), [2, 1, 3]);
   assert.equal(nodeSortGroup(opsRunningNode, "running"), 0);
-  assert.equal(nodeSortGroup(opsQueuedNode, "running"), 0);
+  assert.equal(nodeSortGroup(opsQueuedNode, "running"), 3);
+  assert.equal(nodeSortGroup(opsAwaitingSlotNode, "running"), 3);
   assert.equal(nodeSortGroup(idleNode, "running"), 3);
-  const quitPlan = planBatchNodeAction([opsRunningNode, opsQueuedNode, idleNode], "quit", []);
+  const quitPlan = planBatchNodeAction([opsRunningNode, opsQueuedNode, opsAwaitingSlotNode, idleNode], "quit", []);
   assert.deepStrictEqual(quitPlan.executable, []);
-  assert.deepStrictEqual(quitPlan.skippedBusy.map((n) => n.node_id), [0, 1]);
+  assert.deepStrictEqual(quitPlan.skippedBusy.map((n) => n.node_id), [0, 1, 3]);
   assert.deepStrictEqual(quitPlan.skippedAlreadyStopped.map((n) => n.node_id), [2]);
 });
 

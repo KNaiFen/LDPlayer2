@@ -19,6 +19,7 @@ import {
   formatNodeProxyIssueSuffix,
   formatPlan,
   isCurrentRunPreviewAvailable,
+  isNodeOpsRunning,
 } from "./logic";
 import { isNodeOperationActive, nodeOperationPhaseLabel } from "./nodeOperationsLogic";
 import { isActiveNode } from "./utils";
@@ -264,9 +265,8 @@ export const NodeCard = React.memo(function NodeCard({
     ? nodeOperationPhaseLabel(activeOperation)
     : "";
   const activeOpsLabel = formatNodeActiveOpsLabel(node.active_ops);
-  const isOpsRunning = node.active_ops?.state === "running" && Boolean(activeOpsLabel);
-  const isOpsQueued = node.active_ops?.state === "queued" && Boolean(activeOpsLabel);
-  const hasActiveOps = isOpsRunning || isOpsQueued;
+  const isOpsRunning = isNodeOpsRunning(node) && Boolean(activeOpsLabel);
+  const isOpsQueued = Boolean(activeOpsLabel) && !isOpsRunning;
   const displayOpLabel = activeOpPhaseText || activeOpsLabel || "";
   const isOpPulsing = Boolean(activeOpPhaseText) || isOpsRunning;
   const ribbonText = isOpsRunning && !activeNode
@@ -290,7 +290,7 @@ export const NodeCard = React.memo(function NodeCard({
   return (
     <article
       ref={cardRef}
-      className={`node-card ${compact ? "compact" : ""} ${activeNode ? "is-running" : "is-stopped"} ${hasActiveOps ? "is-ops-running" : ""} ${node.health} attention-${node.attention_level} ${selectionMode ? "is-selectable" : ""} ${selectionMode && selected ? "is-selected" : ""}`.trim()}
+      className={`node-card ${compact ? "compact" : ""} ${activeNode ? "is-running" : "is-stopped"} ${isOpsRunning ? "is-ops-running" : ""} ${node.health} attention-${node.attention_level} ${selectionMode ? "is-selectable" : ""} ${selectionMode && selected ? "is-selected" : ""}`.trim()}
       onDoubleClick={() => {
         if (!selectionMode) onOpen(node);
       }}
@@ -413,8 +413,8 @@ export const NodeCard = React.memo(function NodeCard({
             {selected && <Check size={13} strokeWidth={2.75} aria-hidden="true" />}
           </button>
         )}
-        <div className={`node-id-badge ${activeNode ? "is-running" : "is-stopped"} ${hasActiveOps ? "is-ops-running" : ""} ${selectionMode ? "is-shifted" : ""}`.trim()}>
-          <span className={`node-run-indicator ${activeNode ? "is-running" : "is-stopped"} ${hasActiveOps ? "is-ops-running" : ""}`.trim()} aria-hidden="true" />
+        <div className={`node-id-badge ${activeNode ? "is-running" : "is-stopped"} ${isOpsRunning ? "is-ops-running" : ""} ${selectionMode ? "is-shifted" : ""}`.trim()}>
+          <span className={`node-run-indicator ${activeNode ? "is-running" : "is-stopped"} ${isOpsRunning ? "is-ops-running" : ""}`.trim()} aria-hidden="true" />
           <span>ID</span>
           <strong>{node.index}</strong>
         </div>
@@ -433,7 +433,7 @@ export const NodeCard = React.memo(function NodeCard({
         {privacyMode && imageUrl && <div className="privacy-preview-mask" aria-hidden="true" />}
         <div className="node-preview-hud-bottom">
           <div
-            className={`attention-ribbon ${node.attention_level} ${activeNode ? "is-running" : "is-stopped"} ${hasActiveOps && !activeNode ? "is-ops-running" : ""}`.trim()}
+            className={`attention-ribbon ${node.attention_level} ${activeNode ? "is-running" : "is-stopped"} ${isOpsRunning && !activeNode ? "is-ops-running" : ""}`.trim()}
             title={ribbonText}
           >
             <span>{ribbonText}</span>
@@ -462,7 +462,7 @@ export const NodeCard = React.memo(function NodeCard({
         onClick={selectionMode && onToggleSelect ? (event) => onToggleSelect(node, event.shiftKey) : undefined}
       >
         <div className="node-title">
-          <span className={`status-dot ${node.health} ${hasActiveOps ? "is-ops-running" : ""}`.trim()} aria-hidden="true" />
+          <span className={`status-dot ${node.health} ${isOpsRunning ? "is-ops-running" : ""}`.trim()} aria-hidden="true" />
           <strong className={privacyMode ? "privacy-node-name" : ""}>{node.name || `节点 ${node.index}`}</strong>
           <em>{node.plan_name ?? "未分配计划"}</em>
         </div>

@@ -70,6 +70,7 @@ import {
   formatNodeActiveOpsLabel,
   formatNodeProxyDetailHealth,
   formatPlan,
+  isNodeOpsRunning,
   isNodeRunningForDisplay,
   nodeRuntimeMetricGroupsForNode,
   NODE_ACTION_CONFIRMATION,
@@ -246,7 +247,7 @@ export function NodeModal({
   const nodeLabel = nodeIdentity(nodeState);
   const nodeRunning = isNodeRunningForDisplay(nodeState);
   const activeOpsLabel = formatNodeActiveOpsLabel(nodeState.active_ops);
-  const isOpsRunning = nodeState.active_ops?.state === "running" && Boolean(activeOpsLabel);
+  const isOpsRunning = isNodeOpsRunning(nodeState) && Boolean(activeOpsLabel);
   const isOpsLivePreviewAvailable = Boolean(nodeState.active_ops?.live_preview_available);
   const canLivePreview = canOpenNodeLivePreview(nodeState);
   const autoRebootBackoffText = formatAutoRebootBackoff(nodeState);
@@ -259,7 +260,7 @@ export function NodeModal({
     nodeState.plan_name ?? "未分配计划",
     nodeState.automation_enabled ? "自动化已启用" : "自动化停用",
     `状态：${stateText(nodeState.state)}`,
-    activeOpsLabel ? (nodeState.active_ops?.state === "queued" ? `运维排队：${activeOpsLabel}` : `运维中：${activeOpsLabel}`) : "",
+    activeOpsLabel ? (isOpsRunning ? `运维中：${activeOpsLabel}` : `运维排队：${activeOpsLabel}`) : "",
     nodeState.health !== "idle" ? `健康：${healthText(nodeState.health)}` : "",
   ].filter(Boolean);
   const subtitleText = subtitleParts.join(" · ");

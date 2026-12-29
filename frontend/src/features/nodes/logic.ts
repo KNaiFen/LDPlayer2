@@ -207,10 +207,17 @@ export function isNodeOpsActive(node: Pick<NodeInfo, "active_ops">): boolean {
   return state === "running" || state === "queued";
 }
 
+export function isNodeOpsRunning(node: Pick<NodeInfo, "active_ops">): boolean {
+  const ops = node.active_ops;
+  if (!ops || ops.state !== "running") return false;
+  const phase = (ops.phase ?? "").trim();
+  return phase !== "queued" && phase !== "awaiting_slot";
+}
+
 export function isNodeActiveOrOpsForDisplay(
   node: Pick<NodeInfo, "status" | "state" | "active_ops">,
 ): boolean {
-  return isNodeRunningForDisplay(node) || isNodeOpsActive(node);
+  return isNodeRunningForDisplay(node) || isNodeOpsRunning(node);
 }
 
 export function formatNodeActiveOpsLabel(ops: NodeActiveOps | null | undefined): string | null {
